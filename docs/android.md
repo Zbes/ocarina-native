@@ -87,7 +87,7 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Anti-aliasing | `DM_ANTIALIAS` | `game`, `fxaa` |
 | Performance overlay | `DM_HUD` | `0` off, `fps` the frame rate alone, `1` full |
 | Overlay transparency | `DM_HUD_TRANSPARENCY` | `0` to `1` |
-| Game language | `DM_LANG` | a language code the game has, such as `ja` (the row shows only for a game with more than one) |
+| Game language | `DM_LANG` | a language code such as `ko` (Korean) or `ja` (Japanese). Restart to apply. When the game lists no languages, the launcher offers all standard choices. Only translations present in the game can be used. |
 | Keep the GPU clock up (Adreno) | `DM_VK_GPU_FLOOR` | `100` the highest clock, `0` off; `2` to `99` a floor at that share of it on a GPU whose GMU takes one |
 | Fast CPU cores for rendering | `DM_FAST_CORES` | `1`, `0` |
 | Game's upscaler on the NPU | `DM_VK_NPU` | `npu`, `0`; `gpu` runs the network's three parts on the GPU, a check of the split |

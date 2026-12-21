@@ -248,6 +248,7 @@ public class Launcher extends Activity {
     // A choice of numbers whose kept value is not one of them (a render scale from the earlier slider, 0.75) reads as the nearest one
     static String nearest(Setting s, String v) {
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
+        if (s.key.equals("DM_LANG")) return s.def;   // the saved language may be absent in a new pack
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
         String best = null; float bd = Float.MAX_VALUE;
         for (String c : s.values) {   // (a choice that is not a number, as the 3D resolution's Dynamic, is never the nearest)
@@ -262,18 +263,32 @@ public class Launcher extends Activity {
         e.apply(); if (!f.delete()) Log.w(TAG, "panel.txt not removed");
     }
 
-    void define(byte[] nacp) {
-        Setting s;
-        // No Console mode row: the profile's android_defaults.txt fixes the mode (DM_OPMODE=0: handheld, the screen's own 1080 rows)
-        List<String[]> langs = new ArrayList<>();
+    // Some .nup files have no control.nacp. With no usable language bits, offer the standard
+    // choices and let the game handle unavailable translations. Respect an explicit single language.
+    static Setting gameLanguage(byte[] nacp, String preset) {
         int flags = nacp != null && nacp.length >= 0x3030 ? (nacp[0x302C] & 0xFF) | (nacp[0x302D] & 0xFF) << 8 | (nacp[0x302E] & 0xFF) << 16 | (nacp[0x302F] & 0xFF) << 24 : 0;
-        for (int i = 0; i < LANGUAGES.length; i++) if ((flags >> i & 1) != 0) langs.add(LANGUAGES[i]);
-        if (langs.size() > 1) {
-            s = new Setting("DM_LANG", "choice", "Game", "Game language", null);
-            s.values = new String[langs.size()]; s.labels = new String[langs.size()];
-            for (int i = 0; i < langs.size(); i++) { s.values[i] = langs.get(i)[0]; s.labels[i] = langs.get(i)[1]; }
-            s.def = defaults.containsKey("DM_LANG") ? defaults.get("DM_LANG") : (flags & 1) != 0 ? "en-US" : s.values[0]; settings.add(s);
+        flags &= (1 << LANGUAGES.length) - 1;
+        boolean unknown = flags == 0;
+        if (Integer.bitCount(flags) == 1) return null;
+        Setting s = new Setting("DM_LANG", "choice", "Game", "Game language",
+            unknown ? "This game file lists no languages. Some choices may be unavailable. Restart the game to apply."
+                    : "Restart the game to apply.");
+        int count = unknown ? LANGUAGES.length : Integer.bitCount(flags);
+        s.values = new String[count]; s.labels = new String[count];
+        for (int i = 0, j = 0; i < LANGUAGES.length; i++) if (unknown || (flags >> i & 1) != 0) {
+            s.values[j] = LANGUAGES[i][0]; s.labels[j++] = LANGUAGES[i][1];
         }
+        // Accept the older codes like phone_pack.language_code.
+        if ("zh-CN".equals(preset)) preset = "zh-Hans";
+        if ("zh-TW".equals(preset)) preset = "zh-Hant";
+        s.def = indexOf(s.values, preset) >= 0 ? preset : s.values[0];
+        return s;
+    }
+
+    void define(byte[] nacp) {
+        // No Console mode row: the profile's android_defaults.txt fixes the mode (DM_OPMODE=0: handheld, the screen's own 1080 rows)
+        Setting s = gameLanguage(nacp, defaults.get("DM_LANG"));
+        if (s != null) settings.add(s);
         byte[] fx = readAll(new File(game.dir, "code/main.fixups.tsv"));   // the rewriter marks a build with a render-scale stub (patch_nso.py RENDER_SCALE n: it takes scales up to n)
         int scaleMax = renderScaleMax(fx);
         int out = (int) parse(defaults.get("DM_OUTPUT_HEIGHT"), 1080);
