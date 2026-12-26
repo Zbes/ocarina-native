@@ -234,15 +234,33 @@ public class Launcher extends Activity {
     }
 
     // ---------------- The look ----------------
-    // Soft paper, ink and a single bright action. The shared constants also style
+    // Aged paper, brass and a high-contrast focus ring. The shared constants also style
     // the Prepare, driver, NPU and save panels.
-    static final int INK = 0xFFF4F8F6, PANEL = 0xFFFFFFFF, LIFT = 0xFFDDF3EC, SEG = 0xFFDDE8E9, LINE = 0x1F16303F;
-    static final int TEXT = 0xFF153445, TEXT2 = 0xFF48616A, CREAM = 0xFFD43549, READY = 0xFF006F65, BUILD = 0xFFA04313;
-    static final int FOCUS = 0xFF028076, WHITE = 0xFFFFFFFF;
+    static final int INK = 0xFF18120E, PANEL = 0xFF302217, LIFT = 0xFF56391E, SEG = 0xFF6D5337, LINE = 0x68D5A464;
+    static final int TEXT = Parchment.IVORY, TEXT2 = 0xFFE0CDB0, CREAM = 0xFFF5BB56, READY = Parchment.BRASS, BUILD = 0xFFFFAD84;
+    static final int FOCUS = 0xFFF0FAFF, WHITE = 0xFFFFFFFF;
 
     private int widthDp() { return Math.round(getResources().getDisplayMetrics().widthPixels / dp); }
     private int heightDp() { return Math.round(getResources().getDisplayMetrics().heightPixels / dp); }
     private int margin() { return widthDp() < 720 ? 15 : Math.min(48, widthDp() / 30); }
+
+    // The launcher follows the device. The running game keeps its landscape surface.
+    // Reflow the existing preferences without repeating quick play or file import.
+    @Override public void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        dp = getResources().getDisplayMetrics().density;
+        if (prepare == null || isFinishing() || isDestroyed()) return;
+        if (prepare.shown) { prepare.show(); return; }
+        if (game == null || list == null || settingsScroll == null) { showGames(); return; }
+        int index = 0, y = settingsScroll.getScrollY();
+        while (index + 1 < list.getChildCount() && list.getChildAt(index).getBottom() <= y) index++;
+        int offset = list.getChildCount() == 0 ? 0 : Math.max(0, y - list.getChildAt(index).getTop());
+        setContentView(build(game));
+        final ScrollView scroller = settingsScroll;
+        final View anchor = list.getChildAt(Math.min(index, list.getChildCount() - 1));
+        if (anchor != null && y > 0) scroller.post(() -> scroller.scrollTo(0,
+            anchor.getTop() + Math.min(offset, anchor.getHeight())));
+    }
 
     private void chooseLanguage() {
         final CharSequence[] choices = {t("System default", "기기 설정 따르기"), "한국어", "English"};
@@ -264,7 +282,7 @@ public class Launcher extends Activity {
     private TextView barAction(String title, View.OnClickListener action) {
         TextView b = pill(title, PANEL, TEXT);
         b.setPadding(px(widthDp() < 700 ? 10 : 16), 0, px(widthDp() < 700 ? 10 : 16), 0);
-        b.setMinHeight(px(42)); b.setOnClickListener(action);
+        b.setMinHeight(px(44)); b.setOnClickListener(action);
         return b;
     }
 
@@ -272,7 +290,7 @@ public class Launcher extends Activity {
         boolean small = heightDp() < 380;
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            new int[] {0xFFFFFAF2, INK, 0xFFDFEFEB}));
+            new int[] {0xFF352416, INK, 0xFF0F0E0A}));
         root.setPadding(px(margin()), px(small ? 8 : 16), px(margin()), px(small ? 10 : 18));
         LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mark = new ImageView(this);
@@ -287,12 +305,14 @@ public class Launcher extends Activity {
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
         catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
         LinearLayout.LayoutParams label = new LinearLayout.LayoutParams(-2, -2);
-        word.setMaxWidth(px(Math.max(48, widthDp() - 500)));
-        if (widthDp() >= 500) bar.addView(word, label);
-        if (version != null && !version.isEmpty() && widthDp() >= 500) {
+        word.setTypeface(Typeface.create("serif", Typeface.BOLD));
+        word.setMaxWidth(px(Math.max(110, widthDp() - 486)));
+        if (widthDp() >= 620) bar.addView(word, label);
+        if (version != null && !version.isEmpty()) {
             TextView badge = text("v" + version, 11, READY, 700);
-            badge.setBackground(round(0xFFD7F2E7, 10, 0));
-            badge.setPadding(px(8), px(4), px(8), px(4)); bar.addView(badge);
+            badge.setBackground(round(INK, 4, LINE));
+            badge.setPadding(px(5), px(4), px(5), px(4));
+            LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(-2, -2); vp.leftMargin = px(6); bar.addView(badge, vp);
         }
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         if (UpdateRelease.ID.equals(getPackageName())) {
@@ -318,8 +338,11 @@ public class Launcher extends Activity {
         lang.setCompoundDrawablePadding(px(6));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = px(8);
         bar.addView(lang, lp);
-        bar.setPadding(0, 0, 0, px(small ? 7 : 14));
-        root.addView(bar);
+        bar.setPadding(px(8), px(4), px(8), px(4));
+        bar.setBackground(new Parchment(dp, Parchment.BANNER));
+        LinearLayout.LayoutParams header = new LinearLayout.LayoutParams(-1, -2);
+        header.bottomMargin = px(small ? 6 : 12);
+        root.addView(bar, header);
         return root;
     }
 
@@ -335,7 +358,7 @@ public class Launcher extends Activity {
         boolean small = heightDp() < 380;
         ScrollView body = new ScrollView(this);
         body.setFillViewport(true); body.setVerticalScrollBarEnabled(false);
-        body.setBackground(round(PANEL, 26, LINE)); body.setClipToOutline(true);
+        body.setBackground(new Parchment(dp, Parchment.PAGE)); body.setClipToOutline(true);
         LinearLayout col = new LinearLayout(this); col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_VERTICAL);
         int side = widthDp() < 740 ? 20 : 36;
@@ -356,11 +379,14 @@ public class Launcher extends Activity {
             TextView add = pill(t("Choose game file", "게임 파일 선택"), CREAM, WHITE);
             add.setTypeface(Typeface.create("sans-serif", Typeface.BOLD)); add.setElevation(px(2));
             add.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            add.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, WHITE, false), null);
+            add.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, Parchment.INK, false), null);
             add.setCompoundDrawablePadding(px(9)); add.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prepare.pick(); } });
             add.setMinWidth(px(180)); add.setMinHeight(px(48)); intro.addView(add, new LinearLayout.LayoutParams(-2, -2));
             layout.addView(intro, new LinearLayout.LayoutParams(0, -2, 1));
-            if (widthDp() >= 540) {
+            if (heightDp() > widthDp()) {
+                int size = Math.min(widthDp() - 100, Math.min(255, heightDp()/3));
+                if (size > 90) col.addView(new ConsoleArt(this), 0, new LinearLayout.LayoutParams(-1, px(size)));
+            } else if (widthDp() >= 540) {
                 int artHeight = Math.min(340, Math.min(widthDp() / 3, Math.max(145, heightDp() - 188)));
                 layout.addView(new ConsoleArt(this), new LinearLayout.LayoutParams(0, px(artHeight), 1.05f));
             }
@@ -479,6 +505,12 @@ public class Launcher extends Activity {
         return s;
     }
 
+    static final String[] GSR_SHARP_VALUES = {"1.6", "2.0", "2.2", "2.4"};
+    static final int[] GSR_LEVELS = {16, 20, 22, 24};
+    static String[] gsrLabels() {
+        return new String[] {t("Soft (1.6)", "부드럽게 (1.6)"), t("Default (2.0)", "기본 (2.0)"), "2.2", "2.4"};
+    }
+
     void define(byte[] nacp) {
         // No Console mode row: the profile's android_defaults.txt fixes the mode (DM_OPMODE=0: handheld, the screen's own 1080 rows)
         Setting s = gameLanguage(nacp, defaults.get("DM_LANG"));
@@ -530,6 +562,13 @@ public class Launcher extends Activity {
                 "Bicubic is light and soft. Snapdragon GSR and AMD FSR 1 sharpen edges. Switch upscalers at any time in the game menu.");
             s.values = new String[] {"game", "bicubic", "sgsr", "fsr"}; s.labels = new String[] {t("Game's own", "게임 기본"), t("Bicubic", "바이큐빅"), "Snapdragon GSR", "AMD FSR 1"};
             s.def = defaults.get("DM_VK_UPSCALER"); settings.add(s);
+            s = new Setting("DM_VK_UPSCALER_SGSR_SHARP", "choice", "Game", t("GSR sharpness", "GSR 선명도"),
+                t("Only applies to Snapdragon GSR. Lower this if edges shimmer.", "Snapdragon GSR에만 적용돼요. 윤곽이 반짝이면 값을 낮춰 보세요."));
+            s.values = GSR_SHARP_VALUES; s.labels = gsrLabels(); s.def = "2.0"; settings.add(s);
+            s = new Setting("DM_VK_SGSR_DIRECT", "toggle", "Game", t("GSR direct output", "GSR 직접 출력"),
+                t("Skips a copy on supported GPUs with original AA. If you see artifacts, turn off and restart.",
+                  "기본 안티앨리어싱과 지원 GPU에서 화면 복사를 한 번 줄여요. 화면이 깨지면 끄고 다시 시작하세요."));
+            s.def = "1"; settings.add(s);
             s = new Setting("DM_ANTIALIAS", "choice", "Game", t("Anti-aliasing", "안티앨리어싱"),
                 UiLang.ko() ? "FXAA를 추가하면 확대 후 HUD를 그리기 전에 가장자리의 계단 현상을 줄입니다." :
                 "Original: the game's own. Original + FXAA: FXAA after the upscaler as well, before the HUD, for smoother edges; also in the in-game menu (Back in the game).");
@@ -628,72 +667,128 @@ public class Launcher extends Activity {
         LinearLayout root = home();
         boolean small = heightDp() < 400;
         int w = widthDp(), h = heightDp();
+        boolean portrait = h > w;
         int leftWidth = Math.max(150, Math.min(320, Math.round(w * 0.32f)));
         LinearLayout body = new LinearLayout(this);
+        if (portrait) body.setOrientation(LinearLayout.VERTICAL);
         ScrollView titlePanel = new ScrollView(this);
         titlePanel.setFillViewport(true); titlePanel.setVerticalScrollBarEnabled(false);
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL); left.setGravity(Gravity.CENTER);
-        GradientDrawable backing = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] {0xFFD1EFE9, 0xFFF6FBF7, 0xFFFFFFFF});
-        backing.setCornerRadius(px(24)); backing.setStroke(px(1), LINE);
-        titlePanel.setBackground(backing); titlePanel.setClipToOutline(true);
+        titlePanel.setBackground(new Parchment(dp, Parchment.COVER)); titlePanel.setClipToOutline(true);
         int pad = w < 720 ? 10 : 18;
         left.setPadding(px(pad), px(small ? 8 : 16), px(pad), px(small ? 8 : 16));
         int artSize = Math.min(leftWidth - 2*pad, Math.max(72, Math.min(242, h - 258)));
         if (small) artSize = Math.min(110, Math.max(60, h - 246));
-        View image = art(g, 20); image.setElevation(px(4));
+        LinearLayout detail = left;
+        if (portrait) {
+            left.setOrientation(LinearLayout.HORIZONTAL);
+            left.setPadding(px(18), px(15), px(18), px(15));
+            artSize = Math.min(168, Math.min(w / 4, h / 6));
+            detail = new LinearLayout(this);
+            detail.setOrientation(LinearLayout.VERTICAL);
+            detail.setGravity(Gravity.CENTER_VERTICAL);
+            detail.setPadding(px(16), 0, 0, 0);
+        }
+        View image = art(g, 8); image.setElevation(px(4));
         left.addView(image, new LinearLayout.LayoutParams(px(artSize), px(artSize)));
 
-        TextView name = text(g.name, small ? 17 : 21, TEXT, 700);
-        name.setGravity(Gravity.CENTER); name.setMaxLines(small ? 2 : 3);
+        if (portrait) left.addView(detail, new LinearLayout.LayoutParams(0,-2,1));
+        TextView name = text(g.name, small || w < 480 ? 16 : 21, TEXT, 700);
+        name.setTypeface(Typeface.create("serif", Typeface.BOLD));
+        name.setGravity(portrait ? Gravity.START : Gravity.CENTER); name.setMaxLines(small || portrait ? 2 : 3);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         name.setLetterSpacing(-0.025f); name.setLineSpacing(0, 1.05f);
-        name.setPadding(0, px(small ? 8 : 16), 0, px(5)); left.addView(name);
+        name.setPadding(0, px(portrait ? 0 : small ? 8 : 16), 0, px(5)); detail.addView(name);
         String version = g.version == null || g.version.isEmpty() ? "" : g.version + "  ·  ";
         TextView meta = text(version + String.format(Locale.ROOT, "%.1f GB", g.bytes / 1073741824.0), 12, TEXT2, 500);
-        meta.setFontFeatureSettings("tnum"); meta.setGravity(Gravity.CENTER); left.addView(meta);
+        meta.setFontFeatureSettings("tnum"); meta.setGravity(portrait ? Gravity.START : Gravity.CENTER); detail.addView(meta);
 
         boolean running = !returningFromGame() && g.id.equals(runningGame());
         TextView play = pill(running ? t("Resume", "게임 재개") : t("Play", "게임 시작"), CREAM, WHITE);
         play.setElevation(px(2));
         play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         play.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        play.setCompoundDrawablesRelative(glyph(new float[] {4.5f, 2.5f, 13, 8, 4.5f, 13.5f}, WHITE, true), null, null, null);
+        play.setCompoundDrawablesRelative(glyph(new float[] {4.5f, 2.5f, 13, 8, 4.5f, 13.5f}, Parchment.INK, true), null, null, null);
         play.setCompoundDrawablePadding(px(9));
         play.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { play(); } });
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
-        plp.topMargin = px(small ? 10 : 18);
+        plp.topMargin = px(portrait || small ? 10 : 18);
         play.setMinHeight(px(small ? 46 : 52));
-        left.addView(play, plp);
+        detail.addView(play, plp);
         titlePanel.addView(left);
-        body.addView(titlePanel, new LinearLayout.LayoutParams(px(leftWidth), -1));
+        body.addView(titlePanel, portrait ? new LinearLayout.LayoutParams(-1, -2)
+                                         : new LinearLayout.LayoutParams(px(leftWidth), -1));
 
         ScrollView sv = new ScrollView(this); settingsScroll = sv;
-        sv.setBackground(round(PANEL, 24, LINE)); sv.setClipToOutline(true);
+        sv.setBackground(new Parchment(dp, Parchment.PAGE)); sv.setClipToOutline(true);
         list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL);
         int inset = w < 760 ? 15 : 24;
         list.setPadding(px(inset), px(14), px(inset), px(18));
         sv.addView(list); fill();
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -1, 1);
-        slp.leftMargin = px(w < 760 ? 12 : 18); body.addView(sv, slp);
+        LinearLayout.LayoutParams slp = portrait ? new LinearLayout.LayoutParams(-1, 0, 1)
+                                                 : new LinearLayout.LayoutParams(0, -1, 1);
+        if (portrait) slp.topMargin = px(12); else slp.leftMargin = px(w < 760 ? 12 : 18);
+        body.addView(sv, slp);
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         // The first D-pad action starts from Play rather than an unrelated toolbar item.
         play.setFocusedByDefault(true);
         return root;
     }
 
+    private View rumbleTestRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(4), px(4), px(4), px(8));
+        TextView button = pill(t("Test rumble", "진동 테스트"), LIFT, READY);
+        button.setMinHeight(px(48));
+        final TextView status = text(t("Checks the controller only.", "연결한 패드에서만 짧게 울려요."), 12, TEXT2, 400);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        status.setPadding(px(12), 0, 0, 0);
+        status.setLineSpacing(0, 1.15f);
+        button.setOnClickListener(new View.OnClickListener() {
+            private long next;
+            public void onClick(View v) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now < next) return;
+                next = now + 500;
+                status.setText(testController());
+            }
+        });
+        row.addView(button);
+        row.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+        return row;
+    }
+
+    private String testController() {
+        float level = ControllerRumble.testLevel(
+                envFile.getOrDefault("DM_RUMBLE", chosen.get("DM_RUMBLE")),
+                envFile.getOrDefault("DM_RUMBLE_GAIN", chosen.get("DM_RUMBLE_GAIN")));
+        if (level < 0) return t("Turn on game rumble first.", "게임패드 진동을 먼저 켜세요.");
+        if (level == 0) return t("Increase rumble strength above zero.", "진동 강도를 0보다 높여 주세요.");
+        try {
+            ControllerRumble pad = ControllerRumble.find();
+            if (pad == null) return t("Connect a controller and try again.", "게임패드를 연결한 뒤 다시 시도하세요.");
+            if (pad.motor == null) return t("Android found no controller motor.", "Android에서 패드 진동 장치를 찾지 못했어요.");
+            ControllerRumble.pulse(pad.motor, 300, level);
+            return pad.name + t(" · Signal sent. Check the controller.", " · 신호를 보냈어요. 패드가 울렸는지 확인하세요.");
+        } catch (RuntimeException unavailable) {
+            return t("Could not send rumble. Reconnect the controller.", "진동 요청에 실패했어요. 패드를 다시 연결하세요.");
+        }
+    }
+
+
     private View quickRow() {
         LinearLayout r = new LinearLayout(this); r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(px(14), px(12), px(12), px(12)); r.setBackground(round(0xFFE7F7F2, 16, 0));
+        r.setPadding(px(14), px(12), px(12), px(12)); r.setBackground(new Parchment(dp, Parchment.FIELD));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
         String label = t("Quick play", "바로 실행");
         TextView quick = text(label, 15, READY, 700);
         quick.setCompoundDrawablesRelative(glyph(new float[]{2,3,8,8,2,13,2,3,8,8,8,3,14,8,8,13,8,8}, READY, true), null, null, null);
         quick.setCompoundDrawablePadding(px(6));
         words.addView(quick);
-        TextView hint = text(t("Skip the launcher when you open the app. To come back, press Back and select Return to launcher.",
-                 "앱을 열면 곧바로 게임이 시작돼요. 뒤로 버튼을 눌러 ‘런처로 돌아가기’를 선택할 수 있어요."), 12, TEXT2, 400);
+        TextView hint = text(t("Start the game when the app opens. Save before selecting Launcher in the game menu.",
+                 "앱을 열면 바로 게임을 시작해요. 돌아올 땐 저장 후 게임 메뉴에서 ‘런처’를 선택하세요."), 12, TEXT2, 400);
         hint.setPadding(0, px(3), px(12), 0); hint.setLineSpacing(0, 1.17f);
         words.addView(hint); r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         Switch sw = toggle(label, prefs.getBoolean("quick_play", false));
@@ -707,8 +802,8 @@ public class Launcher extends Activity {
         Switch sw = new Switch(this); sw.setChecked(enabled);
         sw.setContentDescription(label); sw.setMinimumHeight(px(44));
         int[][] st = {{android.R.attr.state_checked}, {}};
-        sw.setThumbTintList(new android.content.res.ColorStateList(st, new int[] {READY, 0xFF71868F}));
-        sw.setTrackTintList(new android.content.res.ColorStateList(st, new int[] {0xFF89DCBF, SEG}));
+        sw.setThumbTintList(new android.content.res.ColorStateList(st, new int[] {READY, 0xFFD2BE9C}));
+        sw.setTrackTintList(new android.content.res.ColorStateList(st, new int[] {0xFFAC742B, SEG}));
         sw.setTrackTintMode(android.graphics.PorterDuff.Mode.SRC);
         focus(sw, 14);
         return sw;
@@ -725,9 +820,10 @@ public class Launcher extends Activity {
                 section = s.section; TextView h = caps(section); h.setPadding(0, list.getChildCount() == 0 ? px(4) : px(18), 0, px(6)); list.addView(h);
             }
             View line = new View(this);
-            line.setBackgroundColor(0x15153445);
+            line.setBackgroundColor(LINE);
             list.addView(line, new LinearLayout.LayoutParams(-1, Math.max(1, px(.6f))));
             list.addView(row(s));
+            if ("DM_RUMBLE_GAIN".equals(s.key)) list.addView(rumbleTestRow());
         }
         if (drv && !drvDone) list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section)));   // the GPU driver's packages: add, state, remove (LauncherDriver.java)
         if (npu.forGame(game, defaults)) list.addView(npu.rows(game, !"NPU".equals(section)));   // the NPU runtime: download, state, remove (LauncherNpu.java)
@@ -753,7 +849,7 @@ public class Launcher extends Activity {
         }
         // A narrow phone or enlarged text can leave the note only a word wide.
         boolean stack = !s.kind.equals("toggle") &&
-            (widthDp() < 780 || getResources().getConfiguration().fontScale > 1.17f);
+            (widthDp() < (heightDp() > widthDp() ? 490 : 780) || getResources().getConfiguration().fontScale > 1.17f);
         if (stack) r.setOrientation(LinearLayout.VERTICAL);
         r.addView(words, stack ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(0, -2, 1));
         View ctl;
@@ -762,23 +858,23 @@ public class Launcher extends Activity {
         if (s.kind.equals("choice") && s.values.length <= 3 && chars <= 22
                 && getResources().getConfiguration().fontScale <= 1.17f && widthDp() >= 600) {
             final LinearLayout seg = new LinearLayout(this);
-            seg.setPadding(px(3), px(3), px(3), px(3)); seg.setBackground(round(INK, 24, LINE));
+            seg.setPadding(px(3), px(3), px(3), px(3)); seg.setBackground(round(INK, 5, LINE));
             for (int i = 0; i < s.values.length; i++) {
                 final int k = i;
                 TextView b = text(s.labels[i], 13, TEXT2, 500);
                 b.setGravity(Gravity.CENTER); b.setPadding(px(12), 0, px(12), 0);
-                b.setMinWidth(px(46)); b.setMinHeight(px(40)); focus(b, 22);
+                b.setMinWidth(px(46)); b.setMinHeight(px(40)); focus(b, 5);
                 b.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { set(s, s.values[k]); highlight(seg, k); } });
                 seg.addView(b, new LinearLayout.LayoutParams(-2, -2));
             }
             highlight(seg, Math.max(indexOf(s.values, cur), 0));
             ctl = seg;
         } else if (s.kind.equals("choice")) {
-            final TextView v = text(s.labels[Math.max(indexOf(s.values, cur), 0)], 14, READY, 500);
+            final TextView v = text(s.labels[Math.max(indexOf(s.values, cur), 0)], 14, Parchment.INK, 500);
             v.setGravity(Gravity.CENTER_VERTICAL); v.setPadding(px(12), px(6), px(10), px(6));
-            v.setBackground(round(LIFT, 14, 0)); v.setMinHeight(px(44)); focus(v, 14);
+            v.setBackground(new Parchment(dp, Parchment.GOLD)); v.setMinHeight(px(44)); focus(v, 5);
             v.setMaxWidth(px(Math.max(155, Math.min(285, widthDp() / 3))));
-            v.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, READY, false), null);
+            v.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, Parchment.INK, false), null);
             v.setCompoundDrawablePadding(px(6));
             v.setOnClickListener(new View.OnClickListener() { public void onClick(View x) {
                 new AlertDialog.Builder(Launcher.this, android.R.style.Theme_Material_Light_Dialog_Alert)
@@ -832,8 +928,8 @@ public class Launcher extends Activity {
     private void highlight(LinearLayout group, int at) {
         for (int i = 0; i < group.getChildCount(); i++) {
             TextView b = (TextView) group.getChildAt(i);
-            b.setSelected(i == at); b.setTextColor(i == at ? WHITE : TEXT2);
-            b.setBackground(i == at ? round(READY, 22, 0) : null);
+            b.setSelected(i == at); b.setTextColor(i == at ? Parchment.INK : TEXT2);
+            b.setBackground(i == at ? new Parchment(dp, Parchment.GOLD) : null);
         }
     }
 
@@ -1129,16 +1225,17 @@ public class Launcher extends Activity {
         if ("Remove".equals(s)) s = t("Remove", "게임 관리");
         TextView heading = text(s.toUpperCase(Locale.ROOT), 13, READY, 700);
         heading.setLetterSpacing(UiLang.ko() ? 0.01f : 0.06f);
-        heading.setCompoundDrawablesRelative(dot(READY), null, null, null);
+        heading.setGravity(Gravity.CENTER);
+        heading.setCompoundDrawablesRelative(Parchment.motif(dp,false), null, Parchment.motif(dp,true), null);
         heading.setCompoundDrawablePadding(px(7));
         heading.setAccessibilityHeading(true);
         return heading;
     }
     TextView pill(String s, int bg, int fg) {
-        TextView button = text(s, 13, bg == CREAM ? WHITE : fg, 500);
+        TextView button = text(s, 13, bg == CREAM ? Parchment.INK : fg, 500);
         button.setGravity(Gravity.CENTER); button.setPadding(px(15), 0, px(15), 0);
         button.setMinHeight(px(40));
-        if (bg != 0) button.setBackground(round(bg, 999, 0));
+        if (bg != 0) button.setBackground(bg == CREAM ? new Parchment(dp, Parchment.GOLD) : round(bg, 5, LINE));
         press(button);
         return button;
     }
@@ -1146,9 +1243,9 @@ public class Launcher extends Activity {
         v.setFocusable(true);
         android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
         GradientDrawable ring = round(0x14000000, radius, 0);
-        ring.setStroke(px(3), 0xFF1684B0);
+        ring.setStroke(px(3), FOCUS);
         states.addState(new int[]{android.R.attr.state_focused}, ring);
-        states.addState(new int[]{android.R.attr.state_pressed}, round(0x21002438, radius, 0));
+        states.addState(new int[]{android.R.attr.state_pressed}, round(0x33FFE9B0, radius, 0));
         states.addState(new int[]{}, round(0, radius, 0));
         v.setForeground(states);
     }
@@ -1185,7 +1282,7 @@ public class Launcher extends Activity {
         return i;
     }
     void press(View v) {
-        focus(v, v instanceof TextView ? 999 : 18);   // the tactile answer to a touch: a slight shrink while held
+        focus(v, v instanceof TextView ? 5 : 12);   // the tactile answer to a touch: a slight shrink while held
         v.setOnTouchListener(new View.OnTouchListener() { public boolean onTouch(View x, android.view.MotionEvent e) {
             int a = e.getActionMasked();
             if (a == android.view.MotionEvent.ACTION_DOWN) x.animate().scaleX(0.97f).scaleY(0.97f).setDuration(110).start();

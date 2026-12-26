@@ -70,7 +70,7 @@ final class GameMenu {
     static final String[] HUD_NAME = {"Off", "Frame rate", "Full", "Horizontal"};
     static final String[] HUD_NOTE = {"Nothing over the picture", "The frame rate alone, top left", "Frames, GPU, CPU, heat, battery, memory", "One row along the top"};
     // front_android.c n_live's choices (Gamepad.nativeLive)
-    static final int LV_NPU = 0, LV_GPU_FLOOR = 1, LV_FAST_CORES = 2, LV_ROWS = 4, LV_ROWS_HI = 5, LV_HUD = 6, LV_ABXY = 7, LV_HUD_SEE = 8;
+    static final int LV_NPU = 0, LV_GPU_FLOOR = 1, LV_FAST_CORES = 2, LV_ROWS = 4, LV_ROWS_HI = 5, LV_HUD = 6, LV_ABXY = 7, LV_HUD_SEE = 8, LV_GSR_SHARP = 9;
     static final String[] ABXY_NAME = {"By position", "By label"};
     static final String[] ABXY_NOTE = {"For an Xbox-style controller: the right-hand button is A", "For a controller that gives its buttons Nintendo's letters"};
     static final int IMMERSIVE = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -86,13 +86,11 @@ final class GameMenu {
         this.pad = pad; this.act = act;
         ui = new ContextThemeWrapper(act, android.R.style.Theme_DeviceDefault);   // the device's own dark widgets (the activity's theme is the old fullscreen NoTitleBar)
         dp = act.getResources().getDisplayMetrics().density;
-        // The dark play surface keeps the game visible; cyan marks focus and
-        // the resume action, including on Android versions without dynamic colours.
-        primary = 0xFF40E0D2; onPrimary = 0xFF083635;
-        secCont = 0xFF18515B; onSecCont = 0xFFE1FFFB;
-        surface = 0xFF162E3D; surfHigh = 0xFF203E50; surfHighest = 0xFF365466;
-        onSurface = 0xFFF8FBFC; onSurfVar = 0xFFBBD0D9;
-        outline = 0xFF83A8B7; outlineVar = 0xFF385569;
+        primary = Parchment.BRASS; onPrimary = Parchment.INK;
+        secCont = 0xFF644520; onSecCont = Parchment.IVORY;
+        surface = Launcher.PANEL; surfHigh = 0xFF49321C; surfHighest = Launcher.SEG;
+        onSurface = Launcher.TEXT; onSurfVar = Launcher.TEXT2;
+        outline = 0xFFCCA36B; outlineVar = Launcher.LINE;
     }
     static int mix(int a, int b, float t) { return (Integer)new ArgbEvaluator().evaluate(t, a, b); }
     static int alpha(int c, float a) { return (c & 0x00FFFFFF) | Math.round(a * 255) << 24; }
@@ -160,26 +158,21 @@ final class GameMenu {
         };
         root.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { close(); } });
         root.setFocusable(false);
-        // Material 3's modal side sheet: at most 400 dp, its leading corners rounded (16 dp), the low surface container's tone
-        float pw = Math.min(400 * dp, pad.getWidth() * 0.52f), r = 16 * dp;
+        // Allow room for the current choice on phones without covering the whole scene.
+        float pw = Math.min(pad.getWidth(), Math.min(410 * dp, Math.max(304 * dp, pad.getWidth() * 0.50f)) + pad.insR);
+        root.setBackgroundColor(0x380B0803);
         LinearLayout sheet = new LinearLayout(ui); sheet.setOrientation(LinearLayout.VERTICAL); sheet.setClickable(true);   // a tap on the sheet's own space stays there
-        GradientDrawable bg = new GradientDrawable(); bg.setColor(surface); bg.setCornerRadii(new float[] {r, r, 0, 0, 0, 0, r, r});
-        sheet.setBackground(bg); sheet.setElevation(px(8)); sheet.setClipToOutline(true);
+        sheet.setBackground(new Parchment(dp, Parchment.PAGE)); sheet.setElevation(px(8)); sheet.setClipToOutline(true);
         sheet.setPadding(0, (int)pad.insT, (int)pad.insR, (int)pad.insB);   // the cutout's safe area (Gamepad.onApplyWindowInsets)
         root.addView(sheet, new FrameLayout.LayoutParams((int)pw, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END));
 
         // the header: the title (Title Large) and a close button
-        LinearLayout head = new LinearLayout(ui); head.setGravity(Gravity.CENTER_VERTICAL); head.setPadding(px(28), px(8), px(12), px(4)); head.setMinimumHeight(px(64));
-        // Two small colour markers echo the launcher's control accents.
-        for (int color : new int[] {0xFF1AC6C3, 0xFFFF4F52}) {
-            View marker = new View(ui);
-            GradientDrawable chip = new GradientDrawable();
-            chip.setColor(color); chip.setCornerRadius(px(4)); marker.setBackground(chip);
-            LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(px(7), px(22));
-            space.rightMargin = px(color == 0xFF1AC6C3 ? 4 : 12);
-            head.addView(marker, space);
-        }
-        TextView title = text(t("Menu", "게임 메뉴"), 21, onSurface); title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout head = new LinearLayout(ui); head.setGravity(Gravity.CENTER_VERTICAL); head.setPadding(px(18), px(3), px(10), px(3)); head.setMinimumHeight(px(54));
+        head.setBackground(new Parchment(dp, Parchment.BANNER));
+        TextView title = text(t("Menu", "게임 메뉴"), 20, onSurface);
+        title.setTypeface(Typeface.create("serif", Typeface.BOLD));
+        title.setCompoundDrawablesRelative(Parchment.motif(dp,false), null, null, null);
+        title.setCompoundDrawablePadding(px(9));
         head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         ImageView x = new ImageView(ui); x.setImageDrawable(new Glyph(Glyph.CLOSE, onSurfVar, dp)); x.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         x.setPadding(px(12), px(12), px(12), px(12)); x.setContentDescription(t("Close", "닫기")); x.setFocusable(true); x.setClickable(true);
@@ -238,6 +231,16 @@ final class GameMenu {
             int m = -1; try { m = Gamepad.nativeUpscaler(i); } catch (UnsatisfiedLinkError e) {}
             if (m != i) { Gamepad.nativeLog("[RED] menu: upscaler " + UPS_NAME[i] + " not taken (the host has " + m + ")"); return false; }
             Gamepad.nativeLog("gamepad: menu: upscaler " + UPS_NAME[i]); return true; } }));
+        int sharp = live(LV_GSR_SHARP, -1);
+        if (u >= 0 && sharp > 0) {
+            int at = 1;
+            for (int i = 0; i < Launcher.GSR_LEVELS.length; i++) if (Launcher.GSR_LEVELS[i] == sharp) at = i;
+            String[] names = Launcher.gsrLabels();
+            list.addView(choice(t("GSR sharpness", "GSR 선명도"), names, names, null, at, i -> {
+                int value = Launcher.GSR_LEVELS[i];
+                return live(LV_GSR_SHARP, value) == value;
+            }));
+        }
         if (a >= 0 && a < AA_NAME.length) list.addView(choice(t("Anti-aliasing", "안티앨리어싱"), aa, aa, aaNotes, a, new Pick() { public boolean pick(int i) {
             int m = -1; try { m = Gamepad.nativeAntialias(i); } catch (UnsatisfiedLinkError e) {}
             if (m != i) { Gamepad.nativeLog("[RED] menu: anti-aliasing " + AA_NAME[i] + " not taken (the host has " + m + ")"); return false; }
@@ -304,7 +307,7 @@ final class GameMenu {
 
         // Back or tapping outside resumes input. Both explicit exits need confirmation.
         View div = new View(ui); div.setBackgroundColor(outlineVar); sheet.addView(div, new LinearLayout.LayoutParams(-1, Math.max(1, px(1))));
-        LinearLayout foot = new LinearLayout(ui); foot.setGravity(Gravity.CENTER_VERTICAL | Gravity.END); foot.setPadding(px(16), px(12), px(16), px(14));
+        LinearLayout foot = new LinearLayout(ui); foot.setGravity(Gravity.CENTER_VERTICAL | Gravity.END); foot.setPadding(px(12), px(6), px(12), px(8));
         foot.addView(button(t("Launcher", "런처"), false,
             new Runnable() { public void run() { confirmExit(true, false); } }),
             new LinearLayout.LayoutParams(0, -2, 1));
@@ -363,11 +366,13 @@ final class GameMenu {
     TextView text(String s, float sp, int color) { TextView t = new TextView(ui); t.setText(s); t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp); t.setTextColor(color); return t; }
     View section(String name) {   // Material 3's list subheader: Title Small in the primary colour
         TextView t = text(name, 14, primary); t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); t.setLetterSpacing(0.007f);
-        t.setPadding(px(16), px(18), px(16), px(6)); return t;
+        t.setGravity(Gravity.CENTER); t.setAccessibilityHeading(true);
+        t.setCompoundDrawablesRelative(Parchment.motif(dp,false), null, Parchment.motif(dp,true), null);
+        t.setCompoundDrawablePadding(px(7)); t.setPadding(px(6), px(14), px(6), px(7)); return t;
     }
     // A focusable surface's background: the focus as the secondary container's tone ringed in the primary colour, a ripple of the on-surface colour when touched
     Drawable focusRing(float radius, int rest, boolean round) {
-        GradientDrawable focus = new GradientDrawable(); focus.setCornerRadius(radius); focus.setColor(round ? alpha(onSurface, 0.12f) : secCont); focus.setStroke(px(2), primary);
+        GradientDrawable focus = new GradientDrawable(); focus.setCornerRadius(radius); focus.setColor(round ? alpha(onSurface, 0.12f) : secCont); focus.setStroke(px(2), Launcher.FOCUS);
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[] {android.R.attr.state_focused}, focus);
         GradientDrawable plain = new GradientDrawable(); plain.setCornerRadius(radius); plain.setColor(rest);
@@ -377,11 +382,11 @@ final class GameMenu {
     }
     // Material 3's list item: the headline (Body Large) over the supporting text (Body Medium), a trailing control; rounded, inset in the sheet
     LinearLayout row(String label, String note) {
-        LinearLayout r = new LinearLayout(ui); r.setGravity(Gravity.CENTER_VERTICAL); r.setMinimumHeight(px(note != null ? 72 : 56)); r.setPadding(px(16), px(8), px(12), px(8));
-        r.setFocusable(true); r.setClickable(true); r.setBackground(focusRing(16 * dp, Color.TRANSPARENT, false));
+        LinearLayout r = new LinearLayout(ui); r.setGravity(Gravity.CENTER_VERTICAL); r.setMinimumHeight(px(note != null ? 72 : 56)); r.setPadding(px(10), px(7), px(7), px(7));
+        r.setFocusable(true); r.setClickable(true); r.setBackground(focusRing(5 * dp, 0x70543B23, false));
         LinearLayout words = new LinearLayout(ui); words.setOrientation(LinearLayout.VERTICAL);
-        TextView l = text(label, 16, onSurface); l.setLetterSpacing(0.031f); words.addView(l);
-        TextView n = text(note == null ? "" : note, 14, onSurfVar); n.setLetterSpacing(0.018f); n.setVisibility(note == null ? View.GONE : View.VISIBLE); words.addView(n);
+        TextView l = text(label, 15, onSurface); l.setLetterSpacing(0.005f); words.addView(l);
+        TextView n = text(note == null ? "" : note, 12, onSurfVar); n.setLetterSpacing(0.018f); n.setVisibility(note == null ? View.GONE : View.VISIBLE); words.addView(n);
         r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         r.setTag(n);   // the note, for a choice row's
         if (first == null) first = r;
@@ -393,10 +398,10 @@ final class GameMenu {
     View choice(String label, final String[] names, final String[] shown, final String[] notes, int at, final Pick pick) {
         final LinearLayout r = row(label, notes != null ? notes[at] : null); final TextView note = (TextView)r.getTag();
         final LinearLayout box = new LinearLayout(ui); box.setGravity(Gravity.CENTER_VERTICAL); box.setPadding(px(12), 0, px(4), 0); box.setMinimumHeight(px(40));
-        GradientDrawable bb = new GradientDrawable(); bb.setCornerRadius(8 * dp); bb.setStroke(Math.max(1, px(1)), outline); box.setBackground(bb);
-        final TextView v = text(shown[at], 14, onSurface); v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); v.setSingleLine(); v.setEllipsize(TextUtils.TruncateAt.END);
-        v.setMaxWidth(px(150)); box.addView(v);
-        ImageView arrow = new ImageView(ui); arrow.setImageDrawable(new Glyph(Glyph.ARROW, onSurfVar, dp)); box.addView(arrow, new LinearLayout.LayoutParams(px(24), px(24)));
+        box.setBackground(new Parchment(dp, Parchment.GOLD));
+        final TextView v = text(shown[at], 14, onPrimary); v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); v.setSingleLine(); v.setEllipsize(TextUtils.TruncateAt.END);
+        v.setMaxWidth(Math.min(px(148), Math.max(px(84), pad.getWidth()/5))); box.addView(v);
+        ImageView arrow = new ImageView(ui); arrow.setImageDrawable(new Glyph(Glyph.ARROW, onPrimary, dp)); box.addView(arrow, new LinearLayout.LayoutParams(px(24), px(24)));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = px(12); r.addView(box, lp);
         final int[] now = {at};
         final Pick take = new Pick() { public boolean pick(int i) {   // a choice from the menu or a step: taken, shown, felt
@@ -496,7 +501,7 @@ final class GameMenu {
     View button(String label, boolean filled, final Runnable go) {
         TextView b = text(label, 14, filled ? onPrimary : primary); b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); b.setLetterSpacing(0.007f);
         b.setGravity(Gravity.CENTER); b.setMinHeight(px(48)); b.setPadding(px(10), px(6), px(10), px(6)); b.setFocusable(true); b.setClickable(true);
-        float rr = 20 * dp; int ins = px(3);
+        float rr = 5 * dp; int ins = px(3);
         GradientDrawable ring = new GradientDrawable(); ring.setCornerRadius(rr + ins); ring.setStroke(ins, onSurface);
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[] {android.R.attr.state_focused}, new android.graphics.drawable.LayerDrawable(new Drawable[] {ring, new InsetDrawable(face(filled, rr), ins)}));

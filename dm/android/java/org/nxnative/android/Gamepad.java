@@ -554,16 +554,43 @@ public final class Gamepad extends View {
 
     // ---- Game vibration (haptics_android.c): the connected controller's vibrator, else the phone's; a one-shot of a second at the level, renewed by the caller while it lasts ----
     static Context ctx;
+    // Called by the single haptics worker. Stop the motor we started even if a pad was attached since.
+    private static android.os.Vibrator playingMotor;
+    private static String reportedRoute;
+    private static long reportedAt;
     public static void rumble(float level) {
-        android.os.Vibrator v = null;
-        for (int id : InputDevice.getDeviceIds()) { InputDevice d = InputDevice.getDevice(id);
-            if (d != null && d.getControllerNumber() > 0 && d.getVibrator() != null && d.getVibrator().hasVibrator()) { v = d.getVibrator(); break; } }
-        if (v == null && ctx != null) v = (android.os.Vibrator)ctx.getSystemService(Context.VIBRATOR_SERVICE);
-        if (v == null || !v.hasVibrator()) return;
-        if (level <= 0) { v.cancel(); return; }
-        int amp = v.hasAmplitudeControl() ? Math.max(1, Math.min(255, Math.round(level * 255))) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
-        // a game's vibration, not touch feedback: the phone's setting for touch vibration does not silence it
-        v.vibrate(android.os.VibrationEffect.createOneShot(1000, amp), new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_GAME).build());
+        android.os.Vibrator previous = playingMotor;
+        playingMotor = null;
+        if (level <= 0) {
+            if (previous != null) previous.cancel();
+            return;
+        }
+        String route;
+        try {
+            ControllerRumble pad = ControllerRumble.find();
+            android.os.Vibrator motor = pad != null ? pad.motor : null;
+            route = "controller";
+            if (motor == null) {
+                motor = ctx != null ? (android.os.Vibrator)ctx.getSystemService(Context.VIBRATOR_SERVICE) : null;
+                if (motor != null && !motor.hasVibrator()) motor = null;
+                route = motor == null ? "none" : "body";
+            }
+            if (previous != null && previous != motor) {
+                try { previous.cancel(); } catch (RuntimeException disconnected) {}
+            }
+            if (motor != null) {
+                ControllerRumble.pulse(motor, 1000, level);
+                playingMotor = motor;
+            }
+        } catch (RuntimeException denied) {
+            route = "error";
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!route.equals(reportedRoute) && (reportedRoute == null || now - reportedAt >= 5000)) {
+            reportedRoute = route;
+            reportedAt = now;
+            nativeLog("[perf] rumble_request=1 route=" + route);
+        }
     }
 
     // GameKeepAlive intentionally keeps the process alive behind the launcher.

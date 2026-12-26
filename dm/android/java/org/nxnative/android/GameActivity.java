@@ -84,6 +84,7 @@ public class GameActivity extends NativeActivity {
                     long prewarm = Gamepad.nativePrewarm();
                     Gamepad.nativeLog("[perf] fps_cap=" + Gamepad.nativeFrameRate(-1)
                         + " upscaler_id=" + Gamepad.nativeUpscaler(-1)
+                        + " gsr_tenths=" + Gamepad.nativeLive(GameMenu.LV_GSR_SHARP, -1)
                         + " npu_setting=" + Gamepad.nativeLive(GameMenu.LV_NPU, -1)
                         + " fg_enabled=" + (Gamepad.outputCount() >= 0 ? 1 : 0)
                         + " warm_done=" + (prewarm < 0 ? prewarm : prewarm >>> 32)

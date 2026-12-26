@@ -29,8 +29,15 @@ public class LauncherHomeTest {
             for (java.io.File f : dir.toFile().listFiles()) java.nio.file.Files.delete(f.toPath());
             java.nio.file.Files.delete(dir);
         }
+        check(ControllerRumble.testLevel("0", "3") < 0, "disable beats test strength");
+        check(ControllerRumble.testLevel("1", "0") == 0 && ControllerRumble.testLevel("1", "-1") == 0, "silent gain");
+        check(ControllerRumble.testLevel(null, null) == .6f && ControllerRumble.testLevel("1", "0.5") == .3f, "test gain");
+        check(ControllerRumble.testLevel("1", "3") == 1 && ControllerRumble.testLevel("1", "NaN") == .6f, "test clamp");
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
+        check(Launcher.gsrLabels().length == 4, "GSR sharpness presets");
+        for (int i = 0; i < Launcher.GSR_LEVELS.length; i++)
+            check(Math.round(10 * Float.parseFloat(Launcher.GSR_SHARP_VALUES[i])) == Launcher.GSR_LEVELS[i], "SGSR panel roundtrip");
         check(LiveSettings.hudMode("wide", "1") == 3, "wide HUD beats a legacy FPS preference");
         check(LiveSettings.hudMode("1", null) == 2 && LiveSettings.hudMode("fps", null) == 1, "existing HUD settings");
         check(LiveSettings.hudMode("0", null) == 0, "disabled HUD");

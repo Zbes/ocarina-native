@@ -237,7 +237,7 @@ final class LauncherPrepare {
 
         Screen(boolean update) {
             this.update = update;
-            page.setBackgroundColor(Launcher.INK);
+            page.setBackground(new Parchment(l.dp, Parchment.PAGE));
             page.setFillViewport(true);
             LinearLayout root = column();
             root.setGravity(Gravity.CENTER);
@@ -328,7 +328,7 @@ final class LauncherPrepare {
             intro.addView(buttons, -1, -2);
 
             // A single paper inset, with one mint highlight that follows the current step.
-            rail.setBackground(l.round(Launcher.PANEL, shortScreen ? 22 : 30, Launcher.LINE));
+            rail.setBackground(new Parchment(l.dp, Parchment.COVER));
             int edge = l.px(shortScreen ? 8 : roomy ? 20 : 14);
             rail.setPadding(edge, edge, edge, edge);
             int size = l.px(shortScreen ? 23 : roomy ? 32 : 28);
@@ -365,11 +365,11 @@ final class LauncherPrepare {
             bar.setProgressDrawable(track);
             for (int i = 0; i < rows.length; i++) {
                 boolean active = i + 1 == at, done = i + 1 < at;
-                int fill = tone == Launcher.BUILD ? 0xFFFFE8DE : Launcher.LIFT;
+                int fill = tone == Launcher.BUILD ? 0xFF74331E : Launcher.LIFT;
                 rows[i].setBackground(active ? l.round(fill, 16, 0) : null);
                 set(order[i], done ? "✓" : Integer.toString(i + 1));
                 order[i].setBackground(l.round(active ? tone : done ? Launcher.LIFT : Launcher.INK, 99, 0));
-                order[i].setTextColor(active ? Launcher.WHITE : done ? Launcher.READY : Launcher.TEXT2);
+                order[i].setTextColor(active ? Parchment.INK : done ? Launcher.READY : Launcher.TEXT2);
                 labels[i].setTextColor(active ? Launcher.TEXT : done ? Launcher.READY : Launcher.TEXT2);
                 String state = active ? UiLang.t("Current step", "현재 단계") : done ? UiLang.t("Complete", "완료") : UiLang.t("Pending", "대기");
                 labels[i].setContentDescription((i + 1) + ". " + labels[i].getText() + ", " + state);
