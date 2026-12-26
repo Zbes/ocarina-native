@@ -1,0 +1,23 @@
+name: Check Android build inputs
+on:
+  push:
+    branches: [build-0.1]
+permissions:
+  contents: read
+jobs:
+  inputs:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check upstream's Android 0.1.1 packing tools
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/steinpdh/ocarina-native/releases/download/v0.1.1/ocarina-native-0.1.1.apk' -o "$RUNNER_TEMP/upstream.apk"
+          echo "f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6  $RUNNER_TEMP/upstream.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/upstream.apk"
+          unzip -Z1 "$RUNNER_TEMP/upstream.apk" | grep -E '^lib/|^assets/(pack|selftest)/' | head -130
+          ls "$ANDROID_HOME/ndk"
+          ls "$ANDROID_HOME/platforms"
+          ls "$ANDROID_HOME/build-tools"
+          ls "$ANDROID_HOME/cmake"
