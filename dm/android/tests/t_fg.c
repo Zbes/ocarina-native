@@ -1,0 +1,147 @@
+// Synthetic Vulkan test. Verifies an actual in-between image, not just a
+// successful dispatch, with odd extents and a whole-scene discontinuity.
+#include <vulkan/vulkan.h>
+#include <assert.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+#include "fg_clock.h"
+
+static VkPhysicalDevice g_pd;
+static VkDevice g_dev;
+static uint32_t g_qf;
+static VkCommandBuffer g_cb;
+static VkQueue queue;
+static VkCommandPool pool;
+static uint32_t vkb_mem_type(uint32_t bits, VkMemoryPropertyFlags flags) {
+    VkPhysicalDeviceMemoryProperties p; vkGetPhysicalDeviceMemoryProperties(g_pd,&p);
+    for (uint32_t i=0;i<p.memoryTypeCount;i++)
+        if ((bits&(1u<<i)) && (p.memoryTypes[i].propertyFlags & flags)==flags) return i;
+    return UINT32_MAX;
+}
+#include "gfx_vk_fg.inc"
+#define OK(call) do { VkResult result=(call); if (result!=VK_SUCCESS) { fprintf(stderr,"%s failed (%d)\n",#call,result); abort(); } } while(0)
+
+static void timing(void) {
+    fg_clock c={0}; uint64_t t=1000000000;
+    for (unsigned i=1;i<=5;i++) {
+        t+=33333334;
+        uint64_t gap=fg_interval(&c,i,t,t+5000000,16666667);
+        assert(gap==(i>=3 ? 16666667u : 0u));
+    }
+    assert(!fg_interval(&c,7,t+=33333334,0,0)); // missed a frame
+    assert(!fg_interval(&c,8,t+=200000000,0,0)); // pause
+    for (unsigned i=9;i<19;i++) assert(!fg_interval(&c,i,t+=16666667,0,0)); // native 60
+    for (unsigned i=19;i<29;i++) assert(!fg_interval(&c,i,t+=33333334,0,33333334)); // 30 Hz panel
+    for (unsigned i=29;i<36;i++) {
+        t+=33333334;
+        uint64_t gap=fg_interval(&c,i,t,0,0);
+        if (i>=32) assert(gap==16666667);
+    }
+    assert(!fg_supported(VK_FORMAT_R8G8B8A8_UNORM,4096,4096));
+    assert(!fg_supported(VK_FORMAT_D32_SFLOAT,1920,1080));
+    puts("PASS: frame rate gates, deadlines, frame loss and resume");
+}
+
+enum { W=149,H=99,N=W*H };
+static uint32_t pattern(int x,int y) {
+    uint32_t u=(uint32_t)y*0x528d59f3u+(uint32_t)x*0x179a6321u;
+    u=(u^(u>>16))*0x7feb352du;
+    u=(u^(u>>15))*0x846ca68bu;
+    return 0xff000000u | ((u^(u>>16)) & 0xffffffu);
+}
+static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, int step) {
+    for (int y=0;y<H;y++) for (int x=0;x<W;x++)
+        data[y*W+x]=step<2 ? pattern(x-step*4,y) : (step==2 ? 0xff0000ff : 0xffff0000);
+    OK(vkResetCommandBuffer(g_cb,0));
+    VkCommandBufferBeginInfo start={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    OK(vkBeginCommandBuffer(g_cb,&start));
+    VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={W,H,1}};
+    fg_barrier(src,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBufferToImage(g_cb,io,src->img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+    fg_barrier(src,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    int generated=fg_record(src->img);
+    assert(generated==(step!=0 && step!=4));
+    fg_barrier(dst,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageBlit bl={.srcSubresource=copy.imageSubresource,.dstSubresource=copy.imageSubresource,
+        .srcOffsets={{0,0,0},{W,H,1}},.dstOffsets={{0,0,0},{W,H,1}}};
+    vkCmdBlitImage(g_cb,generated ? fg.mid.img : src->img,VK_IMAGE_LAYOUT_GENERAL,dst->img,VK_IMAGE_LAYOUT_GENERAL,1,&bl,VK_FILTER_LINEAR);
+    fg_barrier(dst,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    copy.bufferOffset=N*4;
+    vkCmdCopyImageToBuffer(g_cb,dst->img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    copy.bufferOffset=N*8;
+    vkCmdCopyImageToBuffer(g_cb,fg.history[fg.index].img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    VkMemoryBarrier read={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(g_cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&read,0,NULL,0,NULL);
+    OK(vkEndCommandBuffer(g_cb));
+    VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g_cb};
+    OK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE)); OK(vkQueueWaitIdle(queue));
+    assert(!memcmp(data,data+N*2,N*4)); // the following real frame is byte-exact
+    if (step==1) {
+        int hits=0,total=0;
+        for (int y=16;y<H-16;y++) for (int x=16;x<W-16;x++) {
+            uint32_t ref=pattern(x-2,y), actual=data[N+y*W+x];
+            int good=1;
+            for (int i=0;i<3;i++) {
+                int d=(int)((ref>>(8*i))&255)-(int)((actual>>(8*i))&255);
+                if (abs(d)>2) good=0;
+            }
+            hits+=good; total++;
+        }
+        printf("4 pixel translation, correct midpoint %d of %d\n",hits,total);
+        assert(hits*10>total*9);
+    }
+    if (step==0 || step>=3) assert(!memcmp(data,data+N,N*4));
+}
+static void scenario(VkFormat fmt,VkBuffer io,uint32_t *data) {
+    assert(fg_setup(fmt,W,H));
+    fg_image a={0},b={0};
+    assert(fg_make_image(&a,fmt,0) && fg_make_image(&b,fmt,0));
+    for (int i=0;i<6;i++) {
+        if (i==4) fg.valid=0;
+        submit(data,io,&a,&b,i);
+    }
+    fg_image_free(&a); fg_image_free(&b);
+    fg_gpu_down(); fg_gpu_down();
+}
+int main(void) {
+    timing();
+    VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
+    VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
+    VkInstance inst;
+    OK(vkCreateInstance(&ci,NULL,&inst));
+    uint32_t count=1;
+    VkResult r=vkEnumeratePhysicalDevices(inst,&count,&g_pd);
+    assert((r==VK_SUCCESS || r==VK_INCOMPLETE) && count && g_pd);
+    VkQueueFamilyProperties props[32]; count=32;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_pd,&count,props);
+    for (g_qf=0;g_qf<count;g_qf++) if (props[g_qf].queueFlags&VK_QUEUE_COMPUTE_BIT) break;
+    assert(g_qf<count);
+    float priority=1;
+    VkDeviceQueueCreateInfo q={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=g_qf,.queueCount=1,.pQueuePriorities=&priority};
+    VkDeviceCreateInfo d={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&q};
+    OK(vkCreateDevice(g_pd,&d,NULL,&g_dev)); vkGetDeviceQueue(g_dev,g_qf,0,&queue);
+    VkCommandPoolCreateInfo p={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=g_qf,.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    OK(vkCreateCommandPool(g_dev,&p,NULL,&pool));
+    VkCommandBufferAllocateInfo cb={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.commandBufferCount=1,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY};
+    OK(vkAllocateCommandBuffers(g_dev,&cb,&g_cb));
+    VkBufferCreateInfo b={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=N*12,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer io;
+    OK(vkCreateBuffer(g_dev,&b,NULL,&io));
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(g_dev,io,&req);
+    uint32_t mt=vkb_mem_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    assert(mt!=UINT32_MAX);
+    VkMemoryAllocateInfo m={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=mt};
+    VkDeviceMemory mem;
+    OK(vkAllocateMemory(g_dev,&m,NULL,&mem)); OK(vkBindBufferMemory(g_dev,io,mem,0));
+    void *data;
+    OK(vkMapMemory(g_dev,mem,0,VK_WHOLE_SIZE,0,&data));
+    scenario(VK_FORMAT_R8G8B8A8_UNORM,io,data);
+    scenario(VK_FORMAT_R8G8B8A8_SRGB,io,data);
+    vkUnmapMemory(g_dev,mem);
+    vkDestroyBuffer(g_dev,io,NULL); vkFreeMemory(g_dev,mem,NULL);
+    vkDestroyCommandPool(g_dev,pool,NULL); vkDestroyDevice(g_dev,NULL); vkDestroyInstance(inst,NULL);
+    puts("PASS: Vulkan motion interpolation, scene cut, history reset, unchanged real image, UNORM and sRGB");
+    return 0;
+}

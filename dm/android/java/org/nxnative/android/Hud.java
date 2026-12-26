@@ -54,7 +54,8 @@ final class Hud {
     private final float dp;
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG), label = new Paint(Paint.ANTI_ALIAS_FLAG), big = new Paint(Paint.ANTI_ALIAS_FLAG), fill = new Paint();
     private final float[] ft = new float[512], npu = new float[2];   // npu: the NPU's row (Gamepad.nativeNpu)
-    private long frames0, at0;
+    private final FrameStats.Window window = new FrameStats.Window(ft.length);
+    private long frames0 = -1, output0 = -1, at0;
     private float fps = Float.NaN;
     private Bitmap bm; private Canvas canvas; private ByteBuffer px;
     private String lastKey;
@@ -65,7 +66,8 @@ final class Hud {
     private volatile long rss = -1, memTotal, memAvail, gpuHz = -1, capKHz = -1, maxKHz = -1;
     private volatile boolean memLow;
     private volatile int batLevel = -1; private volatile float batTemp = Float.NaN;
-    private long slowAt;
+    private long slowAt, gpuRetryAt;
+    private volatile boolean reading;
     private String mainCluster;   // the cpufreq policy with the most cores (the game's threads run there), found once
 
     static final int PREP = 0, FPS = 1, FULL = 2;   // the preparing row alone (the overlay off: Gamepad ticks it while the start-up list runs); the frame rate; all of it
@@ -106,7 +108,13 @@ final class Hud {
         rss = vmRss();
         ActivityManager am = (ActivityManager) act.getSystemService(Context.ACTIVITY_SERVICE);
         if (am != null) { ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo(); am.getMemoryInfo(mi); memTotal = mi.totalMem; memAvail = mi.availMem; memLow = mi.lowMemory; }
-        gpuHz = readLong("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");   // Qualcomm's kernel GPU driver; -1 where it is not or the app may not read it
+        // Unavailable or restricted Qualcomm counters otherwise throw an exception
+        // every two seconds for the lifetime of the overlay.
+        long now = SystemClock.elapsedRealtime();
+        if (now >= gpuRetryAt) {
+            gpuHz = readLong("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
+            gpuRetryAt = gpuHz < 0 ? now + 60000 : 0;
+        }
         if (mainCluster == null) findCluster();
         if (!mainCluster.isEmpty()) { capKHz = readLong(mainCluster + "/scaling_cur_freq"); maxKHz = readLong(mainCluster + "/cpuinfo_max_freq"); }
         Intent b = act.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));   // the sticky broadcast: no receiver is registered
@@ -116,10 +124,13 @@ final class Hud {
         }
     }
     private void askSlow() {
-        long now = SystemClock.elapsedRealtime(); if (now - slowAt < 2000 && slowAt != 0) return; slowAt = now;
+        long now = SystemClock.elapsedRealtime(); if (reading || (now - slowAt < 2000 && slowAt != 0)) return; slowAt = now;
         synchronized (Hud.class) { if (slow == null) slow = Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {   // (no lambdas: the APK's javac has no LambdaMetafactory)
             public Thread newThread(Runnable r) { Thread t = new Thread(r, "hud-read"); t.setDaemon(true); return t; } }); }
-        slow.execute(new Runnable() { public void run() { readSlow(); } });
+        reading = true;
+        slow.execute(new Runnable() { public void run() {
+            try { readSlow(); } finally { reading = false; }
+        } });
     }
 
     private static final class Row { final String label, value; final int color; final boolean big; final float[] bars; final float target;
@@ -132,8 +143,14 @@ final class Hud {
         long p = Gamepad.nativePrewarm(); if (p < 0) return null;
         int done = (int) (p >>> 32), total = (int) (p & 0xffffffffL); if (total <= 0) return null;
         float[] bar = {Math.min(1f, done / (float) total)};
-        return new Row("PREP", String.format(Locale.ROOT, "%d%% %d/%d", done * 100L / total, done, total), YELLOW, false, bar, -1);
+        return new Row(UiLang.t("PREP", "준비"), String.format(Locale.ROOT, "%d%% %d/%d", done * 100L / total, done, total), YELLOW, false, bar, -1);
     }
+    // The launcher and Android document picker suspend this game. Start both
+    // counters afresh on return so the gap is not counted as slow gameplay.
+    void resetWindow() {
+        at0 = 0; frames0 = output0 = -1; slowAt = 0; fps = Float.NaN; lastKey = null;
+    }
+
     /** Twice a second (Gamepad's counter tick): the readings, the table, and the block handed to the present when it changed; false: the preparing row alone is done */
     boolean tick() {
         if (kind == PREP) {
@@ -144,15 +161,22 @@ final class Hud {
             return true;
         }
         if (kind == FULL) askSlow();
-        long n = Gamepad.nativeFrames(), t = SystemClock.elapsedRealtime();
-        if (at0 != 0 && t > at0) fps = (n - frames0) * 1000f / (t - at0);
-        frames0 = n; at0 = t;
+        long n = Gamepad.nativeFrames(), presented = Gamepad.outputCount(), t = SystemClock.elapsedRealtime();
+        fps = FrameStats.rate(frames0, n, t - at0);
+        float output = FrameStats.rate(output0, presented, t - at0);
+        frames0 = n; output0 = presented; at0 = t;
         List<Row> rows = new ArrayList<>();
         rows.add(new Row("FPS", Float.isNaN(fps) ? "--" : String.format(Locale.ROOT, "%.0f", fps), FrameStats.LABEL_FPS, true, null, 0));
+        // A successful queue present may still miss a physical display refresh.
+        // Count only the real submissions, never infer output from the multiplier.
+        if (presented >= 0) rows.add(new Row(UiLang.t("OUT", "출력"),
+            Float.isNaN(output) ? "--" : String.format(Locale.ROOT, "%.0f", output), 0xFF40E0D2, true, null, 0));
         if (kind == FPS) { Row prep = prepRow(); if (prep != null) rows.add(prep); return show(rows); }
         int nf = Gamepad.nativeFrameTimes(ft);
-        float target = nf >= 10 ? FrameStats.median(ft, nf) : Float.NaN, low = FrameStats.onePercentLowFps(ft, nf), gpu = Gamepad.nativeGpuMs();
+        float gpu = Gamepad.nativeGpuMs();
         if (nf >= 10) {
+            window.update(ft, nf);
+            float target = window.medianMs, low = window.lowFps;
             float[] bars = new float[Math.min(BARS, nf)]; System.arraycopy(ft, nf - bars.length, bars, 0, bars.length);
             rows.add(new Row("", "", 0, false, bars, target));
             rows.add(new Row("1%L", Float.isNaN(low) ? "--" : String.format(Locale.ROOT, "%.0f", low), FrameStats.LABEL_FPS));
@@ -160,14 +184,14 @@ final class Hud {
         }
         if (gpu >= 0) rows.add(new Row("GPU", String.format(Locale.ROOT, "%.1f ms", gpu), FrameStats.LABEL_GPU));
         if (gpuHz > 0) rows.add(new Row("GPU", String.format(Locale.ROOT, "%d MHz", gpuHz / 1000000), FrameStats.LABEL_GPU));
-        if (Gamepad.nativeNpu(npu) > 0) rows.add(new Row("NPU", String.format(Locale.ROOT, "%.1f ms %.0f%%", npu[0], npu[1]), FrameStats.LABEL_NPU));   // only while it works
+        if (Gamepad.nativeNpu(npu) > 0 && !Float.isNaN(fps)) rows.add(new Row("NPU", String.format(Locale.ROOT, "%.1f ms %.0f%%", npu[0], npu[1]), FrameStats.LABEL_NPU));   // only while it works
         if (capKHz > 0 && maxKHz > 0) rows.add(new Row("CPU", String.format(Locale.ROOT, "%.2f GHz", capKHz / 1e6), FrameStats.LABEL_CPU));
         int soc = SocTemp.celsius();
-        if (soc != SocTemp.NONE) rows.add(new Row("TEMP", soc + "°", FrameStats.LABEL_SOC));
-        if (batLevel >= 0) rows.add(new Row("BAT", (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f° ", batTemp)) + batLevel + "%", FrameStats.LABEL_SOC));
-        if (rss >= 0) rows.add(new Row("GAME", String.format(Locale.ROOT, "%.1fG", rss / GIB), FrameStats.LABEL_MEM));
+        if (soc != SocTemp.NONE) rows.add(new Row(UiLang.t("TEMP", "온도"), soc + "°", FrameStats.LABEL_SOC));
+        if (batLevel >= 0) rows.add(new Row(UiLang.t("BAT", "배터리"), (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f° ", batTemp)) + batLevel + "%", FrameStats.LABEL_SOC));
+        if (rss >= 0) rows.add(new Row(UiLang.t("GAME", "게임"), String.format(Locale.ROOT, "%.1fG", rss / GIB), FrameStats.LABEL_MEM));
         if (memTotal > 0) rows.add(new Row("RAM", String.format(Locale.ROOT, "%.1f/%.1fG", (memTotal - memAvail) / GIB, memTotal / GIB) + (memLow ? " low" : ""), FrameStats.LABEL_MEM));
-        rows.add(new Row("DRV", driver, GREY));
+        rows.add(new Row(UiLang.t("DRV", "드라이버"), driver, GREY));
         Row prep = prepRow(); if (prep != null) rows.add(prep);
         return show(rows);
     }
@@ -183,7 +207,7 @@ final class Hud {
     }
 
     private void draw(List<Row> rows) {
-        float pad = 6 * dp, lw = label.measureText("GAME") + 6 * dp, vw = 0, lh = text.getFontSpacing(), bh = big.getFontSpacing();
+        float pad = 6 * dp, lw = label.measureText(UiLang.t("GAME", "드라이버")) + 6 * dp, vw = 0, lh = text.getFontSpacing(), bh = big.getFontSpacing();
         for (Row r : rows) if (r.bars == null || r.target < 0) vw = Math.max(vw, (r.big ? big : text).measureText(r.value));
         boolean graph = false; for (Row r : rows) graph |= r.bars != null && r.target >= 0;
         if (graph) vw = Math.max(vw, BARS * 1.5f * dp - lw);   // the frames' graph wide enough for its bars

@@ -13,11 +13,34 @@ public final class FrameStats {
     /** Levels, as Overlay's throttle dot: 0 green, 1 yellow, 2 red */
     public static final int BUCKETS = 8;
 
+    /** Counted frames per second. Ignore a new counter, its reset and a missing time base. */
+    public static float rate(long initial, long current, long elapsedMs) {
+        if (initial < 0 || current < initial || elapsedMs <= 0) return Float.NaN;
+        return (current - initial) * 1000f / elapsedMs;
+    }
+
+    /** Reuse the HUD's sorting buffer without changing the graph's time order. */
+    public static final class Window {
+        private final float[] sorted;
+        public float medianMs, lowFps;
+        public Window(int capacity) { sorted = new float[capacity]; }
+        public void update(float[] samples, int n) {
+            if (n <= 0) { medianMs = lowFps = Float.NaN; return; }
+            System.arraycopy(samples, 0, sorted, 0, n);
+            Arrays.sort(sorted, 0, n);
+            medianMs = sortedMedian(sorted, n);
+            lowFps = n < 10 ? Float.NaN : sortedLow(sorted, n);
+        }
+    }
+
     /** Median of ms[0..n) in ms; NaN for no frame */
     public static float median(float[] ms, int n) {
         if (n <= 0) return Float.NaN;
         float[] c = Arrays.copyOf(ms, n);
         Arrays.sort(c);
+        return sortedMedian(c, n);
+    }
+    private static float sortedMedian(float[] c, int n) {
         return n % 2 == 1 ? c[n / 2] : (c[n / 2 - 1] + c[n / 2]) / 2f;
     }
 
@@ -30,6 +53,9 @@ public final class FrameStats {
         if (n < 10) return Float.NaN;
         float[] c = Arrays.copyOf(ms, n);
         Arrays.sort(c);
+        return sortedLow(c, n);
+    }
+    private static float sortedLow(float[] c, int n) {
         int idx = (99 * n + 99) / 100 - 1;
         float p99 = c[idx];
         return p99 > 0 ? 1000f / p99 : Float.NaN;

@@ -12,6 +12,7 @@ package org.nxnative.android;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -44,6 +45,13 @@ public final class Gamepad extends View {
     static native void nativeLog(String s);
     static native String nativeEnv(String name);   // the host's environment (env.txt is read after the VM starts: System.getenv does not see it)
     static native long nativeFrames();         // frames the game presented (front_android.c): the frame-rate counter
+    static native long nativePresented();      // successful output submissions with FG, -1 while disabled
+    private static boolean noOutputCount;
+    static long outputCount() {
+        if (noOutputCount) return -1;
+        try { return nativePresented(); }
+        catch (UnsatisfiedLinkError olderHost) { noOutputCount = true; return -1; }
+    }
     static native boolean nativeHudSet(java.nio.ByteBuffer px, int w, int h, int stride);   // the performance overlay's block for the present (front_android.c hud_copy; null: none)
     static native int nativeFrameTimes(float[] out);   // the newest shown frames' intervals in ms, oldest first: how many
     static native float nativeGpuMs();   // the GPU's time a frame, the mean of the newest completed frames' (-1: none)
@@ -320,6 +328,7 @@ public final class Gamepad extends View {
     Hud hud; int hudMode = -1;
     Hud prep;   // with the overlay off: the preparing row alone (Hud.PREP)
     void fpsTick() {
+        if (!inForeground) return;
         if (hud != null) { try { hud.tick(); } catch (RuntimeException e) { nativeLog("[RED] performance overlay: " + e); hud = null; Hud.off(); } }
         else if (prep != null) { try { if (!prep.tick()) prep = null; } catch (RuntimeException e) { nativeLog("[RED] preparing row: " + e); prep = null; Hud.off(); } }
         if (hud != null || prep != null) fpsH.postDelayed(fpsRun, 500);
@@ -357,7 +366,7 @@ public final class Gamepad extends View {
                 float[] o = knob(0); float k = K_KNOB_R * u;
                 shape(c, circle(homeX() + o[0], homeY() + o[1], k), stick[0] >= 0); c.drawCircle(homeX() + o[0], homeY() + o[1], k * 0.62f, line);
             }
-            shape(c, circle(swapCx(), swapCy(), K_SWAP_R * u), swapHeld); label(c, tap ? "Tap" : full ? "3D" : "2D", swapCx(), swapCy(), 12 * u, swapHeld);
+            shape(c, circle(swapCx(), swapCy(), K_SWAP_R * u), swapHeld); label(c, tap ? UiLang.t("Tap", "터치") : full ? "3D" : "2D", swapCx(), swapCy(), 12 * u, swapHeld);
         }
     }
 
@@ -376,11 +385,21 @@ public final class Gamepad extends View {
     void toLauncher() { toLauncher(false); }
     // game: on the running game's own screen (the launcher's "game" extra), which has its Save rows
     void toLauncher(boolean game) {
-        Context a = getContext(); android.content.Intent i = new android.content.Intent(a, Launcher.class);
-        i.addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-        String id = game ? a.getSharedPreferences("app", Context.MODE_PRIVATE).getString("running", null) : null;   // Launcher.play's note of the game it started
+        Activity a = (Activity)getContext();
+        // Return to the existing launcher task, or rebuild it explicitly without
+        // triggering quick play after Android reclaimed its process. The separate
+        // game task remains intact; its normal onPause handles the suspension.
+        Intent i = new Intent(a, Launcher.class).setAction(Launcher.ACTION_RETURN)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        String id = game && a.getIntent() != null ? a.getIntent().getStringExtra("game") : null;
         if (id != null) i.putExtra("game", id);
-        a.startActivity(i); nativeLog("gamepad: menu: " + (id != null ? "to the launcher's screen of " + id : "back to the launcher"));
+        try {
+            a.startActivity(i);
+            nativeLog("gamepad: menu: back to the launcher");
+        } catch (RuntimeException e) {
+            nativeLog("[RED] gamepad: menu: launcher could not be opened");
+            android.widget.Toast.makeText(a, UiLang.t("Could not open the launcher.", "런처를 열 수 없습니다."), android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     // ---- Self-check (env.txt DM_PAD_TEST=1): touches made up and sent to this view (not to the screen), each control's result checked ----
@@ -491,7 +510,7 @@ public final class Gamepad extends View {
                 public void onInputDeviceChanged(int id) { view.padsChanged(); }
             }, h);
             view.padsChanged();
-            shakeStart(a);
+            if (inForeground) shakeStart(a);
             nativeLog("gamepad: touch controls shown (" + (view.tap ? "Tap" : view.full ? "3D" : "2D") + (view.scaleSet != 1 || view.insetSet != 0 || view.raiseSet != 0 ?
                 String.format(java.util.Locale.ROOT, ", size %.0f%%, inset %.0f%%, height %.0f%%", view.scaleSet * 100, view.insetSet * 100, view.raiseSet * 100) : "") + ")");
             view.hudSet(a, hudMode(nativeEnv("DM_HUD"), nativeEnv("DM_SHOW_FPS")));   // the performance overlay (Hud.java); off, the preparing row alone while the start-up list runs
@@ -514,16 +533,44 @@ public final class Gamepad extends View {
         v.vibrate(android.os.VibrationEffect.createOneShot(1000, amp), new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_GAME).build());
     }
 
+    // GameKeepAlive intentionally keeps the process alive behind the launcher.
+    // Stop its touch sensor and HUD work even on devices that still deliver events.
+    // NativeActivity and Gamepad.start both use the main looper, in either order.
+    static boolean inForeground;
+    static SensorManager shakeManager;
+    static SensorEventListener shakeListener;
+    static void foreground(Activity a, boolean enabled) {
+        inForeground = enabled;
+        Gamepad pad = view;
+        if (pad == null || pad.getContext() != a) return;
+        pad.fpsH.removeCallbacks(pad.fpsRun);
+        if (enabled) {
+            shakeStart(a);
+            if (pad.hud != null) pad.hud.resetWindow();
+            if (pad.prep != null) pad.prep.resetWindow();
+            if (pad.hud != null || pad.prep != null) pad.fpsH.post(pad.fpsRun);
+        } else {
+            if (pad.menu != null && pad.menu.isOpen()) pad.menu.close();
+            if (shakeListener != null) {
+                shakeManager.unregisterListener(shakeListener);
+                shakeListener = null; shakeManager = null;
+                nativeShake(false);
+            }
+        }
+    }
+
     // ---- Shaking the phone ----
     static void shakeStart(Context c) {
+        if (shakeListener != null) return;
         SensorManager sm = (SensorManager)c.getSystemService(Context.SENSOR_SERVICE);
         Sensor acc = sm == null ? null : sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         if (acc == null) { nativeLog("gamepad: no accelerometer, shaking the phone does nothing"); return; }
         String e = System.getenv("DM_SHAKE_G"); double t = 1.5; try { if (e != null && Double.parseDouble(e) > 0) t = Double.parseDouble(e); } catch (NumberFormatException x) { }
         final double thr = t;
-        sm.registerListener(new SensorEventListener() {
+        SensorEventListener listener = new SensorEventListener() {
             double gx, gy, gz, peak; long last = -1; boolean init, on;
             public void onSensorChanged(SensorEvent ev) {
+                if (shakeListener != this || !inForeground) return;
                 double x = ev.values[0] / 9.81, y = ev.values[1] / 9.81, z = ev.values[2] / 9.81;
                 if (!init) { gx = x; gy = y; gz = z; init = true; }
                 double g = Math.sqrt((x - gx) * (x - gx) + (y - gy) * (y - gy) + (z - gz) * (z - gz));
@@ -534,7 +581,9 @@ public final class Gamepad extends View {
                 if (now != on) { on = now; nativeShake(now); }
             }
             public void onAccuracyChanged(Sensor s, int a) { }
-        }, acc, 16667, new Handler(Looper.getMainLooper()));
+        };
+        if (!sm.registerListener(listener, acc, 16667, new Handler(Looper.getMainLooper()))) return;
+        shakeListener = listener; shakeManager = sm;
         nativeLog(String.format("gamepad: shaking the phone shakes the controller (threshold %.2f G)", thr));
     }
 }

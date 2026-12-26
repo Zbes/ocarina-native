@@ -1,5 +1,5 @@
 // The in-game menu: Back (a controller's or the phone's) or a controller's Mode or Menu key slides it in from the right over the running game, a Material 3 modal side
-// sheet in the phone's own dark colours (Material You's system palettes on Android 12 and later, else Material 3's baseline scheme).
+// sheet in the launcher's dark companion palette.
 // It replaced two menus (2026-12-13): the pause menu the ≡ button opened (Resume, the touch layout, the frame-rate counter, the frame rate, the save, back to the launcher),
 // drawn by hand over the held game, and the side menu Back slid in (the upscaler and the anti-aliasing), whose up / down took every row it passed, so a controller reached
 // the anti-aliasing only through the last upscaler. Now it is Android's own views in a focusable window of their own, and a controller moves through it as through any
@@ -35,7 +35,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -60,6 +59,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import java.util.Locale;
+import static org.nxnative.android.UiLang.t;
 
 final class GameMenu {
     // The upscaler that takes the game's 3D scene to its output (gfx_vk_upsq.inc: front_android.c k_upscalers' order; the fifth, bilinear, is env.txt's alone)
@@ -86,22 +86,14 @@ final class GameMenu {
         this.pad = pad; this.act = act;
         ui = new ContextThemeWrapper(act, android.R.style.Theme_DeviceDefault);   // the device's own dark widgets (the activity's theme is the old fullscreen NoTitleBar)
         dp = act.getResources().getDisplayMetrics().density;
-        // The tones of Material 3's dark scheme from the system palettes (accent1 primary, accent2 secondary, neutral1 neutral, neutral2 neutral variant; shade 100 is
-        // tone 90, 900 tone 10), else the baseline scheme's
-        boolean sys = Build.VERSION.SDK_INT >= 31;
-        primary = sys ? col(android.R.color.system_accent1_200) : 0xFFD0BCFF;
-        onPrimary = sys ? col(android.R.color.system_accent1_800) : 0xFF381E72;
-        secCont = sys ? col(android.R.color.system_accent2_700) : 0xFF4A4458;
-        onSecCont = sys ? col(android.R.color.system_accent2_100) : 0xFFE8DEF8;
-        surface = sys ? col(android.R.color.system_neutral1_900) : 0xFF1D1B20;
-        surfHighest = sys ? col(android.R.color.system_neutral1_800) : 0xFF36343B;
-        surfHigh = sys ? mix(surface, surfHighest, 0.6f) : 0xFF2B2930;
-        onSurface = sys ? col(android.R.color.system_neutral1_100) : 0xFFE6E0E9;
-        onSurfVar = sys ? col(android.R.color.system_neutral2_200) : 0xFFCAC4D0;
-        outline = sys ? col(android.R.color.system_neutral2_400) : 0xFF938F99;
-        outlineVar = sys ? col(android.R.color.system_neutral2_700) : 0xFF49454F;
+        // The dark play surface keeps the game visible; cyan marks focus and
+        // the resume action, including on Android versions without dynamic colours.
+        primary = 0xFF40E0D2; onPrimary = 0xFF083635;
+        secCont = 0xFF18515B; onSecCont = 0xFFE1FFFB;
+        surface = 0xFF162E3D; surfHigh = 0xFF203E50; surfHighest = 0xFF365466;
+        onSurface = 0xFFF8FBFC; onSurfVar = 0xFFBBD0D9;
+        outline = 0xFF83A8B7; outlineVar = 0xFF385569;
     }
-    int col(int res) { return act.getColor(res); }
     static int mix(int a, int b, float t) { return (Integer)new ArgbEvaluator().evaluate(t, a, b); }
     static int alpha(int c, float a) { return (c & 0x00FFFFFF) | Math.round(a * 255) << 24; }
     int px(float v) { return Math.round(v * dp); }
@@ -144,10 +136,10 @@ final class GameMenu {
     static String infoLine() {
         int[] v = new int[4]; try { Gamepad.nativeUpscalerInfo(v); } catch (UnsatisfiedLinkError e) {}
         boolean same = v[0] > 0 && v[0] == v[2] && v[1] == v[3];   // the scene at the output's own size: nothing to scale, the game's network runs whatever is chosen (gfx_vk_upsq.inc upsq_run)
-        String s = v[0] <= 0 ? "3D scene not upscaled yet" : same ? String.format(Locale.ROOT, "3D scene %d × %d, not scaled: the game's own network runs", v[0], v[1])
-            : String.format(Locale.ROOT, "3D scene %d × %d → %d × %d", v[0], v[1], v[2], v[3]);
+        String s = v[0] <= 0 ? t("3D scene not upscaled yet", "3D 화면 확대 대기 중") : same ? String.format(Locale.ROOT, t("3D scene %d × %d, not scaled: the game's own network runs", "3D 화면 %d × %d · 원본 크기에서 게임 기본 처리 사용"), v[0], v[1])
+            : String.format(Locale.ROOT, t("3D scene %d × %d → %d × %d", "3D 화면 %d × %d → %d × %d"), v[0], v[1], v[2], v[3]);
         float g = Gamepad.nativeGpuMs();
-        return g > 0 ? s + String.format(Locale.ROOT, " · GPU %.1f ms a frame", g) : s;
+        return g > 0 ? s + String.format(Locale.ROOT, t(" · GPU %.1f ms a frame", " · GPU %.1f ms"), g) : s;
     }
     static int live(int what, int v) { try { return Gamepad.nativeLive(what, v); } catch (UnsatisfiedLinkError e) { return -1; } }
 
@@ -178,10 +170,19 @@ final class GameMenu {
 
         // the header: the title (Title Large) and a close button
         LinearLayout head = new LinearLayout(ui); head.setGravity(Gravity.CENTER_VERTICAL); head.setPadding(px(28), px(8), px(12), px(4)); head.setMinimumHeight(px(64));
-        TextView title = text("Menu", 22, onSurface); title.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        // Two small colour markers echo the launcher's control accents.
+        for (int color : new int[] {0xFF1AC6C3, 0xFFFF4F52}) {
+            View marker = new View(ui);
+            GradientDrawable chip = new GradientDrawable();
+            chip.setColor(color); chip.setCornerRadius(px(4)); marker.setBackground(chip);
+            LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(px(7), px(22));
+            space.rightMargin = px(color == 0xFF1AC6C3 ? 4 : 12);
+            head.addView(marker, space);
+        }
+        TextView title = text(t("Menu", "게임 메뉴"), 21, onSurface); title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         ImageView x = new ImageView(ui); x.setImageDrawable(new Glyph(Glyph.CLOSE, onSurfVar, dp)); x.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        x.setPadding(px(12), px(12), px(12), px(12)); x.setContentDescription("Close"); x.setFocusable(true); x.setClickable(true);
+        x.setPadding(px(12), px(12), px(12), px(12)); x.setContentDescription(t("Close", "닫기")); x.setFocusable(true); x.setClickable(true);
         x.setBackground(focusRing(24 * dp, Color.TRANSPARENT, true));
         x.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { close(); } });
         head.addView(x, new LinearLayout.LayoutParams(px(48), px(48)));
@@ -205,40 +206,52 @@ final class GameMenu {
         sv.addView(list, new ScrollView.LayoutParams(-1, -2));
         sheet.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        // Resolve the language each time the menu opens. This activity can survive
+        // a launcher language change. Keep the native log's option names in English.
+        boolean ko = UiLang.ko();
+        String[] up = ko ? new String[] {"게임 기본", "바이큐빅", "Snapdragon GSR", "AMD FSR 1"} : UPS_NAME;
+        String[] upNotes = ko ? new String[] {"게임에 내장된 확대 방식", "Catmull-Rom 방식 · 16텍셀", "퀄컴 SGSR 1", "EASU 확대와 RCAS 선명화"} : UPS_NOTE;
+        String[] aa = ko ? new String[] {"기본", "기본 + FXAA"} : AA_NAME;
+        String[] aaNotes = ko ? new String[] {"게임 기본 안티앨리어싱", "화면을 확대한 뒤 FXAA를 추가합니다."} : AA_NOTE;
+        String[] hud = ko ? new String[] {"끄기", "FPS", "전체"} : HUD_NAME;
+        String[] hudNotes = ko ? new String[] {"성능 정보를 숨깁니다.", "왼쪽 위에 FPS만 표시합니다.", "프레임, GPU, CPU, 온도, 배터리, 메모리"} : HUD_NOTE;
+        String[] ab = ko ? new String[] {"위치 기준", "표기 기준"} : ABXY_NAME;
+        String[] abNotes = ko ? new String[] {"Xbox 계열 패드에서 오른쪽 버튼을 A로 사용합니다.", "닌텐도 배열 패드의 버튼 표기를 따릅니다."} : ABXY_NOTE;
+
         // ---- Picture: the 3D resolution, the upscaler, the anti-aliasing (a host without one answers -1: no such row) ----
         int u = -1, a = -1; try { u = Gamepad.nativeUpscaler(-1); a = Gamepad.nativeAntialias(-1); } catch (UnsatisfiedLinkError e) {}
         int rows = live(LV_ROWS, -1);
         String[][] sz = rows >= 0 ? sizes(rows) : null;
-        if (sz != null || u >= 0 && u < UPS_NAME.length || a >= 0 && a < AA_NAME.length) list.addView(section("Picture"));
+        if (sz != null || u >= 0 && u < UPS_NAME.length || a >= 0 && a < AA_NAME.length) list.addView(section(t("Picture", "화면")));
         if (sz != null) {
             // the launcher's sizes (Launcher.renderSizes from the profile's DM_RENDER_SIZES), as many as the host takes (front_android.c n_live LV_ROWS_HI), and Dynamic
             // (Launcher.withDynamic, rows 0) where the profile lists the game's levels; the game walks to the size through its own dynamic resolution, a frame or two later
             // (loader.c dm_render_rows_live)
             final int[] rv = new int[sz[0].length]; for (int i = 0; i < rv.length; i++) rv[i] = sz[0][i].equals("dynamic") ? 0 : Integer.parseInt(sz[0][i]);
             int at = 0; for (int i = 0; i < rv.length; i++) if (rv[i] == rows) at = i;
-            list.addView(choice("3D resolution", sz[1], sz[2], sz[3], at, new Pick() { public boolean pick(int i) {
+            list.addView(choice(t("3D resolution", "3D 해상도"), sz[1], sz[2], sz[3], at, new Pick() { public boolean pick(int i) {
                 int m = live(LV_ROWS, rv[i]);
                 if (m != rv[i]) { Gamepad.nativeLog("[RED] menu: 3D views at " + rv[i] + " rows not taken (the host has " + m + ")"); return false; }
                 Gamepad.nativeLog("gamepad: menu: 3D resolution " + (rv[i] == 0 ? "Dynamic" : rv[i] + " rows")); return true; } }));
         }
-        if (u >= 0 && u < UPS_NAME.length) list.addView(choice("Upscaler", UPS_NAME, UPS_NAME, UPS_NOTE, u, new Pick() { public boolean pick(int i) {
+        if (u >= 0 && u < UPS_NAME.length) list.addView(choice(t("Upscaler", "업스케일러"), up, up, upNotes, u, new Pick() { public boolean pick(int i) {
             int m = -1; try { m = Gamepad.nativeUpscaler(i); } catch (UnsatisfiedLinkError e) {}
             if (m != i) { Gamepad.nativeLog("[RED] menu: upscaler " + UPS_NAME[i] + " not taken (the host has " + m + ")"); return false; }
             Gamepad.nativeLog("gamepad: menu: upscaler " + UPS_NAME[i]); return true; } }));
-        if (a >= 0 && a < AA_NAME.length) list.addView(choice("Anti-aliasing", AA_NAME, AA_NAME, AA_NOTE, a, new Pick() { public boolean pick(int i) {
+        if (a >= 0 && a < AA_NAME.length) list.addView(choice(t("Anti-aliasing", "안티앨리어싱"), aa, aa, aaNotes, a, new Pick() { public boolean pick(int i) {
             int m = -1; try { m = Gamepad.nativeAntialias(i); } catch (UnsatisfiedLinkError e) {}
             if (m != i) { Gamepad.nativeLog("[RED] menu: anti-aliasing " + AA_NAME[i] + " not taken (the host has " + m + ")"); return false; }
             Gamepad.nativeLog("gamepad: menu: anti-aliasing " + AA_NAME[i]); return true; } }));
         if (u >= 0 || sz != null) { info = text(infoNow = infoLine(), 12, onSurfVar); info.setPadding(px(16), px(4), px(16), px(8)); list.addView(info); }
 
         // ---- Performance: the overlay, the frame rate, the NPU, the GPU clock, the fast CPU cores ----
-        list.addView(section("Performance"));
+        list.addView(section(t("Performance", "성능")));
         final int hm = pad.hudMode < 0 ? 0 : pad.hudMode;
         overlay = new Pick() { public boolean pick(int i) {   // Gamepad.hudSet draws it; the host keeps the choice for panel.txt
             pad.hudSet(act, i); live(LV_HUD, i); Gamepad.nativeLog("gamepad: menu: performance overlay " + HUD_NAME[i]); return true; } };
-        list.addView(choice("Performance overlay", HUD_NAME, HUD_NAME, HUD_NOTE, hm, overlay));
+        list.addView(choice(t("Performance overlay", "성능 HUD"), hud, hud, hudNotes, hm, overlay));
         // its background's transparency (Hud.transparency, the launcher's Overlay transparency): drawn at the overlay's next tick; the host keeps it for panel.txt
-        list.addView(slider("Overlay transparency", "How much of the game shows through its background", Math.round(Hud.transparency() * 20), 20, new Step() { public void step(int i) {
+        list.addView(slider(t("Overlay transparency", "HUD 배경 투명도"), t("How much of the game shows through its background", "값이 클수록 배경이 투명해집니다."), Math.round(Hud.transparency() * 20), 20, new Step() { public void step(int i) {
             Hud.transparency(i / 20f); live(LV_HUD_SEE, i * 5); Gamepad.nativeLog("gamepad: menu: overlay transparency " + (i * 5) + "%"); } }));
         // the frame rate (front_android.c n_frame_rate: 0 unlocked, else fps; -1 a game not on the unlocked frame step, which has no such row) from the rates the refresh
         // the game measures divides (Launcher.fpsChoices, as the launcher's row)
@@ -250,38 +263,46 @@ final class GameMenu {
             final int[] rates = new int[at < 0 ? n + 1 : n]; final String[] labels = new String[rates.length], notes = new String[rates.length];
             for (int i = 0; i < n; i++) { rates[i] = Integer.parseInt(fc[0][i]); labels[i] = fc[1][i]; }
             if (at < 0) { rates[n] = rate; labels[n] = rate + " fps"; at = n; }   // a rate env.txt set that this screen does not divide evenly: shown as it is
-            for (int i = 0; i < rates.length; i++) notes[i] = rates[i] == 0 ? "As fast as the phone runs the game" : "Held at that rate, never faster";
-            list.addView(choice("Frame rate", labels, labels, notes, at, new Pick() { public boolean pick(int i) {
+            for (int i = 0; i < rates.length; i++) notes[i] = rates[i] == 0 ? t("As fast as the phone runs the game", "기기가 지원하는 최대 속도로 실행합니다.") : t("Held at that rate, never faster", "선택한 프레임 속도를 상한으로 적용합니다.");
+            list.addView(choice(t("Frame rate", "프레임 속도"), labels, labels, notes, at, new Pick() { public boolean pick(int i) {
                 int m = -1; try { m = Gamepad.nativeFrameRate(rates[i]); } catch (UnsatisfiedLinkError e) {}
                 if (m != rates[i]) { Gamepad.nativeLog("[RED] menu: frame rate " + rates[i] + " not taken (the host has " + m + ")"); return false; }
                 Gamepad.nativeLog("gamepad: menu: frame rate " + (m == 0 ? "unlocked" : m + " fps")); return true; } }));
         }
         int npu = live(LV_NPU, -1), floor = live(LV_GPU_FLOOR, -1), fast = live(LV_FAST_CORES, -1);
-        if (npu >= 0) list.addView(liveToggle("Upscaler on the NPU", "Frees GPU time, at every 3D resolution", LV_NPU, npu, "the game's upscaler on the NPU"));
-        if (floor >= 0) list.addView(liveToggle("Keep the GPU clock up", "Its highest clock: warmer, more power", LV_GPU_FLOOR, floor, "keep the GPU clock up"));
-        if (fast >= 0) list.addView(liveToggle("Fast CPU cores", "Rendering on the fastest cores: more power", LV_FAST_CORES, fast, "fast CPU cores for rendering"));
+        if (npu >= 0) list.addView(liveToggle(t("Upscaler on the NPU", "NPU로 화면 확대"), t("Frees GPU time, at every 3D resolution", "게임 기본 확대 연산 일부를 NPU에 맡깁니다."), LV_NPU, npu, "the game's upscaler on the NPU"));
+        if (floor >= 0) list.addView(liveToggle(t("Keep the GPU clock up", "GPU 고클럭 유지"), t("Its highest clock: warmer, more power", "발열과 전력 소모가 늘 수 있습니다."), LV_GPU_FLOOR, floor, "keep the GPU clock up"));
+        if (fast >= 0) list.addView(liveToggle(t("Fast CPU cores", "고성능 CPU 코어"), t("Rendering on the fastest cores: more power", "빠른 코어로 렌더링하면 전력 소모가 늘 수 있습니다."), LV_FAST_CORES, fast, "fast CPU cores for rendering"));
 
         // ---- Controls: the controller's face buttons (front_android.c abxy_live: from the next key press) ----
         int abxy = live(LV_ABXY, -1);
         if (abxy >= 0 && abxy < ABXY_NAME.length) {
-            list.addView(section("Controls"));
-            list.addView(choice("Controller face buttons", ABXY_NAME, ABXY_NAME, ABXY_NOTE, abxy, new Pick() { public boolean pick(int i) {
+            list.addView(section(t("Controls", "조작")));
+            list.addView(choice(t("Controller face buttons", "패드 버튼 배치"), ab, ab, abNotes, abxy, new Pick() { public boolean pick(int i) {
                 int m = live(LV_ABXY, i);
                 if (m != i) { Gamepad.nativeLog("[RED] menu: face buttons " + ABXY_NAME[i] + " not taken (the host has " + m + ")"); return false; }
                 Gamepad.nativeLog("gamepad: menu: controller face buttons " + ABXY_NAME[i].toLowerCase(java.util.Locale.ROOT)); return true; } }));
         }
 
         // ---- The game's screen in the launcher (its Save rows, LauncherSaves.java, ask before closing the game: a save is never swapped under a running host) ----
-        list.addView(section("Game"));
-        list.addView(action("Export or import the save", "On the game's screen in the launcher", new Runnable() { public void run() { close(); pad.toLauncher(true); } }));
+        list.addView(section(t("Game", "게임")));
+        list.addView(action(t("Export or import the save", "저장 데이터 관리"), t("On the game's screen in the launcher", "런처에서 내보내거나 가져올 수 있습니다."), new Runnable() { public void run() { close(); pad.toLauncher(true); } }));
+
+        list.addView(action(t("Export logs", "로그 내보내기"),
+            t("Save filtered performance logs from the last two runs.", "최근 두 번의 실행에서 성능과 오류 기록을 골라 저장합니다."),
+            new Runnable() { public void run() { close(); GameLogs.export(act); } }));
 
         // ---- The actions at the foot of the sheet (Material 3's side sheet: a divider, then its buttons, the main one last): the way back to the launcher, the game
         // going on behind it (Play there comes back to it), and Resume ----
         View div = new View(ui); div.setBackgroundColor(outlineVar); sheet.addView(div, new LinearLayout.LayoutParams(-1, Math.max(1, px(1))));
-        LinearLayout foot = new LinearLayout(ui); foot.setGravity(Gravity.CENTER_VERTICAL | Gravity.END); foot.setPadding(px(24), px(12), px(24), px(14));
-        foot.addView(button("Launcher", false, new Runnable() { public void run() { close(); pad.toLauncher(); } }));
+        LinearLayout foot = new LinearLayout(ui); foot.setGravity(Gravity.CENTER_VERTICAL | Gravity.END); foot.setPadding(px(16), px(12), px(16), px(14));
+        foot.addView(button(t("Back to launcher", "런처로 돌아가기"), false,
+            new Runnable() { public void run() { close(); pad.toLauncher(); } }),
+            new LinearLayout.LayoutParams(0, -2, 5));
         View gap = new View(ui); foot.addView(gap, new LinearLayout.LayoutParams(px(8), 1));
-        foot.addView(button("Resume", true, new Runnable() { public void run() { close(); } }));
+        foot.addView(button(t("Resume", "계속하기"), true,
+            new Runnable() { public void run() { close(); } }),
+            new LinearLayout.LayoutParams(0, -2, 3));
         sheet.addView(foot);
         return root;
     }
@@ -299,8 +320,13 @@ final class GameMenu {
             String l = keep.get(i)[1]; int p = l.indexOf(" (");
             o[0][i] = keep.get(i)[0]; o[1][i] = l; o[2][i] = p > 0 ? l.substring(0, p) : l;   // "1440 × 810 (75 %, Original)": the box "1440 × 810"
             String in = p > 0 && l.endsWith(")") ? l.substring(p + 2, l.length() - 1) : null;   // the note "75 % of the output · Original"
-            o[3][i] = keep.get(i)[0].equals("dynamic") ? in + ", for the frame rate chosen"   // "Dynamic (480 to 810 rows)": "480 to 810 rows, for the frame rate chosen"
-                    : in == null ? null : in.split(",")[0].trim() + " of the output" + (in.contains("Original") ? " · Original" : "");
+            if ("dynamic".equals(o[0][i])) {
+                o[3][i] = t(in + ", for the frame rate chosen", "목표 FPS에 따라 " + sz[4][1] + "~" + sz[4][0] + "p로 조절합니다.");
+            } else if (in != null) {
+                String percent = in.split(",")[0].trim();
+                o[3][i] = t(percent + " of the output", "출력 해상도의 " + percent)
+                        + (o[0][i].equals(sz[3][0]) ? t(" · Original", " · 기본") : "");
+            }
         }
         return o;
     }
@@ -443,7 +469,7 @@ final class GameMenu {
     // Material 3's buttons: filled (the primary colour) for the main action, outlined for the other; 40 dp high, fully rounded; the focus a 3 dp ring around it
     View button(String label, boolean filled, final Runnable go) {
         TextView b = text(label, 14, filled ? onPrimary : primary); b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); b.setLetterSpacing(0.007f);
-        b.setGravity(Gravity.CENTER); b.setMinHeight(px(46)); b.setMinWidth(px(94)); b.setPadding(px(27), 0, px(27), 0); b.setFocusable(true); b.setClickable(true);
+        b.setGravity(Gravity.CENTER); b.setMinHeight(px(48)); b.setPadding(px(10), px(6), px(10), px(6)); b.setFocusable(true); b.setClickable(true);
         float rr = 20 * dp; int ins = px(3);
         GradientDrawable ring = new GradientDrawable(); ring.setCornerRadius(rr + ins); ring.setStroke(ins, onSurface);
         StateListDrawable s = new StateListDrawable();
