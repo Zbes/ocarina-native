@@ -1,0 +1,173 @@
+"""Black-box navigation through the real activities and controls, on a disposable AVD."""
+import re, subprocess, sys, time, xml.etree.ElementTree as ET
+from pathlib import Path
+
+PKG = 'dev.ocarinanative.zbes'
+JAVA = 'org.nxnative.android.'
+GAME = '0400486024DEC000'
+FG = '프레임 생성 2배 (실험)'
+
+
+def adb(*args, check=True):
+    result = subprocess.run(['adb', *map(str, args)], stdout=subprocess.PIPE,
+                            text=True, timeout=90, check=check)
+    return result.stdout.strip()
+
+
+def shell(*args, **kwargs):
+    return adb('shell', *args, **kwargs)
+
+
+def start(action='android.intent.action.MAIN'):
+    category = ['-c', 'android.intent.category.LAUNCHER'] if action.endswith('.MAIN') else []
+    print(shell('am', 'start', '-W', '-n', PKG + '/' + JAVA + 'Launcher', '-a', action, *category))
+    time.sleep(1.2)
+
+
+def screen(name):
+    with open('/tmp/' + name + '.png', 'wb') as f:
+        subprocess.run(['adb', 'exec-out', 'screencap', '-p'], stdout=f, timeout=25, check=True)
+
+
+def layout():
+    for _ in range(4):
+        shell('rm', '-f', '/sdcard/layout.xml')
+        shell('uiautomator', 'dump', '/sdcard/layout.xml', check=False)
+        xml = shell('cat', '/sdcard/layout.xml', check=False)
+        if '<hierarchy' in xml:
+            nodes = list(ET.fromstring(xml).iter('node'))
+            names = {n.get(k): n for n in nodes for k in ('text', 'content-desc') if n.get(k)}
+            if names:
+                return names, nodes
+        time.sleep(.75)
+    raise AssertionError('No interactive UI found')
+
+
+def wait(*names):
+    for _ in range(5):
+        ui, _ = layout()
+        if all(name in ui for name in names):
+            return ui
+        time.sleep(.65)
+    raise AssertionError((names, list(ui)[:40]))
+
+
+def bounds(node):
+    return tuple(map(int, re.findall(r'-?\d+', node.get('bounds'))))
+
+
+def tap(node):
+    assert node.get('package') == PKG, node.attrib
+    x, y, x2, y2 = bounds(node)
+    print('Tap', node.get('text') or node.get('content-desc'), (x, y, x2, y2))
+    shell('input', 'tap', (x+x2)//2, (y+y2)//2)
+    time.sleep(.7)
+
+
+def scroll_to(label):
+    for _ in range(6):
+        ui, nodes = layout()
+        if label in ui:
+            x, y, x2, y2 = bounds(ui[label])
+            if y2-y >= 8:
+                return ui[label]
+        scroll = next((n for n in nodes if n.get('scrollable') == 'true'), None)
+        if scroll is None:
+            break
+        x, y, x2, y2 = bounds(scroll)
+        mid = x + (x2-x)//4
+        shell('input', 'swipe', mid, y+(y2-y)*8//10, mid, y+(y2-y)*3//10, 450)
+        time.sleep(.6)
+    raise AssertionError((label, list(ui)[:35]))
+
+
+def tasks(expected):
+    # Count recent task roots separately from living activities and :game process.
+    for _ in range(30):
+        recent = shell('dumpsys', 'activity', 'recents')
+        items = re.split(r'(?m)^\s*\*\s+Recent #\d+:\s*', recent)[1:]
+        roots = [r.splitlines()[0] for r in items if PKG in r.splitlines()[0]]
+        activities = shell('dumpsys', 'activity', 'activities')
+        live = re.findall(r'(?m)^.*\bHist\s+#\d+:\s+ActivityRecord\{[^\n]*?'
+                          + re.escape(PKG + '/' + JAVA) + r'(GameActivity|Launcher)\b', activities)
+        pid = shell('pidof', PKG + ':game', check=False)
+        wanted = [expected] if expected else []
+        if len(roots) == len(wanted) and live == wanted and bool(pid) == (expected == 'GameActivity'):
+            print('PASS recent roots', roots, 'live', live, 'game pid', pid or 'none')
+            return
+        time.sleep(.3)
+    print('\n'.join(x for x in (recent + '\n' + activities).splitlines()
+                    if 'Recent #' in x or 'Hist #' in x or PKG in x)[:5000])
+    raise AssertionError((expected, roots, live, pid))
+
+
+def enter():
+    tap(wait('게임 시작')['게임 시작'])
+    ui, _ = layout()
+    if '이 드라이버로 처음 시작해요' in ui:
+        tap(ui['시작'])
+    wait('런처', '종료')
+    tasks('GameActivity')
+
+
+def confirm(label, cancel=False):
+    tap(wait('런처', '종료')[label])
+    ui = wait(label, '취소')
+    assert ('게임을 종료할까요?' if label == '런처' else '앱을 종료할까요?') in ui, list(ui)
+    if cancel:
+        screen('confirmation')
+    tap(ui['취소' if cancel else label])
+    if cancel:
+        wait('런처', '종료')
+        tasks('GameActivity')
+    elif label == '런처':
+        tasks('Launcher')
+        wait('게임 시작', '바로 실행', 'v0.3')
+    else:
+        tasks(None)
+
+
+def test():
+    assert 'Success' in adb('install', sys.argv[1])
+    start()
+    tap(wait('Launcher language, English')['Launcher language, English'])
+    tap(wait('한국어')['한국어'])
+    wait('런처 언어, 한국어', 'v0.3')
+    # A single empty metadata fixture is enough for Launcher.scan.
+    dest = '/sdcard/Android/data/' + PKG + '/files/games/' + GAME + '/code'
+    shell('mkdir', '-p', dest)
+    Path('/tmp/limits.tsv').write_text('# FPS_UNLOCK\t1\n# RENDER_SCALE\t2\n')
+    adb('push', '/tmp/limits.tsv', dest + '/main.fixups.tsv')
+    shell('am', 'force-stop', PKG)
+    start('org.nxnative.android.RETURN_TO_LAUNCHER')
+    ui = wait('게임 시작', '바로 실행')
+    if ui['바로 실행'].get('checked') != 'true':
+        tap(ui['바로 실행'])
+    tasks('Launcher')
+    enter()
+    screen('menu')
+    tap(scroll_to('성능 HUD'))
+    ui = wait('가로형')
+    screen('hud')
+    tap(ui['가로형'])
+    wait('가로형', '런처', '종료')
+    assert 'mock-live 6=3' in adb('logcat', '-d', '-s', 'OcarinaTest:I')
+    tap(scroll_to(FG))
+    assert 'mock-fg=1' in adb('logcat', '-d', '-s', 'OcarinaTest:I')
+    confirm('런처', cancel=True)
+    confirm('런처')
+    enter()
+    confirm('런처')
+    enter()
+    confirm('종료', cancel=True)
+    confirm('종료')
+    crash = adb('logcat', '-d', '-b', 'crash')
+    assert PKG not in crash, crash[:3000]
+    print('PASS Korean game menu, HUD, frame generation control, both cancellations, two returns and quit')
+
+
+try:
+    test()
+except Exception:
+    screen('failure')
+    raise
