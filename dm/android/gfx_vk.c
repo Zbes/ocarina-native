@@ -86,6 +86,7 @@
 #include "nvn_fstep.h"   // FSTEP_FIT: the performance hint's target (hint_frame)
 #include "nvn_queue.h"   // the queue scheduler (hle_nvn.c nvn_queue.inc): event publication and GPU progress
 #include <stdatomic.h>
+#include "format_cache.h"
 #include <math.h>
 #define BCDEC_IMPLEMENTATION
 #define BCDEC_STATIC
@@ -183,6 +184,7 @@ static int vk_try(char *why, size_t nwhy) {
     uint32_t n = 1; r = vkEnumeratePhysicalDevices(g_vk.inst, &n, &g_vk.pd);
     if ((forced = vk_driver_fail("gpu")) || (r != VK_SUCCESS && r != VK_INCOMPLETE) || !n)
         return vk_failed(why, nwhy, "no GPU", r != VK_SUCCESS && r != VK_INCOMPLETE ? "vkEnumeratePhysicalDevices" : NULL, r, forced);
+    dm_formats_reset();
     vkGetPhysicalDeviceProperties(g_vk.pd, &g_vk.props); vkGetPhysicalDeviceMemoryProperties(g_vk.pd, &g_vk.mp);
     if (VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 1 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1) {
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
@@ -1750,7 +1752,7 @@ static VkFormat n16_twin(VkFormat f, int *conv, int *px) {   // the float format
 static VkFormat n16_half(VkFormat f, int *conv, int *px) {   // n16_twin where the GPU needs it (above); 0: the format as it is
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_N16_HALF"); on = !(e && *e == '0'); }
     int c = 0, p = 0; VkFormat h = on ? n16_twin(f, &c, &p) : VK_FORMAT_UNDEFINED; if (!h) return VK_FORMAT_UNDEFINED;
-    VkFormatProperties a, b; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &a); vkGetPhysicalDeviceFormatProperties(g_vk.pd, h, &b);
+    VkFormatProperties a, b; dm_format_props(g_vk.pd, f, &a); dm_format_props(g_vk.pd, h, &b);
     VkFormatFeatureFlags fa = a.optimalTilingFeatures, fb = b.optimalTilingFeatures, need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
         (fa & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT));
     if (!(fa & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) || (fa & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || (fb & need) != need) return VK_FORMAT_UNDEFINED;
@@ -1931,7 +1933,7 @@ static void vt_clear_new(vtex *v) {   // fresh Switch memory reads as 0
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     VkImageSubresourceRange rg = {v->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     if (v->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-        VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, v->fmt, &fp);
+        VkFormatProperties fp; dm_format_props(g_vk.pd, v->fmt, &fp);
         int compressed = v->fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && v->fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
         if (!compressed) { VkClearColorValue z = {{0}}; vkCmdClearColorImage(c, v->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg); }
     } else { VkClearDepthStencilValue z = {0, 0}; vkCmdClearDepthStencilImage(c, v->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg); }
@@ -1979,10 +1981,10 @@ static vtex *vt_create_(const tex_t *t) {
     if (rows) switch (f) { case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: f = VK_FORMAT_R32_SFLOAT; break; case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: f = VK_FORMAT_R32G32_SFLOAT; break;
                            case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: f = VK_FORMAT_R32G32B32A32_SFLOAT; break; default: break; }
     if (nf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && nf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !g_vk.has_astc) { RED_ONCE(13, "ASTC texture on a GPU without ASTC: not decoded yet"); return NULL; }
-    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+    VkFormatProperties fp; dm_format_props(g_vk.pd, f, &fp);
     VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
     if (f == VK_FORMAT_D32_SFLOAT_S8_UINT && !(ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {   // Depth32F_S8 → D24S8 where the GPU has no D32S8 attachment
-        VkFormatProperties f2; vkGetPhysicalDeviceFormatProperties(g_vk.pd, VK_FORMAT_D24_UNORM_S8_UINT, &f2);
+        VkFormatProperties f2; dm_format_props(g_vk.pd, VK_FORMAT_D24_UNORM_S8_UINT, &f2);
         if (f2.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { f = VK_FORMAT_D24_UNORM_S8_UINT; ff = f2.optimalTilingFeatures; }
     }
     if (!(ff & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) && !(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { RED_ONCE(14, "format %d not usable as an image on this GPU (NVN format %#x)", f, t->d.format); return NULL; }
@@ -2079,13 +2081,13 @@ static uint64_t g_st_up;
 static int e5_store_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_E5_STORE"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_E5_STORE=0: an E5B9G9R9 texture bound to an image slot is skipped"); } return v; }
 static int vt_storage_up(vtex *v) {
     if (v->usage & VK_IMAGE_USAGE_STORAGE_BIT) return 1;
-    VkFormat f = v->fmt, sf = f; VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+    VkFormat f = v->fmt, sf = f; VkFormatProperties fp; dm_format_props(g_vk.pd, f, &fp);
     VkImageCreateFlags cf = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | ((v->desc.target == 8 || v->desc.target == 9) && v->layers % 6 == 0 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
                             (v->type == VK_IMAGE_TYPE_3D && (v->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0);   // as vt_create makes them
     int ext = 0;
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {   // EXTENDED_USAGE is Vulkan 1.1's
         VkFormatProperties tp = {0}; sf = srgb_twin(f); if (!sf && f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && e5_store_on()) sf = VK_FORMAT_R32_UINT;   // its views: R32_UINT, packed by the shader
-        if (sf) vkGetPhysicalDeviceFormatProperties(g_vk.pd, sf, &tp);
+        if (sf) dm_format_props(g_vk.pd, sf, &tp);
         if (!sf || !(tp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || (VK_API_VERSION_MAJOR(g_vk.props.apiVersion) == 1 && VK_API_VERSION_MINOR(g_vk.props.apiVersion) < 1)) sf = VK_FORMAT_UNDEFINED;
         else { ext = 1; cf |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; }
     }
@@ -2710,7 +2712,7 @@ static void copy_t2t(const p_copy_t2t *c) {
         vkCmdCopyImage(cbuf, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r); cb_barrier(); return;
     }
     // a format change, a scaled or mirrored region: a blit, where both formats allow it
-    VkFormatProperties fs, fd; vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &fs); vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &fd);
+    VkFormatProperties fs, fd; dm_format_props(g_vk.pd, s->fmt, &fs); dm_format_props(g_vk.pd, d->fmt, &fd);
     if (!(fs.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(fd.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || as != ad) {
         if (as != VK_IMAGE_ASPECT_COLOR_BIT && ad != VK_IMAGE_ASPECT_COLOR_BIT && ds_copy_draw(s, d, sl, sz, dl, dz, c)) return;   // depth-stencil: drawn (no Adreno blits D32_SFLOAT_S8_UINT)
         RED_ONCE(44, "texture copy with a format change or scaling between formats %d and %d: not blittable on this GPU", s->fmt, d->fmt); return; }

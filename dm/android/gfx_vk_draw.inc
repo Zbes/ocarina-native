@@ -1921,7 +1921,7 @@ make:
     // storage use that format does not have. Each takes what its format supports, so the format (in the key) decides the usage
     VkImageViewUsageCreateInfo vu = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     if (v->ext_store) {
-        VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, k.fmt, &fp); VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
+        VkFormatProperties fp; dm_format_props(g_vk.pd, k.fmt, &fp); VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
         vu.usage = v->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT ? VK_IMAGE_USAGE_SAMPLED_BIT : 0) |
                                (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0));
         if (vu.usage) ic.pNext = &vu;
@@ -2855,7 +2855,7 @@ static int vfmt_direct_(int f, char t) {
     if (!n || kind == 5 || kind == 6 || kind == 11 || kind == 12) return 0;   // integers read as float: no vertex format here
     if (vfmt_class(kind) != t) return 0;
     VkFormat vf = vtx_fmt(f); if (!vf) return 0;
-    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, vf, &fp);
+    VkFormatProperties fp; dm_format_props(g_vk.pd, vf, &fp);
     return (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
 }
 static VkFormat vtx_fmt(int f) {   // an NVNformat as a vertex attribute
@@ -3640,7 +3640,7 @@ static VkResult pipe_make_(const pipe_key *k, pipe_t *pp, int lonly, uint32_t *o
             continue;
         }
         VkFormat f = vtx_fmt(a.fmt); if (!f) { RED_ONCE(86, "vertex attribute format %#x not mapped", a.fmt); continue; }
-        VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+        VkFormatProperties fp; dm_format_props(g_vk.pd, f, &fp);
         if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) RED_ONCE(119, "vertex attribute format %#x (Vulkan %d) is not a vertex format on this GPU: it reads undefined values", a.fmt, f);
         va[nva++] = (VkVertexInputAttributeDescription){(uint32_t)i, a.stream, f, a.offset}; used |= 1u << a.stream;
     }
@@ -4548,7 +4548,7 @@ static VkBufferView tbuf_view(const tex_t *t, int write, int cs) {   // cs: a di
     if (!t || t->d.target != NVN_TEXTURE_TARGET_BUFFER || !t->mem || !nvn_fmt_to_mtl(t->d.format, &m, swz) || !m) return VK_NULL_HANDLE;
     VkFormat f = vk_of_mtl(m); size_t bytes = tbuf_bytes(t);
     if (!f || !bytes) return VK_NULL_HANDLE;
-    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+    VkFormatProperties fp; dm_format_props(g_vk.pd, f, &fp);
     if (!(fp.bufferFeatures & (write ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) { RED_ONCE(101, "buffer texture format %d (NVN %#x) not usable as a %s texel buffer here", f, t->d.format, write ? "storage" : "uniform"); return VK_NULL_HANDLE; }
     if (t->d.width > g_vk.props.limits.maxTexelBufferElements) RED_ONCE(102, "buffer texture of %u elements over the GPU's %u: cut", (unsigned)t->d.width, g_vk.props.limits.maxTexelBufferElements);
     VkBuffer b; VkDeviceSize off;
@@ -4610,7 +4610,7 @@ static uint64_t g_e5_need;   // compute: the storage image bindings stage_set bo
 static int st_up_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_VK_STORAGE_UP"); m = e && *e >= '0' && *e <= '2' ? *e - '0' : 1; if (m != 1) LOG("[vk] DM_VK_STORAGE_UP=%d: %s", m, m ? "a texture bound to an image slot without storage use takes it, an sRGB one through its UNORM twin" : "a texture bound to an image slot without storage use is bound as it is"); } return m; }
 static int img_up(vtex *v, int compute) {
     int m = st_up_mode(); if (!m) return 1;
-    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, v->fmt, &fp);
+    VkFormatProperties fp; dm_format_props(g_vk.pd, v->fmt, &fp);
     int e5 = v->fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && e5_store_on();   // stored through an R32_UINT view (vt_storage_up, spv_e5.h)
     if (e5 && !compute) { RED_ONCE(126, "texture ser=%llu %ux%u E5B9G9R9 is bound to an image slot of a draw: only compute shaders are rewritten to pack it (spv_e5.h), skipped", (unsigned long long)v->serial, v->w, v->h); return 0; }
     if (m == 1 && !e5 && !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {   // said once for each format: a later one, once hidden behind the first, can be another cause
@@ -4625,19 +4625,19 @@ static int img_up(vtex *v, int compute) {
 static VkImageView storage_view(vtex *v, const view_t *vv, VkImageViewType vt, VkFormat decl) {
     VkFormat f = decl ? decl : v->fmt;
     if (f != v->fmt && (v->conv || !fmt_bytes(v->fmt) || fmt_bytes(v->fmt) != fmt_bytes(f))) { RED_ONCE(110, "image of format %d bound where the shader declares format %d: skipped", v->fmt, f); return VK_NULL_HANDLE; }
-    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+    VkFormatProperties fp; dm_format_props(g_vk.pd, f, &fp);
     // an sRGB format the GPU cannot store to is stored through its UNORM twin, texels as the shader writes them, as Maxwell's image stores do and the Mac's linear-twin
     // views (nvn_mtl.m img_fit); the image takes STORAGE for such views (vt_storage_up). Only into an image that has it: with DM_VK_STORAGE_UP=0 an sRGB image without it was
     // viewed through its twin all the same, an invalid storage view, and Ocarina of Time's title then ran its movie compositor at 8 fps instead of skipping it as before
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && !v->conv && (v->usage & VK_IMAGE_USAGE_STORAGE_BIT) && srgb_twin(f)) {
-        VkFormatProperties tp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, srgb_twin(f), &tp);
+        VkFormatProperties tp; dm_format_props(g_vk.pd, srgb_twin(f), &tp);
         if (tp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) { f = srgb_twin(f); fp = tp; }
     }
     // E5B9G9R9 through an R32_UINT view, on every GPU: the compute shader bound to it packs RGB9E5 (cpipe_e5, spv_e5.h), and Maxwell's stores to it are raw words
     // already packed (Ocarina of Time's a335c1db6270c355, SUST.B), which a format view would pack again. Samsung's Xclipse stores to E5B9G9R9 itself, and there the view
     // was E5B9G9R9: each word went in as the red channel's float, green and blue 0, and Ocarina of Time's picture was solid red after its upscaler
     if (!v->conv && (v->usage & VK_IMAGE_USAGE_STORAGE_BIT) && f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && e5_store_on()) {
-        VkFormatProperties tp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, VK_FORMAT_R32_UINT, &tp);
+        VkFormatProperties tp; dm_format_props(g_vk.pd, VK_FORMAT_R32_UINT, &tp);
         if (tp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) { f = VK_FORMAT_R32_UINT; fp = tp; }
     }
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || v->conv) { RED_ONCE(104, "image format %d is not storage-capable here: skipped", f); return VK_NULL_HANDLE; }
@@ -5355,7 +5355,7 @@ static void vin_set(VkCommandBuffer c, const vshader *vs) {
         }
         VkFormat f = vtx_fmt(at.fmt); if (!f) { RED_ONCE(86, "vertex attribute format %#x not mapped", at.fmt); continue; }
         static uint64_t seen[4]; unsigned fb = (unsigned)at.fmt & 255;   // the format's support asked once (pipe_make asked for each pipeline)
-        if (!(seen[fb >> 6] >> (fb & 63) & 1)) { seen[fb >> 6] |= 1ull << (fb & 63); VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+        if (!(seen[fb >> 6] >> (fb & 63) & 1)) { seen[fb >> 6] |= 1ull << (fb & 63); VkFormatProperties fp; dm_format_props(g_vk.pd, f, &fp);
             if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) RED_ONCE(119, "vertex attribute format %#x (Vulkan %d) is not a vertex format on this GPU: it reads undefined values", at.fmt, f); }
         a[na++] = (VkVertexInputAttributeDescription2EXT){VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, NULL, (uint32_t)i, at.stream, f, at.offset}; used |= 1u << at.stream;
         if (dv) inrate |= 1u << at.stream;

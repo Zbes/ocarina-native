@@ -95,7 +95,7 @@ static void dispatch(unsigned mode,image src,image dst,uint32_t w,uint32_t h,flo
 static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     // Single coherent buffer, non-overlapping upload and readback ranges.
     int n=w*h;
-    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=(VkDeviceSize)n*12,
+    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=(VkDeviceSize)n*16,
         .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkBuffer io;
     CHECK(vkCreateBuffer(dev,&bi,NULL,&io));
@@ -106,7 +106,7 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     void *ptr=NULL;
     CHECK(vkMapMemory(dev,mem,0,VK_WHOLE_SIZE,0,&ptr));
     uint32_t *data=ptr;
-    memset(data,0xff,(size_t)n*12);
+    memset(data,0xff,(size_t)n*16);
     for (int y=0;y<ih;y++) for(int x=0;x<iw;x++) {
         // Exponent 16 means each mantissa unit is 1/256. Include >1 values.
         uint32_t r=64,g=128,b=384;
@@ -123,28 +123,25 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     const VkFormat out=VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     image src=make_image(iw,ih,VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,VK_IMAGE_USAGE_SAMPLED_BIT);
     image temp=make_image(w,h,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    image ref=make_image(w,h,out,VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     image alt=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={iw,ih,1}};
     vkCmdCopyBufferToImage(cmd,io,src.img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     // Any invocation that fails to write leaves an impossible bright sentinel.
     VkClearColorValue sentinel={.float32={512,512,512,1}};
     vkCmdClearColorImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
-    vkCmdClearColorImage(cmd,ref.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
     vkCmdClearColorImage(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
     barrier();
     dispatch(0,src,temp,w,h,sharp);
     dispatch(1,src,alt,w,h,sharp);
     barrier();
-    VkImageBlit bl={.srcSubresource=copy.imageSubresource,.dstSubresource=copy.imageSubresource,
-        .srcOffsets={{0,0,0},{w,h,1}},.dstOffsets={{0,0,0},{w,h,1}}};
-    vkCmdBlitImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,ref.img,VK_IMAGE_LAYOUT_GENERAL,1,&bl,VK_FILTER_NEAREST);
-    barrier();
+    // Some Mesa devices can store B10G11R11 but cannot blit to it.
+    // Read the FP16 reference itself. These formats share exponent bias;
+    // truncate the 10-bit mantissa to 6/6/5 and allow a single rounding step.
     copy.imageExtent=(VkExtent3D){w,h,1};
     copy.bufferOffset=n*4;
-    vkCmdCopyImageToBuffer(cmd,ref.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
-    copy.bufferOffset=n*8;
     vkCmdCopyImageToBuffer(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    copy.bufferOffset=n*8;
+    vkCmdCopyImageToBuffer(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     VkMemoryBarrier done={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&done,0,NULL,0,NULL);
@@ -154,7 +151,9 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     CHECK(vkQueueWaitIdle(queue));
     int changed=0,worst=0,errors=0,distinct=0;
     for(int i=0;i<n;i++) {
-        uint32_t a=data[n+i],b=data[2*n+i];
+        uint32_t a=data[n+i], b=0;
+        uint16_t half[4]; memcpy(half,data+2*n+2*i,sizeof half);
+        for(int k=0;k<3;k++) if(!(half[k]&0x8000u)) b|=(uint32_t)(half[k]>>(k==2?5:4))<<(11*k);
         changed+=a!=b;
         distinct+=a!=data[n];
         // On the flat input, (0.25,0.5,1.5)^2 has exact packed representations.
@@ -172,7 +171,7 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     printf("SGSR %dx%d to %dx%d pattern=%d sharp=%.2f changed=%d/%d max_ulp=%d bad=%d\n",
         iw,ih,w,h,pattern,sharp,changed,n,worst,errors);
     assert(!errors && (!pattern || distinct>n/2));
-    release_image(alt); release_image(ref); release_image(temp); release_image(src);
+    release_image(alt); release_image(temp); release_image(src);
     vkUnmapMemory(dev,mem); vkDestroyBuffer(dev,io,NULL); vkFreeMemory(dev,mem,NULL);
 }
 int main(void) {
@@ -238,7 +237,8 @@ int main(void) {
     scenario(128,72,192,108,0,2.0f);
     scenario(128,80,192,120,1,2.0f);
     scenario(93,57,139,85,2,2.0f);
-    scenario(93,57,139,85,1,2.25f);
+    scenario(93,57,139,85,1,2.2f);
+    scenario(1280,720,1920,1080,1,2.4f);
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyDescriptorPool(dev,dp,NULL);
     for(int i=0;i<2;i++) vkDestroyPipeline(dev,pipes[i],NULL);

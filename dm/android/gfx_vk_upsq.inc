@@ -247,8 +247,8 @@ static int upsq_run(const vshader *sh) {
     if (m == UP_SGSR && allow_direct && aa_mode() == AA_GAME && d->layers == 1 &&
         (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) && s->img != d->img) {
         VkFormatProperties si, di;
-        vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &si);
-        vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &di);
+        dm_format_props(g_vk.pd, s->fmt, &si);
+        dm_format_props(g_vk.pd, d->fmt, &di);
         if ((si.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
             (di.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
             VkPipeline direct = up_pipe(UP_SGSR_DIRECT);
@@ -269,8 +269,8 @@ static int upsq_run(const vshader *sh) {
         LOG("[vk] upscaler: SGSR direct=0 fxaa=%d", aa_mode() == AA_FXAA);
         direct_last = 0;
     }
-    VkFormatProperties ip, op, tp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &ip); vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &op);
-    vkGetPhysicalDeviceFormatProperties(g_vk.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &tp);
+    VkFormatProperties ip, op, tp; dm_format_props(g_vk.pd, s->fmt, &ip); dm_format_props(g_vk.pd, d->fmt, &op);
+    dm_format_props(g_vk.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &tp);
     if (!(ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || !(d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
         || (tp.optimalTilingFeatures & (VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
            != (VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
@@ -318,7 +318,7 @@ static int upsq_run(const vshader *sh) {
 static void upsq_post(const vshader *sh) {
     vtex *d = g_up_post; g_up_post = NULL;
     if (!d || aa_mode() != AA_FXAA) return;
-    VkFormatProperties op; vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &op);
+    VkFormatProperties op; dm_format_props(g_vk.pd, d->fmt, &op);
     VkPipeline pf = up_pipe(UP_FXAA);
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || !(d->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
@@ -398,12 +398,12 @@ static int ndve_run(const vshader *sh) {   // in place of the dispatch: 1 when r
         RED_ONCE(205, "nn::ndve movie network: %s's picture or image is not the model's (%s s%llu %ux%u vk%d, image s%llu %ux%u vk%d): its dispatch is left out", sh->key,
                  s ? "picture" : "no picture", (unsigned long long)(s ? s->serial : 0), s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, (unsigned long long)(d ? d->serial : 0), d ? d->w : 0, d ? d->h : 0, d ? d->fmt : 0);
         return 0; }
-    VkFormatProperties ip, op; vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &ip); vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &op);
+    VkFormatProperties ip, op; dm_format_props(g_vk.pd, s->fmt, &ip); dm_format_props(g_vk.pd, d->fmt, &op);
     // the resampler writes the picture's values as they are through a UNORM view of its sRGB output (the shader stores rint(255 v) / 255), so a blit into that sRGB image,
     // which would encode them, goes into an RGBA8 UNORM image of the output's size instead and is copied across bit for bit (the formats are of one size)
     int srgb = d->fmt == VK_FORMAT_R8G8B8A8_SRGB || d->fmt == VK_FORMAT_B8G8R8A8_SRGB;
     VkFormat bf = srgb ? (d->fmt == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM) : d->fmt;
-    VkFormatProperties bp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, bf, &bp);
+    VkFormatProperties bp; dm_format_props(g_vk.pd, bf, &bp);
     if (!(ip.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || (rs && !(ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         || !((srgb ? bp : op).optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || !(s->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         RED_ONCE(206, "nn::ndve movie network: the GPU cannot blit format %d into format %d (%s): its dispatch is left out", s->fmt, srgb ? bf : d->fmt, sh->key); return 0; }
