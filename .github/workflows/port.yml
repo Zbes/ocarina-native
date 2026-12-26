@@ -1,23 +1,65 @@
-name: Check Android build inputs
+name: Stage the supplied release icon
 on:
   push:
     branches: [build-0.1]
+    paths: ['.github/workflows/port.yml']
 permissions:
   contents: read
 jobs:
-  inputs:
+  icon:
     if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
-      - name: Check upstream's Android 0.1.1 packing tools
+      - name: Create a one-use recipient in this disposable job
+        id: recipient
         run: |
           set -euo pipefail
-          curl -fLsS --retry 3 --max-time 180 'https://github.com/steinpdh/ocarina-native/releases/download/v0.1.1/ocarina-native-0.1.1.apk' -o "$RUNNER_TEMP/upstream.apk"
-          echo "f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6  $RUNNER_TEMP/upstream.apk" | sha256sum -c -
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/upstream.apk"
-          unzip -Z1 "$RUNNER_TEMP/upstream.apk" | grep -E '^lib/|^assets/(pack|selftest)/' | head -130
-          ls "$ANDROID_HOME/ndk"
-          ls "$ANDROID_HOME/platforms"
-          ls "$ANDROID_HOME/build-tools"
-          ls "$ANDROID_HOME/cmake"
+          umask 077
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$RUNNER_TEMP/key"
+          openssl pkey -in "$RUNNER_TEMP/key" -pubout -outform DER -out receipt.der
+          printf 'id=%s\n' "$(base64 -w0 <receipt.der | tr '/+' '_-' | tr -d '=')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recipient-${{ steps.recipient.outputs.id }}
+          path: receipt.der
+          retention-days: 1
+      - name: Read this job's sealed release input and validate the square WebP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for i in {1..105}; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/input.bin?ref=icon-input-$GITHUB_RUN_ID" --jq .content 2>/dev/null | base64 -d > "$RUNNER_TEMP/input" && test -s "$RUNNER_TEMP/input"; then break; fi
+            sleep 5
+          done
+          node - <<'NODE'
+          const fs=require('node:fs'), crypto=require('node:crypto');
+          async function stage() {
+            const dir=process.env.RUNNER_TEMP;
+            const privateKey=crypto.createPrivateKey(fs.readFileSync(dir+'/key'));
+            fs.unlinkSync(dir+'/key');
+            const msg=fs.readFileSync(dir+'/input');
+            const publicKey=crypto.createPublicKey({key:msg.subarray(0,91),type:'spki',format:'der'});
+            const secret=crypto.diffieHellman({privateKey,publicKey});
+            const key=crypto.createHash('sha256').update(secret).digest();
+            const aes=crypto.createDecipheriv('aes-256-gcm',key,msg.subarray(91,103));
+            aes.setAuthTag(msg.subarray(103,119));
+            const url=new URL(Buffer.concat([aes.update(msg.subarray(119)),aes.final()]).toString());
+            if(url.protocol!=='https:' || !url.hostname.endsWith('.oaiusercontent.com')) throw Error();
+            const result=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(45000)});
+            if(!result.ok) { console.log('Icon download status',result.status); throw Error(); }
+            const bytes=Buffer.from(await result.arrayBuffer());
+            if(bytes.length!==190182 || bytes.toString('ascii',0,4)!=='RIFF'||bytes.toString('ascii',8,12)!=='WEBP') throw Error();
+            fs.mkdirSync('input');
+            fs.writeFileSync('input/icon.webp',bytes);
+          }
+          stage().catch(()=>{console.error('Cannot stage the release icon');process.exitCode=1});
+          NODE
+          test "$(identify -format '%wx%h' input/icon.webp)" = "1000x1000"
+          sha256sum input/icon.webp
+      - uses: actions/cache/save@v4
+        with:
+          path: input
+          key: ocarina-icon-${{ github.run_id }}
