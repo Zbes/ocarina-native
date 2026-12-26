@@ -24,7 +24,9 @@ def view():
             for node in root.iter('node'):
                 for key in ('text','content-desc'):
                     name=node.get(key)
-                    if name:out[name]=node
+                    if name:
+                        out[name]=node
+                        if name.isupper(): out[name.capitalize()]=node
             if out:return out
         time.sleep(0.6)
     raise RuntimeError('Missing launcher layout')
@@ -49,20 +51,27 @@ start()
 touch(wait('Check for updates')['Check for updates'])
 touch(wait('Update available','Download')['Download'])
 touch(wait('Ready to install','Install')['Install'])
+time.sleep(1)
 d=view()
 print('Settings view',list(d)[:25])
 if 'Allow from this source' in d:
+    time.sleep(1)
     touch(d['Allow from this source'])
+    time.sleep(1)
     shell('input','keyevent','BACK')
     time.sleep(1)
-d=view()
-print('Android installer',list(d)[:25])
+for i in range(4):
+    d=view()
+    print('Android installer',[(k,d[k].get('package')) for k in list(d)[:20]])
+    if any(k.lower()=='update' and 'packageinstaller' in d[k].get('package','') for k in d): break
+    time.sleep(1)
 button=next((d[k] for k in d if k.lower()=='update' and 'packageinstaller' in d[k].get('package','')),None)
 assert button is not None, list(d)[:20]
+time.sleep(1)
 touch(button)
 for i in range(15):
     if 'versionName=0.3' in shell('dumpsys','package',pkg):break
     time.sleep(1)
-assert 'versionName=0.3' in shell('dumpsys','package',pkg)
+if 'versionName=0.3' not in shell('dumpsys','package',pkg): raise AssertionError(list(view())[:20])
 assert uid()==identity
 print('PASS: fixture upload metadata and streamed APK verified, installer grant accepted and Android updated the package in place')
