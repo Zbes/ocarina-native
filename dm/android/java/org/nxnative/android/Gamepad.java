@@ -45,6 +45,8 @@ public final class Gamepad extends View {
     static native void nativeLog(String s);
     static native String nativeEnv(String name);   // the host's environment (env.txt is read after the VM starts: System.getenv does not see it)
     static native long nativeFrames();         // frames the game presented (front_android.c): the frame-rate counter
+    static native long nativeSubmissions();  // all accepted presents, including when FG is disabled
+    static native boolean nativePreparing(); // only the blocking shader screen, not background prewarm
     static native long nativePresented();      // successful output submissions with FG, -1 while disabled
     private static boolean noOutputCount;
     static long outputCount() {
@@ -271,7 +273,22 @@ public final class Gamepad extends View {
         down[p] = false; owner[p] = 0; faceOf[p] = 0;
         return swap;
     }
+    // The pad window also receives the shader screen's touches. Keep it
+    // transparent there and never forward a Play now gesture to the game.
+    boolean preparing;
+    private final Runnable checkPreparation = new Runnable() {
+        public void run() {
+            preparing = nativePreparing();
+            if (preparing && inForeground) fpsH.postDelayed(this, 200);
+            else invalidate();
+        }
+    };
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if (preparing) {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP && getWidth() > 0 && getHeight() > 0)
+                nativePrepTap(e.getX() / getWidth(), e.getY() / getHeight());
+            return true;
+        }
         if (menu != null && menu.isOpen()) return true;   // its window covers the screen; a touch made up here (the self-check) reaches no control either
         int a = e.getActionMasked(), ai = e.getActionIndex(); boolean swap = false, gameMoved = false;
         switch (a) {
@@ -350,6 +367,7 @@ public final class Gamepad extends View {
     static int hudMode(String hud, String showFps) { return "1".equals(hud) ? 2 : "fps".equals(hud) || "1".equals(showFps) ? 1 : 0; }
 
     @Override protected void onDraw(Canvas c) {
+        if (preparing) return;
         float u = u(); long all = faceBits | dpadBits | btnBits;
         if (!padOff) {
             if (!tap) {
@@ -510,6 +528,7 @@ public final class Gamepad extends View {
                 public void onInputDeviceChanged(int id) { view.padsChanged(); }
             }, h);
             view.padsChanged();
+            view.checkPreparation.run();
             if (inForeground) shakeStart(a);
             nativeLog("gamepad: touch controls shown (" + (view.tap ? "Tap" : view.full ? "3D" : "2D") + (view.scaleSet != 1 || view.insetSet != 0 || view.raiseSet != 0 ?
                 String.format(java.util.Locale.ROOT, ", size %.0f%%, inset %.0f%%, height %.0f%%", view.scaleSet * 100, view.insetSet * 100, view.raiseSet * 100) : "") + ")");
@@ -544,6 +563,8 @@ public final class Gamepad extends View {
         Gamepad pad = view;
         if (pad == null || pad.getContext() != a) return;
         pad.fpsH.removeCallbacks(pad.fpsRun);
+        pad.fpsH.removeCallbacks(pad.checkPreparation);
+        if (enabled && pad.preparing) pad.checkPreparation.run();
         if (enabled) {
             shakeStart(a);
             if (pad.hud != null) pad.hud.resetWindow();

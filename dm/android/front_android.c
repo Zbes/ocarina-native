@@ -1119,10 +1119,19 @@ static int hud_draw(uint32_t idx) {
 #include "gfx_vk_fg.inc"
 // Number of successful queue presents since process launch, distinct from
 // simulated frames and from the compositor's actual scanouts.
-static _Atomic int64_t g_fg_presented=-1;
+static _Atomic int64_t g_submissions;
+static _Atomic int g_fg_active;
+static jlong JNICALL n_submissions(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    return (jlong)atomic_load(&g_submissions);
+}
+static jboolean JNICALL n_preparing(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    return atomic_load(&g_state) == ST_PREP;
+}
 static jlong JNICALL n_presented(JNIEnv *e, jclass c) {
     (void)e; (void)c;
-    return (jlong)atomic_load(&g_fg_presented);
+    return atomic_load(&g_fg_active) ? n_submissions(e,c) : -1;
 }
 static struct {
     int bad;
@@ -1138,7 +1147,7 @@ static int fg_enabled(void) {
     static int on=-1;
     if (on<0) {
         const char *e=getenv("DM_VK_FG"); on=e && !strcmp(e,"1");
-        if (on) atomic_store(&g_fg_presented,0);
+        atomic_store(&g_fg_active,on);
         LOG("[fg] enabled=%d mode=motion2x",on);
     }
     return on;
@@ -1179,7 +1188,7 @@ static int fg_begin(const vkb_frame *fr) {
     return fg_record(fr->img);
 }
 static void fg_submitted(int generated, uint64_t now) {
-    if (atomic_load(&g_fg_presented)>=0) atomic_fetch_add(&g_fg_presented,1);
+    atomic_fetch_add(&g_submissions,1);
     if (!fg_state.start || fg_state.bad) return;
     fg_state.present++;
     fg_state.generated+=generated;
@@ -1443,7 +1452,7 @@ static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
 static jint JNICALL n_upscaler(JNIEnv *e, jclass c, jint set) { (void)e; (void)c; int vk_upscaler(int set); int m = vk_upscaler(set); if (set >= 0 && m == set) panel_write(); return m; }
 static jint JNICALL n_antialias(JNIEnv *e, jclass c, jint set) { (void)e; (void)c; int vk_antialias(int set); int m = vk_antialias(set); if (set >= 0 && m == set) panel_write(); return m; }
 // The menu's frame rate (hle_nvn.c dm_fps_fixed: 0 unlocked, else fps), taken from the next frame on and written to panel.txt as the others; -1 only reads. The
-// screen's refresh as the host's pacing counts it (front_screen_refresh_ns, fitted to the vsyncs), in Hz, 0 before it is known: the menu offers the rates it divides
+// screen's refresh as the host's pacing counts it (front_screen_refresh_ns, fitted to the vsyncs), in Hz, 0 before it is known: the menu shows the measured refresh independently of the rate choices
 static jint JNICALL n_frame_rate(JNIEnv *e, jclass c, jint set) {   // -1: the game is not on the unlocked frame step, where no fixed rate is held
     (void)e; (void)c; int dm_fps_fixed(void), dm_fps_fixed_set(int), dm_fps_unlock_on(void); if (!dm_fps_unlock_on()) return -1;
     int m = set >= 0 ? dm_fps_fixed_set(set) : dm_fps_fixed(); if (set >= 0 && m == set) panel_write(); return m;
@@ -1483,7 +1492,8 @@ static void gamepad_start(void) {
     if (!c) { LOG("[RED] no Java side in the app (classes.dex): no touch controls, no text input"); return; }
     static const JNINativeMethod nm[] = {{"nativeTouchPad", "(JIIII)V", (void *)n_touchpad}, {"nativeGameTouch", "([I[F[FI)V", (void *)n_gametouch},
         {"nativeShake", "(Z)V", (void *)n_shake}, {"nativeOpMode", "()I", (void *)n_opmode}, {"nativeDefaultLayout", "()I", (void *)n_layout}, {"nativeLog", "(Ljava/lang/String;)V", (void *)n_log}, {"nativeEnv", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_env}, {"nativeFrames", "()J", (void *)n_frames},
-        {"nativePresented", "()J", (void *)n_presented},
+        {"nativePresented", "()J", (void *)n_presented}, {"nativeSubmissions", "()J", (void *)n_submissions},
+        {"nativePreparing", "()Z", (void *)n_preparing},
         {"nativeHudSet", "(Ljava/nio/ByteBuffer;III)Z", (void *)n_hud_set}, {"nativeFrameTimes", "([F)I", (void *)n_frame_times},
         {"nativeGpuMs", "()F", (void *)n_gpu_ms}, {"nativeNpu", "([F)I", (void *)n_npu}, {"nativePrewarm", "()J", (void *)n_prewarm},
         {"nativeSide", "(Z)V", (void *)n_side}, {"nativeUpscaler", "(I)I", (void *)n_upscaler}, {"nativeUpscalerInfo", "([I)V", (void *)n_upscaler_info},

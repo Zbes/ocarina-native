@@ -67,12 +67,22 @@ print('PASS: system document picker opens and reinstall retains language and UID
 # One empty marker shows settings without preparing or starting a title.
 base='/sdcard/Android/data/'+pkg+'/files/games/0400486024DEC000'
 shell('mkdir','-p',base+'/code')
-shell('touch',base+'/code/main.fixups.tsv')
+with open('/tmp/limits.tsv','w') as marker:
+    marker.write('# FPS_UNLOCK\t1\n# RENDER_SCALE\t2\n')
+adb('push','/tmp/limits.tsv',base+'/code/main.fixups.tsv')
 shell('am','force-stop',pkg)
 start('org.nxnative.android.RETURN_TO_LAUNCHER')
 d=wait('바로 실행','게임 시작','로그 내보내기')
 screen('settings')
 print('PASS: explicit return opens the game settings page')
+if '30 FPS' in d:
+    touch(d['30 FPS'])
+    limits=wait('60 FPS','40 FPS','30 FPS','24 FPS','20 FPS','제한 해제')
+    touch(limits['24 FPS'])
+    touch(wait('24 FPS')['24 FPS'])
+    touch(wait('30 FPS')['30 FPS'])
+    d=wait('30 FPS','바로 실행')
+    print('PASS: Korean FPS picker switches both ways between 30 and 24')
 assert d['바로 실행'].get('checked')=='false'
 touch(d['바로 실행'])
 d=wait('바로 실행')
@@ -100,4 +110,14 @@ for _ in range(10):
     time.sleep(0.6)
 else:raise AssertionError(list(seen)[:55])
 print('PASS: opt-in 2x switch appears, defaults off and toggles on')
+shell('am','force-stop',pkg)
+folder='/sdcard/Android/data/'+pkg+'/files/prepare/0400486024DEC000'
+shell('mkdir','-p',folder)
+with open('/tmp/status.json','w') as state:
+    state.write('{"state":"paused","index":4,"unit":"shaders","steps":7,"total":1000,"done":630}')
+adb('push','/tmp/status.json',folder+'/status.json')
+start('org.nxnative.android.RETURN_TO_LAUNCHER')
+wait('일시 정지됨','재개','63%','셰이더 변환')
+screen('setup')
+print('PASS: paused setup shows actual progress of step 4 and allows resume')
 assert 'FATAL EXCEPTION' not in adb('logcat','-b','crash','-d')

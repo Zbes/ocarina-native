@@ -113,11 +113,26 @@ jobs:
           keytool -genkeypair -alias ephemeral -keyalg RSA -keystore "$RUNNER_TEMP/test.jks" -storepass ephemeral -keypass ephemeral -dname CN=Emulator -validity 1
           "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:ephemeral --out /tmp/review.apk out/port.bin
           mkdir -p /tmp/device-check /tmp/device-build
+          cat >/tmp/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.ocarinanative.canvascheck">
+            <application android:hasCode="true" />
+            <instrumentation android:name="org.nxnative.android.Render" android:targetPackage="dev.ocarinanative.zbes" />
+          </manifest>
+          EOF
           cat >/tmp/Render.java <<'EOF'
           package org.nxnative.android;
           import android.graphics.*;
-          public class Render {
-            public static void main(String[] args) throws Exception {
+          public class Render extends android.app.Instrumentation {
+            @Override public void onCreate(android.os.Bundle options) { start(); }
+            @Override public void onStart() {
+              try {
+                testScreen();
+                android.os.Bundle result = new android.os.Bundle();
+                result.putString("screen", "canvas-ok");
+                finish(android.app.Activity.RESULT_OK, result);
+              } catch (Exception failure) { throw new RuntimeException(failure); }
+            }
+            private void testScreen() throws Exception {
               GameActivity.class.getDeclaredMethod("drawPreparation",Canvas.class,int.class,int.class,int.class,int.class,boolean.class);
               float[] target=new float[4];
               for (boolean ko : new boolean[]{true,false}) {
@@ -127,7 +142,7 @@ jobs:
                   throw new AssertionError("Play now bounds");
                 int mid=b.getPixel((int)((target[0]+.1*(target[2]-target[0]))*b.getWidth()),(int)((target[1]+target[3])*.5*b.getHeight()));
                 if(mid!=Launcher.CREAM) throw new AssertionError("hit test");
-                try (java.io.FileOutputStream out=new java.io.FileOutputStream("/data/local/tmp/"+(ko?"prep":"en")+".jpg")) {
+                try (java.io.FileOutputStream out=new java.io.FileOutputStream(new java.io.File(getTargetContext().getExternalFilesDir(null),(ko?"prep":"en")+".jpg"))) {
                   b.compress(Bitmap.CompressFormat.JPEG,89,out);
                 }
               }
@@ -137,6 +152,9 @@ jobs:
           EOF
           javac --release 11 -cp "/tmp/launcher-jvm:$jar" -d /tmp/device-build /tmp/Render.java
           "$bt/d8" --min-api 30 --lib "$jar" --classpath /tmp/launcher-jvm --output /tmp/device-check /tmp/device-build/org/nxnative/android/Render.class
+          "$bt/aapt2" link -o /tmp/device-check/blank.apk --manifest /tmp/AndroidManifest.xml -I "$jar" --min-sdk-version 29 --target-sdk-version 34
+          (cd /tmp/device-check && zip -q blank.apk classes.dex)
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:ephemeral --out /tmp/test.apk /tmp/device-check/blank.apk
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           test -c /dev/kvm
           if ! test -w /dev/kvm; then sudo -n setfacl -m "u:$USER:rw" /dev/kvm; fi
@@ -179,15 +197,21 @@ jobs:
           adb shell date -u
           adb shell wm size 1080x1728
           adb shell wm density 240
-          adb push /tmp/device-check/classes.dex /data/local/tmp/review.dex
-          adb push /tmp/review.apk /data/local/tmp/review.apk
-          adb shell chmod 444 /data/local/tmp/review.dex /data/local/tmp/review.apk
-          adb shell CLASSPATH=/data/local/tmp/review.dex:/data/local/tmp/review.apk app_process /system/bin org.nxnative.android.Render
-          adb pull /data/local/tmp/prep.jpg /tmp/prep.jpg
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
           python -u dm/android/tests/verify_launcher.py /tmp/review.apk
-          for name in home settings; do
-            convert /tmp/$name.png -resize 960x600 -quality 85 /tmp/$name.jpg
+          adb shell am force-stop dev.ocarinanative.zbes
+          adb install /tmp/test.apk
+          adb shell am instrument -w dev.ocarinanative.canvascheck/org.nxnative.android.Render | tee /tmp/result
+          grep -F "canvas-ok" /tmp/result
+          echo "PASS: both shader canvases and Play now coordinates"
+          adb pull /sdcard/Android/data/dev.ocarinanative.zbes/files/prep.jpg /tmp/prep.jpg
+      - name: Inspect test screens
+        if: always()
+        run: |
+          for name in home settings setup; do
+            if test -s "/tmp/$name.png"; then convert /tmp/$name.png -resize 960x600 -quality 85 /tmp/$name.jpg; fi
           done
-          for name in prep home settings; do
-            base64 -w 4000 /tmp/$name.jpg | sed "s/^/SHOT $name /"
+          for name in prep home settings setup; do
+            if test -s "/tmp/$name.jpg"; then base64 -w 4000 /tmp/$name.jpg | sed "s/^/SHOT $name /"; fi
           done
