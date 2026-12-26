@@ -1,0 +1,39 @@
+name: Retire the two superseded Ocarina Native Z release pages
+on:
+  push:
+    branches: [retire-z-0.1-0.2]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  retire:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate the current release and exact superseded asset identities
+        run: |
+          set -euo pipefail
+          base=repos/Zbes/ocarina-native
+          test "$(gh api "$base/actions/runs/51983946884" --jq .head_sha)" = '1ef3c45ea9f1b873c7c98edcc1c459a49883f08b'
+          test "$(gh api "$base/actions/runs/51983946884" --jq .conclusion)" = success
+          gh api "$base/releases/latest" | jq -e '.tag_name == "0.3" and .draft == false and .prerelease == false and .assets[0].digest == "sha256:1458256dec10b22367e285a21092b8f6aa280df458bd2c949db2fe8a9291e275"'
+          test "$(gh api "$base/git/ref/tags/0.3" --jq .object.sha)" = '95c711eda95ba1a7ebe19dc74ea14339ddd36076'
+          test "$(gh api "$base/git/ref/tags/0.1" --jq .object.sha)" = 'e28d09456348c2344090939071b1cb907ea71f9a'
+          gh api "$base/releases/498212479" | jq -e '.id == 498212479 and .tag_name == "0.1" and .name == "Ocarina Native Z 0.1" and (.assets|length)==1 and .assets[0].id == 945404049 and .assets[0].digest == "sha256:adcf53f79e00ea5340be70d71b27b210d9dc89f141027f4eae8eef2a8329c0e8"'
+          test "$(gh api "$base/git/ref/tags/0.2" --jq .object.sha)" = '9a7176cde66cd7bc5a63e15c233c7b82886d978f'
+          gh api "$base/releases/498611786" | jq -e '.id == 498611786 and .tag_name == "0.2" and .name == "Ocarina Native Z 0.2" and (.assets|length)==1 and .assets[0].id == 947401801 and .assets[0].digest == "sha256:4adc265143449361a6d31564239acc7e4a59f28291a68739aeaf98e20b594929"'
+      - name: Delete release objects only and confirm all source tags
+        run: |
+          set -euo pipefail
+          base=repos/Zbes/ocarina-native
+          gh api --method DELETE "$base/releases/498212479"
+          test "$(gh api "$base/git/ref/tags/0.1" --jq .object.sha)" = 'e28d09456348c2344090939071b1cb907ea71f9a'
+          gh api --method DELETE "$base/releases/498611786"
+          test "$(gh api "$base/git/ref/tags/0.2" --jq .object.sha)" = '9a7176cde66cd7bc5a63e15c233c7b82886d978f'
+          gh api "$base/releases" | jq -e 'all(.[]; .id!=498212479 and .id!=498611786) and any(.[]; .tag_name=="0.3")'
+          echo 'PASS: the 0.1 and 0.2 source tags remain, only their releases were retired'
