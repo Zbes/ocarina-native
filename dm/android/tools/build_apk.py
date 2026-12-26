@@ -107,7 +107,7 @@ def main():
         # the Java side (the touch controls, the text box): javac for Java 8 against the platform's android.jar, then d8 to classes.dex
         src = os.path.join(HERE, '..', 'java'); cls = os.path.join(d, 'classes'); os.makedirs(cls)
         javas = [os.path.join(r, f) for r, _, fs in os.walk(src) for f in fs if f.endswith('.java')]
-        run('javac', '-source', '8', '-target', '8', '-Xlint:-options', '-encoding', 'UTF-8', '-bootclasspath', jar, '-d', cls, *javas)
+        run('javac', '-source', '8', '-target', '8', '-Xlint:-options', '-encoding', 'UTF-8', '-classpath', jar, '-d', cls, *javas)
         # d8 gets the classes as one jar: one argument, however many classes there are
         cjar = os.path.join(d, 'classes.jar')
         with zipfile.ZipFile(cjar, 'w') as z:

@@ -25,6 +25,25 @@ final class NpuSwitch {
     static volatile boolean busy;
     static volatile String last;   // the last try's outcome in words, for the section's row (null: none yet in this process)
 
+    // Keep stable English diagnostics in the exported switch log. Localize
+    // only when the launcher shows an outcome, including after a language change.
+    static String describe(String reason) {
+        if (reason == null || !UiLang.ko()) return reason;
+        if ("switched on".equals(reason)) return "활성화됨";
+        if ("a switch-on is under way already".equals(reason)) return "이미 NPU를 켜고 있습니다";
+        if ("the switch-on took over 20 s".equals(reason)) return "NPU를 켜는 데 20초 넘게 걸렸습니다";
+        if ("AYN's root helper did not take the command".equals(reason)) return "AYN 루트 도우미에서 요청을 처리하지 못했습니다";
+        if ("the compute DSP did not start".equals(reason)) return "연산용 DSP가 시작되지 않았습니다";
+        if (reason.startsWith("the app's folder has characters")) return "앱 폴더 경로에 지원되지 않는 문자가 있습니다";
+        if (reason.startsWith("the root helper's script did not start")) return "루트 도우미가 실행되지 않았습니다 (" + LOG + ")";
+        if (reason.startsWith("the NPU's device did not come")) return "NPU 장치를 찾을 수 없습니다 (" + LOG + ")";
+        if (reason.startsWith("the module could not be copied")) return "모듈을 복사하지 못했습니다 (" + LOG + ")";
+        if (reason.startsWith("no module in ")) return "커널 모듈이 없습니다";
+        if (reason.startsWith("the compute DSP's device-tree status")) return "현재 연산용 DSP 상태에서는 이 작업을 계속할 수 없습니다";
+        if (reason.startsWith("this phone's kernel refused")) return "이 기기의 커널이 모듈 로드를 거부했습니다 (" + LOG + ")";
+        return reason;
+    }
+
     /** The NPU can be used: its FastRPC device is there and open to apps */
     static boolean ready() { File f = new File(DEV); return f.exists() && f.canRead() && f.canWrite(); }
     /** The switch can be offered here: an AYN handheld on a Snapdragon 8 Elite whose root helper answers, with the module in this APK */

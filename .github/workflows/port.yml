@@ -37,7 +37,7 @@ jobs:
         run: |
           jar="$ANDROID_HOME/platforms/android-36/android.jar"
           mkdir -p /tmp/launcher-jvm
-          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar" -d /tmp/launcher-jvm $(find dm/android/java -name '*.java') dm/android/tests/{GameLanguageTest,LauncherHomeTest,RunLogTest,HudStatsTest}.java
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath "$jar" -d /tmp/launcher-jvm $(find dm/android/java -name '*.java') dm/android/tests/{GameLanguageTest,LauncherHomeTest,RunLogTest,HudStatsTest}.java
           for t in RunLogTest HudStatsTest GameLanguageTest; do java -ea -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.$t; done
           for l in en ko; do java -ea -Duser.language=$l -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.LauncherHomeTest; done
       - name: Collect external icon and verified preparation toolchain
