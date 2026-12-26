@@ -1,65 +1,83 @@
-name: Stage the supplied release icon
+name: Publish Ocarina Native Z 0.1
 on:
   push:
     branches: [build-0.1]
     paths: ['.github/workflows/port.yml']
-permissions:
-  contents: read
+permissions: {}
 jobs:
-  icon:
+  release:
     if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
     steps:
-      - name: Create a one-use recipient in this disposable job
-        id: recipient
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-0.1
+          run-id: 51923468788
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
         run: |
           set -euo pipefail
-          umask 077
-          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$RUNNER_TEMP/key"
-          openssl pkey -in "$RUNNER_TEMP/key" -pubout -outform DER -out receipt.der
-          printf 'id=%s\n' "$(base64 -w0 <receipt.der | tr '/+' '_-' | tr -d '=')" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: recipient-${{ steps.recipient.outputs.id }}
-          path: receipt.der
-          retention-days: 1
-      - name: Read this job's sealed release input and validate the square WebP
+          cd delivery
+          echo 'adcf53f79e00ea5340be70d71b27b210d9dc89f141027f4eae8eef2a8329c0e8  ocarina-native-z-0.1.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-0.1.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-0.1.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='1' versionName='0.1'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = 'e28d09456348c2344090939071b1cb907ea71f9a'
+          test "$(gh api "$base/actions/runs/51923468788" --jq .head_sha)" = '50b26d7d386aa528da2315d0fb5412e90189cb9d'
+          test "$(gh api "$base/actions/runs/51923468788" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/17902682605" --jq .digest)" = 'sha256:a5324cbf020377c82c5c738ffb1436960c0f18a99ad469fb56c3b34b33969638'
+          if gh release view 0.1 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "0.1")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Native Z 0.1 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk)** · [설치 및 사용법](https://github.com/Zbes/ocarina-native/tree/0.1#readme) · [원본과 변경점 비교](https://github.com/Zbes/ocarina-native/compare/eb47b09fba27f715c1fdad0a25371ee70d91de08...0.1)
+
+          **기존 앱을 삭제하지 마세요.** 이 버전은 별도 앱으로 설치합니다. 원본 앱에서 저장 데이터를 ZIP으로 내보내세요. 새 앱에서 게임 준비를 마친 뒤 **저장 데이터 가져오기**로 이어서 플레이할 수 있습니다. 게임 파일은 포함되지 않습니다.
+
+          - **한글 런처**에서 게임과 런처 언어를 따로 선택할 수 있습니다. 컨트롤러로 이동하기 쉽게 설정과 실행 버튼을 배치했습니다.
+          - **바로 실행**을 켜면 앱 아이콘으로 준비된 게임을 시작합니다. 게임 중 뒤로 버튼을 눌러 **런처로 돌아가기**를 선택하면 자동 실행을 건너뜁니다.
+          - **로그 내보내기**에서 원본 FPS, 화면 제출 속도, GPU 시간과 프레임 생성 기록을 확인할 수 있습니다.
+          - **프레임 생성 2배 (실험)**는 기본으로 꺼져 있습니다. 30 FPS 제한과 60Hz 이상 화면을 권장합니다. 설정 후 게임을 다시 시작하세요. 자체 Vulkan 움직임 보간을 사용하며 외부 DLL이 필요 없습니다. 잔상, 입력 지연과 발열이 늘 수 있습니다.
+          - 화면 전체를 덮을 때 불필요한 지우기를 생략하고, 백그라운드에서 HUD와 센서 조회를 중단합니다.
+          - 업스케일러는 게임 기본, 바이큐빅, Snapdragon GSR 1, AMD FSR 1을 지원합니다. NPU 옵션은 게임의 NDSR 네트워크용입니다. FSR 4.1은 지원하지 않습니다.
+
+          **확인 범위** · Android 14 가상 기기에서 서명된 앱의 설치 및 UI 동작을 확인했고 소프트웨어 Vulkan에서 합성 이미지로 보간을 검사했습니다. 실제 게임 플레이와 Y700 4세대의 성능, 소비 전력 및 장시간 안정성은 아직 확인하지 못했습니다.
+
+          ## English
+
+          This is a separate Android package, `dev.ocarinanative.zbes`. Keep upstream installed until you have exported a save ZIP, prepared your own game in this app and imported the ZIP. Game files are not included.
+
+          Choose Korean or English, enable Quick play and use Back → Back to launcher for settings. Export logs from the launcher or in-game menu. The optional 2× Vulkan interpolator targets 30 FPS sources. It can add latency, artifacts and power use. Native gameplay, device compatibility and battery life still need on-device testing.
+
+          [Upstream project](https://github.com/steinpdh/ocarina-native) · [Build inputs and validation](https://github.com/Zbes/ocarina-native/blob/0.1/docs/BUILD-Z.md)
+          NOTES
+          gh release create 0.1 delivery/ocarina-native-z-0.1.apk --target e28d09456348c2344090939071b1cb907ea71f9a --title 'Ocarina Native Z 0.1' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          umask 077
-          for i in {1..105}; do
-            if gh api "repos/$GITHUB_REPOSITORY/contents/input.bin?ref=icon-input-$GITHUB_RUN_ID" --jq .content 2>/dev/null | base64 -d > "$RUNNER_TEMP/input" && test -s "$RUNNER_TEMP/input"; then break; fi
-            sleep 5
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="0.1" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:adcf53f79e00ea5340be70d71b27b210d9dc89f141027f4eae8eef2a8329c0e8" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
           done
-          node - <<'NODE'
-          const fs=require('node:fs'), crypto=require('node:crypto');
-          async function stage() {
-            const dir=process.env.RUNNER_TEMP;
-            const privateKey=crypto.createPrivateKey(fs.readFileSync(dir+'/key'));
-            fs.unlinkSync(dir+'/key');
-            const msg=fs.readFileSync(dir+'/input');
-            const publicKey=crypto.createPublicKey({key:msg.subarray(0,91),type:'spki',format:'der'});
-            const secret=crypto.diffieHellman({privateKey,publicKey});
-            const key=crypto.createHash('sha256').update(secret).digest();
-            const aes=crypto.createDecipheriv('aes-256-gcm',key,msg.subarray(91,103));
-            aes.setAuthTag(msg.subarray(103,119));
-            const url=new URL(Buffer.concat([aes.update(msg.subarray(119)),aes.final()]).toString());
-            if(url.protocol!=='https:' || !url.hostname.endsWith('.oaiusercontent.com')) throw Error();
-            const result=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(45000)});
-            if(!result.ok) { console.log('Icon download status',result.status); throw Error(); }
-            const bytes=Buffer.from(await result.arrayBuffer());
-            if(bytes.length!==190182 || bytes.toString('ascii',0,4)!=='RIFF'||bytes.toString('ascii',8,12)!=='WEBP') throw Error();
-            fs.mkdirSync('input');
-            fs.writeFileSync('input/icon.webp',bytes);
-          }
-          stage().catch(()=>{console.error('Cannot stage the release icon');process.exitCode=1});
-          NODE
-          test "$(identify -format '%wx%h' input/icon.webp)" = "1000x1000"
-          sha256sum input/icon.webp
-      - uses: actions/cache/save@v4
-        with:
-          path: input
-          key: ocarina-icon-${{ github.run_id }}
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk' -o /tmp/public.apk
+          echo 'adcf53f79e00ea5340be70d71b27b210d9dc89f141027f4eae8eef2a8329c0e8  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '493933bd44cceacf1bbe97ade49f0c4cc44bac9ccdc35b61ec40f2cc5c8f9433  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
