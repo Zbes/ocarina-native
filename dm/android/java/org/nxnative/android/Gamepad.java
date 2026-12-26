@@ -365,7 +365,7 @@ public final class Gamepad extends View {
         if (hud != null || prep != null) fpsTick();
     }
     // DM_HUD's value: 1 (the settings screen's toggle before 2026-12-13, and its Full) all of it, fps the frame rate; DM_SHOW_FPS=1, the old counter, the frame rate too
-    static int hudMode(String hud, String showFps) { return "wide".equals(hud) ? 3 : "1".equals(hud) ? 2 : "fps".equals(hud) || "1".equals(showFps) ? 1 : 0; }
+    static int hudMode(String hud, String showFps) { return LiveSettings.hudMode(hud, showFps); }
 
     @Override protected void onDraw(Canvas c) {
         if (preparing) return;

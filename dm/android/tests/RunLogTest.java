@@ -26,7 +26,6 @@ public final class RunLogTest {
                 "[RED] [fg] fallback=original size=1280x720 format=44 reason=unsupported_or_setup",
                 "vulkan: Adreno (TM) 830, API 1.3.0, driver 0x123, vendor 0x5143 device 0x1",
                 "[vk] start-up list: 32 of 48 entries ready",
-                "[vk] fragment shader a01b23cd4567ef89: inputs at locations 3, 7",
                 "[perf] background=1 clock_held=1",
                 "[vk] driver ID 18: turnip, Mesa 25.0",
                 "[vk] GPU busy 53.09 ms per frame over the last 300 frames (600 command buffers in all)",
@@ -36,6 +35,8 @@ public final class RunLogTest {
             require((prefix + diagnostic).equals(RunLog.event(prefix + diagnostic)));
             require(("[dm] " + diagnostic).equals(RunLog.event("[dm] " + diagnostic)));
         }
+        require((prefix + "[vk] fragment shader <id>: inputs at locations 3, 7").equals(
+            RunLog.event(prefix + "[vk] fragment shader a01b23cd4567ef89: inputs at locations 3, 7")));
         String timing = prefix + "[nvn] timing up to frame 300: frame time p50 43.15 / p95 54.00 / max 109.01 ms (300 frames);";
         String interval = prefix + "[nvn] frame interval up to frame 300: >33.3ms 164 / 300 frames, p99 88.55 ms";
         require(RunLog.event(timing).contains("43.15, p95 54.00, max 109.01"));
