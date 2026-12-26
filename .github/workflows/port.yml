@@ -48,10 +48,12 @@ jobs:
           echo no | avdmanager create avd -f -n test -k "$image" --device pixel_5
           cfg="$ANDROID_AVD_HOME/test.avd/config.ini"
           sed -i -E '/^hw.lcd.(width|height|density)[[:space:]]*=/d' "$cfg"
-          printf '\nhw.lcd.width=800\nhw.lcd.height=1280\nhw.lcd.density=175\n' >> "$cfg"
-          emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -no-metrics -memory 3072 >/tmp/avd.log 2>&1 &
+          printf '\nhw.lcd.width=720\nhw.lcd.height=1440\nhw.lcd.density=160\n' >> "$cfg"
+          emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader -feature -Vulkan -no-metrics -memory 3072 >/tmp/avd.log 2>&1 &
           pid=$!
-          trap 'tail -12 /tmp/avd.log; adb emu kill || true' EXIT
+          # Fail promptly when the emulator exits instead of waiting on adb.
+          (while kill -0 "$pid" 2>/dev/null; do sleep 5; done; echo 'emulator process ended') &
+          trap 'tail -12 /tmp/avd.log; timeout 7 adb emu kill || true' EXIT
           for i in {1..100}; do
             kill -0 "$pid"
             if adb devices | grep -q '^emulator-'; then break; fi
@@ -59,7 +61,7 @@ jobs:
           done
           timeout 30 adb wait-for-device
           for i in {1..120}; do
-            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            if [[ "$(timeout 6 adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
             sleep 2
           done
           adb shell input keyevent 82
@@ -68,13 +70,13 @@ jobs:
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
           adb shell settings put system accelerometer_rotation 0
-          adb shell wm user-rotation lock 1
+          adb shell wm user-rotation lock 0
           sleep 18
           python3 -u ci/menu_cycle.py "$RUNNER_TEMP/menu/test.apk" || {
-            adb logcat -b crash -d
-            adb logcat -d -s OcarinaTest:I OcarinaNative:I | tail -60
-            adb shell dumpsys activity recents | grep -E 'Recent #|ocarinanative|org.nxnative' || true
-            adb shell dumpsys window | grep mCurrentFocus || true
+            timeout 8 adb logcat -b crash -d
+            timeout 8 adb logcat -d -s OcarinaTest:I OcarinaNative:I | tail -60
+            timeout 8 adb shell dumpsys activity recents | grep -E 'Recent #|ocarinanative|org.nxnative' || true
+            timeout 8 adb shell dumpsys window | grep mCurrentFocus || true
             exit 1
           }
       - name: Inspect emulator screens (no game files)
