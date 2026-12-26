@@ -43,6 +43,11 @@ def layout():
                 shell("input", "tap", (x+x2)//2, (y+y2)//2)
                 time.sleep(3)
                 continue
+            if 'Viewing full screen' in names and 'Got it' in names:
+                x,y,r,b = bounds(names['Got it'])
+                shell('input', 'tap', (x+r)//2, (y+b)//2)
+                time.sleep(1.6)
+                continue
             if names:
                 return names, nodes
         time.sleep(.75)
@@ -135,6 +140,7 @@ def confirm(label, cancel=False):
 
 def test():
     assert 'Success' in adb('install', sys.argv[1])
+    shell('settings', 'put', 'secure', 'immersive_mode_confirmations', 'confirmed')
     start()
     tap(wait('Launcher language, English')['Launcher language, English'])
     tap(wait('한국어')['한국어'])
@@ -160,6 +166,8 @@ def test():
     assert 'mock-live 6=3' in adb('logcat', '-d', '-s', 'OcarinaTest:I')
     tap(scroll_to(FG))
     assert 'mock-fg=1' in adb('logcat', '-d', '-s', 'OcarinaTest:I')
+    tap(scroll_to(FG))
+    assert 'mock-fg=0' in adb('logcat', '-d', '-s', 'OcarinaTest:I')
     confirm('런처', cancel=True)
     confirm('런처')
     enter()
