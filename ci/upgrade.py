@@ -66,6 +66,8 @@ shell('wm','user-rotation','lock','1')
 assert 'Success' in adb('install','-r',apk)
 assert uid()==identity
 start()
+shell('wm','user-rotation','lock','1')
+time.sleep(1.7)
 d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v0.4','Ocarina Android')
 assert 'versionName=0.4' in shell('dumpsys','package',pkg)
 screen('home')
