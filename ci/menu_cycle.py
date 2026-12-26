@@ -30,13 +30,19 @@ def screen(name):
 
 
 def layout():
-    for _ in range(4):
+    for _ in range(7):
         shell('rm', '-f', '/sdcard/layout.xml')
         shell('uiautomator', 'dump', '/sdcard/layout.xml', check=False)
         xml = shell('cat', '/sdcard/layout.xml', check=False)
         if '<hierarchy' in xml:
             nodes = list(ET.fromstring(xml).iter('node'))
             names = {n.get(k): n for n in nodes for k in ('text', 'content-desc') if n.get(k)}
+            if "Pixel Launcher isn't responding" in names and "Wait" in names:
+                btn = names.get("Close app", names["Wait"])
+                x, y, x2, y2 = bounds(btn)
+                shell("input", "tap", (x+x2)//2, (y+y2)//2)
+                time.sleep(3)
+                continue
             if names:
                 return names, nodes
         time.sleep(.75)
