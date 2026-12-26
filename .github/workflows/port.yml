@@ -1,0 +1,113 @@
+name: Smoke test Ocarina Android menu and task handoff
+on:
+  push:
+    branches: [ci-menu-vc4]
+permissions:
+  contents: read
+jobs:
+  apk:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile disposable launcher and native lifecycle fixture
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          dir="$RUNNER_TEMP/menu"
+          mkdir -p "$dir/classes" "$dir/dex/lib/x86_64"
+          cp -r dm/android/java "$dir/java"
+          python3 ci/mock_menu.py "$dir"
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)}}"
+          cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android29-clang"
+          "$cc" -shared -fPIC -Wl,-z,max-page-size=16384 ci/mock_host.c -landroid -o "$dir/dex/lib/x86_64/libnxloader.so"
+          cp "$dir/dex/lib/x86_64/libnxloader.so" "$dir/dex/lib/x86_64/libdmhost_0400486024DEC000.so"
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar:$bt/core-lambda-stubs.jar" -d "$dir/classes" $(find "$dir/java" -name '*.java')
+          jar cf "$dir/input.jar" -C "$dir/classes" .
+          "$bt/d8" --lib "$jar" --min-api 29 --output "$dir/dex" "$dir/input.jar"
+          "$bt/aapt2" link -I "$jar" --manifest "$dir/AndroidManifest.xml" --min-sdk-version 29 --target-sdk-version 34 -o "$dir/base.apk"
+          (cd "$dir/dex" && zip -q "$dir/base.apk" classes.dex lib/x86_64/*.so)
+          "$bt/zipalign" -f -P 16 4 "$dir/base.apk" "$dir/aligned.apk"
+          keytool -genkeypair -alias ephemeral -keyalg RSA -keystore "$dir/test.jks" -storepass ephemeral -keypass ephemeral -dname CN=Emulator -validity 1
+          "$bt/apksigner" sign --ks "$dir/test.jks" --ks-pass pass:ephemeral --out "$dir/test.apk" "$dir/aligned.apk"
+      - name: Run Android 14 with test data only
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then sudo -n setfacl -m "u:$USER:rw" /dev/kvm; fi
+          image="system-images;android-34;google_apis;x86_64"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          timeout 240 sdkmanager --install "$image" emulator platform-tools > /dev/null
+          echo no | avdmanager create avd -f -n test -k "$image" --device pixel_5
+          cfg="$ANDROID_AVD_HOME/test.avd/config.ini"
+          sed -i -E '/^hw.lcd.(width|height|density)[[:space:]]*=/d' "$cfg"
+          printf '\nhw.lcd.width=800\nhw.lcd.height=1280\nhw.lcd.density=175\n' >> "$cfg"
+          emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -no-metrics -memory 3072 >/tmp/avd.log 2>&1 &
+          pid=$!
+          trap 'tail -12 /tmp/avd.log; adb emu kill || true' EXIT
+          for i in {1..100}; do
+            kill -0 "$pid"
+            if adb devices | grep -q '^emulator-'; then break; fi
+            sleep 2
+          done
+          timeout 30 adb wait-for-device
+          for i in {1..120}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 900000
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell settings put system accelerometer_rotation 0
+          adb shell wm user-rotation lock 1
+          sleep 18
+          python3 -u ci/menu_cycle.py "$RUNNER_TEMP/menu/test.apk" || {
+            adb logcat -b crash -d
+            adb logcat -d -s OcarinaTest:I OcarinaNative:I | tail -60
+            adb shell dumpsys activity recents | grep -E 'Recent #|ocarinanative|org.nxnative' || true
+            adb shell dumpsys window | grep mCurrentFocus || true
+            exit 1
+          }
+      - name: Inspect emulator screens (no game files)
+        if: always()
+        run: |
+          # ImageIO is already available for the Android build. Emit small JPEG
+          # chunks so the job log never contains full-resolution emulator dumps.
+          cat > /tmp/Preview.java <<'JAVA'
+          import java.awt.*;
+          import java.awt.image.BufferedImage;
+          import java.io.*;
+          import java.util.Base64;
+          import javax.imageio.ImageIO;
+          class Preview {
+              public static void main(String[] args) throws Exception {
+                  for (String label : args) {
+                      File file = new File("/tmp/" + label + ".png");
+                      if (!file.isFile() || file.length() == 0) continue;
+                      BufferedImage image = ImageIO.read(file);
+                      double scale = 520.0 / Math.max(image.getWidth(), image.getHeight());
+                      int w = (int)Math.round(image.getWidth()*scale), h = (int)Math.round(image.getHeight()*scale);
+                      BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+                      Graphics2D g = out.createGraphics();
+                      g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                      g.drawImage(image, 0, 0, w, h, null);
+                      g.dispose();
+                      ByteArrayOutputStream jpg = new ByteArrayOutputStream();
+                      ImageIO.write(out, "jpg", jpg);
+                      String data = Base64.getEncoder().encodeToString(jpg.toByteArray());
+                      for (int i=0; i<data.length(); i+=2400)
+                          System.out.println("PREVIEW_" + label + "=" + data.substring(i, Math.min(i+2400, data.length())));
+                  }
+              }
+          }
+          JAVA
+          java -Djava.awt.headless=true /tmp/Preview.java failure portrait landscape menu
