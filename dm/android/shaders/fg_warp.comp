@@ -13,6 +13,11 @@ void main() {
     vec4 b=texelFetch(currentFrame,p,0);
     vec3 a=texelFetch(previousFrame,p,0).rgb;
     vec3 change=abs(a-b.rgb);
+    // Static pixels are always copied. Skip all four motion reads.
+    if (max(change.x,max(change.y,change.z))<=0.008) {
+        imageStore(middle,p,b);
+        return;
+    }
     vec2 f=(vec2(p)+0.5)/16.0-0.5;
     ivec2 grid=(size+15)/16;
     ivec2 cell=ivec2(floor(f));
@@ -24,7 +29,7 @@ void main() {
         vec3 mv=motion[q.y*grid.x+q.x].xyz;
         flow+=vec3(mv.xy,1.0)*(mv.z*weight.x*weight.y);
     }
-    if (flow.z>0.25 && max(change.x,max(change.y,change.z))>0.008) {
+    if (flow.z>0.25) {
         vec2 d=flow.xy/flow.z;
         vec2 pos=vec2(p)+0.5;
         vec3 x=textureLod(previousFrame,(pos-d)/vec2(size),0).rgb;

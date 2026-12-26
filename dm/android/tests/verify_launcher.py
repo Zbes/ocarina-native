@@ -43,16 +43,16 @@ def screen(name):
         sh.run(['adb','exec-out','screencap','-p'],stdout=s,timeout=25,check=True)
 def uid():return shell('pm','list','packages','-U',pkg)
 
-assert 'Success' in adb('install',apk)
+previous=sys.argv[2] if len(sys.argv)>2 else None
+assert 'Success' in adb('install',previous or apk)
 identity=uid()
-assert 'versionName=0.1' in shell('dumpsys','package',pkg)
+if previous: assert 'versionName=0.1' in shell('dumpsys','package',pkg)
 start()
 d=wait('Choose game file','Export logs')
 touch(d['Launcher language, English'] if 'Launcher language, English' in d else d['English'])
 touch(wait('한국어')['한국어'])
 d=wait('게임 파일 선택','로그 내보내기')
-screen('home')
-print('PASS: signed launcher goes from English to Korean on an empty device')
+print('PASS: launcher goes from English to Korean on an empty device')
 touch(d['로그 내보내기'])
 assert 'documentsui' in shell('dumpsys','activity','activities').lower()
 shell('input','keyevent','BACK')
@@ -61,8 +61,22 @@ shell('am','force-stop',pkg)
 assert 'Success' in adb('install','-r',apk)
 assert uid()==identity
 start()
+d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v0.2')
+assert 'versionName=0.2' in shell('dumpsys','package',pkg)
+screen('home')
+print('PASS: Android install -r retains language and UID and shows the update button')
+touch(d['업데이트 확인'])
+d=wait('앱 업데이트')
+for i in range(12):
+    if '확인' in d: break
+    time.sleep(1)
+    d=view()
+assert '확인' in d and '앱 업데이트' in d, list(d)[:20]
+print('Update result:', [s for s in d if '버전' in s])
+screen('update')
+touch(d['확인'])
 wait('게임 파일 선택','로그 내보내기')
-print('PASS: system document picker opens and reinstall retains language and UID')
+print('PASS: update dialog opens, responds and returns to launcher')
 
 # One empty marker shows settings without preparing or starting a title.
 base='/sdcard/Android/data/'+pkg+'/files/games/0400486024DEC000'

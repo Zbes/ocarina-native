@@ -124,6 +124,13 @@ public class Launcher extends Activity {
         quickPending = b == null && note == null && game != null && isAppLaunch(intent);
     }
 
+    private final AppUpdate updates = new AppUpdate(this);
+
+    @Override protected void onDestroy() {
+        updates.cancel();
+        super.onDestroy();
+    }
+
     private boolean quickPending;
     private boolean launchQueued;
     static boolean isAppLaunch(Intent intent) {
@@ -203,6 +210,7 @@ public class Launcher extends Activity {
     }
     @Override public void onBackPressed() { super.onBackPressed(); }   // the game's screen is the first: Back leaves the app (there is no games list behind it)
     @Override protected void onActivityResult(int req, int res, Intent data) {
+        if (updates.result(req)) return;
         if (GameLogs.result(this, req, res, data)) return;
         if (!saves.result(req, res, data) && !driver.result(req, res, data) && !prepare.result(req, res, data))
             super.onActivityResult(req, res, data);
@@ -279,14 +287,25 @@ public class Launcher extends Activity {
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
         catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
         LinearLayout.LayoutParams label = new LinearLayout.LayoutParams(-2, -2);
-        word.setMaxWidth(px(Math.max(110, widthDp() - 410)));
-        bar.addView(word, label);
+        word.setMaxWidth(px(Math.max(48, widthDp() - 500)));
+        if (widthDp() >= 500) bar.addView(word, label);
         if (version != null && !version.isEmpty() && widthDp() >= 500) {
             TextView badge = text("v" + version, 11, READY, 700);
             badge.setBackground(round(0xFFD7F2E7, 10, 0));
             badge.setPadding(px(8), px(4), px(8), px(4)); bar.addView(badge);
         }
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        if (UpdateRelease.ID.equals(getPackageName())) {
+            boolean compact = widthDp() < 600 || getResources().getConfiguration().fontScale > 1.25f;
+            TextView update = barAction(compact ? "↑" : t("Update", "업데이트"), v -> updates.check());
+            update.setContentDescription(t("Check for updates", "업데이트 확인"));
+            update.setMinWidth(px(42));
+            update.setTextColor(READY);
+            if (compact) update.setTextSize(20);
+            LinearLayout.LayoutParams up = new LinearLayout.LayoutParams(-2, -2);
+            up.rightMargin = px(8);
+            bar.addView(update, up);
+        }
         TextView logs = barAction(t("Export logs", "로그 내보내기"), new View.OnClickListener() { public void onClick(View v) { GameLogs.export(Launcher.this); } });
         if (widthDp() >= 680) {
             logs.setCompoundDrawablesRelative(glyph(new float[]{8,2,8,11,4,7,8,11,12,7,8,11,8,13,3,13,13,13}, READY, false), null, null, null);

@@ -41,6 +41,12 @@ void main() {
     float cost = id<49u ? score(p,d,stepSize) : 2.0;
     if (id==24u) baseline=cost;
     best(id,d,cost);
+    // The refinement cost is nonnegative. This shared value, visible to
+    // every lane after best's barriers, guarantees zero confidence.
+    if (baseline<=0.008) {
+        if (id==0u) motion[gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x] = vec4(0);
+        return;
+    }
     vec2 center = shift[0];
     barrier();
     d = center + vec2(id%3u,id/3u) - 1.0;

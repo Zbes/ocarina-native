@@ -39,6 +39,19 @@ static void timing(void) {
         uint64_t gap=fg_interval(&c,i,t,0,0);
         if (i>=32) assert(gap==16666667);
     }
+    const uint64_t half=16666667;
+    fg_slot early=fg_plan(t,t+20000000,half);
+    assert(early.acquire==t && early.target==t+20000000+half);
+    assert(!fg_overdue(early,t+26000000,half,1)); // 25 ms from acquire was too early
+    assert(fg_overdue(early,early.target,half,1));
+    assert(!fg_overdue(early,early.target+half-1,half,0));
+    assert(fg_overdue(early,early.target+half,half,0));
+    fg_slot host=fg_plan(t,0,half);
+    assert(host.acquire==t+half && host.target==host.acquire);
+    assert(!fg_overdue(host,t+half-1,half,1));
+    assert(fg_overdue(host,t+half,half,1));
+    assert(fg_plan(t,t-half,half).acquire==t+half); // expired target
+    assert(fg_plan(t,t+50000000,half).acquire==t+half); // outlier
     assert(!fg_supported(VK_FORMAT_R8G8B8A8_UNORM,4096,4096));
     assert(!fg_supported(VK_FORMAT_D32_SFLOAT,1920,1080));
     puts("PASS: frame rate gates, deadlines, frame loss and resume");

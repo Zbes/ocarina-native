@@ -64,7 +64,7 @@ def main():
     ap.add_argument('-o', '--out', required=True)
     ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Native, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG, PNG or WebP (the game's icon.jpg)")
     ap.add_argument('--build-tools', default='36.0.0'); ap.add_argument('--platform', default='android-35')
-    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.1 otherwise)")
+    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.2 otherwise)")
     a = ap.parse_args()
     for so in a.so:
         n = os.path.basename(so)
@@ -83,6 +83,7 @@ def main():
         with open(os.path.join(HERE, '..', 'apk', 'AndroidManifest.xml'), encoding='utf-8') as f: manifest = f.read()
         pkg = package()   # the app's package (a test build's own: NXNATIVE_ANDROID_PACKAGE); its classes keep their names
         manifest = manifest.replace('package="org.nxnative.android"', f'package="{pkg}"').replace('android:taskAffinity="org.nxnative.android.game"', f'android:taskAffinity="{pkg}.game"')
+        manifest = manifest.replace('android:authorities="org.nxnative.android.update"', f'android:authorities="{pkg}.update"')
         # the label always: the application element's is replaced whole, and an app with none shows its package name
         attrs, res = f' android:label={quoteattr(a.label or app_label(pkg))}', []
         if a.icon:
@@ -101,13 +102,13 @@ def main():
             manifest = manifest.replace('<application android:label="Ocarina Native"', '<application' + attrs, 1)
         mf = os.path.join(d, 'AndroidManifest.xml')
         with open(mf, 'w', encoding='utf-8') as f: f.write(manifest)
-        # the version name only: the version code stays 1, as a lower code than the installed app's would make adb refuse the update
+        # The manifest carries the monotonically increasing versionCode. Override the display version only.
         ver = ['--version-name', a.version_name, '--replace-version'] if a.version_name else []
         run(aapt2, 'link', '-o', base, '--manifest', mf, '-I', jar, *res, '--min-sdk-version', '29', '--target-sdk-version', '34', *ver)
         # the Java side (the touch controls, the text box): javac for Java 8 against the platform's android.jar, then d8 to classes.dex
         src = os.path.join(HERE, '..', 'java'); cls = os.path.join(d, 'classes'); os.makedirs(cls)
         javas = [os.path.join(r, f) for r, _, fs in os.walk(src) for f in fs if f.endswith('.java')]
-        run('javac', '-source', '8', '-target', '8', '-Xlint:-options', '-encoding', 'UTF-8', '-bootclasspath', jar, '-d', cls, *javas)
+        run('javac', '-source', '8', '-target', '8', '-Xlint:-options', '-encoding', 'UTF-8', '-bootclasspath', os.pathsep.join([jar, os.path.join(bt, 'core-lambda-stubs.jar')]), '-d', cls, *javas)
         # d8 gets the classes as one jar: one argument, however many classes there are
         cjar = os.path.join(d, 'classes.jar')
         with zipfile.ZipFile(cjar, 'w') as z:

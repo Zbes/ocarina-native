@@ -1,8 +1,10 @@
-# Ocarina Native Z · 0.1
+# Ocarina Native Z · 0.2
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.1) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.2/ocarina-native-z-0.2.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.2) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 앱은 삭제하지 마세요.** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
+**Z 0.1에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+
+**원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
 원본 게임은 포함되어 있지 않습니다. 본인이 보유한 게임 파일과 원본 프로젝트의 실행 조건이 필요합니다. 이 포크는 [Zbes의 언어 선택 수정본](https://github.com/Zbes/ocarina-native/commit/eb47b09fba27f715c1fdad0a25371ee70d91de08)을 바탕으로 합니다.
 
@@ -14,6 +16,10 @@
 4. 게임에서 뒤로 버튼을 누른 뒤 **런처로 돌아가기**를 선택하세요. 게임 프로세스가 살아 있으면 **게임 재개**로 돌아갈 수 있습니다. 장시간 절전이나 메모리 부족으로 프로세스가 종료될 수 있으므로 먼저 저장하세요.
 
 ## 30 FPS와 프레임 생성
+
+Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생성 끔으로 먼저 확인하세요. 0.1에서 24 FPS를 저장했다면 직접 30 FPS를 선택하세요. 프레임 제한을 지원하는 게임에서는 화면 주사율과 관계없이 60·40·30·24·20 FPS와 제한 해제를 선택할 수 있습니다. 런처의 주사율 표시는 참고용입니다. 120Hz에서 30 FPS는 화면 갱신 4번당 1장입니다.
+
+0.2는 기본 드라이버에서 화면을 옮길 때 원본 앱의 필터링 경로를 사용합니다. 프레임 생성 중에는 변화가 작은 영역의 계산을 줄이고, 표시 시각이 지난 뒤 더 새 원본이 준비돼 있으면 밀린 화면 대기를 줄입니다. 실제 개선 폭과 화면 오류 여부는 기기별로 확인이 필요합니다.
 
 **프레임 생성 2배 (실험)**는 기본으로 꺼져 있습니다. 게임을 30 FPS로 제한하고 60Hz 이상 화면에서 켜고 게임을 다시 시작하세요. 화면 두 장의 움직임을 추정해 중간 프레임을 만드는 Vulkan 구현입니다. 별도 DLL은 필요 없습니다. 게임 로직과 입력 주기는 원래 속도를 유지합니다. 실제 화면에 매초 60장이 표시된다는 보장은 없습니다. 빠른 회전이나 글자 주변에 잔상이 생기거나 입력 지연·전력 소모가 늘 수 있습니다.
 
@@ -31,6 +37,7 @@
 런처 상단 또는 게임의 사이드 메뉴에서 **로그 내보내기**를 누르고 저장 위치를 선택하세요. 현재와 직전 게임 로그의 일부를 필터링해 저장합니다. 전체 시스템 로그나 세이브 파일은 첨부하지 않습니다. 공유 전에 내용을 확인하세요.
 
 - `source_fps`는 원본 프레임 속도이고 `present_fps`는 성공한 화면 제출 속도입니다. 패널에서 실제로 표시한 횟수와 다를 수 있습니다.
+- `[perf]`에서 `driver`와 `acquire_ms`, `present_ms`, `finish_ms`를 비교하세요. 드라이버가 실제 표시 시각을 보고할 때만 `display_fps`와 `display_gap_max_ms`를 해석할 수 있습니다. `display_gaps=0`이면 측정값이 없습니다.
 - `[fg]`의 `generated`는 보간한 프레임 수입니다. `fallback=original`은 원본 화면으로 돌아간 상태입니다.
 - 화면 전체를 덮는 경우 불필요한 지우기 작업을 생략합니다. 게임이 백그라운드로 가면 센서와 HUD 조회를 멈추고, 돌아올 때 FPS 집계를 새로 시작합니다.
 
@@ -38,8 +45,8 @@
 
 ## English
 
-[Download Ocarina Native Z 0.1](https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk). This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Native Z 0.2](https://github.com/Zbes/ocarina-native/releases/download/0.2/ocarina-native-z-0.2.apk). Install over Z 0.1 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
 Choose a launcher language independently of the game language. **Quick play** opens the prepared game from the app icon. Use Back → **Back to launcher** for settings. **Export logs** saves filtered diagnostics from the current and previous sessions. The optional 2× Vulkan interpolator targets a 30 FPS source on a 60 Hz or faster display. Restart the game to apply it. It uses its own motion estimation. Real device power, frame pacing, image quality and compatibility require testing.
 
-The Android host and launcher are built from this fork. The packaging libraries, notices and self-test come from the matching [upstream 0.1.1 release](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1). The app icon is supplied separately at packaging time. [Upstream documentation and credits](docs/UPSTREAM.md) · [Source license](LICENSE) · [0.1 build notes](docs/BUILD-Z.md) · [Upstream Android guide](docs/android.md).
+The Android host and launcher are built from this fork. The packaging libraries, notices and self-test come from the matching [upstream 0.1.1 release](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1). The app icon is supplied separately at packaging time. [Upstream documentation and credits](docs/UPSTREAM.md) · [Source license](LICENSE) · [0.2 build notes](docs/BUILD-Z.md) · [Upstream Android guide](docs/android.md).

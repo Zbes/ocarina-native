@@ -330,7 +330,7 @@ static VkCommandPool g_cpool; static VkCommandBuffer g_cb; static VkBuffer g_stg
 // still be waiting on a render-finished semaphore after that fence. Reuse
 // each only when the matching swapchain image is acquired again.
 static VkFence g_fence; static VkSemaphore g_acq, g_done[8];
-static int g_submit_broken;
+static int g_submit_broken, g_async_fence; // status or FG history still in flight
 static void fg_window_down(void);
 static char g_vk_why[160];   // the call that failed last, for the fallback's line (vk_window_first)
 static int vk_bad(const char *call, VkResult r) {
@@ -387,6 +387,7 @@ static void hud_window_down(void);   // the performance overlay's views and fram
 static void vk_window_down(void) {
     if (!g_dev) return;
     pthread_mutex_lock(&vkb()->qmu); vkDeviceWaitIdle(g_dev); pthread_mutex_unlock(&vkb()->qmu);
+    g_async_fence=0;
     hud_window_down();
     fg_window_down();
     for (unsigned i=0; i<8; ++i) {
@@ -668,6 +669,7 @@ shown:;
         vk_bad("vkQueueSubmit",submit); vk_driver_lost(submit); return;
     }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc, .pImageIndices = &idx};
+    g_async_fence=1;
     vkQueuePresentKHR(g_q, &pi); pthread_mutex_unlock(&vkb()->qmu);
 }
 
@@ -779,6 +781,12 @@ static int vs_fit(uint64_t a) {   // a vsync a frame came up at (the main thread
     return 0;
 }
 static void vs_lq_add(const VkPastPresentationTimingGOOGLE *t, uint64_t R);
+// The existing display timing query reports scanouts (including FG).
+// Ignore stale notifications left over from a previous foreground session.
+static struct display_samples {
+    uint64_t since, last, total, longest;
+    unsigned gaps, slow;
+} scan;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -797,7 +805,19 @@ static void vs_read(void) {   // the main thread, before a present
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !n) return;
     if (past[n - 1].actualPresentTime) atomic_store_explicit(&g_vs_at, past[n - 1].actualPresentTime, memory_order_relaxed);
     int again = 0;
-    for (uint32_t i = 0; i < n; i++) if (past[i].actualPresentTime) again |= vs_fit(past[i].actualPresentTime);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t at=past[i].actualPresentTime;
+        if (!at) continue;
+        again |= vs_fit(at);
+        if (at<=scan.since || at<=scan.last) continue;
+        if (scan.last) {
+            uint64_t gap=at-scan.last;
+            scan.total+=gap;
+            if (gap>scan.longest) scan.longest=gap;
+            scan.slow+=gap>50000000ull; scan.gaps++;
+        }
+        scan.last=at;
+    }
     if (again) g_vs_again = 1;   // asked again before the next present
     // DM_VK_PRESENT_STATS=1: how long each picture was on screen, in refreshes, from the times the swapchain reports, and how many came up more than a refresh after
     // the time asked for; a line every 600 pictures
@@ -1138,7 +1158,9 @@ static struct {
     VkFormat failed_fmt;
     uint32_t failed_w, failed_h;
     fg_clock clock;
-    uint64_t due, half, start;
+    fg_slot slot;
+    int refused;
+    uint64_t half, start, resume_at;
     unsigned source, present, generated, skipped;
     int crop[4], flip;
     vkb_frame real;
@@ -1155,11 +1177,12 @@ static int fg_enabled(void) {
 static void fg_reset(void) {
     fg_state.real.img=VK_NULL_HANDLE;
     fg_state.clock=(fg_clock){0}; fg.valid=0;
-    fg_state.start=0;
+    fg_state.start=fg_state.resume_at=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
 static void fg_window_down(void) {
     fg_gpu_down(); fg_reset(); fg_state.bad=0;
+    scan=(struct display_samples){0};
 }
 static int fg_begin(const vkb_frame *fr) {
     if (!fg_enabled() || atomic_load(&g_bg)) return 0;
@@ -1170,6 +1193,7 @@ static int fg_begin(const vkb_frame *fr) {
     uint64_t now=mono_ns();
     if (!fg_state.start) fg_state.start=now;
     fg_state.source++;
+    if (now<fg_state.resume_at) return 0;
     fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, atomic_load(&g_vs_r));
     if (!fg_state.half) { fg.valid=0; return 0; }
     if (fr->fmt!=fg.fmt || fr->w!=fg.w || fr->h!=fg.h) {
@@ -1207,16 +1231,16 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     // input and releasing the replay's texture immediately after the copy.
     uint64_t half=fg_state.half;
     fr.img=fg.history[fg.index].img;
-    int timed = vkb()->has_display_timing && fr.show_at && fr.show_at+half>now && fr.show_at<now+40000000;
-    fr.show_at=timed ? fr.show_at+half : 0;
+    fg_state.slot=fg_plan(now, vkb()->has_display_timing ? fr.show_at : 0, half);
+    fr.show_at=fg_state.slot.acquire==now ? fg_state.slot.target : 0;
     fg_state.real=fr;
-    fg_state.due=timed ? now : now+half;
+    fg_state.refused=0;
 }
 static int fg_timeout(void) {
     if (!fg_state.real.img) return 4;
     uint64_t now=mono_ns();
-    if (now>=fg_state.due) return 1;
-    uint64_t ms=(fg_state.due-now+999999)/1000000;
+    if (now>=fg_state.slot.acquire) return 1;
+    uint64_t ms=(fg_state.slot.acquire-now+999999)/1000000;
     return ms<4 ? (int)ms : 4;
 }
 
@@ -1224,10 +1248,10 @@ static int fg_timeout(void) {
 // Group statistics after unlocking the source, excluding generated outputs.
 static struct present_stats {
     uint64_t start, last, gap, fence, acquire, record, queue, present, finish;
-    unsigned count, slow, timeout, direct;
+    unsigned count, slow, timeout, direct, retries, fence_busy;
 } ps;
 
-static void present_sample(uint64_t start, uint64_t ready, uint64_t acquired, uint64_t submit_start,
+static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_start, uint64_t acquired, uint64_t submit_start,
                            uint64_t queued, uint64_t presented, uint64_t end, int direct) {
     if (!ps.start) ps.start = start;
     if (ps.last) {
@@ -1237,7 +1261,7 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquired, ui
     }
     ps.last = queued;
     ps.count++; ps.direct += direct;
-    ps.fence += ready - start; ps.acquire += acquired - ready; ps.record += submit_start - acquired;
+    ps.fence += ready - start; ps.acquire += acquired - acquire_start; ps.record += submit_start - acquired;
     ps.queue += queued - submit_start; ps.present += presented - queued; ps.finish += end - presented;
     if (end - ps.start < 5000000000ull) return;
     double to_ms = 1e-6 / ps.count;
@@ -1245,6 +1269,11 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquired, ui
         "prev_fence_ms=%.2f acquire_ms=%.2f record_ms=%.2f submit_ms=%.2f present_ms=%.2f finish_ms=%.2f",
         vk_driver_name() ? "custom" : "system", ps.count, ps.gap*1e-6, ps.slow, ps.timeout, ps.direct,
         ps.fence*to_ms, ps.acquire*to_ms, ps.record*to_ms, ps.queue*to_ms, ps.present*to_ms, ps.finish*to_ms);
+    LOG("[perf] swap_images=%u timing=%d display_gaps=%u display_fps=%.2f display_gap_max_ms=%.1f "
+        "display_over50=%u fg_acquire_retries=%u async_fence_timeouts=%u",
+        g_nimg, (int)vkb()->has_display_timing, scan.gaps, scan.total ? scan.gaps*1e9/scan.total : 0.0,
+        scan.longest*1e-6, scan.slow, ps.retries, ps.fence_busy);
+    scan=(struct display_samples){.since=scan.since, .last=scan.last};
     ps = (struct present_stats){.start=end, .last=queued};
 }
 
@@ -1252,28 +1281,40 @@ static int frame_draw(void) {
     int st = atomic_load(&g_state);
     sc_follow_window();
     if (!g_sc || (st != ST_GAME && st != ST_DEMO)) { fg_reset(); return 0; }
+    // History and status submissions use the same command buffer, but no
+    // replay texture. Check their fence before taking the publisher's lock.
+    // A busy GPU must not keep input, or the next source publication, waiting.
+    uint64_t start=mono_ns(), ready=start;
+    if (g_async_fence) {
+        VkResult wait=vkWaitForFences(g_dev,1,&g_fence,1,1000000ull);
+        if (wait==VK_TIMEOUT) { ps.fence_busy++; return 1; }
+        if (wait!=VK_SUCCESS) {
+            g_submit_broken=1;
+            vk_bad("vkWaitForFences",wait); vk_driver_lost(wait); return 1;
+        }
+        g_async_fence=0;
+        ready=mono_ns();
+    }
     vkb_frame fr;
     int extra = fg_state.real.img != VK_NULL_HANDLE;
     if (extra) {
-        uint64_t now=mono_ns();
-        if (now<fg_state.due) return 1;
-        if (now-fg_state.due>25000000) {
-            // A busy compositor should not build up a queue of old pictures.
-            // Redisplay the latest unmodified source even if the game stopped.
-            fg_state.real.img=VK_NULL_HANDLE; fg_state.skipped++;
-            fg.valid=0; g_shown=0; extra=0;
+        if (ready<fg_state.slot.acquire) return 1;
+        if (fg_overdue(fg_state.slot,ready,fg_state.half,fg_state.refused) && vkb_frame_lock(&fr)) {
+            if (fr.n!=g_shown) {
+                // A newer picture is ready. Let the compositor catch up
+                // on real frames, then establish fresh interpolation history.
+                fg_state.real.img=VK_NULL_HANDLE; fg_state.skipped++;
+                fg_state.clock=(fg_clock){0}; fg.valid=0; extra=0;
+                fg_state.resume_at=ready+250000000ull;
+            } else vkb_frame_unlock();
         }
-    }
+    } else if (!vkb_frame_lock(&fr)) return 0;
     if (extra) fr=fg_state.real;
-    else {
-        if (!vkb_frame_lock(&fr)) return 0;
-        if (fr.n == g_shown || sc_encoding(fr.fmt)) { vkb_frame_unlock(); return 1; }
-    }
-    uint64_t start=mono_ns();
-    vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
-    uint64_t ready=mono_ns();
+    else if (fr.n == g_shown || sc_encoding(fr.fmt)) { vkb_frame_unlock(); return 1; }
+    uint64_t acquire_start=mono_ns();
     uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, extra ? 0 : 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
     uint64_t acquired=mono_ns();
+    if (extra && (r==VK_TIMEOUT || r==VK_NOT_READY)) { fg_state.refused=1; ps.retries++; }
     if (!extra && r == VK_TIMEOUT && ++ps.timeout == 1) LOG("[perf] acquire_timeout_ms=100");
     if (r == VK_ERROR_OUT_OF_DATE_KHR) g_sc_stale = 1;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
@@ -1348,13 +1389,21 @@ static int frame_draw(void) {
             if (r==VK_ERROR_OUT_OF_DATE_KHR || r==VK_ERROR_SURFACE_LOST_KHR) g_sc_stale=1;
             else vk_bad("vkQueuePresentKHR",r);
         }
-        if (!extra) vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
+        if (extra) g_async_fence=1;
+        else {
+            // The source texture belongs to replay until this copy completes.
+            VkResult wait=vkWaitForFences(g_dev,1,&g_fence,1,UINT64_MAX);
+            if (wait!=VK_SUCCESS) {
+                g_submit_broken=1;
+                vk_bad("vkWaitForFences",wait); vk_driver_lost(wait);
+            }
+        }
     }
     if (extra) fg_state.real.img=VK_NULL_HANDLE;
     else {
         g_shown=fr.n; vkb_frame_unlock();
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
-            present_sample(start, ready, acquired, submit_start, queued, presented, mono_ns(), direct);
+            present_sample(start, ready, acquire_start, acquired, submit_start, queued, presented, mono_ns(), direct);
     }
     return 1;
 }
@@ -1664,7 +1713,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         case APP_CMD_LOST_FOCUS: gamepad_reset(); if (game && !atomic_load(&g_side)) dm_focus_set(2); break;
         // AutoTDP (autotdp.c) gives the device its own clocks back before anything else: the activity's onPause waits for this, at most 1.5 s
         case APP_CMD_PAUSE: dm_autotdp_foreground(0); fg_reset(); { void vk_gpu_turbo_off(void); vk_gpu_turbo_off(); } vkb_pipeline_cache_save(); atomic_store(&g_bg, 1); if (game) { dm_focus_set(3); hold_sync(); void dm_slow_flush(void); dm_slow_flush(); } break;
-        case APP_CMD_RESUME: status_next=0; ps=(struct present_stats){0}; fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
+        case APP_CMD_RESUME: status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()}; fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
         case APP_CMD_STOP: dm_autotdp_foreground(0); break;
         default: break;
     }
