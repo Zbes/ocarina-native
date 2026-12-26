@@ -240,17 +240,17 @@ public class Launcher extends Activity {
         final CharSequence[] choices = {t("System default", "기기 설정 따르기"), "한국어", "English"};
         new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
             .setTitle(t("Launcher language", "런처 언어"))
-            .setSingleChoiceItems(choices, UiLang.mode(), (dialog, which) -> {
+            .setSingleChoiceItems(choices, UiLang.mode(), new DialogInterface.OnClickListener() { public void onClick(DialogInterface dialog, int which) {
                 dialog.dismiss();
                 if (which == UiLang.mode()) return;
-                if (!UiLang.set(this, which)) {
+                if (!UiLang.set(Launcher.this, which)) {
                     toast(t("Could not save the launcher language.", "런처 언어를 저장하지 못했습니다."));
                     return;
                 }
                 // No recreate or restart intent. The user's game language stays untouched.
                 quickPending = false;
                 if (game == null) showGames(); else showSettings(game);
-            }).show();
+            } }).show();
     }
 
     private TextView barAction(String title, View.OnClickListener action) {
@@ -286,9 +286,9 @@ public class Launcher extends Activity {
             badge.setPadding(px(8), px(4), px(8), px(4)); bar.addView(badge);
         }
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-        TextView logs = barAction(t("Export logs", "로그 내보내기"), v -> GameLogs.export(this));
+        TextView logs = barAction(t("Export logs", "로그 내보내기"), new View.OnClickListener() { public void onClick(View v) { GameLogs.export(Launcher.this); } });
         bar.addView(logs);
-        TextView lang = barAction(t("English", "한국어"), v -> chooseLanguage());
+        TextView lang = barAction(t("English", "한국어"), new View.OnClickListener() { public void onClick(View v) { chooseLanguage(); } });
         lang.setContentDescription(t("Launcher language, English", "런처 언어, 한국어"));
         lang.setCompoundDrawablesRelative(null, null, glyph(new float[]{4, 6, 8, 10, 12, 6}, READY, false), null);
         lang.setCompoundDrawablePadding(px(6));
@@ -333,7 +333,7 @@ public class Launcher extends Activity {
             add.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
             add.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             add.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, WHITE, false), null);
-            add.setCompoundDrawablePadding(px(9)); add.setOnClickListener(v -> prepare.pick());
+            add.setCompoundDrawablePadding(px(9)); add.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prepare.pick(); } });
             add.setMinWidth(px(180)); add.setMinHeight(px(48)); intro.addView(add, new LinearLayout.LayoutParams(-2, -2));
             layout.addView(intro, new LinearLayout.LayoutParams(0, -2, 1));
             if (widthDp() >= 540) {
@@ -360,18 +360,18 @@ public class Launcher extends Activity {
         final String running = runningGame();
         if (running != null) {
             TextView resumeButton = pill(t("Resume game", "게임 재개"), LIFT, READY);
-            resumeButton.setOnClickListener(v -> resume()); row.addView(resumeButton);
+            resumeButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { resume(); } }); row.addView(resumeButton);
         }
         if (gs.isEmpty()) {
             TextView test = pill(t("Run self-test", "자체 테스트"), LIFT, READY);
-            test.setOnClickListener(v -> selftest()); row.addView(test);
+            test.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { selftest(); } }); row.addView(test);
         }
         TextView backupButton = pill(t("Back up saves", "저장 데이터 백업"), 0, TEXT2);
-        backupButton.setOnClickListener(v -> {
+        backupButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             String path = backup();
             toast(path == null ? t("Nothing to back up", "백업할 저장 데이터가 없습니다.")
                     : t("Saves backed up to ", "저장 데이터 백업 위치  ") + path);
-        });
+        } });
         row.addView(backupButton); actions.addView(row); col.addView(actions);
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
@@ -392,7 +392,7 @@ public class Launcher extends Activity {
                     .setMessage(t("Update the app to play this game, or remove its files from this device.",
                         "이 게임을 플레이하려면 앱을 업데이트하세요. 기기에서 게임 파일을 삭제할 수도 있습니다."))
                     .setPositiveButton(t("OK", "확인"), null)
-                    .setNeutralButton(t("Remove…", "삭제…"), (d, w) -> remove.ask(g)).show();
+                    .setNeutralButton(t("Remove…", "삭제…"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { remove.ask(g); } }).show();
                 return;
             }
             showSettings(g); } });
@@ -643,7 +643,7 @@ public class Launcher extends Activity {
         play.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         play.setCompoundDrawablesRelative(glyph(new float[] {4.5f, 2.5f, 13, 8, 4.5f, 13.5f}, WHITE, true), null, null, null);
         play.setCompoundDrawablePadding(px(9));
-        play.setOnClickListener(v -> play());
+        play.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { play(); } });
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
         plp.topMargin = px(small ? 10 : 18);
         play.setMinHeight(px(small ? 46 : 52));
@@ -676,8 +676,8 @@ public class Launcher extends Activity {
         hint.setPadding(0, px(3), px(12), 0); hint.setLineSpacing(0, 1.17f);
         words.addView(hint); r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         Switch sw = toggle(label, prefs.getBoolean("quick_play", false));
-        sw.setOnCheckedChangeListener((v, on) -> prefs.edit().putBoolean("quick_play", on).apply());
-        words.setOnClickListener(v -> sw.toggle()); words.setFocusable(false);
+        sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() { public void onCheckedChanged(android.widget.CompoundButton v, boolean on) { prefs.edit().putBoolean("quick_play", on).apply(); } });
+        words.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { sw.toggle(); } }); words.setFocusable(false);
         r.addView(sw);
         return r;
     }
@@ -744,7 +744,7 @@ public class Launcher extends Activity {
                 TextView b = text(s.labels[i], 13, TEXT2, 500);
                 b.setGravity(Gravity.CENTER); b.setPadding(px(12), 0, px(12), 0);
                 b.setMinWidth(px(46)); b.setMinHeight(px(40)); focus(b, 22);
-                b.setOnClickListener(v -> { set(s, s.values[k]); highlight(seg, k); });
+                b.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { set(s, s.values[k]); highlight(seg, k); } });
                 seg.addView(b, new LinearLayout.LayoutParams(-2, -2));
             }
             highlight(seg, Math.max(indexOf(s.values, cur), 0));
@@ -756,15 +756,17 @@ public class Launcher extends Activity {
             v.setMaxWidth(px(Math.max(155, Math.min(285, widthDp() / 3))));
             v.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, READY, false), null);
             v.setCompoundDrawablePadding(px(6));
-            v.setOnClickListener(x -> new AlertDialog.Builder(Launcher.this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            v.setOnClickListener(new View.OnClickListener() { public void onClick(View x) {
+                new AlertDialog.Builder(Launcher.this, android.R.style.Theme_Material_Light_Dialog_Alert)
                 .setTitle(s.label)
-                .setSingleChoiceItems(s.labels, Math.max(indexOf(s.values, chosen.get(s.key)), 0), (d, i) -> {
+                .setSingleChoiceItems(s.labels, Math.max(indexOf(s.values, chosen.get(s.key)), 0), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int i) {
                     set(s, s.values[i]); v.setText(s.labels[i]); d.dismiss();
-                }).show());
+                } }).show();
+            } });
             ctl = v;
         } else if (s.kind.equals("toggle")) {
             Switch sw = toggle(s.label, !"0".equals(cur));
-            sw.setOnCheckedChangeListener((v, on) -> set(s, on ? s.on : "0"));
+            sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() { public void onCheckedChanged(android.widget.CompoundButton v, boolean on) { set(s, on ? s.on : "0"); } });
             ctl = sw;
         } else {
             LinearLayout box = new LinearLayout(this); box.setGravity(Gravity.CENTER_VERTICAL);
@@ -859,7 +861,7 @@ public class Launcher extends Activity {
                 "이 그래픽 드라이버에 맞춰 게임 셰이더를 준비합니다. 약 15분이 걸리며 기기에 따라 더 오래 걸릴 수 있습니다. "
                     + "준비 중에는 기기가 뜨거워질 수 있습니다. 앱에서 나가도 진행 상황이 저장됩니다.\n\n"
                     + "준비 화면에서 바로 플레이를 선택하면 나머지는 게임 중에 처리합니다. 처음 가는 곳에서 잠깐 멈출 수 있습니다."))
-            .setPositiveButton(t("Start", "시작"), (dialog, which) -> then.run())
+            .setPositiveButton(t("Start", "시작"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface dialog, int which) { then.run(); } })
             .setNegativeButton(t("Cancel", "취소"), null).show();
     }
     // No driver pipeline cache of the game's in internal storage: cache/<id>/pipeline.cache, where front_android.c points DM_PIPELINE_CACHE, or with a custom Vulkan
@@ -878,10 +880,10 @@ public class Launcher extends Activity {
     void later(final String id, final boolean selftest) {
         if (launchQueued) return;
         launchQueued = true;
-        ui.postDelayed(() -> {
+        ui.postDelayed(new Runnable() { public void run() {
             launchQueued = false;
             if (!isFinishing() && !isDestroyed()) start(id, selftest);
-        }, 600);   // after the old process is gone
+        } }, 600);   // after the old process is gone
     }
     void start(String id, boolean selftest) {
         app.edit().putString("running", id).apply();
@@ -912,9 +914,9 @@ public class Launcher extends Activity {
                     + " only when the game starts. Restarting loses unsaved progress. Other changes apply immediately.",
                     "다시 시작해야 적용되는 설정\n" + list
                     + "\n\n재시작하면 마지막 저장 이후의 진행 상황을 잃습니다. 다른 변경 사항은 바로 적용됩니다."))
-            .setPositiveButton(t("Restart", "다시 시작"), (d, w) -> {
-                Log.i(TAG, "launcher: restarting " + g.id + " for its new settings"); endGame(); later(g.id, false); })
-            .setNegativeButton(t("Resume", "그대로 재개"), (d, w) -> resume())
+            .setPositiveButton(t("Restart", "다시 시작"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+                Log.i(TAG, "launcher: restarting " + g.id + " for its new settings"); endGame(); later(g.id, false); } })
+            .setNegativeButton(t("Resume", "그대로 재개"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { resume(); } })
             .show();
     }
     void resume() {
@@ -970,7 +972,7 @@ public class Launcher extends Activity {
         try {
             for (File f : src) copyTree(f, new File(to, f.getName()), xa, f.getName());
             writeText(new File(to, "xattrs.tsv"), xa.toString());
-            writeText(new File(to, "README.txt"), "Ocarina Native save backup: the app's internal save folders as they were. Copy this folder to backups/restore/ on the phone to put them back.\n");
+            writeText(new File(to, "README.txt"), t("Ocarina Native save backup. Copy this folder to backups/restore/ on the phone to restore your saves.\n", "Ocarina Native 저장 데이터 백업입니다. 이 폴더를 기기의 backups/restore/에 복사하면 저장 데이터를 복원할 수 있습니다.\n"));
         } catch (IOException e) { Log.w(TAG, "backup: " + e); toast(t("Backup failed: ", "백업 실패  ") + e.getMessage()); return null; }
         Log.i(TAG, "saves backed up to " + to);
         return to.getPath();

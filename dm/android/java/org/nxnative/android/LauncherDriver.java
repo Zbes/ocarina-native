@@ -97,7 +97,7 @@ final class LauncherDriver {
         if (s == null) return "unknown";
         switch (s) {
             case "ok": return UiLang.t("it ran", "정상 실행");
-            case UiLang.t("fell back", "기본값으로 전환"): return UiLang.t("it failed, the phone's own ran", "실패 후 기기 기본 드라이버로 실행") + (why == null || why.isEmpty() ? "" : " (" + why + ")");
+            case "fell back": return UiLang.t("it failed, the phone's own ran", "실패 후 기기 기본 드라이버로 실행") + (why == null || why.isEmpty() ? "" : " (" + why + ")");
             case "skipped": return UiLang.t("left out after a start that went wrong, the phone's own ran", "이전 오류로 기본 드라이버 사용");
             case "trying": return UiLang.t("it did not finish starting", "초기화 미완료");
             default: return s + (why == null || why.isEmpty() ? "" : " (" + why + ")");
