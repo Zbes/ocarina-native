@@ -61,5 +61,11 @@ public class GameKeepAlive extends Service {
         return START_NOT_STICKY;   // not restarted on its own: it belongs to the game's process
     }
 
+    @Override public void onDestroy() {
+        // A later resume in the same process can start a fresh service.
+        started = false;
+        super.onDestroy();
+    }
+
     @Override public IBinder onBind(Intent intent) { return null; }
 }

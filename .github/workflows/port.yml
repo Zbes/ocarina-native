@@ -219,6 +219,61 @@ jobs:
             adb exec-out screencap -p >/tmp/fail.png
             exit 1
           }
+          # Build a separate Activity-only fixture for the x86 emulator. The real
+          # ARM64 APK above is immutable. No game code or data runs below.
+          export NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.handoff
+          python - <<'PY'
+          from pathlib import Path
+          src=Path("dm/android/java/org/nxnative/android/GameActivity.java")
+          java=src.read_text()
+          java=java[:java.index('public class GameActivity')] + '''
+          public class GameActivity extends Activity {
+              @Override protected void onResume() {
+                  super.onResume();
+                  GameKeepAlive.start(this);
+                  android.widget.TextView v = new android.widget.TextView(this);
+                  v.setText("Game placeholder");
+                  setContentView(v);
+              }
+          }
+          ''' + java[java.index('final class GameLogs'):]
+          src.write_text(java)
+          PY
+          libs=()
+          for lib in adrenotools binder36_hook file_redirect_hook hook_impl main_hook; do libs+=(--lib "build/lib$lib.so"); done
+          python dm/android/tools/build_apk.py --sdk "$ANDROID_HOME" --platform android-36 --selftest inputs/selftest --loader build/libnxloader.so \
+            --so "build/libdmhost_$GAME.so" "${libs[@]}" --pack inputs/pack --npu-module build/ocn_cdsp_on.ko \
+            --icon inputs/icon.webp --version-name 0.1 --label 'Ocarina Native Z' --unsigned -o /tmp/standin.bin
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:ephemeral --out /tmp/standin.apk /tmp/standin.bin
+          adb install /tmp/standin.apk
+          pkg=dev.ocarinanative.handoff
+          launch="$pkg/org.nxnative.android.Launcher"
+          adb shell am start -W -n "$launch"
+          sleep 2
+          fixture="/sdcard/Android/data/$pkg/files/games/$GAME/code"
+          adb shell mkdir -p "$fixture"
+          adb shell touch "$fixture/main.fixups.tsv"
+          adb shell am force-stop "$pkg"
+          for mode in start resume; do
+            if [[ "$mode" == resume ]]; then
+              adb shell am start -W -n "$launch" -a org.nxnative.android.RETURN_TO_LAUNCHER
+              sleep 2
+            fi
+            adb shell am start -W -n "$launch" --es game "$GAME" --ez play true
+            sleep 3
+            adb shell dumpsys activity activities > /tmp/active
+            grep -F "$pkg/org.nxnative.android." /tmp/active | head -20 || true
+            grep -E "(topResumedActivity|mResumedActivity).*$pkg/org.nxnative.android.GameActivity" /tmp/active
+            if grep -E "Hist #[0-9]+:.*$pkg/org.nxnative.android.Launcher" /tmp/active; then exit 1; fi
+            adb shell dumpsys activity services "$pkg" > /tmp/services
+            grep -F 'GameKeepAlive' /tmp/services
+            grep -iE "(isForeground=true|foregroundId=1)" /tmp/services
+            current=$(adb shell pidof "$pkg:game" | tr -d '\r')
+            if [[ "$mode" == start ]]; then previous="$current"; fi
+            test -n "$current"
+            test "$previous" == "$current"
+            echo "PASS: launcher finished, fixture remained foreground, same game process and live service on $mode"
+          done
       - name: Inspect test screens
         if: always()
         run: |
