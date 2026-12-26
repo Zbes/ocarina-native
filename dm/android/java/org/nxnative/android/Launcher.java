@@ -962,8 +962,10 @@ public class Launcher extends Activity {
             toast(t("Could not open the game. Try again.", "게임 화면을 열지 못했습니다. 다시 시도하세요."));
             return;
         }
-        if (isTaskRoot()) finishAndRemoveTask();
-        else finish();
+        // Removing a whole task can also stop the package's stopWithTask
+        // service in :game. Finish only this activity. Explicit game close
+        // still removes the game task in endGame().
+        finish();
         overridePendingTransition(0, 0);
     }
     ActivityManager.RunningAppProcessInfo gameProcess() {
