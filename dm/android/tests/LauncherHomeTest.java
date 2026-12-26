@@ -31,9 +31,9 @@ public class LauncherHomeTest {
         }
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
-        check(Gamepad.hudMode("wide", "1") == 3, "wide HUD beats a legacy FPS preference");
-        check(Gamepad.hudMode("1", null) == 2 && Gamepad.hudMode("fps", null) == 1, "existing HUD settings");
-        check(Gamepad.hudMode("0", null) == 0, "disabled HUD");
+        check(LiveSettings.hudMode("wide", "1") == 3, "wide HUD beats a legacy FPS preference");
+        check(LiveSettings.hudMode("1", null) == 2 && LiveSettings.hudMode("fps", null) == 1, "existing HUD settings");
+        check(LiveSettings.hudMode("0", null) == 0, "disabled HUD");
         String main = Intent.ACTION_MAIN;
         check(Launcher.isAppLaunch(main, true, Intent.FLAG_ACTIVITY_NEW_TASK, false), "fresh app icon");
         check(!Launcher.isAppLaunch(main, false, 0, false), "desktop component");
