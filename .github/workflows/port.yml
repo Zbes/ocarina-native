@@ -163,7 +163,7 @@ jobs:
           export ANDROID_USER_HOME="$HOME/.android"
           export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
           mkdir -p "$ANDROID_AVD_HOME"
-          echo no | avdmanager create avd --name test --package "$image" --device pixel_6
+          echo no | avdmanager create avd --name test --package "$image" --device pixel_5
           avdmanager list avd
           if ! test -s "$ANDROID_AVD_HOME/test.ini"; then
             ini=$(find "$HOME" "$RUNNER_TEMP" -name test.ini -print -quit)
@@ -195,23 +195,36 @@ jobs:
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
           adb shell date -u
-          adb shell wm size 1080x1728
-          adb shell wm density 240
+          adb shell wm size 1200x1920
+          adb shell wm density 260
           adb shell settings put system accelerometer_rotation 0
           adb shell settings put system user_rotation 1
-          python -u dm/android/tests/verify_launcher.py /tmp/review.apk
+          adb shell settings put global hide_error_dialogs 1
+          adb shell input keyevent KEYCODE_HOME
+          sleep 10
+          adb shell input keyevent KEYCODE_BACK
+          adb install /tmp/review.apk
           adb shell am force-stop dev.ocarinanative.zbes
           adb install /tmp/test.apk
           adb shell am instrument -w dev.ocarinanative.canvascheck/org.nxnative.android.Render | tee /tmp/result
           grep -F "canvas-ok" /tmp/result
           echo "PASS: both shader canvases and Play now coordinates"
           adb pull /sdcard/Android/data/dev.ocarinanative.zbes/files/prep.jpg /tmp/prep.jpg
+          adb uninstall dev.ocarinanative.canvascheck
+          adb uninstall dev.ocarinanative.zbes
+          adb shell input keyevent KEYCODE_BACK
+          python -u dm/android/tests/verify_launcher.py /tmp/review.apk || {
+            adb shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' || true
+            adb logcat -b crash -d | tail -36
+            adb exec-out screencap -p >/tmp/fail.png
+            exit 1
+          }
       - name: Inspect test screens
         if: always()
         run: |
-          for name in home settings setup; do
+          for name in home settings setup fail; do
             if test -s "/tmp/$name.png"; then convert /tmp/$name.png -resize 960x600 -quality 85 /tmp/$name.jpg; fi
           done
-          for name in prep home settings setup; do
+          for name in prep home settings setup fail; do
             if test -s "/tmp/$name.jpg"; then base64 -w 4000 /tmp/$name.jpg | sed "s/^/SHOT $name /"; fi
           done
