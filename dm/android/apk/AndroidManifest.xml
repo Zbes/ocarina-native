@@ -42,7 +42,7 @@
         </service>
         <!-- the launcher (dm/android/java Launcher.java): the app's entry, the games on the phone, then a game's settings; Play starts GameActivity -->
         <activity android:autoRemoveFromRecents="true" android:name="org.nxnative.android.Launcher" android:exported="true" android:launchMode="singleTop"
-            android:screenOrientation="fullUser" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+            android:resizeableActivity="true" android:screenOrientation="unspecified" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
