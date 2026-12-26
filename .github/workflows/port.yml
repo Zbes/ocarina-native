@@ -1,0 +1,87 @@
+name: Publish Ocarina Android 0.3
+on:
+  push:
+    branches: [build-0.3]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-0.3
+          run-id: 51982779164
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo '1458256dec10b22367e285a21092b8f6aa280df458bd2c949db2fe8a9291e275  ocarina-native-z-0.3.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-0.3.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-0.3.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='3' versionName='0.3'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '95c711eda95ba1a7ebe19dc74ea14339ddd36076'
+          test "$(gh api "$base/git/ref/heads/release/0.3" --jq .object.sha)" = '95c711eda95ba1a7ebe19dc74ea14339ddd36076'
+          test "$(gh api "$base/actions/runs/51982779164" --jq .head_sha)" = 'dadb233f311ecf60fba1452e183f81b9ac59e480'
+          test "$(gh api "$base/actions/runs/51982779164" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/17926106012" --jq .digest)" = 'sha256:04c566979e56a03f4ba9e03f90f4acff63b55618fad10795f06d5d173af32bd7'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '0.2'
+          if gh release view 0.3 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "0.3")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 0.3 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk)** · [설치와 사용법](https://github.com/Zbes/ocarina-native/tree/0.3#readme) · [변경 내역](https://github.com/Zbes/ocarina-native/compare/0.2...0.3)
+          
+          Ocarina Android 이름으로 공개하는 첫 정식판입니다. 기존 Ocarina Native Z 0.2에서는 게임을 저장하고 닫은 뒤 런처에서 **업데이트 → 다운로드 → 설치**를 선택하세요. APK를 직접 덮어 설치할 수도 있습니다. 저장 데이터를 유지하려면 기존 앱을 삭제하지 마세요. 원본 포트는 앱 ID가 달라서 별도로 설치됩니다. 게임 파일은 포함하지 않습니다.
+          
+          - **사이드 메뉴**에서 프레임 생성 2배를 바로 켜고 끌 수 있습니다. **성능 HUD → 가로형**은 화면 폭에 맞춰 핵심 수치를 한 줄로 표시합니다. FPS는 게임 속도, 출력은 화면 제출 속도입니다.
+          - **런처**는 게임을 끝내고 설정을 엽니다. **종료**는 앱 전체를 닫습니다. 두 버튼 모두 확인을 거치며 자동으로 저장하지 않습니다. 게임을 계속하려면 뒤로 버튼을 누르거나 메뉴 바깥을 누르세요.
+          - [원본 v0.2.0의 풀 파편 수정](https://github.com/steinpdh/ocarina-native/commit/5475f484d9b61de742edc493aa261d5187090b87)을 반영했습니다. 화면을 끄거나 홈으로 나가면 캐시를 저장하기 전에 게임을 일시 정지합니다. 장시간 절전 중 Android가 프로세스를 종료할 수 있습니다.
+          - 단일 패스 확대에 불필요한 버퍼를 생략하고, RGBA8 UNORM 화면은 생성 프레임용 버퍼의 크기를 절반으로 줄였습니다. 정적인 영역의 연산과 동기화도 줄였습니다. 다음 실행부터 셰이더 준비 및 일시 정지 상태를 내보낸 로그에서 확인할 수 있습니다.
+          
+          **Y700 4세대**에서 먼저 시스템 드라이버, 720p, GSR 1, 원본 30 FPS로 두고 프레임 생성만 바꿔 비교해 보세요. Android 14 가상 기기에서 0.2 덮어 설치와 런처를, 소프트웨어 Vulkan에서 합성 프레임을 검사했습니다. 0.3의 실기 화질, 풀 파편, FPS, 전력, 장시간 절전은 아직 확인하지 못했습니다.
+          
+          ## English
+          
+          The first release under the Ocarina Android name keeps the existing app ID and signer. Install over Ocarina Native Z or use Update in the 0.2 launcher. No game data is included.
+          
+          Switch 2× frame generation in the side menu and choose a horizontal HUD. Save first. Launcher ends the current game and opens settings. Quit closes both tasks. Back and taps outside the menu keep the game running.
+          
+          This version includes the upstream grass fragment fix, earlier suspension on screen-off, smaller temporary Vulkan buffers and fewer barriers in motion estimation. Tested on synthetic frames and an Android 14 emulator. Device performance, visuals and long sleep still need hardware testing.
+          
+          [Upstream](https://github.com/steinpdh/ocarina-native) · [Build notes](https://github.com/Zbes/ocarina-native/blob/0.3/docs/BUILD-Z.md)
+          NOTES
+          gh release create 0.3 delivery/ocarina-native-z-0.3.apk --target 95c711eda95ba1a7ebe19dc74ea14339ddd36076 --title 'Ocarina Android 0.3' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="0.3" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:1458256dec10b22367e285a21092b8f6aa280df458bd2c949db2fe8a9291e275" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="0.3" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:1458256dec10b22367e285a21092b8f6aa280df458bd2c949db2fe8a9291e275" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/0.3 --jq .object.sha)" = '95c711eda95ba1a7ebe19dc74ea14339ddd36076'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk' -o /tmp/public.apk
+          echo '1458256dec10b22367e285a21092b8f6aa280df458bd2c949db2fe8a9291e275  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '493933bd44cceacf1bbe97ade49f0c4cc44bac9ccdc35b61ec40f2cc5c8f9433  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
