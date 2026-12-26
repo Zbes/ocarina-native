@@ -11,12 +11,19 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.ScaleDrawable;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
@@ -56,11 +63,24 @@ final class LauncherPrepare {
             } catch (Exception e) { Log.w(Launcher.TAG, "prepare: status: " + e); }
         }
         String amount() {   // the count, and the part of the step it is of (the shaders are counted again in each part)
-            String p = phase.isEmpty() ? "" : "  ·  " + phase;
-            if (total <= 0) return phase;
+            String detail = phaseLabel();
+            String p = detail.isEmpty() ? "" : "  ·  " + detail;
+            if (total <= 0) return detail;
             if (unit.equals("bytes")) return String.format(Locale.ROOT, UiLang.t("%.1f of %.1f GB", "%.1f / %.1f GB"), done / 1e9, total / 1e9) + p;
             if (unit.equals("%")) return (done * 100 / total) + " %" + p;   // the code step: its modules' rewrites, weighted by size (phone_pack.py rewrite)
+            if ("shaders".equals(unit))
+                return String.format(Locale.ROOT, UiLang.t("%,d of %,d shaders", "셰이더 %,d / %,d개"), done, total) + p;
             return String.format(Locale.ROOT, UiLang.t("%,d of %,d %s", "%,d / %,d %s"), done, total, unit) + p;
+        }
+        String phaseLabel() {
+            if (!UiLang.ko() || phase.isEmpty()) return phase;
+            switch (phase) {
+                case "checking vertex shaders": return "버텍스 셰이더 확인";
+                case "translating vertex shaders again": return "버텍스 셰이더 재변환";
+                case "optimize": return "최적화";
+                case "final pass": return "최종 처리";
+                default: return phase.replaceFirst("^([0-9]+) of ([0-9]+) parts done$", "모듈 $1 / $2개 완료");
+            }
         }
     }
 
@@ -141,95 +161,261 @@ final class LauncherPrepare {
         catch (Exception e) { return UiLang.t("The game's file can't be opened (moved, deleted, or its card taken out): pick it again. ", "파일 위치가 바뀌었거나 SD 카드가 분리되었습니다. 게임 파일을 다시 선택하세요. ") + e.getMessage(); }
     }
 
-    void go() { String id = game(); if (id != null) { PackService.start(l, id); show(); } }
+    private long startingUntil;
+    void go() {
+        String id = game();
+        if (id == null) return;
+        PackService.start(l, id);
+        // The separate service may take a moment to appear in the process list.
+        startingUntil = SystemClock.elapsedRealtime() + 1800;
+        if (!shown) show();
+    }
 
-    // The screen; it follows status.json twice a second while it is in front. Its views are made again only when what they show changes (the step, the state, whether
-    // the service runs); the count, the bar and the time are updated in place. Made again twice a second, a tap whose press and release fell on either side of a
-    // remake reached a view that was gone, and Pause did nothing (the test phone, 2026-12-15)
-    String shape;                    // what the views were made for
-    ProgressBar bar; TextView amount, note;
+    // Keep the actions attached through both progress and phase transitions. A 500 ms
+    // refresh must never replace the view between button down and button up.
+    private Screen current;
 
     void show() {
-        shown = true; shape = null;
-        final LinearLayout root = new LinearLayout(l); root.setOrientation(LinearLayout.VERTICAL); root.setPadding(l.px(40), l.px(20), l.px(40), l.px(16));
-        // in two columns where the screen is wider than tall (build): what it is and its buttons, beside the steps; the scroll only for a screen too small even so
-        android.widget.ScrollView sv = new android.widget.ScrollView(l); sv.setBackgroundColor(Launcher.INK); sv.setFillViewport(true);
-        sv.addView(root); l.setContentView(sv);
+        shown = true;
         final int mine = ++shows;
-        final Runnable tick = new Runnable() { public void run() {
-            if (!shown || mine != shows) return;
-            fill(root);
-            l.ui.postDelayed(this, 500);
-        } };
+        final File sf = statusFile();
+        final String id = game();
+        final boolean update = id != null && new File(PackService.gameDir(l, id), "spv.pack").isFile();
+        current = new Screen(update);
+        l.setContentView(current.page);
+        final Runnable tick = new Runnable() {
+            public void run() {
+                if (!shown || mine != shows) return;
+                if (l.isFinishing() || l.isDestroyed()) { hide(); return; }
+                if (current.lastIndex < 0 || current.page.getWindowVisibility() == View.VISIBLE) {
+                    Status s = sf == null ? null : Status.read(sf);
+                    if (s != null && "done".equals(s.state)) { hide(); l.showGames(); return; }
+                    boolean running = PackService.running(l);
+                    if (running) startingUntil = 0;
+                    current.render(s, running, !running && SystemClock.elapsedRealtime() < startingUntil);
+                }
+                l.ui.postDelayed(this, 500);
+            }
+        };
         tick.run();
     }
-    void hide() { shown = false; }
 
-    void fill(LinearLayout root) {
-        File sf = statusFile();
-        Status s = sf == null ? null : Status.read(sf);
-        boolean running = PackService.running(l);
-        if (s != null && "done".equals(s.state)) { hide(); l.showGames(); return; }
-        String sh = (s == null ? "-" : s.state + " " + s.index + " " + (s.total > 0 || !s.phase.isEmpty()) + " " + s.error) + " " + running;
-        if (!sh.equals(shape)) { shape = sh; build(root, s, running); }
-        if (bar != null && s != null && s.total > 0) bar.setProgress((int) (1000L * s.done / s.total));
-        if (amount != null && s != null) amount.setText(s.amount());
-        note.setText(note(s, running));
+    void hide() { shown = false; current = null; startingUntil = 0; }
+
+    private static void set(TextView view, String value) {
+        if (!TextUtils.equals(view.getText(), value)) view.setText(value);
     }
 
-    String note(Status s, boolean running) {
-        String t;
-        if (s == null) t = running ? UiLang.t("Starting…", "시작 중…") : UiLang.t("Not started", "시작 전");
-        else if ("failed".equals(s.state)) t = UiLang.t("Stopped: ", "중단됨 · ") + s.error;
-        else if (!running) t = UiLang.t("Paused. It goes on from where it stopped.", "일시 정지했습니다. 멈춘 지점에서 이어서 준비합니다.");
-        else if (before()) t = UiLang.t("This game was prepared before, by an earlier version of this app: what still holds is kept, so this takes a few minutes. You can leave this screen: it goes on, with a notification.", "이전 버전에서 준비한 파일을 확인 중입니다. 다시 쓸 수 있는 파일은 유지합니다. 다른 화면으로 이동해도 알림으로 진행 상황을 볼 수 있습니다.");
-        else t = UiLang.t("About 40 minutes in all on an Odin 3; the phone gets warm. You can leave this screen: it goes on, with a notification.", "Odin 3 기준 약 40분이 걸리며 기기가 뜨거워질 수 있습니다. 다른 화면으로 이동해도 알림에서 진행 상황을 확인할 수 있습니다.");
-        if (s != null && s.started > 0) t += String.format(Locale.ROOT, UiLang.t("  ·  %d min so far", "  ·  %d분 경과"), (long) ((System.currentTimeMillis() / 1000.0 - s.started) / 60));
-        return t;
-    }
+    private final class Screen {
+        final ScrollView page = new ScrollView(l);
+        final boolean update;
+        boolean pauseAction;
+        final int width = l.getResources().getConfiguration().screenWidthDp;
+        final int height = l.getResources().getConfiguration().screenHeightDp;
+        final boolean wide = width >= 620 && width > height;
+        final boolean shortScreen = wide && height < 420;
+        final boolean roomy = wide && height >= 540 && width >= 860;
+        final TextView stage, time, heading, work, percent, amount, message, action, choose;
+        final ProgressBar bar;
+        final LinearLayout[] rows = new LinearLayout[STEPS.length];
+        final TextView[] order = new TextView[STEPS.length], labels = new TextView[STEPS.length];
+        int lastIndex = -1, lastTone;
 
-    boolean before() { String id = game(); return id != null && new File(PackService.gameDir(l, id), "spv.pack").isFile(); }   // a game prepared once: its shaders' pack is there
-
-    void build(LinearLayout root, Status s, boolean running) {
-        root.removeAllViews(); bar = null; amount = null;
-        // compact, so it fits a phone's landscape screen without scrolling (2026-12-16): the steps on the right where the screen is wide
-        boolean wide = l.getResources().getDisplayMetrics().widthPixels > l.getResources().getDisplayMetrics().heightPixels;
-        LinearLayout left = root, steps = root;
-        if (wide) {
-            LinearLayout cols = new LinearLayout(l); cols.setOrientation(LinearLayout.HORIZONTAL);
-            left = new LinearLayout(l); left.setOrientation(LinearLayout.VERTICAL); left.setPadding(0, 0, l.px(32), 0);
-            steps = new LinearLayout(l); steps.setOrientation(LinearLayout.VERTICAL); steps.setPadding(0, l.px(4), 0, 0);
-            cols.addView(left, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-            cols.addView(steps, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-            root.addView(cols);
+        private LinearLayout column() {
+            LinearLayout box = new LinearLayout(l);
+            box.setOrientation(LinearLayout.VERTICAL);
+            return box;
         }
-        TextView h = l.text(UiLang.t("Preparing your game", "게임 준비 중"), 22, Launcher.TEXT, 700); h.setLetterSpacing(-0.02f); left.addView(h);
-        TextView sub = l.text(UiLang.t("Made on this phone from your own copy. The game's file stays where it is: the game reads it from there, so keep it on the phone.", "보유한 파일로 이 기기에서 준비합니다. 플레이할 때도 원본 파일을 읽으므로 옮기거나 삭제하지 마세요."), 14, Launcher.TEXT2, 400);
-        sub.setPadding(0, l.px(6), 0, l.px(wide ? 4 : 12)); sub.setLineSpacing(0, 1.25f); left.addView(sub);
-        int at = s == null ? 0 : s.index;
-        for (int i = 0; i < STEPS.length; i++) {
-            boolean done = at > i + 1, now = at == i + 1;
-            TextView t = l.text((done ? "✓  " : now ? "●  " : "○  ") + UiLang.t(STEPS[i], STEPS_KO[i]), 15, done ? Launcher.READY : now ? Launcher.TEXT : Launcher.TEXT2, now ? 500 : 400);
-            t.setPadding(0, l.px(4), 0, l.px(4)); steps.addView(t);
-            if (now && !"failed".equals(s.state)) {
-                bar = new ProgressBar(l, null, android.R.attr.progressBarStyleHorizontal);
-                bar.setIndeterminate(s.total <= 0); bar.setMax(1000);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wide ? LinearLayout.LayoutParams.MATCH_PARENT : l.px(420), l.px(12)); lp.leftMargin = l.px(28); steps.addView(bar, lp);
-                if (s.total > 0 || !s.phase.isEmpty()) { amount = l.text("", 12, Launcher.TEXT2, 400); amount.setPadding(l.px(28), l.px(2), 0, l.px(2)); amount.setFontFeatureSettings("tnum"); steps.addView(amount); }
+
+        private LinearLayout row() {
+            LinearLayout box = new LinearLayout(l);
+            box.setGravity(Gravity.CENTER_VERTICAL);
+            return box;
+        }
+
+        private void space(LinearLayout box, int dp) { box.addView(new View(l), 1, l.px(dp)); }
+
+        Screen(boolean update) {
+            this.update = update;
+            page.setBackgroundColor(Launcher.INK);
+            page.setFillViewport(true);
+            LinearLayout root = column();
+            root.setGravity(Gravity.CENTER);
+            int x = l.px(shortScreen ? 16 : wide ? Math.min(width / 22, 56) : 22);
+            int y = l.px(shortScreen ? 10 : 24);
+            root.setPadding(x, y, x, y);
+            page.addView(root);
+
+            LinearLayout content = wide ? row() : column();
+            int available = Math.max(1, l.px(width) - x * 2);
+            int maxWidth = l.px(wide ? 1100 : 520);
+            root.addView(content, available > maxWidth ? maxWidth : -1, -2);
+            LinearLayout intro = column(), rail = column();
+            if (wide) {
+                content.addView(intro, new LinearLayout.LayoutParams(0, -2, 1.06f));
+                content.addView(new View(l), l.px(Math.min(width / 18, 68)), 1);
+                content.addView(rail, new LinearLayout.LayoutParams(0, -2, 1f));
+            } else {
+                content.addView(intro, -1, -2);
+                space(content, 24);
+                content.addView(rail, -1, -2);
+            }
+
+            LinearLayout meta = row();
+            stage = l.text("", 13, Launcher.READY, 700);
+            stage.setFontFeatureSettings("tnum");
+            stage.setLetterSpacing(UiLang.ko() ? .01f : .06f);
+            stage.setCompoundDrawablePadding(l.px(7));
+            meta.addView(stage);
+            time = l.text("", 13, Launcher.TEXT2, 500);
+            time.setGravity(Gravity.END);
+            time.setFontFeatureSettings("tnum");
+            meta.addView(time, new LinearLayout.LayoutParams(0, -2, 1));
+            intro.addView(meta, -1, -2);
+            space(intro, shortScreen ? 8 : 15);
+
+            heading = l.text("", roomy ? 45 : shortScreen ? 29 : 35, Launcher.TEXT, 700);
+            heading.setLetterSpacing(-.04f);
+            heading.setAccessibilityHeading(true);
+            intro.addView(heading);
+            space(intro, shortScreen ? 14 : roomy ? 34 : 24);
+
+            LinearLayout progress = row();
+            work = l.text("", shortScreen ? 16 : 19, Launcher.TEXT, 700);
+            work.setPadding(0, 0, l.px(8), 0);
+            progress.addView(work, new LinearLayout.LayoutParams(0, -2, 1));
+            percent = l.text("", shortScreen ? 20 : 26, Launcher.READY, 700);
+            percent.setFontFeatureSettings("tnum");
+            progress.addView(percent);
+            intro.addView(progress, -1, -2);
+            space(intro, 8);
+            bar = new ProgressBar(l, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setPadding(0, 0, 0, 0);
+            bar.setMax(1000);
+            bar.setIndeterminateTintList(ColorStateList.valueOf(Launcher.READY));
+            intro.addView(bar, -1, l.px(shortScreen ? 8 : 11));
+            amount = l.text("", 13, Launcher.TEXT2, 500);
+            amount.setFontFeatureSettings("tnum");
+            amount.setPadding(0, l.px(7), 0, 0);
+            intro.addView(amount);
+
+            message = l.text("", shortScreen ? 13 : 14, Launcher.TEXT2, 400);
+            message.setLineSpacing(0, 1.2f);
+            space(intro, shortScreen ? 10 : 18);
+            intro.addView(message);
+            space(intro, shortScreen ? 12 : 22);
+            LinearLayout buttons = row();
+            action = l.pill("", Launcher.CREAM, Launcher.WHITE);
+            action.setMinWidth(l.px(shortScreen ? 108 : 128));
+            action.setMinHeight(l.px(48));
+            action.setTextSize(15);
+            action.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (!shown || current != Screen.this) return;
+                    if (PackService.running(l) != pauseAction) return;
+                    if (pauseAction) PackService.pause(l);
+                    else go();
+                    v.setEnabled(false);
+                }
+            });
+            buttons.addView(action);
+            choose = l.pill(UiLang.t("Pick another file", "다른 파일 선택"), Launcher.PANEL, Launcher.TEXT);
+            choose.setMinHeight(l.px(48));
+            choose.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pick(); } });
+            LinearLayout.LayoutParams second = new LinearLayout.LayoutParams(-2, -2);
+            second.leftMargin = l.px(10);
+            buttons.addView(choose, second);
+            intro.addView(buttons, -1, -2);
+
+            // A single paper inset, with one mint highlight that follows the current step.
+            rail.setBackground(l.round(Launcher.PANEL, shortScreen ? 22 : 30, Launcher.LINE));
+            int edge = l.px(shortScreen ? 8 : roomy ? 20 : 14);
+            rail.setPadding(edge, edge, edge, edge);
+            int size = l.px(shortScreen ? 23 : roomy ? 32 : 28);
+            for (int i = 0; i < rows.length; i++) {
+                LinearLayout r = rows[i] = row();
+                r.setMinimumHeight(l.px(shortScreen ? 38 : roomy ? 58 : 48));
+                int inset = l.px(shortScreen ? 9 : 14);
+                r.setPadding(inset, l.px(4), inset, l.px(4));
+                TextView n = order[i] = l.text("", shortScreen ? 11 : 13, Launcher.TEXT2, 700);
+                n.setGravity(Gravity.CENTER);
+                n.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                r.addView(n, size, size);
+                TextView name = labels[i] = l.text(UiLang.t(STEPS[i], STEPS_KO[i]),
+                        shortScreen ? 13 : roomy ? 16 : 15, Launcher.TEXT2, 500);
+                name.setPadding(l.px(shortScreen ? 9 : 13), 0, 0, 0);
+                r.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                rail.addView(r, -1, -2);
             }
         }
-        note = l.text("", 13, s != null && "failed".equals(s.state) ? Launcher.BUILD : Launcher.TEXT2, 400);
-        note.setPadding(0, l.px(12), 0, l.px(14)); note.setLineSpacing(0, 1.25f); note.setMaxWidth(l.px(640)); left.addView(note);
-        LinearLayout buttons = new LinearLayout(l); buttons.setGravity(Gravity.CENTER_VERTICAL);
-        TextView main = l.pill(running ? UiLang.t("Pause", "일시 정지") : UiLang.t("Go on", "계속하기"), Launcher.CREAM, Launcher.INK);
-        main.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
-            if (PackService.running(l)) PackService.pause(l); else go(); } });
-        buttons.addView(main, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, l.px(44)));
-        if (!running) {
-            TextView other = l.pill(UiLang.t("Pick another file", "다른 파일 선택"), 0, Launcher.TEXT2);
-            other.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pick(); } });
-            buttons.addView(other, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, l.px(44)));
+
+
+        private void highlight(int at, int tone) {
+            if (at == lastIndex && tone == lastTone) return;
+            lastIndex = at;
+            lastTone = tone;
+            stage.setCompoundDrawablesRelative(l.dot(tone), null, null, null);
+            stage.setTextColor(tone);
+            percent.setTextColor(tone);
+            LayerDrawable track = new LayerDrawable(new Drawable[]{
+                    l.round(Launcher.SEG, 20, 0),
+                    new ScaleDrawable(l.round(tone, 20, 0), Gravity.LEFT, 1f, -1f)
+            });
+            track.setId(1, android.R.id.progress);
+            bar.setProgressDrawable(track);
+            for (int i = 0; i < rows.length; i++) {
+                boolean active = i + 1 == at, done = i + 1 < at;
+                int fill = tone == Launcher.BUILD ? 0xFFFFE8DE : Launcher.LIFT;
+                rows[i].setBackground(active ? l.round(fill, 16, 0) : null);
+                set(order[i], done ? "✓" : Integer.toString(i + 1));
+                order[i].setBackground(l.round(active ? tone : done ? Launcher.LIFT : Launcher.INK, 99, 0));
+                order[i].setTextColor(active ? Launcher.WHITE : done ? Launcher.READY : Launcher.TEXT2);
+                labels[i].setTextColor(active ? Launcher.TEXT : done ? Launcher.READY : Launcher.TEXT2);
+                String state = active ? UiLang.t("Current step", "현재 단계") : done ? UiLang.t("Complete", "완료") : UiLang.t("Pending", "대기");
+                labels[i].setContentDescription((i + 1) + ". " + labels[i].getText() + ", " + state);
+            }
         }
-        left.addView(buttons);
+
+        void render(Status s, boolean running, boolean starting) {
+            boolean failed = !starting && !running && s != null && "failed".equals(s.state);
+            boolean paused = !running && !starting && !failed;
+            int at = s == null ? 0 : Math.max(0, Math.min(STEPS.length, s.index));
+            highlight(at, failed ? Launcher.BUILD : paused ? Launcher.TEXT2 : Launcher.READY);
+            set(stage, at == 0 ? UiLang.t("SETUP", "게임 설정") :
+                    UiLang.t("STEP " + at + " / " + STEPS.length, at + " / " + STEPS.length + " 단계"));
+            long sec = s == null || s.started <= 0 ? 0 : Math.max(0, (long) (System.currentTimeMillis() / 1000.0 - s.started));
+            set(time, String.format(Locale.ROOT, UiLang.t("%02d:%02d elapsed", "%02d:%02d 경과"), sec / 60, sec % 60));
+            set(heading, failed ? UiLang.t("Setup stopped", "준비 중 오류 발생") :
+                    paused ? UiLang.t("Setup paused", "일시 정지됨") :
+                    UiLang.t(shortScreen ? "Game setup" : "Preparing your game", "게임 준비 중"));
+            set(work, at > 0 ? UiLang.t(STEPS[at - 1], STEPS_KO[at - 1]) :
+                    UiLang.t("Getting started", "준비 시작"));
+            // phone_pack resets the counter for each phase. A fraction of the whole
+            // game would jump backwards when vertex shader checks begin.
+            boolean known = s != null && s.total > 0;
+            int progress = known ? (int) Math.min(1000, Math.max(0, s.done * 1000.0 / s.total)) : 0;
+            bar.setIndeterminate(!known && (running || starting));
+            if (!bar.isIndeterminate()) bar.setProgress(progress);
+            set(percent, known ? progress / 10 + "%" : "");
+            set(amount, s == null ? "" : "%".equals(s.unit) ? s.phaseLabel() : s.amount());
+            message.setTextColor(failed ? Launcher.BUILD : Launcher.TEXT2);
+            if (failed) {
+                set(message, s.error.isEmpty() ? UiLang.t("Check the original file and try again.", "원본 파일을 확인하고 다시 시도하세요.") : s.error);
+            } else if (paused) {
+                set(message, UiLang.t("Keep the .nup file in place. Resume to continue from the last checkpoint.",
+                        "원본 .nup 파일은 그대로 두세요. 재개하면 저장된 지점부터 이어서 준비합니다."));
+            } else {
+                String note = update ? UiLang.t("Reusing files from your previous setup.", "기존 파일 중 다시 쓸 수 있는 파일은 유지합니다.") :
+                        UiLang.t("Your device may get warm. Keep the .nup file in place for play.", "기기가 뜨거워질 수 있어요. 플레이할 때도 원본 .nup 파일이 필요하니 옮기거나 삭제하지 마세요.");
+                set(message, note + UiLang.t(" You can follow progress in notifications while using other apps.",
+                        " 다른 앱을 사용하는 동안에도 알림에서 진행 상황을 볼 수 있어요."));
+            }
+            pauseAction = running;
+            set(action, starting ? UiLang.t("Starting…", "시작 중…") : running ? UiLang.t("Pause", "일시 정지") :
+                    failed ? UiLang.t("Try again", "다시 시도") : UiLang.t("Resume", "재개"));
+            action.setEnabled(!starting);
+            action.setAlpha(starting ? .64f : 1f);
+            choose.setVisibility(running || starting ? View.GONE : View.VISIBLE);
+        }
     }
 }

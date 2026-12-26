@@ -253,18 +253,18 @@ final class GameMenu {
         // its background's transparency (Hud.transparency, the launcher's Overlay transparency): drawn at the overlay's next tick; the host keeps it for panel.txt
         list.addView(slider(t("Overlay transparency", "HUD 배경 투명도"), t("How much of the game shows through its background", "값이 클수록 배경이 투명해집니다."), Math.round(Hud.transparency() * 20), 20, new Step() { public void step(int i) {
             Hud.transparency(i / 20f); live(LV_HUD_SEE, i * 5); Gamepad.nativeLog("gamepad: menu: overlay transparency " + (i * 5) + "%"); } }));
-        // the frame rate (front_android.c n_frame_rate: 0 unlocked, else fps; -1 a game not on the unlocked frame step, which has no such row) from the rates the refresh
-        // the game measures divides (Launcher.fpsChoices, as the launcher's row)
-        int rate = -1; float hz = 0;
-        try { rate = Gamepad.nativeFrameRate(-1); hz = Gamepad.nativeRefreshHz(); } catch (UnsatisfiedLinkError e) { rate = -1; }
+        // Same requested limits as the launcher, independent of display mode.
+        // A negative native rate means this game lacks the unlocked frame step.
+        int rate = -1;
+        try { rate = Gamepad.nativeFrameRate(-1); } catch (UnsatisfiedLinkError e) { rate = -1; }
         if (rate >= 0) {
-            String[][] fc = Launcher.fpsChoices(hz); int n = fc[0].length, at = -1;
+            String[][] fc = Launcher.fpsChoices(); int n = fc[0].length, at = -1;
             for (int i = 0; i < n; i++) if (Integer.parseInt(fc[0][i]) == rate) at = i;
             final int[] rates = new int[at < 0 ? n + 1 : n]; final String[] labels = new String[rates.length], notes = new String[rates.length];
             for (int i = 0; i < n; i++) { rates[i] = Integer.parseInt(fc[0][i]); labels[i] = fc[1][i]; }
-            if (at < 0) { rates[n] = rate; labels[n] = rate + " fps"; at = n; }   // a rate env.txt set that this screen does not divide evenly: shown as it is
-            for (int i = 0; i < rates.length; i++) notes[i] = rates[i] == 0 ? t("As fast as the phone runs the game", "기기가 지원하는 최대 속도로 실행합니다.") : t("Held at that rate, never faster", "선택한 프레임 속도를 상한으로 적용합니다.");
-            list.addView(choice(t("Frame rate", "프레임 속도"), labels, labels, notes, at, new Pick() { public boolean pick(int i) {
+            if (at < 0) { rates[n] = rate; labels[n] = rate + " FPS"; at = n; }   // Also show a custom rate from env.txt.
+            for (int i = 0; i < rates.length; i++) notes[i] = rates[i] == 0 ? t("As fast as the phone runs the game", "기기가 지원하는 최대 속도로 실행합니다.") : t("The actual rate can be lower depending on display timing and performance.", "주사율과 기기 성능에 따라 실제 FPS는 더 낮을 수 있습니다.");
+            list.addView(choice(t("Frame rate", "프레임 제한"), labels, labels, notes, at, new Pick() { public boolean pick(int i) {
                 int m = -1; try { m = Gamepad.nativeFrameRate(rates[i]); } catch (UnsatisfiedLinkError e) {}
                 if (m != rates[i]) { Gamepad.nativeLog("[RED] menu: frame rate " + rates[i] + " not taken (the host has " + m + ")"); return false; }
                 Gamepad.nativeLog("gamepad: menu: frame rate " + (m == 0 ? "unlocked" : m + " fps")); return true; } }));

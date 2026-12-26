@@ -9,7 +9,26 @@ public class LauncherHomeTest {
     static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);
     }
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("pipeline");
+        try {
+            String stock = "pipeline.cache.fp0";
+            String custom = stock + ".Test-driver.libvulkan.so";
+            for (String name : new String[] {stock+".keys4", stock+".ckeys1", stock+".met4",
+                    stock+".g12345678.s0.new", custom+".g12345678.s0", custom+".g12345678.s1"})
+                java.nio.file.Files.write(dir.resolve(name), new byte[]{1});
+            check(!Launcher.hasDriverCache(dir.toFile(), stock), "custom cache is not system cache");
+            check(Launcher.hasDriverCache(dir.toFile(), custom), "paired custom shards");
+            java.nio.file.Files.write(dir.resolve(stock+".g12345678.s0"), new byte[]{1});
+            java.nio.file.Files.write(dir.resolve(stock+".gabcdef01.s1"), new byte[]{1});
+            java.nio.file.Files.createFile(dir.resolve(stock+".g12345678.s1"));
+            check(!Launcher.hasDriverCache(dir.toFile(), stock), "empty or mismatched shards");
+            java.nio.file.Files.write(dir.resolve(stock+".g12345678.s1"), new byte[]{1});
+            check(Launcher.hasDriverCache(dir.toFile(), stock), "paired system shards");
+        } finally {
+            for (java.io.File f : dir.toFile().listFiles()) java.nio.file.Files.delete(f.toPath());
+            java.nio.file.Files.delete(dir);
+        }
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
         String main = Intent.ACTION_MAIN;
@@ -34,7 +53,18 @@ public class LauncherHomeTest {
             Launcher.renderSizes("1440x810:1,960x540:0.6667", 1080, 1), "810,720,540");
         check("810".equals(sizes[0][0]) && "dynamic".equals(sizes[0][2]), "preserve render choices");
         check(sizes[1][0].endsWith(ko ? "기본)" : "Original)"), "localized resolution");
-        check(Launcher.fpsChoices(120)[1][0].equals(ko ? "제한 해제" : "Unlocked"), "localized frame rate");
+        String[] limits = {"0", "60", "40", "30", "24", "20"};
+        check(Launcher.fpsChoices()[1][0].equals(ko ? "제한 해제" : "Unlocked"), "localized frame rate");
+        for (float hz : new float[] {0, 60, 90, 119.88f, 120, 144, 165}) {
+            Launcher.Setting cap = Launcher.frameRateSetting(hz, "30");
+            check(java.util.Arrays.equals(cap.values, limits), "all frame limits at " + hz);
+            check("30".equals(cap.def) && "30".equals(Launcher.nearest(cap, cap.def)), "keep 30 at " + hz);
+            check("30".equals(Launcher.frameRateSetting(hz, null).def), "missing cap defaults to 30");
+            check("0".equals(Launcher.frameRateSetting(hz, "0").def), "keep unlocked");
+            for (String kept : limits) check(kept.equals(Launcher.nearest(cap, kept)), "preserve " + kept);
+            check(cap.note.contains("Hz") == (hz > 0), "display mode is informational");
+        }
+        System.out.println("PASS: all limits including 24 and 30 persisted independently of display mode");
         System.out.println("PASS: launcher skip, return, recovery and display settings in " + (ko ? "Korean" : "English"));
     }
 }

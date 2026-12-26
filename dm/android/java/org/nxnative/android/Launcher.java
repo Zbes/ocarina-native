@@ -228,8 +228,8 @@ public class Launcher extends Activity {
     // ---------------- The look ----------------
     // Soft paper, ink and a single bright action. The shared constants also style
     // the Prepare, driver, NPU and save panels.
-    static final int INK = 0xFFF7F5EE, PANEL = 0xFFFFFFFF, LIFT = 0xFFE6F2F1, SEG = 0xFFDDE8E9, LINE = 0x1F16303F;
-    static final int TEXT = 0xFF162E3D, TEXT2 = 0xFF48616A, CREAM = 0xFFCF2039, READY = 0xFF00746A, BUILD = 0xFFA04313;
+    static final int INK = 0xFFF4F8F6, PANEL = 0xFFFFFFFF, LIFT = 0xFFDDF3EC, SEG = 0xFFDDE8E9, LINE = 0x1F16303F;
+    static final int TEXT = 0xFF153445, TEXT2 = 0xFF48616A, CREAM = 0xFFD43549, READY = 0xFF006F65, BUILD = 0xFFA04313;
     static final int FOCUS = 0xFF028076, WHITE = 0xFFFFFFFF;
 
     private int widthDp() { return Math.round(getResources().getDisplayMetrics().widthPixels / dp); }
@@ -263,7 +263,8 @@ public class Launcher extends Activity {
     private LinearLayout home() {
         boolean small = heightDp() < 380;
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(INK);
+        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            new int[] {0xFFFFFAF2, INK, 0xFFDFEFEB}));
         root.setPadding(px(margin()), px(small ? 8 : 16), px(margin()), px(small ? 10 : 18));
         LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mark = new ImageView(this);
@@ -287,6 +288,10 @@ public class Launcher extends Activity {
         }
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         TextView logs = barAction(t("Export logs", "로그 내보내기"), new View.OnClickListener() { public void onClick(View v) { GameLogs.export(Launcher.this); } });
+        if (widthDp() >= 680) {
+            logs.setCompoundDrawablesRelative(glyph(new float[]{8,2,8,11,4,7,8,11,12,7,8,11,8,13,3,13,13,13}, READY, false), null, null, null);
+            logs.setCompoundDrawablePadding(px(7));
+        }
         bar.addView(logs);
         TextView lang = barAction(t("English", "한국어"), new View.OnClickListener() { public void onClick(View v) { chooseLanguage(); } });
         lang.setContentDescription(t("Launcher language, English", "런처 언어, 한국어"));
@@ -320,17 +325,17 @@ public class Launcher extends Activity {
         if (gs.isEmpty()) {
             LinearLayout layout = new LinearLayout(this); layout.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout intro = new LinearLayout(this); intro.setOrientation(LinearLayout.VERTICAL);
-            TextView label = caps(t("Getting started", "처음 시작하기"));
+            TextView label = caps(t("Welcome", "처음 오셨군요"));
             label.setCompoundDrawablesRelative(dot(CREAM), null, null, null); label.setCompoundDrawablePadding(px(7));
             intro.addView(label);
-            TextView h = text(t("Set up your game", "게임 준비하기"), small ? 25 : 31, TEXT, 700);
+            TextView h = text(t("Add your game", "게임을 추가해 주세요"), small ? 25 : 31, TEXT, 700);
             h.setLetterSpacing(-0.035f); h.setPadding(0, px(8), 0, 0); intro.addView(h);
             TextView sub = text(t("Choose your own .nup file. Keep it on this device so the game can read it while you play.",
-                "보유한 .nup 파일을 선택하세요. 플레이 중에도 원본 파일을 읽으니 이 기기에 그대로 보관해 주세요."), 14, TEXT2, 400);
+                "이 기기에서 .nup 파일을 선택해 주세요. 게임을 할 때도 원본 파일이 필요해요."), 14, TEXT2, 400);
             sub.setPadding(0, px(8), 0, px(small ? 12 : 22)); sub.setLineSpacing(0, 1.27f); sub.setMaxWidth(px(400));
             intro.addView(sub);
             TextView add = pill(t("Choose game file", "게임 파일 선택"), CREAM, WHITE);
-            add.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+            add.setTypeface(Typeface.create("sans-serif", Typeface.BOLD)); add.setElevation(px(2));
             add.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             add.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, WHITE, false), null);
             add.setCompoundDrawablePadding(px(9)); add.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prepare.pick(); } });
@@ -485,18 +490,7 @@ public class Launcher extends Activity {
             }
         }
         if (capabilities.contains("# FPS_UNLOCK\t1")) {   // a build whose frame step stub takes it (patch_nso.py capability FPS_UNLOCK; loader.c DM_FPS_UNLOCK)
-            // The frame rate (hle_nvn.c dm_fps_fixed, DM_FPS_CAP; the in-game menu has it too, GameMenu.java): unlocked, or one rate held fixed. Only the rates this
-            // screen's refresh divides into a whole number of refreshes are offered (fpsChoices), so every frame is shown for the same time. Both run on the unlocked
-            // frame step, which play() turns on beside it (DM_FPS_UNLOCK=1). It replaced the "Unlocked frame rate" toggle (2026-12-12): fixed
-            // rates to choose from, and no limit the app sets by itself
-            float hz = screenHz(); String[][] fc = fpsChoices(hz);
-            s = new Setting("DM_FPS_CAP", "choice", "Game", t("Frame rate", "프레임 제한"),
-                UiLang.ko() ? "게임의 목표 프레임 수입니다. 제한을 해제하면 기기 성능에 따라 달라집니다. "
-                + (hz > 0 ? String.format(Locale.ROOT, "화면 주사율 %.0fHz와 맞는 값만 표시합니다.", hz) : "화면 주사율을 알 수 없어 모든 값을 표시합니다.") :
-                "Unlocked: as fast as the phone runs the game, each frame a whole number of the screen's refreshes (60, 40, 30, 24 or 20 fps on a 120 Hz screen). "
-                + "A number holds that rate: the game never runs faster, and a frame the phone is late with shows at the next refresh. "
-                + (hz > 0 ? String.format(java.util.Locale.ROOT, "Listed: the rates this screen's %.0f Hz shows evenly.", hz) : "Listed: every rate (the screen's refresh is not known)."));
-            s.values = fc[0]; s.labels = fc[1]; s.def = defaults.containsKey("DM_FPS_CAP") ? defaults.get("DM_FPS_CAP") : "0"; settings.add(s);
+            settings.add(frameRateSetting(screenHz(), defaults.get("DM_FPS_CAP")));
         }
         s = new Setting("DM_VK_FG", "toggle", "Game", t("Frame generation 2× (experimental)", "프레임 생성 2배 (실험)"),
             t("Generates a frame between two game frames. Try a 30 fps limit and a 60 Hz or faster display. May add latency, artifacts and power use. Restart to apply.",
@@ -507,15 +501,14 @@ public class Launcher extends Activity {
             // named Low / Medium (Default) / High (2026-12-16), the sizes in the note
             s = new Setting("DM_SHADOW_TIER", "choice", "Game", t("Shadow quality", "그림자 품질"),
                 UiLang.ko() ? "그림자 해상도를 낮음 1000px, 보통 1600px, 높음 3072px 중에서 선택합니다. 해상도를 높이면 얇은 그림자의 흔들림이 줄어듭니다." :
-                "The size of the sun's shadow maps: Low 1000 px a side, as the Switch 2 draws them in handheld mode; Medium 1600 px, as it draws them docked; High 3072 px. Larger draws sharper, steadier shadows: at Low thin ones, such as chains and banners, change shape as the camera moves.");
+                "Low uses 1000 px shadow maps, Medium 1600 px, and High 3072 px. Higher settings reduce shimmer on thin shadows.");
             s.values = new String[] {"0", "1", "2"}; s.labels = new String[] {t("Low", "낮음"), t("Medium (Default)", "보통 (기본)"), t("High", "높음")};
             s.def = defaults.containsKey("DM_SHADOW_TIER") ? defaults.get("DM_SHADOW_TIER") : "0"; settings.add(s);
         }
         if (defaults.containsKey("DM_VK_UPSCALER")) {   // a game whose upscaler network the host can replace (its android_defaults.txt carries the key; gfx_vk_upsq.inc)
             s = new Setting("DM_VK_UPSCALER", "choice", "Game", t("Upscaler", "업스케일러"),
                 UiLang.ko() ? "게임 기본 방식은 내장 신경망을 사용합니다. 바이큐빅은 가볍고 부드러우며 GSR과 FSR 1은 가장자리를 선명하게 표현합니다. 플레이 중에도 변경할 수 있습니다." :
-                "The game's own: its network, as on the Switch 2 (about 6 ms of GPU time a frame on an Adreno 830). Bicubic: a plain scale, faster, a little softer. Snapdragon GSR and AMD FSR 1: "
-                + "edge-aware scales with sharpening, faster than the network. Back in the game slides in a menu to switch between them as it runs.");
+                "Bicubic is light and soft. Snapdragon GSR and AMD FSR 1 sharpen edges. Switch upscalers at any time in the game menu.");
             s.values = new String[] {"game", "bicubic", "sgsr", "fsr"}; s.labels = new String[] {t("Game's own", "게임 기본"), t("Bicubic", "바이큐빅"), "Snapdragon GSR", "AMD FSR 1"};
             s.def = defaults.get("DM_VK_UPSCALER"); settings.add(s);
             s = new Setting("DM_ANTIALIAS", "choice", "Game", t("Anti-aliasing", "안티앨리어싱"),
@@ -622,8 +615,13 @@ public class Launcher extends Activity {
         titlePanel.setFillViewport(true); titlePanel.setVerticalScrollBarEnabled(false);
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL); left.setGravity(Gravity.CENTER);
-        left.setPadding(px(4), px(4), px(4), px(4));
-        int artSize = Math.min(leftWidth - 24, Math.max(72, Math.min(242, h - 258)));
+        GradientDrawable backing = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[] {0xFFD1EFE9, 0xFFF6FBF7, 0xFFFFFFFF});
+        backing.setCornerRadius(px(24)); backing.setStroke(px(1), LINE);
+        titlePanel.setBackground(backing); titlePanel.setClipToOutline(true);
+        int pad = w < 720 ? 10 : 18;
+        left.setPadding(px(pad), px(small ? 8 : 16), px(pad), px(small ? 8 : 16));
+        int artSize = Math.min(leftWidth - 2*pad, Math.max(72, Math.min(242, h - 258)));
         if (small) artSize = Math.min(110, Math.max(60, h - 246));
         View image = art(g, 20); image.setElevation(px(4));
         left.addView(image, new LinearLayout.LayoutParams(px(artSize), px(artSize)));
@@ -639,6 +637,7 @@ public class Launcher extends Activity {
 
         boolean running = g.id.equals(runningGame());
         TextView play = pill(running ? t("Resume", "게임 재개") : t("Play", "게임 시작"), CREAM, WHITE);
+        play.setElevation(px(2));
         play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         play.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         play.setCompoundDrawablesRelative(glyph(new float[] {4.5f, 2.5f, 13, 8, 4.5f, 13.5f}, WHITE, true), null, null, null);
@@ -658,7 +657,7 @@ public class Launcher extends Activity {
         list.setPadding(px(inset), px(14), px(inset), px(18));
         sv.addView(list); fill();
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -1, 1);
-        slp.leftMargin = px(w < 760 ? 12 : 24); body.addView(sv, slp);
+        slp.leftMargin = px(w < 760 ? 12 : 18); body.addView(sv, slp);
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         // The first D-pad action starts from Play rather than an unrelated toolbar item.
         play.setFocusedByDefault(true);
@@ -670,9 +669,12 @@ public class Launcher extends Activity {
         r.setPadding(px(14), px(12), px(12), px(12)); r.setBackground(round(0xFFE7F7F2, 16, 0));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
         String label = t("Quick play", "바로 실행");
-        words.addView(text(label, 15, READY, 700));
+        TextView quick = text(label, 15, READY, 700);
+        quick.setCompoundDrawablesRelative(glyph(new float[]{2,3,8,8,2,13,2,3,8,8,8,3,14,8,8,13,8,8}, READY, true), null, null, null);
+        quick.setCompoundDrawablePadding(px(6));
+        words.addView(quick);
         TextView hint = text(t("Skip the launcher when you open the app. To come back, press Back and select Return to launcher.",
-                 "앱을 열면 게임을 바로 시작합니다. 설정을 바꾸려면 뒤로 버튼을 누른 뒤 ‘런처로 돌아가기’를 선택하세요."), 12, TEXT2, 400);
+                 "앱을 열면 곧바로 게임이 시작돼요. 뒤로 버튼을 눌러 ‘런처로 돌아가기’를 선택할 수 있어요."), 12, TEXT2, 400);
         hint.setPadding(0, px(3), px(12), 0); hint.setLineSpacing(0, 1.17f);
         words.addView(hint); r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         Switch sw = toggle(label, prefs.getBoolean("quick_play", false));
@@ -703,6 +705,9 @@ public class Launcher extends Activity {
                 if (LauncherDriver.SECTION.equals(section) || (drv && !drvDone && s.section.equals("NPU"))) { list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section))); drvDone = true; }
                 section = s.section; TextView h = caps(section); h.setPadding(0, list.getChildCount() == 0 ? px(4) : px(18), 0, px(6)); list.addView(h);
             }
+            View line = new View(this);
+            line.setBackgroundColor(0x15153445);
+            list.addView(line, new LinearLayout.LayoutParams(-1, Math.max(1, px(.6f))));
             list.addView(row(s));
         }
         if (drv && !drvDone) list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section)));   // the GPU driver's packages: add, state, remove (LauncherDriver.java)
@@ -854,23 +859,45 @@ public class Launcher extends Activity {
     }
     void firstStartNotice(Game g, final Runnable then) {
         new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setTitle(t("Preparing shaders on first launch", "첫 실행 시 셰이더 준비"))
+            .setTitle(t("Preparing shaders on first launch", "이 드라이버로 처음 시작해요"))
             .setMessage(t(g.name + " needs to prepare shaders for this driver. Allow about 15 minutes, or longer on a slower device. "
                     + "You can leave and return without losing progress. The device may get warm.\n\n"
                     + "Choose Play now to compile while playing. You may see short pauses in new areas.",
                 "이 그래픽 드라이버에 맞춰 게임 셰이더를 준비합니다. 약 15분이 걸리며 기기에 따라 더 오래 걸릴 수 있습니다. "
                     + "준비 중에는 기기가 뜨거워질 수 있습니다. 앱에서 나가도 진행 상황이 저장됩니다.\n\n"
-                    + "준비 화면에서 바로 플레이를 선택하면 나머지는 게임 중에 처리합니다. 처음 가는 곳에서 잠깐 멈출 수 있습니다."))
+                    + "끊김을 줄이려면 준비가 끝날 때까지 기다려 주세요. ‘바로 플레이’를 누르면 게임 중에도 셰이더를 준비해요."))
             .setPositiveButton(t("Start", "시작"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface dialog, int which) { then.run(); } })
             .setNegativeButton(t("Cancel", "취소"), null).show();
     }
-    // No driver pipeline cache of the game's in internal storage: cache/<id>/pipeline.cache, where front_android.c points DM_PIPELINE_CACHE, or with a custom Vulkan
-    // driver's name after it (gfx_vk_draw.inc). pipeline.cache.keys4 beside it is the list of pipelines to make again, which a start without the driver's cache
-    // still makes slowly
+    // Only suppress the reminder for this driver's complete cache. Companion
+    // files (keys, seed lists, metadata) aren't a compiled cache. Vulkan still
+    // validates the generation and the cache contents on every launch.
     boolean firstStart(String id) {
-        File[] fs = new File(internal, "cache/" + id.toUpperCase(Locale.ROOT)).listFiles();
-        if (fs != null) for (File f : fs) { String n = f.getName(); if (n.startsWith("pipeline.cache") && !n.contains(".keys") && f.length() > 0) return false; }
-        return true;
+        String path = envFile.containsKey(LauncherDriver.KEY) ? envFile.get(LauncherDriver.KEY) : chosen.get(LauncherDriver.KEY);
+        String fp = envFile.get("DM_VK_FP_HOST");
+        String prefix = "pipeline.cache" + (fp != null && fp.startsWith("0") ? "" : ".fp0");
+        if (path != null && !path.isEmpty()) {
+            File lib = new File(path);
+            if (!lib.isAbsolute()) lib = new File(ext, path);
+            File folder = lib.getParentFile();
+            if (folder != null && new File(folder, "meta.json").isFile()) prefix += "." + folder.getName();
+            prefix += "." + lib.getName();
+        }
+        return !hasDriverCache(new File(internal, "cache/" + id.toUpperCase(Locale.ROOT)), prefix);
+    }
+    static boolean hasDriverCache(File dir, String prefix) {
+        File[] fs = dir.listFiles();
+        if (fs == null) return false;
+        java.util.regex.Pattern cache = java.util.regex.Pattern.compile(
+                java.util.regex.Pattern.quote(prefix) + "\\.g[0-9a-f]{8}(?:\\.s0)?");
+        for (File f : fs) {
+            String n = f.getName();
+            if (!cache.matcher(n).matches() || !f.isFile() || f.length() == 0) continue;
+            if (!n.endsWith(".s0")) return true;
+            File other = new File(dir, n.substring(0, n.length()-1) + "1");
+            if (other.isFile() && other.length() > 0) return true;
+        }
+        return false;
     }
     void selftest() {
         List<String> hosts = hosts(); if (hosts.isEmpty()) { toast(t("This app carries no game host", "게임을 실행할 모듈이 없습니다.")); return; }
@@ -892,7 +919,7 @@ public class Launcher extends Activity {
         catch (IOException e) { Log.w(TAG, "launcher.started.txt: " + e); }
         Intent i = new Intent(this, GameActivity.class); i.putExtra("game", id); i.putExtra("selftest", selftest);
         if (onLock) i.putExtra("show_when_locked", true);
-        startActivity(i); overridePendingTransition(0, 0);
+        handOffToGame(i);
     }
     // Play on the game that runs: the choices it can take as it runs reach it as it comes to the front (LiveSettings.java). Those it reads only at its start (the shadow
     // resolution, the language, the GPU driver, the rumble: every key not in LiveSettings.LIVE) and that changed since (launcher.started.txt, start) need a restart:
@@ -921,7 +948,23 @@ public class Launcher extends Activity {
     }
     void resume() {
         Intent i = new Intent(this, GameActivity.class); i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-        startActivity(i); overridePendingTransition(0, 0);
+        handOffToGame(i);
+    }
+    // GameActivity is singleTask with its own task affinity and process.
+    // Keep that task (including a suspended game) and retire only our entry.
+    // Back to launcher creates a fresh ACTION_RETURN without triggering quick play.
+    private void handOffToGame(Intent intent) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (android.content.ActivityNotFoundException | SecurityException failure) {
+            Log.w(TAG, "Could not open the game activity", failure);
+            toast(t("Could not open the game. Try again.", "게임 화면을 열지 못했습니다. 다시 시도하세요."));
+            return;
+        }
+        if (isTaskRoot()) finishAndRemoveTask();
+        else finish();
+        overridePendingTransition(0, 0);
     }
     ActivityManager.RunningAppProcessInfo gameProcess() {
         ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE); if (am == null) return null;
@@ -1056,6 +1099,8 @@ public class Launcher extends Activity {
         if ("Remove".equals(s)) s = t("Remove", "게임 관리");
         TextView heading = text(s.toUpperCase(Locale.ROOT), 13, READY, 700);
         heading.setLetterSpacing(UiLang.ko() ? 0.01f : 0.06f);
+        heading.setCompoundDrawablesRelative(dot(READY), null, null, null);
+        heading.setCompoundDrawablePadding(px(7));
         heading.setAccessibilityHeading(true);
         return heading;
     }
@@ -1071,7 +1116,7 @@ public class Launcher extends Activity {
         v.setFocusable(true);
         android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
         GradientDrawable ring = round(0x14000000, radius, 0);
-        ring.setStroke(px(3), 0xFF009DE0);
+        ring.setStroke(px(3), 0xFF1684B0);
         states.addState(new int[]{android.R.attr.state_focused}, ring);
         states.addState(new int[]{android.R.attr.state_pressed}, round(0x21002438, radius, 0));
         states.addState(new int[]{}, round(0, radius, 0));
@@ -1139,26 +1184,33 @@ public class Launcher extends Activity {
     static String pct(float v) { return Math.round(v * 100) + "%"; }
     static float parse(String s, float d) { try { return Float.parseFloat(s); } catch (Exception e) { return d; } }
     static int indexOf(String[] a, String v) { for (int i = 0; i < a.length; i++) if (a[i].equals(v)) return i; return -1; }
-    // The frame rates a screen refreshing hz times a second shows evenly: those that are a whole number of its refreshes (within 5 % of one: the Odin 3's panel runs a shade
-    // over 120 Hz), unlocked first; {values, labels}. hz 0 (not known): every rate. The in-game menu (GameMenu.java) asks with the refresh the game measures
+    // The display can change modes between the launcher and gameplay. Never
+    // discard a saved limit or round a profile's 30 fps to 24 on a 144 Hz panel.
     static final int[] FPS_RATES = {60, 40, 30, 24, 20};
-    static String[][] fpsChoices(float hz) {
-        List<String> v = new ArrayList<>(), l = new ArrayList<>(); v.add("0"); l.add(t("Unlocked", "제한 해제"));
-        for (int f : FPS_RATES) { double n = hz / f; long k = Math.round(n); if (hz <= 0 || (k >= 1 && Math.abs(n - k) < 0.05)) { v.add(Integer.toString(f)); l.add(f + " fps"); } }
-        return new String[][] {v.toArray(new String[0]), l.toArray(new String[0])};
+    static String[][] fpsChoices() {
+        String[] values = new String[FPS_RATES.length + 1], labels = new String[values.length];
+        values[0] = "0"; labels[0] = t("Unlocked", "제한 해제");
+        for (int i = 0; i < FPS_RATES.length; i++) {
+            values[i + 1] = Integer.toString(FPS_RATES[i]);
+            labels[i + 1] = values[i + 1] + " FPS";
+        }
+        return new String[][] {values, labels};
     }
-    // The refresh the game's window gets: the display's fastest mode at its size, up to the system's peak refresh setting where it can be read (Android picks the mode in
-    // that range; the game asks for none). Display.getRefreshRate alone is the mode in use now, which a phone may lower while the launcher sits still
+    static Setting frameRateSetting(float hz, String preset) {
+        String note = t("Game frame limit before frame generation.", "프레임 생성 전의 목표값이에요.");
+        if (hz > 0 && !Float.isInfinite(hz)) {
+            note += String.format(Locale.ROOT, t(" Launcher display %.0f Hz. The game may use a different rate.",
+                " 현재 런처는 %.0fHz로 표시돼요. 게임에서는 달라질 수 있어요."), hz);
+        }
+        Setting s = new Setting("DM_FPS_CAP", "choice", "Game", t("Frame rate", "프레임 제한"), note);
+        String[][] choices = fpsChoices();
+        s.values = choices[0]; s.labels = choices[1];
+        s.def = indexOf(s.values, preset) >= 0 ? preset : "30";
+        return s;
+    }
     float screenHz() {
         try {
-            android.view.Display d = getWindowManager().getDefaultDisplay(); android.view.Display.Mode cur = d.getMode();
-            float peak = 0; try { peak = android.provider.Settings.System.getFloat(getContentResolver(), "peak_refresh_rate", 0f); } catch (RuntimeException e) { peak = 0; }
-            float best = 0;
-            for (android.view.Display.Mode m : d.getSupportedModes()) {
-                if (m.getPhysicalWidth() != cur.getPhysicalWidth() || m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
-                float r = m.getRefreshRate(); if ((peak <= 0 || r <= peak + 0.5f) && r > best) best = r;
-            }
-            return best > 0 ? best : d.getRefreshRate();
+            return getWindowManager().getDefaultDisplay().getRefreshRate();
         } catch (RuntimeException e) { return 0; }
     }
     String fixedBy(Setting s) { return envFile.containsKey(s.key) ? s.key : s.alias != null && envFile.containsKey(s.alias) ? s.alias : null; }   // the env.txt variable that fixes the setting, if any

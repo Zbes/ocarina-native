@@ -232,6 +232,7 @@ static void *prep_thread(void *p) {
     (void)p; pthread_setname_np(pthread_self(), "prep");
     int vk_prewarm_first(void);
     int r = vk_prewarm_first();
+    LOG("[perf] prewarm=%d driver=%s", r, vk_driver_name() ? "custom" : "system");
     if (r == 1) LOG("start-up list: compiled before the game; the game starts now");
     if (r == 2) LOG("start-up list: Play now: the game starts; the rest compiles beside play");
     if (atomic_load(&g_state) == ST_PREP) atomic_store(&g_state, ST_GAME);
@@ -497,25 +498,14 @@ static void rrect(float x0, float y0, float x1, float y1, float r, uint32_t argb
     JNIEnv *e = g_env; if (!g_drawRRect) { rect(x0, y0, x1, y1, argb); return; }
     (*e)->CallVoidMethod(e, g_paint, g_setColor, (jint)argb); (*e)->CallVoidMethod(e, g_canvas, g_drawRRect, (jfloat)x0, (jfloat)y0, (jfloat)x1, (jfloat)y1, (jfloat)r, (jfloat)r, g_paint);
 }
-static void grouped(char *out, size_t n, long long v) {   // 13792 → "13,792"
-    char d[32]; int k = snprintf(d, sizeof d, "%lld", v < 0 ? -v : v), o = 0;
-    if (v < 0 && o < (int)n - 1) out[o++] = '-';
-    for (int i = 0; i < k && o < (int)n - 1; i++) { out[o++] = d[i]; if ((k - 1 - i) % 3 == 0 && i < k - 1 && o < (int)n - 1) out[o++] = ','; }
-    out[o] = 0;
-}
-// The start-up list's compile before the game (prep_thread): what it is, how far, that it comes once, and Play now (prep_input), which starts the game with the rest
-// beside play. Compact (2026-12-16): the whole of it in the top half of a 16:9 screen
-static float g_prep_btn[4];   // Play now, as fractions of the screen: x0 y0 x1 y1 (x1 0 while it is not shown)
-int vk_prewarm_progress(int *done, int *total);   // gfx_vk_draw.inc: the start-up list's compile, 0 while it has none
-static float prep_draw(float u, float y) {
-    int vk_prewarm_progress(int *done, int *total); double vk_prewarm_secs(void);
-    int d = 0, n = 0;
-    if (!vk_prewarm_progress(&d, &n) || n <= 0) { g_prep_btn[2] = 0; text("Loading the game...", u, y, 0.55f * u, 0xFFFFD080); return y + 0.8f * u; }
-    text("Preparing the game for this phone's GPU", u, y, 0.75f * u, 0xFFFFFFFF); y += 0.6f * u;
-    float x1 = (float)g_ext2.width - u, w = x1 - u;
-    rrect(u, y, x1, y + 0.22f * u, 0.11f * u, 0xFF2A2A2E); rrect(u, y, u + w * (float)d / (float)n, y + 0.22f * u, 0.11f * u, 0xFF3DDC84); y += 0.95f * u;
-    double s = vk_prewarm_secs(); char a[32], b[32], line[256], left[64] = "";
-    grouped(a, sizeof a, d); grouped(b, sizeof b, n);
+// The bitmap is rendered by the same UI code as the launcher. Only normalized
+// hit coordinates cross over to the touch window on Android's UI thread.
+static _Atomic float g_prep_btn[4];
+int vk_prewarm_progress(int *done, int *total);
+static void prep_draw(float u, int d, int n) {
+    double vk_prewarm_secs(void);
+    double s = vk_prewarm_secs();
+    int minutes = 0;
     // the minutes left at the pace of the graphics pipelines over the last two minutes. Not before them: the compute pipelines come first, quick ones (or what an
     // earlier start left in the cache: 4,000 in 3 s after a stop, when the pace since the start said "about 1 min left" of 10) and then the largest kernels one at a
     // time (on the Odin 3, 250 pipelines in two minutes, which would have said 80 minutes), while the graphics pipelines go at a steady pace
@@ -525,18 +515,47 @@ static float prep_draw(float u, float y) {
     if (d >= cc && (hn == 0 || s - hlast >= 10)) { if (hn == 16) { memmove(ht, ht + 1, 15 * sizeof *ht); memmove(hd, hd + 1, 15 * sizeof *hd); hn--; } ht[hn] = s; hd[hn++] = d; hlast = s; }
     int o = 0; while (o < hn - 1 && s - ht[o + 1] >= 120) o++;   // the newest sample two minutes old or more (or the first)
     if (hn > 1 && d > hd[o] && d < n && s - ht[o] >= 30) {
-        int m = (int)((s - ht[o]) * (n - d) / (d - hd[o]) / 60.0 + 0.5); snprintf(left, sizeof left, "  \u00b7  about %d min left", m < 1 ? 1 : m); }
-    snprintf(line, sizeof line, "%s of %s pipelines  \u00b7  %d min so far%s", a, b, (int)(s / 60.0), left);
-    text(line, u, y, 0.55f * u, 0xFFE0E0E0); y += 0.75f * u;
-    text("Once after installing, a driver change or some updates. You can leave and come back: what is done is kept.", u, y, 0.45f * u, 0xFFA0A0A0); y += 0.6f * u;
-    // Play now: a cream pill, as the launcher's Play, and what it costs beside it
-    float bw = 4.6f * u, bh = 1.05f * u, H = (float)g_ext2.height, W = (float)g_ext2.width;
-    rrect(u, y, u + bw, y + bh, bh / 2, 0xFFFDF3DC);
-    text("\u25B6  Play now", u + 0.62f * u, y + 0.69f * bh, 0.5f * u, 0xFF0B0B0C);
-    text("A, Start or a tap: the game starts now and the rest compiles while you play,", u + bw + 0.5f * u, y + 0.42f * bh, 0.42f * u, 0xFFA0A0A0);
-    text("with short stops in places seen first and a warmer phone until it is done.", u + bw + 0.5f * u, y + 0.88f * bh, 0.42f * u, 0xFFA0A0A0);
-    g_prep_btn[0] = (u - 0.3f * u) / W; g_prep_btn[1] = (y - 0.3f * u) / H; g_prep_btn[2] = (u + bw + 0.3f * u) / W; g_prep_btn[3] = (y + bh + 0.3f * u) / H;
-    return y + bh + 0.5f * u;
+        minutes = (int)((s - ht[o]) * (n - d) / (d - hd[o]) / 60.0 + 0.5);
+        if (minutes < 1) minutes = 1;
+    }
+    JNIEnv *e = g_env;
+    jobject act = g_app->activity->clazz;
+    static jmethodID draw;
+    static int unavailable;
+    if (!draw && !unavailable) {
+        jclass cl = (*e)->GetObjectClass(e, act);
+        if (cl) {
+            draw = (*e)->GetMethodID(e, cl, "drawPreparation", "(Landroid/graphics/Canvas;IIIIZ)[F");
+            (*e)->DeleteLocalRef(e, cl);
+        }
+        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        unavailable = !draw;
+    }
+    if (draw && !unavailable) {
+        jfloatArray target = (jfloatArray)(*e)->CallObjectMethod(e, act, draw, g_canvas, d, n, (jint)s, minutes,
+            (jboolean)(vk_driver_name() != NULL));
+        if (!(*e)->ExceptionCheck(e) && target && (*e)->GetArrayLength(e, target) == 4) {
+            jfloat r[4];
+            (*e)->GetFloatArrayRegion(e, target, 0, 4, r);
+            (*e)->DeleteLocalRef(e, target);
+            if (!(*e)->ExceptionCheck(e)) {
+                g_prep_btn[0] = r[0]; g_prep_btn[1] = r[1]; g_prep_btn[3] = r[3]; g_prep_btn[2] = r[2];
+                return;
+            }
+        } else if (target) (*e)->DeleteLocalRef(e, target);
+        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        unavailable = 1;
+        LOG("[front] preparation canvas unavailable");
+    }
+    // Keep Play now available on an older Java front end.
+    (*e)->CallVoidMethod(e, g_canvas, g_drawColor, (jint)0xFFF4F8F6);
+    char progress[128];
+    snprintf(progress, sizeof progress, "Preparing shaders   %d of %d", d, n);
+    text(progress, u, 5*u, u, 0xFF142F42);
+    float w = (float)g_ext2.width, h = (float)g_ext2.height;
+    rrect(u, 8*u, 8*u, 10*u, u, 0xFFD43648);
+    text("Play now", 2*u, 9.3f*u, .8f*u, 0xFFFFFFFF);
+    g_prep_btn[0] = u/w; g_prep_btn[1] = 8*u/h; g_prep_btn[3] = 10*u/h; g_prep_btn[2] = 8*u/w;
 }
 // Play now from the start screen: A or Start (as the controller's face buttons are set), or a tap on its button. The key's release starts it, so the game never sees it.
 // Taps come from the touch controls' window (Gamepad.java, n_prep_tap), which covers the screen and takes every touch; the activity's own only where it is not shown
@@ -563,11 +582,21 @@ static int32_t prep_input(struct android_app *app, AInputEvent *ev) {
     if (how) prep_now(how);
     return 1;
 }
+static uint64_t mono_ns(void);
+static uint64_t status_next;
 static void status_draw(void) {
     if (!g_sc || !g_stgp) return;
     static uint32_t cw, ch; if ((cw != g_ext2.width || ch != g_ext2.height) && status_canvas(g_ext2.width, g_ext2.height)) { cw = g_ext2.width; ch = g_ext2.height; }
     if (!g_bmp) return;
     JNIEnv *e = g_env; int st = atomic_load(&g_state);
+    // A full-resolution CPU bitmap upload can otherwise run every game-loop
+    // poll before the first frame. Never rewrite staging while the GPU reads it.
+    static int previous = -1;
+    uint64_t now = mono_ns();
+    if (st == previous && now < status_next) return;
+    if (vkWaitForFences(g_dev, 1, &g_fence, 1, 0) != VK_SUCCESS) return;
+    previous = st;
+    status_next = now + (st == ST_PREP ? 200000000ull : 400000000ull);
     // While the game loads (the host starting, the game up before its first picture, a start-up list with nothing to compile): black, as a console shows nothing
     // between its menu and a game's first picture. It showed the app's name, "Loading the game...", the state, the frames so far and the log's last line, DroidPlay's
     // debug screen, until 2026-12-16. The compile before the game (Play now), the self test and a crash keep their words
@@ -581,13 +610,17 @@ static void status_draw(void) {
     static const uint32_t bg[] = {0xFF101820, 0xFF101820, 0xFF0E3B1E, 0xFF4A1010, 0xFF101820, 0xFF202020, 0xFF4A1010, 0xFF101820, 0xFF0B0B0C};
     (*e)->CallVoidMethod(e, g_canvas, g_drawColor, (jint)bg[st]);
     float u = (float)(g_ext2.width < g_ext2.height ? g_ext2.width : g_ext2.height) / 20.f, y = 2.2f * u;
-    if (st == ST_PREP) { y = 1.7f * u; text("Ocarina Native", u, y, 1.0f * u, 0xFFFFFFFF); y += 0.6f * u; }   // the compile's screen compact (prep_draw)
-    else { text("Ocarina Native", u, y, 1.4f * u, 0xFFFFFFFF); y += 1.6f * u; }   // the app's name on the screen a game starts behind, as the launcher and the game apps say it
+    if (st == ST_PREP) {
+        prep_draw(u, pd, pn);
+        int warn; const char *note = vk_driver_note(&warn);
+        if (note && warn) text(note, u, (float)g_ext2.height-0.4f*u, 0.45f*u, 0xFF9C3415);
+        goto shown;
+    }
+    text("Ocarina Native", u, y, 1.4f * u, 0xFFFFFFFF); y += 1.6f * u;
     static const char *what[] = {"starting", "self test running", "self test PASSED", "self test FAILED", "game running", "host finished", "host crashed: see log.txt", "NVN picture check",
                                  "preparing"};
     char line[256];
-    if (st == ST_PREP) { y += 0.9f * u; y = prep_draw(u, y); }
-    else { snprintf(line, sizeof line, "state: %s", what[st]); text(line, u, y, 0.9f * u, 0xFFE0E0E0); y += 1.2f * u; }
+    { snprintf(line, sizeof line, "state: %s", what[st]); text(line, u, y, 0.9f * u, 0xFFE0E0E0); y += 1.2f * u; }
     if (st == ST_PASS) { text("Switch code ran natively: x18 slots, TLS, gates, imports, threads", u, y, 0.6f * u, 0xFFB0FFB0); y += 0.9f * u; }
     if (g_demo_frames) { snprintf(line, sizeof line, "NVN \u2192 Vulkan picture path: %d frames presented", g_demo_frames); text(line, u, y, 0.6f * u, 0xFFB0FFB0); y += 0.9f * u; }
     if (st == ST_GAME) {
@@ -609,8 +642,7 @@ shown:;
         else for (uint32_t x = 0; x < g_ext2.width; x++) { d[4 * x] = s[4 * x + 2]; d[4 * x + 1] = s[4 * x + 1]; d[4 * x + 2] = s[4 * x]; d[4 * x + 3] = s[4 * x + 3]; }
     }
     AndroidBitmap_unlockPixels(e, g_bmp);
-    // present
-    vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
+    // The status fence was already checked before the staging write.
     uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return;
     vkResetFences(g_dev, 1, &g_fence);
@@ -1179,6 +1211,34 @@ static int fg_timeout(void) {
     return ms<4 ? (int)ms : 4;
 }
 
+// Android presentation timings, in CPU wall time. No extra GPU waits.
+// Group statistics after unlocking the source, excluding generated outputs.
+static struct present_stats {
+    uint64_t start, last, gap, fence, acquire, record, queue, present, finish;
+    unsigned count, slow, timeout, direct;
+} ps;
+
+static void present_sample(uint64_t start, uint64_t ready, uint64_t acquired, uint64_t submit_start,
+                           uint64_t queued, uint64_t presented, uint64_t end, int direct) {
+    if (!ps.start) ps.start = start;
+    if (ps.last) {
+        uint64_t gap = queued - ps.last;
+        if (gap > ps.gap) ps.gap = gap;
+        if (gap > 50000000ull) ps.slow++;
+    }
+    ps.last = queued;
+    ps.count++; ps.direct += direct;
+    ps.fence += ready - start; ps.acquire += acquired - ready; ps.record += submit_start - acquired;
+    ps.queue += queued - submit_start; ps.present += presented - queued; ps.finish += end - presented;
+    if (end - ps.start < 5000000000ull) return;
+    double to_ms = 1e-6 / ps.count;
+    LOG("[perf] driver=%s samples=%u gap_max_ms=%.1f gaps_over50=%u acquire_timeouts=%u direct_copies=%u "
+        "prev_fence_ms=%.2f acquire_ms=%.2f record_ms=%.2f submit_ms=%.2f present_ms=%.2f finish_ms=%.2f",
+        vk_driver_name() ? "custom" : "system", ps.count, ps.gap*1e-6, ps.slow, ps.timeout, ps.direct,
+        ps.fence*to_ms, ps.acquire*to_ms, ps.record*to_ms, ps.queue*to_ms, ps.present*to_ms, ps.finish*to_ms);
+    ps = (struct present_stats){.start=end, .last=queued};
+}
+
 static int frame_draw(void) {
     int st = atomic_load(&g_state);
     sc_follow_window();
@@ -1200,8 +1260,12 @@ static int frame_draw(void) {
         if (!vkb_frame_lock(&fr)) return 0;
         if (fr.n == g_shown || sc_encoding(fr.fmt)) { vkb_frame_unlock(); return 1; }
     }
+    uint64_t start=mono_ns();
     vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
+    uint64_t ready=mono_ns();
     uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, extra ? 0 : 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
+    uint64_t acquired=mono_ns();
+    if (!extra && r == VK_TIMEOUT && ++ps.timeout == 1) LOG("[perf] acquire_timeout_ms=100");
     if (r == VK_ERROR_OUT_OF_DATE_KHR) g_sc_stale = 1;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (!extra) vkb_frame_unlock();
@@ -1228,8 +1292,11 @@ static int frame_draw(void) {
     VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{fr.crop[0], fr.crop[1], 0}, {fr.crop[0] + cw, fr.crop[1] + ch, 1}},
                       .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
     if (fr.flip) { bl.srcOffsets[0].y = fr.crop[1] + ch; bl.srcOffsets[1].y = fr.crop[1]; }   // the window image is stored bottom-up (NVN's lower-left origin)
-    if (!generated && !fr.flip && fr.fmt==g_fmt && cw==dw && ch==dh &&
+    // Use the original filtered blit on the system driver, including 1:1.
+    int direct = 0;
+    if (!generated && !fr.flip && fr.fmt==g_fmt && cw==dw && ch==dh && vk_driver_name() &&
         fr.crop[0]>=0 && fr.crop[1]>=0 && (int64_t)fr.crop[0]+cw<=fr.w && (int64_t)fr.crop[1]+ch<=fr.h) {
+        direct=1;
         VkImageCopy cp={.srcSubresource=bl.srcSubresource,.srcOffset=bl.srcOffsets[0],.dstSubresource=bl.dstSubresource,
             .dstOffset=bl.dstOffsets[0],.extent={(uint32_t)dw,(uint32_t)dh,1}};
         vkCmdCopyImage(g_cb,fr.img,VK_IMAGE_LAYOUT_GENERAL,g_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cp);
@@ -1249,6 +1316,7 @@ static int frame_draw(void) {
                        .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done[idx]};
     vs_read(); uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
+    uint64_t submit_start = mono_ns();
     pthread_mutex_lock(&vkb()->qmu);
     VkResult submit = vkQueueSubmit(g_q, 1, &si, g_fence);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = vkb()->has_display_timing ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done[idx], .swapchainCount = 1,
@@ -1256,6 +1324,7 @@ static int frame_draw(void) {
     uint64_t queued = mono_ns();
     r = submit == VK_SUCCESS ? vkQueuePresentKHR(g_q, &pi) : submit;
     pthread_mutex_unlock(&vkb()->qmu);
+    uint64_t presented = mono_ns();
     if (submit != VK_SUCCESS) {
         // A failed submit leaves the reset fence unsignalled forever.
         g_submit_broken=1;
@@ -1273,7 +1342,11 @@ static int frame_draw(void) {
         if (!extra) vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
     }
     if (extra) fg_state.real.img=VK_NULL_HANDLE;
-    else { g_shown=fr.n; vkb_frame_unlock(); }
+    else {
+        g_shown=fr.n; vkb_frame_unlock();
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
+            present_sample(start, ready, acquired, submit_start, queued, presented, mono_ns(), direct);
+    }
     return 1;
 }
 
@@ -1567,6 +1640,8 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
     int game = atomic_load(&g_state) == ST_GAME;
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
+            status_next = 0;
+            ps = (struct present_stats){0};
             // a window that comes back (Home and back to the game) has a new swapchain with nothing in it: the newest frame is shown again, which a game held in the
             // background would not do itself (the picture stayed black until it went on)
             if (app->window) { if (g_started) { vk_window_up(app->window); g_shown = 0; } else vk_window_first(app->window); }
@@ -1579,7 +1654,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         case APP_CMD_LOST_FOCUS: gamepad_reset(); if (game && !atomic_load(&g_side)) dm_focus_set(2); break;
         // AutoTDP (autotdp.c) gives the device its own clocks back before anything else: the activity's onPause waits for this, at most 1.5 s
         case APP_CMD_PAUSE: dm_autotdp_foreground(0); fg_reset(); { void vk_gpu_turbo_off(void); vk_gpu_turbo_off(); } vkb_pipeline_cache_save(); atomic_store(&g_bg, 1); if (game) { dm_focus_set(3); hold_sync(); void dm_slow_flush(void); dm_slow_flush(); } break;
-        case APP_CMD_RESUME: fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
+        case APP_CMD_RESUME: status_next=0; ps=(struct present_stats){0}; fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
         case APP_CMD_STOP: dm_autotdp_foreground(0); break;
         default: break;
     }

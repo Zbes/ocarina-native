@@ -18,7 +18,29 @@ public final class RunLogTest {
     }
 
     public static void main(String[] args) throws Exception {
-        String frame = "[  34.567] [fg] source_fps=30 present_fps=60 generated=30 skipped=0 size=1280x720";
+        // Match log_reader("%8.3f"), LOG("[dm] ...") and native FG reports.
+        String prefix = "[  34.567] [dm] ";
+        String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
+        for (String diagnostic : new String[] {
+                "[perf] driver=system fps=10.06",
+                "[RED] [fg] fallback=original size=1280x720 format=44 reason=unsupported_or_setup",
+                "vulkan: Adreno (TM) 830, API 1.3.0, driver 0x123, vendor 0x5143 device 0x1",
+                "[vk] driver ID 18: turnip, Mesa 25.0",
+                "[vk] GPU busy 53.09 ms per frame over the last 300 frames (600 command buffers in all)",
+                "[vk] the GPU idle between chunks: in a frame 5.00 ms a frame",
+                "[nvn] frame rate: fixed at 30 fps: each frame held 4 refreshes of the 120 Hz screen (30.0 fps)",
+                "[nvn] on-screen up to frame 300: 300 frames, dropped 15 (discarded 0), p99 85.00 ms"}) {
+            require((prefix + diagnostic).equals(RunLog.event(prefix + diagnostic)));
+            require(("[dm] " + diagnostic).equals(RunLog.event("[dm] " + diagnostic)));
+        }
+        String timing = prefix + "[nvn] timing up to frame 300: frame time p50 43.15 / p95 54.00 / max 109.01 ms (300 frames);";
+        String interval = prefix + "[nvn] frame interval up to frame 300: >33.3ms 164 / 300 frames, p99 88.55 ms";
+        require(RunLog.event(timing).contains("43.15, p95 54.00, max 109.01"));
+        require(RunLog.event(interval).contains("164 of 300 frames"));
+        require(RunLog.event(prefix + "[vk] frame 300: write-backs whole 0 / changed bytes only 3 (21 KB) / nothing changed 0")
+                .contains("whole 0, changed bytes only 3 (21 KB), nothing changed 0"));
+        require(RunLog.event(prefix + "[nvn] unlisted event") == null);
+        require(RunLog.event(prefix + "[dm] [perf] repeated prefix") == null);
         require(frame.equals(RunLog.event(frame)));
         require(RunLog.event("[RED] [fg] no compatible format") != null);
         require(RunLog.event("[  2.000] [RED] [npu] slow run") != null);
@@ -28,14 +50,23 @@ public final class RunLogTest {
                 "email@example.org", "game.nup", "archive.zip", "ACCESS_TOKEN=hidden", "prod.keys",
                 "0123456789abcdef0123456789abcdef", "keyboard input", "password", "\rforged", "name\u0000end"}) {
             require(RunLog.event("[RED] [npu] " + privateText) == null);
+            require(RunLog.event(prefix + "[perf] " + privateText) == null);
+            require(RunLog.event(timing + " " + privateText) == null);
+            require(RunLog.event(interval + " " + privateText) == null);
         }
         require(RunLog.event("random guest supplied [fg] line") == null);
         Path dir = Files.createTempDirectory("run-log");
         Path current = dir.resolve("log.txt"), previous = dir.resolve("log.prev.txt"), other = dir.resolve("env.txt");
         try {
             require(capture(dir.toFile()).contains("Unavailable"));
+            Files.write(current, new byte[0]);
+            Files.write(previous, (prefix + "[perf] /private/file\n" + prefix + "[fg] partial").getBytes(StandardCharsets.UTF_8));
+            String empty = capture(dir.toFile());
+            require(empty.contains("Selected records: 0\nSource file is empty."));
+            require(empty.contains("Selected records: 0\nNo complete matching diagnostics"));
+            require(!empty.contains("private") && !empty.contains("partial"));
             Files.write(other, "[perf] never export settings\n".getBytes(StandardCharsets.UTF_8));
-            Files.write(previous, "[perf] previous\r\n[npu] ignored partial".getBytes(StandardCharsets.UTF_8));
+            Files.write(previous, (prefix + "[perf] previous\r\n[npu] ignored partial").getBytes(StandardCharsets.UTF_8));
             try (RandomAccessFile f = new RandomAccessFile(current.toFile(), "rw")) {
                 f.writeBytes("[front] beginning\n");
                 f.seek(RunLog.HEAD + 32);

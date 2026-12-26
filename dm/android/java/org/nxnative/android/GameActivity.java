@@ -25,6 +25,14 @@ import java.util.Locale;
 // bars come back for a swipe from the edge and slide away again, and the touch controls' insets (Gamepad.onApplyWindowInsets)
 // then see the whole screen.
 public class GameActivity extends NativeActivity {
+    private final float[] prepButton = new float[4];
+    // front_android.c prep_draw. The Canvas belongs to the native looper.
+    public float[] drawPreparation(android.graphics.Canvas canvas, int done, int total,
+                                   int seconds, int minutes, boolean custom) {
+        ConsoleArt.preparation(canvas, UiLang.ko(), done, total, seconds, minutes, custom, prepButton);
+        return prepButton;
+    }
+
     @Override protected void onCreate(Bundle b) {
         UiLang.init(this);
         base();   // before super.onCreate loads the host, which reads its environment as it starts
