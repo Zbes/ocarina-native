@@ -73,11 +73,22 @@ public class GameActivity extends NativeActivity {
     private final Runnable sample = new Runnable() {
         @Override public void run() {
             if (Gamepad.view == null) { clock.postDelayed(this, 1000); return; }
-            long now = SystemClock.elapsedRealtime(), frames = Gamepad.nativeFrames(), output = Gamepad.outputCount();
+            long now = SystemClock.elapsedRealtime(), frames = Gamepad.nativeFrames(), output = Gamepad.nativeSubmissions();
             if (lastTime != 0 && now > lastTime && frames >= lastFrame) {
                 Gamepad.nativeUpscalerInfo(dimensions);
                 float gpu = frames > lastFrame ? Gamepad.nativeGpuMs() : -1f;
                 float shown = org.nxnative.android.hud.FrameStats.rate(lastOutput, output, now - lastTime);
+                // Only read live settings once the game has started. A read
+                // never applies a preference or consumes an NPU HUD sample.
+                if (frames > 0) {
+                    long prewarm = Gamepad.nativePrewarm();
+                    Gamepad.nativeLog("[perf] fps_cap=" + Gamepad.nativeFrameRate(-1)
+                        + " upscaler_id=" + Gamepad.nativeUpscaler(-1)
+                        + " npu_setting=" + Gamepad.nativeLive(GameMenu.LV_NPU, -1)
+                        + " fg_enabled=" + (Gamepad.outputCount() >= 0 ? 1 : 0)
+                        + " warm_done=" + (prewarm < 0 ? prewarm : prewarm >>> 32)
+                        + " warm_total=" + (prewarm < 0 ? 0 : prewarm & 0xffffffffL));
+                }
                 Gamepad.nativeLog(String.format(Locale.ROOT,
                     "[perf] window_ms=%d source_fps=%.2f present_fps=%.2f gpu_ms=%.2f refresh_hz=%.2f input=%dx%d output=%dx%d",
                     now - lastTime, (frames - lastFrame) * 1000.0 / (now - lastTime), shown, gpu,
@@ -157,8 +168,9 @@ final class GameLogs {
                         out.write("Android SDK " + android.os.Build.VERSION.SDK_INT + " | " + android.os.Build.MODEL + "\n");
                         out.write("Filtered diagnostics for the current and previous game sessions.\n");
                         out.write("source_fps counts game frames. A negative GPU time means no reading.\n");
-                        out.write("present_fps counts successful Vulkan submissions with frame generation. NaN means unavailable.\n");
-                        RunLog.write(dir, out);
+                        out.write("present_fps counts accepted Vulkan presents, including generated frames. It does not measure scanout.\n");
+                        out.write("upscaler_id 0 game, 1 bicubic, 2 SGSR, 3 FSR1, 4 bilinear. npu_setting reports the switch only.\n");
+                RunLog.write(dir, out);
                     }
                     written = true;
                 } catch (Exception e) {
