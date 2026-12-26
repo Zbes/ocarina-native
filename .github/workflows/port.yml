@@ -75,14 +75,15 @@ jobs:
           adb shell settings put system user_rotation 1
           curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk' -o /tmp/previous.apk
           echo 'adcf53f79e00ea5340be70d71b27b210d9dc89f141027f4eae8eef2a8329c0e8  /tmp/previous.apk' | sha256sum -c -
-          python3 -u dm/android/tests/verify_launcher.py delivery/ocarina-native-z-0.2.apk /tmp/previous.apk
+          sleep 12
+          python3 -u ci/upgrade.py delivery/ocarina-native-z-0.2.apk /tmp/previous.apk || { adb logcat -b crash -d; adb shell dumpsys window | grep mCurrentFocus; exit 1; }
       - name: Record test screens without any game data
         if: always()
         run: |
           for item in home settings setup update; do
             if test -s "/tmp/$item.png"; then
               echo "SCREEN-$item"
-              convert "/tmp/$item.png" -resize 860x -quality 86 jpg:- | base64 || true
+              if command -v convert; then convert "/tmp/$item.png" -resize 860x -quality 86 jpg:- | base64; else base64 "/tmp/$item.png"; fi
               echo "END-$item"
             fi
           done
