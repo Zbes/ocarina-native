@@ -4,7 +4,11 @@
 // square-root colour (Ocarina of Time's pre-pass a335c1db6270c355), close to the gamma-2 space these filters are made for, and its output linear colour: the last pass squares
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;
+#ifdef UP_SGSR_DIRECT
+layout(set = 0, binding = 1, r11f_g11f_b10f) uniform writeonly image2D dst;
+#else
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+#endif
 layout(push_constant) uniform P { uvec4 con0, con1, con2, con3; uvec2 size; float sharp; uint flags; } pc;
 // No negative (a filter's overshoot below black; the output's unsigned format has none) and no NaN (one spreads through every later blur of the game's)
 void up_store(ivec2 p, vec3 c) {

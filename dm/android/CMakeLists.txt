@@ -69,6 +69,10 @@ add_custom_command(OUTPUT ${GEN}/shaders/fg_warp8.comp.inc
   COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_UNORM=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp -o ${GEN}/shaders/fg_warp8.comp.inc
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp)
 list(APPEND SHADER_INC ${GEN}/shaders/fg_warp8.comp.inc)
+add_custom_command(OUTPUT ${GEN}/shaders/up_sgsr_direct.comp.inc
+  COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DUP_SGSR_DIRECT=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_sgsr.comp -o ${GEN}/shaders/up_sgsr_direct.comp.inc
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_sgsr.comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
+list(APPEND SHADER_INC ${GEN}/shaders/up_sgsr_direct.comp.inc)
 
 # Host sources: every dm/host/*.c, as the Mac Makefile's wildcard, less the ones Android replaces
 file(GLOB HOST_C ${DM}/host/*.c)
@@ -99,8 +103,8 @@ add_compile_options(-fsigned-char)
 
 # The replay records every draw on the game's render thread (descriptor writes, pipeline and view lookups, vertex and uniform copies): -O2 there, after the target's -O1
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gfx_vk.c PROPERTIES COMPILE_OPTIONS "-O2" OBJECT_DEPENDS "${SHADER_INC}")
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/front_android.c PROPERTIES OBJECT_DEPENDS "${SHADER_INC}")   # hud.vert, hud.frag: the performance overlay's blend
-set_source_files_properties(${DM}/gfx/nvn/hle_nvn.c PROPERTIES COMPILE_OPTIONS "-fno-omit-frame-pointer")   # frame records: DM_NVN_SIZE_TRACE walks the game's call chain from them
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/front_android.c PROPERTIES COMPILE_OPTIONS "-O2" OBJECT_DEPENDS "${SHADER_INC}")   # hud.vert, hud.frag: the performance overlay's blend
+set_source_files_properties(${DM}/gfx/nvn/hle_nvn.c PROPERTIES COMPILE_OPTIONS "-O2;-fno-omit-frame-pointer")   # frame records: DM_NVN_SIZE_TRACE walks the game's call chain from them
 add_library(dmcore OBJECT ${HOST_C} ${GFX_C} ${ANDROID_C} ${ASM_ELF} ${SHADER_INC})
 add_dependencies(dmcore game_profile build_stamp)
 target_include_directories(dmcore PUBLIC

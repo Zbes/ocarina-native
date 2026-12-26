@@ -3119,7 +3119,7 @@ static VkRenderPass rp_get(const rp_key *k);
 // hundreds of MB in the driver's compiler), and each has its own marker for the crash guard (pk_guard.h)
 static uint64_t ph_avail_mib(void);   // gfx_vk_pheavy.inc
 typedef struct { uint8_t *all; size_t cnt; _Atomic size_t next; _Atomic int made, had, bad, wrong, nomesh, kern, lf, left, held; int n, rep, skip, seed; uint64_t t0;
-                 char *ck; size_t ccnt; _Atomic size_t cnext; _Atomic int cmade, chad, cbad; } pw_job;   // ck: the compute shaders' keys (ck_load), made first
+                 char *ck; size_t ccnt, early_graphics; _Atomic int cmade, chad, cbad; } pw_job;   // ck: the compute shaders' keys (ck_load)
 static pw_job g_pw;
 static void pw_cs_one(const char *key, int keep);   // after the dispatch code
 static size_t ck_load(char **keys);
@@ -3249,7 +3249,8 @@ static int pw_hot(void) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_PREWARM_THERMAL"); on = e && *e == '1'; }
     return on && dm_thermal_now() >= PW_HOT;
 }
-static int pw_taken(void) { return atomic_load(&g_pw.cnext) >= g_pw.ccnt && atomic_load(&g_pw.next) >= g_pw.cnt; }
+#include "pw_order.h"
+static int pw_taken(void) { return atomic_load(&g_pw.next) >= g_pw.ccnt + g_pw.cnt; }
 int vk_prewarm_state(void) { return atomic_load(&g_pw_state); }
 // The list compiles something the driver's cache doesn't have: a seed (the first start of a host build, or of a cache the driver refused). Without one it only makes
 // again, from the cache, the pipelines this device's play made before (3,200 in about 35 s on the Odin 3, at every start): the overlay's PREP row is shown only for a
@@ -3267,7 +3268,7 @@ static void *pw_worker(void *arg) {
         if (atomic_load(&g_pw_beside)) {   // Play now: beside play from here on
             if (!t_pw_nice) { t_pw_nice = 1; setpriority(PRIO_PROCESS, (id_t)gettid(), 10); }
             if (w >= atomic_load(&g_pw_beside_nw) && !pw_taken()) break;
-        }   // the compute pipelines first: a scene's entry waits for them on the replay thread, while a graphics pipeline's draw may wait in the background (apipe_rule.h)
+        }   // Local compute goes first: the replay thread waits for it on scene entry.
         if (w && pw_hot() && !pw_taken()) {   // the device hot: the first worker goes on alone until it has cooled (pw_hot)
             if (atomic_fetch_add(&g_pw.held, 1) == 0) LOG("[vk] start-up list: thermal state %d: the workers but the first wait until it is below %d (DM_VK_PREWARM_THERMAL=1)", dm_thermal_now(), PW_HOT);
             while (pw_hot() && !pw_taken()) usleep(1000000);
@@ -3277,9 +3278,11 @@ static void *pw_worker(void *arg) {
         // what the others leave. A worker that took one first and then waited held it until memory freed up: on the Portal in play (MemAvailable about 2.6 GB, under
         // worker 3's 3.5) the list's last entry waited for good, the overlay's PREP row stayed at 13603 of 13604, and the seeds' markers were never written
         if (w) for (uint64_t m; !pw_taken() && (m = ph_avail_mib()) && m < 2048 + 512ull * (uint64_t)w; ) usleep(200000);
-        size_t c = atomic_fetch_add(&g_pw.cnext, 1), i = c < g_pw.ccnt ? 0 : atomic_fetch_add(&g_pw.next, 1);
-        if (c >= g_pw.ccnt && i >= g_pw.cnt) break;
-        if (c < g_pw.ccnt) pw_cs_one(g_pw.ck + c * 17, c < g_ck_own); else pw_one(w, g_pw.all + i * PK_REC, i < g_pk_keep);
+        size_t ticket = atomic_fetch_add(&g_pw.next, 1);
+        if (ticket >= g_pw.ccnt + g_pw.cnt) break;
+        size_t j = pw_order(ticket, g_pw.ccnt, g_ck_own, g_pw.early_graphics);
+        if (j < g_pw.ccnt) pw_cs_one(g_pw.ck + j * 17, j < g_ck_own);
+        else { size_t i = j - g_pw.ccnt; pw_one(w, g_pw.all + i * PK_REC, i < g_pk_keep); }
         int dn, tot; if (vk_prewarm_progress(&dn, &tot) && !(dn % 250))
             LOG("[vk] start-up list: %d of %d pipelines made or found (%.0f s)", dn, tot, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - g_pw.t0) / 1e9);
         usleep(1000);
@@ -3412,7 +3415,10 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
     long ncpu = sysconf(_SC_NPROCESSORS_CONF); int nw = ncpu >= 4 ? (int)(ncpu / 2) : 1;
     { const char *e = getenv("DM_VK_PREWARM_THREADS"); if (e && *e) nw = atoi(e); } if (nw < 1) nw = 1; if (nw > PW_MAX) nw = PW_MAX; if ((size_t)nw > cnt + ccnt) nw = (int)(cnt + ccnt);
     g_pw.all = all; g_pw.cnt = cnt; g_pw.n = n; g_pw.rep = rep; g_pw.skip = skip; g_pw.seed = (int)(cnt > own ? cnt - own : 0); g_pw.t0 = t0;
-    g_pw.ck = ck; g_pw.ccnt = ccnt; atomic_store(&g_pw.cnext, 0);
+    g_pw.ck = ck; g_pw.ccnt = ccnt;
+    // Only a refresh of a previous build's cached seed can yield to local graphics.
+    // Cold builds (even after Play now) and missing markers keep compute-first order.
+    g_pw.early_graphics = !g_pw_compile && ccnt > g_ck_own ? g_pk_keep : 0;
     return nw;
 }
 static void *pw_go(int nw) {   // the list made on nw workers: this thread is the first
@@ -3421,6 +3427,8 @@ static void *pw_go(int nw) {   // the list made on nw workers: this thread is th
     g_pw.t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);   // (a plan made before the game may wait for its 30th present)
     atomic_store(&g_pw.next, 0); atomic_store(&g_pw.left, nw); atomic_store(&g_pw_state, 1);
     LOG("[vk] start-up list: %zu compute and %zu graphics pipelines to make on %d worker%s (DM_VK_PREWARM_THREADS)", g_pw.ccnt, g_pw.cnt, nw, nw == 1 ? "" : "s");
+    if (g_pw.early_graphics) LOG("[vk] start-up list: %zu local compute and %zu retained graphics before %zu cached compute seeds",
+                                 g_ck_own, g_pw.early_graphics, g_pw.ccnt - g_ck_own);
     for (int w = 1; w < nw; w++) { pthread_t th; if (pthread_create(&th, NULL, pw_worker, (void *)(intptr_t)w)) atomic_fetch_sub(&g_pw.left, 1); else pthread_detach(th); }
     return pw_worker((void *)0);
 }
@@ -3461,7 +3469,7 @@ int vk_prewarm_beside(void) {
         atomic_load(&g_pw_beside_nw), atomic_load(&g_pw_beside_nw) == 1 ? "" : "s");
     return 1;
 }
-// The list's compute pipelines, made first (the start screen's estimate counts the graphics ones after them), and the time it has run
+// The blocking start screen counts all compute pipelines first. Cached updates run beside play and report combined progress.
 int vk_prewarm_compute(void) { return (int)g_pw.ccnt; }
 double vk_prewarm_secs(void) { return g_pw.t0 ? (clock_gettime_nsec_np(CLOCK_MONOTONIC) - g_pw.t0) / 1e9 : 0; }
 static VkDescriptorSetLayout g_empty_dsl;

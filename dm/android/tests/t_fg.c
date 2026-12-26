@@ -60,6 +60,11 @@ static void timing(void) {
     assert(fg_plan(t,t+50000000,half).acquire==t+half); // outlier
     assert(!fg_supported(VK_FORMAT_R8G8B8A8_UNORM,4096,4096));
     assert(!fg_supported(VK_FORMAT_D32_SFLOAT,1920,1080));
+    assert(fg_visible(2560,1440,(int[]){320,180,1920,1080}));
+    assert(!fg_visible(2560,1440,(int[]){-1,0,1920,1080}));
+    assert(!fg_visible(2560,1440,(int[]){0,361,1920,1080}));
+    assert(!fg_visible(2560,1440,(int[]){0,0,0,1080}));
+    assert(!fg_visible(2560,1440,(int[]){INT32_MAX,0,INT32_MAX,1080}));
     puts("PASS: frame rate gates, deadlines, frame loss and resume");
 }
 
@@ -70,7 +75,8 @@ static uint32_t pattern(int x,int y) {
     u=(u^(u>>15))*0x846ca68bu;
     return 0xff000000u | ((u^(u>>16)) & 0xffffffu);
 }
-static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, int step) {
+static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, int step, int left, int top, int flip) {
+    int w=(int)fg.w, h=(int)fg.h, crop[4]={left,top,w,h};
     for (int y=0;y<H;y++) for (int x=0;x<W;x++)
         data[y*W+x]=step<2 ? pattern(x-step*4,y) : (step==2 ? 0xff0000ff : 0xffff0000);
     OK(vkResetCommandBuffer(g_cb,0));
@@ -80,13 +86,16 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
     fg_barrier(src,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdCopyBufferToImage(g_cb,io,src->img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     fg_barrier(src,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-    int generated=fg_record(src->img);
+    int generated=fg_record(src->img,W,H,crop,flip);
+    assert(crop[0]==(generated ? 0 : left) && crop[1]==(generated ? 0 : top));
     assert(generated==(step!=0 && step!=4));
     fg_barrier(dst,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     VkImageBlit bl={.srcSubresource=copy.imageSubresource,.dstSubresource=copy.imageSubresource,
-        .srcOffsets={{0,0,0},{W,H,1}},.dstOffsets={{0,0,0},{W,H,1}}};
+        .srcOffsets={{crop[0],crop[1]+(flip?h:0),0},{crop[0]+w,crop[1]+(flip?0:h),1}},
+        .dstOffsets={{0,0,0},{w,h,1}}};
     vkCmdBlitImage(g_cb,generated ? fg.mid.img : src->img,VK_IMAGE_LAYOUT_GENERAL,dst->img,VK_IMAGE_LAYOUT_GENERAL,1,&bl,VK_FILTER_LINEAR);
     fg_barrier(dst,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    copy.imageExtent.width=fg.w; copy.imageExtent.height=fg.h;
     copy.bufferOffset=N*4;
     vkCmdCopyImageToBuffer(g_cb,dst->img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     copy.bufferOffset=N*8;
@@ -96,11 +105,16 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
     OK(vkEndCommandBuffer(g_cb));
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g_cb};
     OK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE)); OK(vkQueueWaitIdle(queue));
-    assert(!memcmp(data,data+N*2,N*4)); // the following real frame is byte-exact
+    for (int y=0;y<h;y++) {
+        // The real image queued for the following present is unchanged.
+        assert(!memcmp(data+(top+y)*W+left,data+N*2+y*w,(size_t)w*4));
+        if (step==0 || step>=3)
+            assert(!memcmp(data+(top+(flip ? h-1-y : y))*W+left,data+N+y*w,(size_t)w*4));
+    }
     if (step==1) {
         int hits=0,total=0;
-        for (int y=16;y<H-16;y++) for (int x=16;x<W-16;x++) {
-            uint32_t ref=pattern(x-2,y), actual=data[N+y*W+x];
+        for (int y=16;y<h-16;y++) for (int x=16;x<w-16;x++) {
+            uint32_t ref=pattern(left+x-2,top+(flip ? h-1-y : y)), actual=data[N+y*w+x];
             int good=1;
             for (int i=0;i<3;i++) {
                 int d=(int)((ref>>(8*i))&255)-(int)((actual>>(8*i))&255);
@@ -111,7 +125,6 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
         printf("4 pixel translation, correct midpoint %d of %d\n",hits,total);
         assert(hits*10>total*9);
     }
-    if (step==0 || step>=3) assert(!memcmp(data,data+N,N*4));
 }
 static void scenario(VkFormat fmt,VkBuffer io,uint32_t *data) {
     assert(fg_setup(fmt,W,H));
@@ -120,15 +133,25 @@ static void scenario(VkFormat fmt,VkBuffer io,uint32_t *data) {
     assert(fg_make_image(&a,fmt,0) && fg_make_image(&b,fmt,0));
     for (int i=0;i<6;i++) {
         if (i==4) fg.valid=0;
-        submit(data,io,&a,&b,i);
+        submit(data,io,&a,&b,i,0,0,0);
     }
     // Disable after the last submission drains, then enable with no old
     // pair. The first frame seeds the new history, the second interpolates.
     fg_gpu_down();
     assert(!fg.valid && !fg.mid.img && !fg.history[0].img && !fg.history[1].img);
     assert(fg_setup(fmt,W,H));
-    submit(data,io,&a,&b,0);
-    submit(data,io,&a,&b,1);
+    submit(data,io,&a,&b,0,0,0,0);
+    submit(data,io,&a,&b,1,0,0,0);
+    // Retain full-size source and destination, but copy and interpolate just
+    // an odd, offset rectangle. Every move or flip must reseed both formats.
+    fg_gpu_down();
+    assert(fg_setup(fmt,117,77));
+    for (int n=0; n<3; ++n) {
+        int x=n==0 ? 3 : 13, y=n==0 ? 11 : 5;
+        submit(data,io,&a,&b,0,x,y,n==2);
+        submit(data,io,&a,&b,1,x,y,n==2);
+    }
+    puts("PASS: cropped original and midpoint, moved origin, bottom-up flip");
     fg_image_free(&a); fg_image_free(&b);
     fg_gpu_down(); fg_gpu_down();
     if (fmt == VK_FORMAT_R8G8B8A8_UNORM) {

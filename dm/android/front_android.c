@@ -1163,12 +1163,13 @@ static struct {
     int refused;
     uint64_t half, start, resume_at;
     unsigned source, present, generated, skipped;
-    int crop[4], flip;
+    uint32_t candidate_w, candidate_h;
     vkb_frame real;
 } fg_state;
 static void fg_reset(void) {
     fg_state.real.img=VK_NULL_HANDLE;
     fg_state.clock=(fg_clock){0}; fg.valid=0;
+    fg_state.candidate_w=fg_state.candidate_h=0;
     fg_state.start=fg_state.resume_at=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
@@ -1187,10 +1188,11 @@ static void fg_window_down(void) {
     fg_gpu_down(); fg_reset(); fg_state.bad=0;
     scan=(struct display_samples){0};
 }
-static int fg_begin(const vkb_frame *fr) {
+static int fg_begin(vkb_frame *fr) {
     if (!(atomic_load(&g_fg_active)&1u) || atomic_load(&g_bg)) return 0;
+    uint32_t w=(uint32_t)fr->crop[2], h=(uint32_t)fr->crop[3];
     if (fg_state.bad) {
-        if (fr->w==fg_state.failed_w && fr->h==fg_state.failed_h && fr->fmt==fg_state.failed_fmt) return 0;
+        if (w==fg_state.failed_w && h==fg_state.failed_h && fr->fmt==fg_state.failed_fmt) return 0;
         fg_state.bad=0; fg_reset();
     }
     uint64_t now=mono_ns();
@@ -1199,20 +1201,27 @@ static int fg_begin(const vkb_frame *fr) {
     if (now<fg_state.resume_at) return 0;
     fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, atomic_load(&g_vs_r));
     if (!fg_state.half) { fg.valid=0; return 0; }
-    if (fr->fmt!=fg.fmt || fr->w!=fg.w || fr->h!=fg.h) {
-        fg_gpu_down();
-        if (!fg_setup(fr->fmt,fr->w,fr->h)) {
-            LOG("[RED] [fg] fallback=original size=%ux%u format=%d reason=unsupported_or_setup",fr->w,fr->h,(int)fr->fmt);
-            fg_gpu_down(); fg_state.bad=1;
-            fg_state.failed_w=fr->w; fg_state.failed_h=fr->h; fg_state.failed_fmt=fr->fmt;
+    if (fr->fmt!=fg.fmt || w!=fg.w || h!=fg.h) {
+        // Avoid rebuilding the pipelines for one-off changes in the visible area.
+        if (fg.w && (w!=fg_state.candidate_w || h!=fg_state.candidate_h)) {
+            fg.valid=0;
+            fg_state.candidate_w=w; fg_state.candidate_h=h;
             return 0;
         }
-        LOG("[fg] mode=motion2x size=%ux%u format=%d history=ready mid_bytes=%d",fr->w,fr->h,(int)fr->fmt,fg.compact ? 4 : 8);
+        fg_gpu_down();
+        if (!fg_setup(fr->fmt,w,h)) {
+            LOG("[RED] [fg] fallback=original size=%ux%u format=%d reason=unsupported_or_setup",w,h,(int)fr->fmt);
+            fg_gpu_down(); fg_state.bad=1;
+            fg_state.failed_w=w; fg_state.failed_h=h; fg_state.failed_fmt=fr->fmt;
+            return 0;
+        }
+        LOG("[fg] mode=motion2x size=%ux%u format=%d history=ready mid_bytes=%d source=%ux%u offset=%d,%d flip=%d",
+            w,h,(int)fr->fmt,fg.compact ? 4 : 8,fr->w,fr->h,fr->crop[0],fr->crop[1],fr->flip);
     }
-    if (fg_state.flip!=fr->flip || memcmp(fg_state.crop,fr->crop,sizeof fr->crop)) {
-        fg.valid=0; fg_state.flip=fr->flip; memcpy(fg_state.crop,fr->crop,sizeof fr->crop);
-    }
-    return fg_record(fr->img);
+    fg_state.candidate_w=fg_state.candidate_h=0;
+    if (!fg_record(fr->img,fr->w,fr->h,fr->crop,fr->flip)) return 0;
+    fr->w=w; fr->h=h;
+    return 1;
 }
 static void fg_submitted(int generated, uint64_t now) {
     atomic_fetch_add(&g_submissions,1);
@@ -1332,7 +1341,13 @@ static int frame_draw(void) {
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = g_img[idx], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    int generated = !extra && fg_begin(&fr);
+    int valid_crop = fg_visible(fr.w,fr.h,fr.crop);
+    if (!valid_crop) {
+        // Present the complete real image if the guest sent out-of-range coordinates.
+        fr.crop[0]=fr.crop[1]=0; fr.crop[2]=(int)fr.w; fr.crop[3]=(int)fr.h;
+        fg.valid=0;
+    }
+    int generated = !extra && valid_crop && fg_begin(&fr);
     // the crop rectangle into the window, scaled to fit with its aspect kept
     int cw = fr.crop[2] > 0 ? fr.crop[2] : (int)fr.w, ch = fr.crop[3] > 0 ? fr.crop[3] : (int)fr.h;
     double sx = (double)g_ext2.width / cw, sy = (double)g_ext2.height / ch, sc = sx < sy ? sx : sy;
@@ -1461,7 +1476,7 @@ static void JNICALL n_side(JNIEnv *e, jclass c, jboolean on) {   // the in-game 
 // on and writes both choices to the game folder's panel.txt, which the next start reads over launcher.txt and the launcher's settings screen takes in; -1 only reads.
 // Returns the choice in effect
 static const char *const k_upscalers[] = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, *const k_antialias[] = {"game", "fxaa"};
-int vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void);
+int vk_sgsr_sharp_live(int value), vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void);
 static int abxy_live(int v);   // the controller's face buttons by position (0) or by label (1): DM_PAD_ABXY, below
 static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 0 off, 1 the frame rate, 2 all of it, 3 horizontal), for panel.txt; -1 not chosen there
 static const char *const k_hud[] = {"0", "fps", "1", "wide"};   // DM_HUD's values in that order
@@ -1473,6 +1488,8 @@ static void panel_write(void) {   // every choice the menu has here, as it stand
     fprintf(f, "# written by the in-game menu (GameMenu.java); the launcher's settings screen takes it in and removes it\n");
     if (u >= 0 && u < (int)(sizeof k_upscalers / sizeof *k_upscalers)) fprintf(f, "DM_VK_UPSCALER=%s\n", k_upscalers[u]);
     if (a >= 0 && a < (int)(sizeof k_antialias / sizeof *k_antialias)) fprintf(f, "DM_ANTIALIAS=%s\n", k_antialias[a]);
+    int sharp = vk_sgsr_sharp_live(-1);
+    if (sharp > 0) fprintf(f, "DM_VK_UPSCALER_SGSR_SHARP=%d.%d\n", sharp/10, sharp%10);
     fprintf(f, "DM_FPS_CAP=%d\n", dm_fps_fixed());
     fprintf(f, "DM_VK_FG=%u\n", atomic_load(&g_fg_request)&1u);
     if ((v = dm_render_rows_live(-1)) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v); else if (v == 0) fprintf(f, "DM_RENDER_ROWS=dynamic\n");   // (0: Dynamic)
@@ -1498,6 +1515,7 @@ static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
     case 5: return dm_render_rows_hi();
     case 6: if (v >= 0 && v <= 3) g_hud_mode = v; m = g_hud_mode; break;
     case 7: m = abxy_live(v); break;
+    case 9: m = vk_sgsr_sharp_live(v); break;
     case 8: if (v >= 0 && v <= 100) g_hud_see = v; m = g_hud_see; break;
     default: return -1;
     }

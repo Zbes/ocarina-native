@@ -36,6 +36,9 @@ static const uint32_t k_up_bicubic[] =
 static const uint32_t k_up_sgsr[] =
 #include "shaders/up_sgsr.comp.inc"
 ;
+static const uint32_t k_up_sgsr_direct[] =
+#include "shaders/up_sgsr_direct.comp.inc"
+;
 static const uint32_t k_up_easu[] =
 #include "shaders/up_easu.comp.inc"
 ;
@@ -45,13 +48,13 @@ static const uint32_t k_up_rcas[] =
 static const uint32_t k_up_fxaa[] =
 #include "shaders/up_fxaa.comp.inc"
 ;
-enum { UP_GAME, UP_BICUBIC, UP_SGSR, UP_FSR, UP_BILINEAR, UP_N, UP_RCAS = UP_N, UP_FXAA };   // DM_VK_UPSCALER's values in this order; UP_RCAS: FSR's second pass, UP_FXAA: the anti-aliasing pass (pipelines of their own)
+enum { UP_GAME, UP_BICUBIC, UP_SGSR, UP_FSR, UP_BILINEAR, UP_N, UP_RCAS = UP_N, UP_FXAA, UP_SGSR_DIRECT };   // DM_VK_UPSCALER's values in this order; UP_RCAS: FSR's second pass, UP_FXAA: the anti-aliasing pass (pipelines of their own)
 static const char *const k_up_name[UP_N] = {"game", "bicubic", "sgsr", "fsr", "bilinear"};
 static const char *const k_up_what[UP_N] = {"the game's network", "bicubic (Catmull-Rom)", "Snapdragon GSR 1", "AMD FSR 1", "a bilinear scale"};
 static VkShaderModule g_upsq_m; static VkDescriptorSetLayout g_upsq_dsl; static VkPipelineLayout g_upsq_pl; static VkPipeline g_upsq_p; static VkSampler g_upsq_smp;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h; } up_img;
 static up_img g_upsq_tmp, g_up_mid;   // the RGBA16F intermediates, kept while the output's size stays: the passes write them in turn, and the last one written is blitted into the output
-static VkPipeline g_up_p[UP_FXAA + 1]; static int g_up_failed[UP_FXAA + 1];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
+static VkPipeline g_up_p[UP_SGSR_DIRECT + 1]; static int g_up_failed[UP_SGSR_DIRECT + 1];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
 enum { AA_GAME, AA_FXAA, AA_N };   // DM_ANTIALIAS's values in this order
 static const char *const k_aa_name[AA_N] = {"game", "fxaa"};
 static _Atomic int g_aa_mode = -1;
@@ -94,6 +97,26 @@ int vk_antialias(int set) {   // the in-game menu's: as vk_upscaler, for DM_ANTI
 }
 void vk_upscaler_info(uint32_t v[4]) { for (int i = 0; i < 4; i++) v[i] = atomic_load(&g_up_size[i]); }   // input w, h, output w, h; 0 before the first network dispatch
 static float up_envf(const char *k, float d) { const char *e = getenv(k); return e && *e ? (float)atof(e) : d; }
+// The live choice travels in tenths. Keep the shader parameter and the
+// full-resolution pipeline unchanged when switching sharpness.
+static _Atomic int g_sgsr_tenths;
+int vk_sgsr_sharp_live(int value) {
+    if (value == 16 || value == 20 || value == 22 || value == 24) atomic_store(&g_sgsr_tenths, value);
+    int v = atomic_load(&g_sgsr_tenths);
+    if (!v) {
+        float f = up_envf("DM_VK_UPSCALER_SGSR_SHARP", 2.0f);
+        int initial = f == 1.6f ? 16 : f == 2.2f ? 22 : f == 2.4f ? 24 : f == 2.0f ? 20 : -1;
+        int empty = 0;
+        atomic_compare_exchange_strong(&g_sgsr_tenths, &empty, initial);
+        v = atomic_load(&g_sgsr_tenths);
+    }
+    return v;
+}
+static float up_sgsr_sharp(void) {
+    // Preserve custom env.txt values outside the UI presets.
+    int v = vk_sgsr_sharp_live(-1);
+    return v < 0 ? up_envf("DM_VK_UPSCALER_SGSR_SHARP", 2.0f) : v * 0.1f;
+}
 static int upsq_off(void) { const char *b = getenv("DM_VK_UPSCALER_SQUARE_CS"); return b && !strcmp(b, "0"); }
 static int upsq_listed(const char *key) {   // whether DM_VK_UPSCALER_SQUARE_CS lists the compute shader key (16 hex digits)
     static char l[1024]; static int init;
@@ -137,16 +160,16 @@ static VkPipeline up_pipe(int k) {   // UP_BICUBIC, UP_SGSR, UP_FSR (EASU), UP_R
     if (!upsq_init()) return VK_NULL_HANDLE;
     if (k == UP_BILINEAR) return g_upsq_p;
     if (g_up_p[k] || g_up_failed[k]) return g_up_p[k];
-    const uint32_t *code = k == UP_BICUBIC ? k_up_bicubic : k == UP_SGSR ? k_up_sgsr : k == UP_FSR ? k_up_easu : k == UP_RCAS ? k_up_rcas : k_up_fxaa;
-    size_t size = k == UP_BICUBIC ? sizeof k_up_bicubic : k == UP_SGSR ? sizeof k_up_sgsr : k == UP_FSR ? sizeof k_up_easu : k == UP_RCAS ? sizeof k_up_rcas : sizeof k_up_fxaa;
+    const uint32_t *code = k == UP_SGSR_DIRECT ? k_up_sgsr_direct : k == UP_BICUBIC ? k_up_bicubic : k == UP_SGSR ? k_up_sgsr : k == UP_FSR ? k_up_easu : k == UP_RCAS ? k_up_rcas : k_up_fxaa;
+    size_t size = k == UP_SGSR_DIRECT ? sizeof k_up_sgsr_direct : k == UP_BICUBIC ? sizeof k_up_bicubic : k == UP_SGSR ? sizeof k_up_sgsr : k == UP_FSR ? sizeof k_up_easu : k == UP_RCAS ? sizeof k_up_rcas : sizeof k_up_fxaa;
     VkShaderModuleCreateInfo mc = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = code};
     VkShaderModule m = VK_NULL_HANDLE; int ok = vkCreateShaderModule(g_vk.dev, &mc, NULL, &m) == VK_SUCCESS;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g_upsq_pl,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}};
     ok = ok && vkCreateComputePipelines(g_vk.dev, pcache(), 1, &ci, NULL, &g_up_p[k]) == VK_SUCCESS;
     if (m) vkDestroyShaderModule(g_vk.dev, m, NULL);
-    if (!ok) { g_up_p[k] = VK_NULL_HANDLE; g_up_failed[k] = 1; LOG("[RED] [vk] upscaler %s: its pipeline could not be made: %s", k == UP_RCAS ? "FSR 1's RCAS pass" : k == UP_FXAA ? "FXAA" : k_up_what[k],
-                                                                     k == UP_FXAA ? "no FXAA" : "the game's network runs instead"); }
+    if (!ok) { g_up_p[k] = VK_NULL_HANDLE; g_up_failed[k] = 1; LOG("[RED] [vk] upscaler %s: its pipeline could not be made: %s", k == UP_SGSR_DIRECT ? "GSR direct" : k == UP_RCAS ? "FSR 1's RCAS pass" : k == UP_FXAA ? "FXAA" : k_up_what[k],
+                                                                     k == UP_SGSR_DIRECT ? "using the intermediate" : k == UP_FXAA ? "no FXAA" : "the game's network runs instead"); }
     return g_up_p[k];
 }
 // An RGBA16F intermediate at the output's size (usage: storage and what reads it next); the one it replaces goes when the current chunk completes
@@ -214,6 +237,38 @@ static int upsq_run(const vshader *sh) {
     if (d->w == s->w && d->h == s->h) { g_up_post = d; return 0; }
     int m = up_mode(); if (m == UP_GAME && sh->upsq == 1) m = UP_BICUBIC;   // a listed key is replaced whatever is chosen
     if (m == UP_GAME) { g_up_post = d; return 0; }   // the network runs (FXAA after it: upsq_post)
+    // The game consumes B10G11R11. Write that very image when the device
+    // supports typed stores, keeping the intermediate for FXAA and fallback.
+    static int allow_direct = -1, direct_last = -1;
+    if (allow_direct < 0) {
+        const char *opt = getenv("DM_VK_SGSR_DIRECT");
+        allow_direct = (!opt || strcmp(opt, "0")) && g_vk_feat.shaderStorageImageExtendedFormats;
+    }
+    if (m == UP_SGSR && allow_direct && aa_mode() == AA_GAME && d->layers == 1 &&
+        (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) && s->img != d->img) {
+        VkFormatProperties si, di;
+        vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &si);
+        vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &di);
+        if ((si.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+            (di.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+            VkPipeline direct = up_pipe(UP_SGSR_DIRECT);
+            VkImageView dst = direct ? storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt) : VK_NULL_HANDLE;
+            VkCommandBuffer cmd = dst ? cb() : VK_NULL_HANDLE;
+            up_pc pc = {.w = d->w, .h = d->h, .sharp = up_sgsr_sharp(), .flags = 1};
+            if (cmd && up_pass(cmd, direct, siv, dst, &pc)) {
+                cb_barrier(); bf_reset();
+                crumb('c', k_up_name[m], "direct", (d->w+7)/8, (d->h+7)/8);
+                if (direct_last != 1) LOG("[vk] upscaler: SGSR direct=1 input=%ux%u output=%ux%u", s->w,s->h,d->w,d->h);
+                direct_last = 1;
+                g_upsq_n++;
+                return 1;
+            }
+        }
+    }
+    if (m == UP_SGSR && direct_last != 0) {
+        LOG("[vk] upscaler: SGSR direct=0 fxaa=%d", aa_mode() == AA_FXAA);
+        direct_last = 0;
+    }
     VkFormatProperties ip, op, tp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &ip); vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &op);
     vkGetPhysicalDeviceFormatProperties(g_vk.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &tp);
     if (!(ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || !(d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
@@ -230,7 +285,7 @@ static int upsq_run(const vshader *sh) {
     VkPipeline pass[3]; up_pc pc[3]; int n = 0;
     memset(pc, 0, sizeof pc);
     pass[n] = p1; pc[n].w = d->w; pc[n].h = d->h;
-    if (m == UP_SGSR) pc[n].sharp = up_envf("DM_VK_UPSCALER_SGSR_SHARP", 2.0f);
+    if (m == UP_SGSR) pc[n].sharp = up_sgsr_sharp();
     if (m == UP_FSR) {   // AMD's FsrEasuCon for the whole image (the input texture's size is the scene's)
         float sx = (float)s->w / d->w, sy = (float)s->h / d->h, rw = 1.0f / s->w, rh = 1.0f / s->h;
         float con[16] = {sx, sy, 0.5f * sx - 0.5f, 0.5f * sy - 0.5f, rw, rh, rw, -rh, -rw, 2 * rh, rw, 2 * rh, 0, 4 * rh, 0, 0};

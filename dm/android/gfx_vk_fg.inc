@@ -32,7 +32,8 @@ typedef struct {
     VkSampler sampler;
     PFN_vkDestroySampler destroy_sampler;
     unsigned index;
-    int valid;
+    int valid, left, top, flip;
+    uint32_t source_w, source_h;
 } fg_gpu;
 static fg_gpu fg;
 
@@ -176,17 +177,35 @@ static void fg_barrier(fg_image *a, VkPipelineStageFlags dst, VkAccessFlags acce
     vkCmdPipelineBarrier(g_cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,dst,0,0,NULL,0,NULL,1,&b);
     a->ready=1;
 }
-// Copy the unmodified source for the following present and the next pair.
-// On a history reset seed only one side. The caller shows the original.
-static int fg_record(VkImage src) {
+// The source rectangle passed to vkCmdBlitImage is in image coordinates,
+// even for bottom-up pictures. Never turn an invalid crop into a GPU copy.
+static int fg_visible(uint32_t w, uint32_t h, const int crop[4]) {
+    return crop[0]>=0 && crop[1]>=0 && crop[2]>0 && crop[3]>0 &&
+           (int64_t)crop[0]+crop[2]<=w && (int64_t)crop[1]+crop[3]<=h;
+}
+// Keep only visible pixels in history. A seed frame still comes from the
+// original image with its original offset. Once a pair is ready both the
+// midpoint and the queued real frame are local to the copied rectangle.
+static int fg_record(VkImage src, uint32_t w, uint32_t h, int crop[4], int flip) {
+    if (!fg_visible(w,h,crop) || (uint32_t)crop[2]!=fg.w || (uint32_t)crop[3]!=fg.h) {
+        fg.valid=0;
+        return 0;
+    }
+    if (fg.left!=crop[0] || fg.top!=crop[1] || fg.flip!=flip || fg.source_w!=w || fg.source_h!=h) {
+        fg.valid=0;
+        fg.left=crop[0]; fg.top=crop[1]; fg.flip=flip;
+        fg.source_w=w; fg.source_h=h;
+    }
     unsigned i = fg.index ^= 1u;
     fg_image *current=&fg.history[i];
     fg_barrier(current,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     VkImageSubresourceLayers layer={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    VkImageCopy copy={.srcSubresource=layer, .dstSubresource=layer, .extent={fg.w,fg.h,1}};
+    VkImageCopy copy={.srcSubresource=layer, .srcOffset={fg.left,fg.top,0},
+        .dstSubresource=layer, .extent={fg.w,fg.h,1}};
     vkCmdCopyImage(g_cb,src,VK_IMAGE_LAYOUT_GENERAL,current->img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     fg_barrier(current,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT);
     if (!fg.valid) { fg.valid=1; return 0; }
+    crop[0]=crop[1]=0;   // flip is applied once at presentation, as for a seed
     fg_barrier(&fg.mid,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(g_cb,VK_PIPELINE_BIND_POINT_COMPUTE,fg.flow);
     vkCmdBindDescriptorSets(g_cb,VK_PIPELINE_BIND_POINT_COMPUTE,fg.pl,0,1,&fg.sets[i],0,NULL);
