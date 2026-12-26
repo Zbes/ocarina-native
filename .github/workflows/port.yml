@@ -1,0 +1,193 @@
+name: Android launcher and presentation checks
+on:
+  push:
+    branches: [ci-launcher-review]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NDK_VERSION: 28.2.13676358   # build_android_from_nsp.py check()'s
+  CMAKE_VERSION: 3.22.1
+  GAME: 0400486024DEC000   # Ocarina of Time: the profile the host is built for
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    name: Android host build and packing tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Python modules the packing script imports
+        run: python -m pip install lz4 capstone fonttools zbic
+      - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends imagemagick spirv-tools glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers > /dev/null && spirv-opt --version
+      - name: Validate frame interpolation on software Vulkan
+        run: bash dm/android/tests/run_fg.sh
+      - name: Check launcher, locale, telemetry and preferences
+        run: |
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p /tmp/launcher-jvm
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar" -d /tmp/launcher-jvm $(find dm/android/java -name '*.java') dm/android/tests/{GameLanguageTest,LauncherHomeTest,RunLogTest,HudStatsTest}.java
+          for t in RunLogTest HudStatsTest GameLanguageTest; do java -ea -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.$t; done
+          for l in en ko; do java -ea -Duser.language=$l -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.LauncherHomeTest; done
+      - name: Collect external icon and verified preparation toolchain
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inputs/{pack/lib,pack/assets,selftest}
+          gh api repos/Zbes/ocarina-native/git/blobs/7a6f6e53a96c12191d20af0f80e5a152f41f9aee --jq .content | base64 -d > inputs/icon.webp
+          echo '493933bd44cceacf1bbe97ade49f0c4cc44bac9ccdc35b61ec40f2cc5c8f9433  inputs/icon.webp' | sha256sum -c -
+          set -euo pipefail
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/steinpdh/ocarina-native/releases/download/v0.1.1/ocarina-native-0.1.1.apk' -o "$RUNNER_TEMP/upstream.apk"
+          echo "f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6  $RUNNER_TEMP/upstream.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/upstream.apk" | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 1eae8ea19c9e688b66bb70e0e7b8813afd8d6bf49af4a7fcde2964193255a089' /tmp/cert
+          python - <<'PY'
+          from pathlib import Path
+          import os,zipfile
+          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"])/"upstream.apk") as upstream:
+              for lib in "capstone crypto_python dmsh_xlate ocn_pack ocn_spirv ocn_unpack python3.14 sqlite3_python ssl_python".split():
+                  name=f"lib{lib}.so"
+                  Path("inputs/pack/lib",name).write_bytes(upstream.read("lib/arm64-v8a/"+name))
+              for path in upstream.namelist():
+                  if path.startswith("assets/pack/") or path.startswith("assets/selftest/main."):
+                      name=Path("inputs/pack/assets",path[12:]) if path.startswith("assets/pack/") else Path("inputs/selftest",Path(path).name)
+                      name.parent.mkdir(exist_ok=True,parents=True);name.write_bytes(upstream.read(path))
+          PY
+      - name: NDK and CMake
+        if: ${{ !cancelled() }}
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdk" --licenses > /dev/null   # yes ends on a broken pipe once the licences are taken, which pipefail would count as a failure
+          "$sdk" --install "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
+      - name: Build the Android host (the game library, the loader and libadrenotools with its hooks)
+        if: ${{ !cancelled() }}
+        run: |
+          CM="$ANDROID_HOME/cmake/$CMAKE_VERSION/bin"
+          "$CM/cmake" -G Ninja -S dm/android -B build -DCMAKE_MAKE_PROGRAM="$CM/ninja" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DGAME="$GAME" -DPython3_EXECUTABLE="$(command -v python)"
+          "$CM/ninja" -C build dmhost_app nxloader adrenotools hook_impl main_hook file_redirect_hook binder36_hook ocn_cdsp_on
+      - name: Check Android packaging without release keys
+        env:
+          NXNATIVE_ANDROID_PACKAGE: dev.ocarinanative.zbes
+        run: |
+          mkdir out
+          libs=()
+          for lib in adrenotools binder36_hook file_redirect_hook hook_impl main_hook; do libs+=(--lib "build/lib$lib.so"); done
+          python dm/android/tools/build_apk.py --sdk "$ANDROID_HOME" --platform android-36 --selftest inputs/selftest --loader build/libnxloader.so \
+            --so "build/libdmhost_$GAME.so" "${libs[@]}" --pack inputs/pack --npu-module build/ocn_cdsp_on.ko \
+            --icon inputs/icon.webp --version-name 0.1 --label 'Ocarina Native Z' --unsigned -o out/port.bin
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/aapt" dump badging out/port.bin > /tmp/id
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='1' versionName='0.1'" /tmp/id
+          "$bt/zipalign" -P 16 -c 4 out/port.bin
+          python - <<'PY'
+          import zipfile,pathlib
+          with zipfile.ZipFile('out/port.bin') as apk:
+              assert apk.read('res/drawable/icon.webp') == pathlib.Path('inputs/icon.webp').read_bytes()
+              assert apk.read('assets/pack/tools.zip') and apk.read('assets/pack/NOTICES.txt') and apk.read('lib/arm64-v8a/libocn_pack.so')
+              assert not any(n.endswith(('.nup','.keys','.jks','.pem','.pfx')) for n in apk.namelist())
+              assert b'DM_VK_FG' in apk.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
+              for key in ('DM_VK_FG','quick_play','게임 파일 선택','런처','로그 내보내기'):
+                  assert key.encode() in apk.read('classes.dex'),key
+          print('PASS: byte-exact supplied icon, native interpolation, launcher options and preparation tools')
+          PY
+          sha256sum out/port.bin
+      - name: Exercise the launcher and shader screen on Android 14
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          keytool -genkeypair -alias ephemeral -keyalg RSA -keystore "$RUNNER_TEMP/test.jks" -storepass ephemeral -keypass ephemeral -dname CN=Emulator -validity 1
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-pass pass:ephemeral --out /tmp/review.apk out/port.bin
+          mkdir -p /tmp/device-check /tmp/device-build
+          cat >/tmp/Render.java <<'EOF'
+          package org.nxnative.android;
+          import android.graphics.*;
+          public class Render {
+            public static void main(String[] args) throws Exception {
+              GameActivity.class.getDeclaredMethod("drawPreparation",Canvas.class,int.class,int.class,int.class,int.class,boolean.class);
+              float[] target=new float[4];
+              for (boolean ko : new boolean[]{true,false}) {
+                Bitmap b=Bitmap.createBitmap(ko ? 960:1152,ko ? 600:540,Bitmap.Config.ARGB_8888);
+                ConsoleArt.preparation(new Canvas(b),ko,8320,13792,145,4,!ko,target);
+                if (target[0]<=0||target[2]<=target[0]||target[2]>=1||target[3]<=target[1]||target[3]>=1)
+                  throw new AssertionError("Play now bounds");
+                int mid=b.getPixel((int)((target[0]+.1*(target[2]-target[0]))*b.getWidth()),(int)((target[1]+target[3])*.5*b.getHeight()));
+                if(mid!=Launcher.CREAM) throw new AssertionError("hit test");
+                try (java.io.FileOutputStream out=new java.io.FileOutputStream("/data/local/tmp/"+(ko?"prep":"en")+".jpg")) {
+                  b.compress(Bitmap.CompressFormat.JPEG,89,out);
+                }
+              }
+              System.out.println("PASS: Korean and English shader canvases and touch bounds");
+            }
+          }
+          EOF
+          javac --release 11 -cp "/tmp/launcher-jvm:$jar" -d /tmp/device-build /tmp/Render.java
+          "$bt/d8" --min-api 30 --lib "$jar" --classpath /tmp/launcher-jvm --output /tmp/device-check /tmp/device-build/org/nxnative/android/Render.class
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then sudo -n setfacl -m "u:$USER:rw" /dev/kvm; fi
+          image="system-images;android-34;google_apis;x86_64"
+          sdkmanager --install "emulator" "platform-tools" "$image" > /tmp/avd-install.log
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --name test --package "$image" --device pixel_6
+          avdmanager list avd
+          if ! test -s "$ANDROID_AVD_HOME/test.ini"; then
+            ini=$(find "$HOME" "$RUNNER_TEMP" -name test.ini -print -quit)
+            test -s "$ini"
+            export ANDROID_AVD_HOME="$(dirname "$ini")"
+          fi
+          emulator -list-avds
+          # systemd-resolved's host loopback stub can be unreachable in an AVD.
+          dns=()
+          if test -r /run/systemd/resolve/resolv.conf; then
+            resolver=$(awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127[.]/ {print $2; exit}' /run/systemd/resolve/resolv.conf)
+            if test -n "$resolver"; then dns=(-dns-server "$resolver"); fi
+          fi
+          "$ANDROID_HOME/emulator/emulator" "${dns[@]}" -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -no-metrics -memory 3072 > /tmp/avd.log 2>&1 &
+          trap 'tail -25 /tmp/avd.log; adb emu kill || true' EXIT
+          emupid=$!
+          for i in {1..90}; do
+            kill -0 "$emupid"
+            if adb devices | grep -q '^emulator-'; then break; fi
+            sleep 2
+          done
+          timeout 20 adb wait-for-device
+          for i in {1..100}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell date -u
+          adb shell wm size 1080x1728
+          adb shell wm density 240
+          adb push /tmp/device-check/classes.dex /data/local/tmp/review.dex
+          adb push /tmp/review.apk /data/local/tmp/review.apk
+          adb shell chmod 444 /data/local/tmp/review.dex /data/local/tmp/review.apk
+          adb shell CLASSPATH=/data/local/tmp/review.dex:/data/local/tmp/review.apk app_process /system/bin org.nxnative.android.Render
+          adb pull /data/local/tmp/prep.jpg /tmp/prep.jpg
+          python -u dm/android/tests/verify_launcher.py /tmp/review.apk
+          for name in home settings; do
+            convert /tmp/$name.png -resize 960x600 -quality 85 /tmp/$name.jpg
+          done
+          for name in prep home settings; do
+            base64 -w 4000 /tmp/$name.jpg | sed "s/^/SHOT $name /"
+          done
