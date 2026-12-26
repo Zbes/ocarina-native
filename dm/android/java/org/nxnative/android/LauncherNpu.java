@@ -92,10 +92,13 @@ final class LauncherNpu {
 
     // The toggle (Launcher.define, the NPU section): only once the runtime is there
     Launcher.Setting setting() {
-        Launcher.Setting s = new Launcher.Setting("DM_VK_NPU", "toggle", "NPU", "Game's upscaler on the NPU",
-            "Runs the matrix work of the game's upscaler network on the phone's NPU instead of the GPU: the same picture (it differs only in half-precision rounding), "
+        Launcher.Setting s = new Launcher.Setting("DM_VK_NPU", "toggle", "NPU", UiLang.t("Game's upscaler on the NPU", "게임 업스케일러에 NPU 사용"),
+            UiLang.t("Runs the matrix work of the game's upscaler network on the phone's NPU instead of the GPU: the same picture (it differs only in half-precision rounding), "
             + "with 2 to 2.5 ms of GPU time a frame freed for the rest of it (Zora's Fountain 24 to 29 fps, Hyrule Field 29 to 33). At every 3D resolution: at 960 rows up to 2 fps more, at 720 and 540 rows 1 to 4 (Hyrule Field 33 to 37 fps at 720). "
-            + "The first start with it on prepares the network for the NPU (about half a second, kept for later starts). Off: the network runs on the GPU, as on the Switch 2.");
+            + "The first start with it on prepares the network for the NPU (about half a second, kept for later starts). Off: the network runs on the GPU, as on the Switch 2.",
+            "게임 업스케일러의 행렬 연산을 NPU에 맡겨 GPU 부담을 줄입니다. 반정밀도 반올림으로 인한 미세한 차이가 있을 수 있습니다. "
+            + "Odin 3 테스트에서는 프레임당 GPU 시간이 약 2~2.5 ms 줄고 조라의 샘에서 24→29 FPS, 하이랄 평원에서 29→33 FPS를 기록했습니다. 기기와 장면에 따라 달라집니다. "
+            + "처음 실행할 때 NPU용 네트워크를 준비하며 다음 실행부터는 저장한 데이터를 사용합니다. 끄면 GPU가 처리합니다."));
         s.on = "npu"; s.def = "0"; return s;
     }
 
@@ -104,22 +107,22 @@ final class LauncherNpu {
         LinearLayout box = new LinearLayout(l); box.setOrientation(LinearLayout.VERTICAL);
         if (header) { TextView h = l.caps("NPU"); h.setPadding(0, l.px(18), 0, l.px(6)); box.addView(h); }
         final boolean sw = NpuSwitch.offered(l);   // an Odin 3: the launcher can switch the NPU on (NpuSwitch.java)
-        String off = npuOn() ? "" : sw ? " The NPU is off on this phone now: NPU switch below." : " The NPU is off on this phone now (no /dev/fastrpc-cdsp): until it is on, the game's upscaler runs on the GPU.";
-        if (!hasParts(g)) off += " This game was packed before its shaders had the NPU's parts: until it is packed again, its upscaler runs on the GPU.";
+        String off = npuOn() ? "" : sw ? UiLang.t(" The NPU is off on this phone now: NPU switch below.", " NPU가 꺼져 있습니다. 아래에서 NPU를 켤 수 있습니다.") : UiLang.t(" The NPU is off on this phone now (no /dev/fastrpc-cdsp): until it is on, the game's upscaler runs on the GPU.", " 이 기기에서 /dev/fastrpc-cdsp를 찾을 수 없습니다. NPU를 사용할 수 있을 때까지 GPU가 게임 업스케일링을 처리합니다.");
+        if (!hasParts(g)) off += UiLang.t(" This game was packed before its shaders had the NPU's parts: until it is packed again, its upscaler runs on the GPU.", " 현재 설치된 게임 셰이더에는 NPU용 코드가 없습니다. 게임 파일을 다시 준비하기 전까지 GPU를 사용합니다.");
         View r;
-        if (busy) r = l.saves.row("NPU runtime", "Downloading…", "Cancel", new Runnable() { public void run() { cancel = true; } });
+        if (busy) r = l.saves.row(UiLang.t("NPU runtime", "NPU 런타임"), UiLang.t("Downloading…", "다운로드 중…"), UiLang.t("Cancel", "취소"), new Runnable() { public void run() { cancel = true; } });
         else if (installed())
-            r = l.saves.row("NPU runtime", "ONNX Runtime 1.21.0 and Qualcomm's AI runtime 2.53.0, " + mb(bytesOf(dir())) + " in this app's storage." + off, "Remove…",
+            r = l.saves.row(UiLang.t("NPU runtime", "NPU 런타임"), UiLang.t("ONNX Runtime 1.21.0 and Qualcomm's AI runtime 2.53.0, ", "ONNX Runtime 1.21.0과 Qualcomm AI Runtime 2.53.0이 설치되어 있습니다. 앱 저장 공간에서 ") + mb(bytesOf(dir())) + UiLang.t(" in this app's storage.", "를 사용합니다.") + off, UiLang.t("Remove…", "삭제…"),
                 new Runnable() { public void run() { remove(g); } });
         else {
             long dl = 0; for (String[] a : ARCHIVES) dl += Long.parseLong(a[1]);
-            r = l.saves.row("NPU runtime", "Not downloaded. The game's upscaler can run on the NPU with two runtimes this app may not carry: " + mb(dl)
-                + " from Maven Central, about 140 MB on the phone." + off, "Download…", new Runnable() { public void run() { ask(); } });
+            r = l.saves.row(UiLang.t("NPU runtime", "NPU 런타임"), UiLang.t("Not downloaded. The game's upscaler can run on the NPU with two runtimes this app may not carry: ", "아직 설치하지 않았습니다. 게임 업스케일러에서 NPU를 사용하려면 별도 런타임 두 개가 필요합니다. Maven Central에서 ") + mb(dl)
+                + UiLang.t(" from Maven Central, about 140 MB on the phone.", "를 내려받으며 설치 후 약 140 MB를 사용합니다.") + off, UiLang.t("Download…", "다운로드…"), new Runnable() { public void run() { ask(); } });
         }
         if (busy) { LinearLayout words = (LinearLayout) ((LinearLayout) r).getChildAt(0); state = (TextView) words.getChildAt(1); }
         box.addView(r);
         if (!busy && installed())
-            box.addView(l.saves.row("Qualcomm's license", "Qualcomm's AI runtime is under Qualcomm's AI Stack License, accepted when it was downloaded.", "Read…",
+            box.addView(l.saves.row(UiLang.t("Qualcomm's license", "Qualcomm 라이선스"), UiLang.t("Qualcomm's AI runtime is under Qualcomm's AI Stack License, accepted when it was downloaded.", "Qualcomm AI Runtime에는 다운로드할 때 동의한 Qualcomm AI Stack License가 적용됩니다."), UiLang.t("Read…", "보기…"),
                 new Runnable() { public void run() { readLicense(); } }));
         if (sw) { View s = switchRow(); if (s != null) box.addView(s); }
         section = box;
@@ -139,18 +142,23 @@ final class LauncherNpu {
         if (!npuOn() && !sw) return false;
         l.app.edit().putString(OFFERED, "1").apply();
         long dl = 0; for (String[] a : ARCHIVES) dl += Long.parseLong(a[1]);
-        withLicense(new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Use the phone's NPU?")
-            .setMessage("This phone's NPU can do the matrix work of the game's upscaler network, which frees 2 to 2.5 ms of the GPU's time a frame for the rest of the game: "
+        withLicense(new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Use the phone's NPU?", "이 기기의 NPU를 사용할까요?"))
+            .setMessage(UiLang.t("This phone's NPU can do the matrix work of the game's upscaler network, which frees 2 to 2.5 ms of the GPU's time a frame for the rest of the game: "
                 + "a few frames a second more where the GPU is the limit (on an Odin 3, Zora's Fountain 24 to 29 fps, Hyrule Field 29 to 33), the same picture.\n\n"
                 + "It needs two runtimes this app may not carry, downloaded from Maven Central into the app's own storage (" + mb(dl) + ", about 140 MB on the phone): "
                 + "ONNX Runtime by Microsoft (MIT) and Qualcomm's AI runtime, under Qualcomm's AI Stack License."
                 + (sw ? "\n\nThis phone starts with its NPU switched off. The app switches it on until the next restart, and again when you press Play after one: it loads "
                     + SWITCH_WHAT + ". It changes nothing a restart keeps, and on another phone or kernel the module refuses to load." : "")
                 + "\n\nThe game's settings keep all of it under NPU, to change later.\n\n"
-                + "By tapping Accept and set up, you accept Qualcomm's AI Stack License, which Read the license shows.")
-            .setPositiveButton("Accept and set up", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+                + "By tapping Accept and set up, you accept Qualcomm's AI Stack License, which Read the license shows.",
+                "게임 업스케일러의 행렬 연산을 NPU에 맡길 수 있습니다. Odin 3 테스트에서는 프레임당 GPU 시간이 약 2~2.5 ms 줄었습니다. 효과는 기기마다 다릅니다.\n\n"
+                + "앱에 포함되지 않은 런타임 두 개를 Maven Central에서 내려받습니다. 다운로드 용량은 " + mb(dl) + "이며 설치 후 약 140 MB를 사용합니다.\n"
+                + "• Microsoft ONNX Runtime (MIT 라이선스)\n• Qualcomm AI Runtime (Qualcomm AI Stack License)"
+                + (sw ? "\n\n이 기기는 부팅할 때 NPU가 꺼집니다. " + SWITCH_KO + " NPU는 다음 재시작까지 켜지며, 재시작 후 플레이를 누르면 다시 활성화합니다. 다른 기기나 커널에서는 모듈이 로드되지 않습니다." : "")
+                + "\n\n게임 설정의 NPU 항목에서 나중에 변경할 수 있습니다. ‘라이선스 보기’에서 조건을 확인하세요. ‘동의하고 설정’을 누르면 Qualcomm AI Stack License에 동의합니다."))
+            .setPositiveButton(UiLang.t("Accept and set up", "동의하고 설정"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                 Log.i(Launcher.TAG, "launcher: NPU offer: the player chose to set it up"); accepted(); pendingOn = true; focus = true; download(); } })
-            .setNegativeButton("Not now", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+            .setNegativeButton(UiLang.t("Not now", "나중에"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                 Log.i(Launcher.TAG, "launcher: NPU offer: not now"); go.run(); } }));
         return true;
     }
@@ -163,43 +171,47 @@ final class LauncherNpu {
             l.app.edit().putString(NpuSwitch.PREF, "1").apply(); Log.i(Launcher.TAG, "launcher: NPU switch: the player agreed (the NPU offer)");
             focus = true; switchNow(true); return;
         }
-        l.toast("The NPU is set up: press Play to start the game");
+        l.toast(UiLang.t("The NPU is set up: press Play to start the game", "NPU 설정을 마쳤습니다. 플레이를 눌러 게임을 시작하세요."));
     }
 
     // The NPU switch's row (NpuSwitch.java): offered while the NPU is off, and kept while the player's word stands, to take it back
     static final String SWITCH_WHAT = "a small kernel module of this app's own, loaded as root through AYN's root helper (the one CPU/GPU AutoTDP uses)";
+    static final String SWITCH_KO = "앱이 CPU/GPU AutoTDP와 같은 AYN 루트 도우미를 통해 자체 커널 모듈을 루트 권한으로 로드합니다.";
     View switchRow() {
         boolean ready = NpuSwitch.ready(), allowed = NpuSwitch.allowed(l.app);
-        String was = NpuSwitch.last != null && !ready ? " Last try: " + NpuSwitch.last + "." : "";
-        if (NpuSwitch.busy) return l.saves.row("NPU switch", "Switching the NPU on…", "Wait", new Runnable() { public void run() { } });
+        String was = NpuSwitch.last != null && !ready ? UiLang.t(" Last try: ", " 최근 시도 결과 · ") + NpuSwitch.describe(NpuSwitch.last) + "." : "";
+        if (NpuSwitch.busy) return l.saves.row(UiLang.t("NPU switch", "NPU 활성화"), UiLang.t("Switching the NPU on…", "NPU를 켜는 중…"), UiLang.t("Wait", "대기 중"), new Runnable() { public void run() { } });
         if (ready && allowed)
-            return l.saves.row("NPU switch", "On. After a restart the app switches the NPU on again when you press Play, with " + SWITCH_WHAT + ".", "Stop…",
+            return l.saves.row(UiLang.t("NPU switch", "NPU 활성화"), UiLang.t("On. After a restart the app switches the NPU on again when you press Play, with " + SWITCH_WHAT + ".", "켜져 있습니다. 재시작한 뒤 플레이를 누르면 다시 활성화됩니다. " + SWITCH_KO), UiLang.t("Stop…", "중지…"),
                 new Runnable() { public void run() { stopAsk(); } });
         if (ready) return null;
         if (allowed)
-            return l.saves.row("NPU switch", "Off since the phone's last restart: the app switches it on when you press Play with the game's upscaler on the NPU." + was,
-                "Switch on", new Runnable() { public void run() { switchNow(); } });
-        return l.saves.row("NPU switch", "The phone's bootloader leaves the NPU off at every start. The app can switch it on until the next restart, with " + SWITCH_WHAT + "." + was,
-            "Switch on…", new Runnable() { public void run() { switchAsk(); } });
+            return l.saves.row(UiLang.t("NPU switch", "NPU 활성화"), UiLang.t("Off since the phone's last restart: the app switches it on when you press Play with the game's upscaler on the NPU.", "기기를 재시작한 뒤 NPU가 꺼졌습니다. 게임 업스케일러에 NPU를 사용하도록 설정하고 플레이를 누르면 다시 켜집니다.") + was,
+                UiLang.t("Switch on", "켜기"), new Runnable() { public void run() { switchNow(); } });
+        return l.saves.row(UiLang.t("NPU switch", "NPU 활성화"), UiLang.t("The phone's bootloader leaves the NPU off at every start. The app can switch it on until the next restart, with " + SWITCH_WHAT + ".", "이 기기는 부팅할 때마다 NPU가 꺼집니다. 다음 재시작까지 NPU를 켤 수 있습니다. " + SWITCH_KO) + was,
+            UiLang.t("Switch on…", "켜기…"), new Runnable() { public void run() { switchAsk(); } });
     }
     void switchAsk() {
-        new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Switch the NPU on?")
-            .setMessage("This phone starts with its NPU (the compute DSP) switched off: its bootloader marks it unused at every start, though Android's own driver and the "
+        new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Switch the NPU on?", "NPU를 켤까요?"))
+            .setMessage(UiLang.t("This phone starts with its NPU (the compute DSP) switched off: its bootloader marks it unused at every start, though Android's own driver and the "
                 + "DSP's firmware are on the phone.\n\n"
                 + "The app can switch it on until the next restart. It loads a small kernel module of its own (ocn_cdsp_on, 7 KB, in this app) as root through AYN's "
                 + "root helper, the one CPU/GPU AutoTDP uses. The module marks the DSP as used and asks the kernel to start it with Android's own driver; it changes "
                 + "nothing a restart keeps, and on another phone or kernel it refuses to load.\n\n"
-                + "After a restart the app does it again when you press Play with the game's upscaler on the NPU. Stop takes your word back.")
-            .setPositiveButton("Switch on", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+                + "After a restart the app does it again when you press Play with the game's upscaler on the NPU. Stop takes your word back.",
+                "이 기기는 Android 드라이버와 DSP 펌웨어가 설치돼 있지만 부트로더가 매번 NPU(연산용 DSP)를 끕니다.\n\n"
+                + SWITCH_KO + " 모듈(ocn_cdsp_on, 7 KB)은 DSP를 사용 상태로 지정하고 Android 드라이버를 통해 시작하도록 커널에 요청합니다. 변경 사항은 기기를 다시 시작하면 사라집니다. 다른 기기나 커널에서는 모듈이 로드되지 않습니다.\n\n"
+                + "재시작한 뒤에도 게임 업스케일러에 NPU 사용을 설정하고 플레이를 누르면 자동으로 다시 켭니다. ‘중지’를 누르면 동의를 철회할 수 있습니다."))
+            .setPositiveButton(UiLang.t("Switch on", "켜기"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                 l.app.edit().putString(NpuSwitch.PREF, "1").apply(); Log.i(Launcher.TAG, "launcher: NPU switch: the player agreed"); switchNow(); } })
-            .setNegativeButton("Cancel", null).show();
+            .setNegativeButton(UiLang.t("Cancel", "취소"), null).show();
     }
     void stopAsk() {
-        new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Stop switching the NPU on?")
-            .setMessage("After the next restart the NPU stays off, and the game's upscaler runs on the GPU. Until then it stays on.")
-            .setPositiveButton("Stop", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+        new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Stop switching the NPU on?", "NPU 자동 활성화를 중지할까요?"))
+            .setMessage(UiLang.t("After the next restart the NPU stays off, and the game's upscaler runs on the GPU. Until then it stays on.", "기기를 다시 시작할 때까지는 NPU가 켜져 있습니다. 다음 재시작부터 NPU가 꺼진 상태로 유지되고 GPU가 게임 업스케일링을 처리합니다."))
+            .setPositiveButton(UiLang.t("Stop", "중지"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                 l.app.edit().remove(NpuSwitch.PREF).apply(); Log.i(Launcher.TAG, "launcher: NPU switch: the player took their word back"); redraw(); } })
-            .setNegativeButton("Cancel", null).show();
+            .setNegativeButton(UiLang.t("Cancel", "취소"), null).show();
     }
     void switchNow() { switchNow(false); }
     void switchNow(final boolean offered) {   // offered: the last step of the NPU offer, which ends in Play
@@ -207,8 +219,8 @@ final class LauncherNpu {
         new Thread(new Runnable() { public void run() {
             l.ui.post(new Runnable() { public void run() { redraw(); } });
             final String why = NpuSwitch.switchOn(l);
-            l.ui.post(new Runnable() { public void run() { l.toast(why == null ? (offered ? "The NPU is set up and on: press Play to start the game" : "The NPU is on until the next restart")
-                : "The NPU stayed off: " + why + (offered ? ". The game's upscaler runs on the GPU meanwhile: press Play to start the game" : "")); redraw(); } });
+            l.ui.post(new Runnable() { public void run() { l.toast(why == null ? (offered ? UiLang.t("The NPU is set up and on: press Play to start the game", "NPU를 설정하고 켰습니다. 플레이를 눌러 게임을 시작하세요.") : UiLang.t("The NPU is on until the next restart", "기기를 다시 시작할 때까지 NPU가 켜져 있습니다."))
+                : UiLang.t("The NPU stayed off: ", "NPU를 켜지 못했습니다. ") + NpuSwitch.describe(why) + (offered ? UiLang.t(". The game's upscaler runs on the GPU meanwhile: press Play to start the game", ". GPU로 업스케일링합니다. 플레이를 눌러 게임을 시작하세요.") : "")); redraw(); } });
         } }, "npu-switch").start();
     }
     // Play (Launcher.play): the NPU switched on first, when the player agreed and the game's upscaler is to run on it; the game then starts either way
@@ -216,11 +228,11 @@ final class LauncherNpu {
         String v = l.envFile.containsKey("DM_VK_NPU") ? l.envFile.get("DM_VK_NPU") : l.chosen.get("DM_VK_NPU");   // env.txt wins, as for the game (Launcher.fixedBy)
         if (!"npu".equals(v) || !installed() || !NpuSwitch.allowed(l.app) || NpuSwitch.ready() || !NpuSwitch.offered(l)) return go;
         return new Runnable() { public void run() {
-            l.toast("Switching the NPU on…");
+            l.toast(UiLang.t("Switching the NPU on…", "NPU를 켜는 중…"));
             new Thread(new Runnable() { public void run() {
                 final String why = NpuSwitch.switchOn(l);
                 l.ui.post(new Runnable() { public void run() {
-                    if (why != null) l.toast("The NPU stayed off (" + why + "): the game's upscaler runs on the GPU");
+                    if (why != null) l.toast(UiLang.t("The NPU stayed off (", "NPU를 켜지 못했습니다(") + NpuSwitch.describe(why) + UiLang.t("): the game's upscaler runs on the GPU", "). GPU로 업스케일링합니다."));
                     go.run(); } });
             } }, "npu-switch-play").start();
         } };
@@ -241,27 +253,45 @@ final class LauncherNpu {
 
     void ask() {
         long dl = 0; for (String[] a : ARCHIVES) dl += Long.parseLong(a[1]);
-        withLicense(new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Download the NPU runtime?")
-            .setMessage("Two runtimes are downloaded from Maven Central (repo1.maven.org) into this app's own storage, " + mb(dl) + ", about 140 MB on the phone:\n\n"
+        withLicense(new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Download the NPU runtime?", "NPU 런타임을 다운로드할까요?"))
+            .setMessage(UiLang.t("Two runtimes are downloaded from Maven Central (repo1.maven.org) into this app's own storage, " + mb(dl) + ", about 140 MB on the phone:\n\n"
                 + "• ONNX Runtime 1.21.0 by Microsoft, under the MIT license\n"
                 + "• Qualcomm AI Runtime (QNN) 2.53.0 by Qualcomm, under Qualcomm's AI Stack License\n\n"
                 + "Each file is checked against the checksum this app was built with. Nothing else is sent or received. Remove deletes them again.\n\n"
-                + "By tapping Accept and download, you accept Qualcomm's AI Stack License, which Read the license shows.")
-            .setPositiveButton("Accept and download", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { accepted(); download(); } })
-            .setNegativeButton("Cancel", null));
+                + "By tapping Accept and download, you accept Qualcomm's AI Stack License, which Read the license shows.",
+                "Maven Central(repo1.maven.org)에서 다음 런타임 두 개를 앱 저장 공간에 내려받습니다. 다운로드 용량은 " + mb(dl) + "이며 설치 후 약 140 MB를 사용합니다.\n\n"
+                + "• Microsoft ONNX Runtime 1.21.0 (MIT 라이선스)\n• Qualcomm AI Runtime (QNN) 2.53.0 (Qualcomm AI Stack License)\n\n"
+                + "각 파일의 체크섬을 앱에 저장된 값과 비교합니다. 그 외 데이터는 송수신하지 않습니다. ‘삭제’를 누르면 런타임을 제거할 수 있습니다.\n\n"
+                + "‘라이선스 보기’에서 조건을 확인하세요. ‘동의하고 다운로드’를 누르면 Qualcomm AI Stack License에 동의합니다."))
+            .setPositiveButton(UiLang.t("Accept and download", "동의하고 다운로드"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { accepted(); download(); } })
+            .setNegativeButton(UiLang.t("Cancel", "취소"), null));
     }
     void accepted() {   // the player's tap on a button that says it accepts the license
         l.app.edit().putString(ACCEPTED, "qnn-runtime 2.53.0").apply(); Log.i(Launcher.TAG, "launcher: NPU runtime: Qualcomm's AI Stack License accepted (qnn-runtime 2.53.0)");
     }
     // b shown with a Read the license button that leaves it open: the license over it, Close back to it
     void withLicense(AlertDialog.Builder b) {
-        final AlertDialog d = b.setNeutralButton("Read the license", null).create();
+        final AlertDialog d = b.setNeutralButton(UiLang.t("Read the license", "라이선스 보기"), null).create();
         d.setOnShowListener(new DialogInterface.OnShowListener() { public void onShow(DialogInterface x) {
             d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() { public void onClick(View v) { readLicense(); } }); } });
         d.show();
     }
 
     void say(final String s) { l.ui.post(new Runnable() { public void run() { if (state != null) state.setText(s); } }); }
+
+    // Preserve the original diagnostic beneath the localized summary.
+    static String detail(String why) {
+        if (!UiLang.ko() || why == null) return why;
+        String message;
+        if (why.contains("checksum") || why.contains("not the one this app was built with"))
+            message = "파일이 예상한 내용과 달라 사용하지 않았습니다.";
+        else if (why.contains("not written") || why.contains("not kept"))
+            message = "파일을 저장하지 못했습니다. 기기의 여유 공간을 확인하세요.";
+        else if (why.contains("HTTP") || why.contains("timeout") || why.contains("resolve host"))
+            message = "서버에서 파일을 받을 수 없습니다. 네트워크 연결을 확인하세요.";
+        else message = "파일을 가져오거나 확인하지 못했습니다.";
+        return message + "\n\n" + why;
+    }
 
     void download() {
         if (busy) return;
@@ -279,7 +309,7 @@ final class LauncherNpu {
             } catch (IOException e) { err = e.getMessage(); }
             final String why = err;
             l.ui.post(new Runnable() { public void run() {
-                if (why != null) { busy = false; pendingOn = false; Launcher.deleteTree(new File(dir(), "dl")); Log.w(Launcher.TAG, "launcher: NPU runtime: " + why); redraw(); if (!cancel) l.saves.info("Download failed", why); return; }
+                if (why != null) { busy = false; pendingOn = false; Launcher.deleteTree(new File(dir(), "dl")); Log.w(Launcher.TAG, "launcher: NPU runtime: " + why); redraw(); if (!cancel) l.saves.info(UiLang.t("Download failed", "다운로드 실패"), detail(why)); return; }
                 install();
             } });
         } }, "npu-download").start();
@@ -297,7 +327,7 @@ final class LauncherNpu {
                     if (cancel) throw new IOException("Cancelled");
                     if ((got += n) > size) throw new IOException(name(a[0]) + " is larger than the " + size + " bytes expected");
                     md.update(buf, 0, n); out.write(buf, 0, n);
-                    int pct = (int) ((done + got) * 100 / total); if (pct != last) { last = pct; say("Downloading… " + pct + "% of " + mb(total)); }
+                    int pct = (int) ((done + got) * 100 / total); if (pct != last) { last = pct; say(UiLang.t("Downloading… " + pct + "% of " + mb(total), "다운로드 중… " + pct + "% · 전체 " + mb(total))); }
                 }
             }
             if (got != size) throw new IOException(name(a[0]) + ": " + got + " bytes, not " + size);
@@ -321,7 +351,7 @@ final class LauncherNpu {
         File have = new File(dir(), LICENSE); final File cached = new File(l.getCacheDir(), name(ARCHIVES[1][0]) + "-LICENSE.pdf");
         if (have.isFile()) { showLicense(have); return; }
         if (cached.isFile() && cached.length() == LICENSE_SIZE) { showLicense(cached); return; }
-        final android.widget.Toast note = android.widget.Toast.makeText(l, "Fetching Qualcomm's license…", android.widget.Toast.LENGTH_LONG); note.show();   // gone once it shows
+        final android.widget.Toast note = android.widget.Toast.makeText(l, UiLang.t("Fetching Qualcomm's license…", "Qualcomm 라이선스를 불러오는 중…"), android.widget.Toast.LENGTH_LONG); note.show();   // gone once it shows
         new Thread(new Runnable() { public void run() {
             String err = null; try { fetchLicense(cached); } catch (IOException e) { err = e.getMessage(); }
             final String why = err;
@@ -329,7 +359,7 @@ final class LauncherNpu {
                 note.cancel();
                 if (why == null) { Log.i(Launcher.TAG, "launcher: Qualcomm's license fetched from the archive (" + cached.length() + " bytes)"); showLicense(cached); return; }
                 Log.w(Launcher.TAG, "launcher: Qualcomm's license not fetched: " + why);
-                l.saves.info("The license could not be fetched", why + ". It is LICENSE.pdf in " + ARCHIVES[1][0]);
+                l.saves.info(UiLang.t("The license could not be fetched", "라이선스를 가져오지 못했습니다."), detail(why) + UiLang.t(". It is LICENSE.pdf in ", "\n\n아래 파일 안의 LICENSE.pdf를 확인하세요.\n") + ARCHIVES[1][0]);
             } });
         } }, "npu-license").start();
     }
@@ -399,14 +429,14 @@ final class LauncherNpu {
                     ImageView iv = new ImageView(l); iv.setImageBitmap(bm); iv.setAdjustViewBounds(true); pages.addView(iv);
                 }
             }
-        } catch (Exception e) { Log.w(Launcher.TAG, "launcher: Qualcomm's license not drawn: " + e); TextView t = l.text("The license could not be shown (" + e.getMessage() + "): it is "
-            + "LICENSE.pdf in " + ARCHIVES[1][0] + ".", 13, Color.BLACK, 400); t.setPadding(l.px(16), l.px(16), l.px(16), l.px(16)); pages.addView(t); }
+        } catch (Exception e) { Log.w(Launcher.TAG, "launcher: Qualcomm's license not drawn: " + e); TextView t = l.text(UiLang.t("The license could not be shown (", "라이선스를 표시할 수 없습니다(") + e.getMessage() + UiLang.t("): it is ", "). 아래 파일에서 ")
+            + UiLang.t("LICENSE.pdf in ", "LICENSE.pdf를 확인하세요.\n") + ARCHIVES[1][0] + ".", 13, Color.BLACK, 400); t.setPadding(l.px(16), l.px(16), l.px(16), l.px(16)); pages.addView(t); }
         ScrollView sv = new ScrollView(l); sv.addView(pages);
-        new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Qualcomm AI Stack License").setView(sv).setPositiveButton("Close", null).show();
+        new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Qualcomm AI Stack License").setView(sv).setPositiveButton(UiLang.t("Close", "닫기"), null).show();
     }
 
     void install() {
-        say("Installing…");
+        say(UiLang.t("Installing…", "설치 중…"));
         new Thread(new Runnable() { public void run() {
             File d = dir(), tmp = new File(d, "dl"); String err = null;
             try {
@@ -420,11 +450,11 @@ final class LauncherNpu {
             final String why = err;
             l.ui.post(new Runnable() { public void run() {
                 busy = false;
-                if (why != null) { for (String[] f : FILES) new File(dir(), name(f[1])).delete(); l.saves.info("Install failed", why); }
+                if (why != null) { for (String[] f : FILES) new File(dir(), name(f[1])).delete(); l.saves.info(UiLang.t("Install failed", "설치 실패"), detail(why)); }
                 else if (pendingOn) { Log.i(Launcher.TAG, "launcher: NPU runtime installed (" + bytesOf(dir()) + " bytes)"); offerDone(); }
                 else { Log.i(Launcher.TAG, "launcher: NPU runtime installed (" + bytesOf(dir()) + " bytes)");
                     String v = l.envFile.containsKey("DM_VK_NPU") ? l.envFile.get("DM_VK_NPU") : l.prefs.getString("DM_VK_NPU", "0");   // the toggle as the game will see it (env.txt wins)
-                    l.toast("npu".equals(v) ? "NPU runtime installed: the game's upscaler runs on the NPU" : "NPU runtime installed: turn on \"Game's upscaler on the NPU\" to use it"); }
+                    l.toast("npu".equals(v) ? UiLang.t("NPU runtime installed: the game's upscaler runs on the NPU", "NPU 런타임을 설치했습니다. 게임 업스케일러에 NPU 사용을 요청합니다.") : UiLang.t("NPU runtime installed: turn on \"Game's upscaler on the NPU\" to use it", "NPU 런타임을 설치했습니다. ‘게임 업스케일러에 NPU 사용’을 켜세요.")); }
                 if (why != null) pendingOn = false;
                 redraw();
             } });
@@ -432,12 +462,12 @@ final class LauncherNpu {
     }
 
     void remove(final Launcher.Game g) {
-        l.saves.whenClosed(g, "remove the NPU runtime", new Runnable() { public void run() {
-            new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Remove the NPU runtime?")
-                .setMessage("Deletes the NPU runtime (" + mb(bytesOf(dir())) + ") from this app's storage. The game's upscaler runs on the GPU again; Download brings it back.")
-                .setPositiveButton("Remove", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+        l.saves.whenClosed(g, UiLang.t("remove the NPU runtime", "NPU 런타임 삭제"), new Runnable() { public void run() {
+            new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Remove the NPU runtime?", "NPU 런타임을 삭제할까요?"))
+                .setMessage(UiLang.t("Deletes the NPU runtime (", "앱 저장 공간에서 NPU 런타임(") + mb(bytesOf(dir())) + UiLang.t(") from this app's storage. The game's upscaler runs on the GPU again; Download brings it back.", ")을 삭제합니다. 이후 게임 업스케일링은 GPU에서 처리하며 런타임은 언제든지 다시 다운로드할 수 있습니다."))
+                .setPositiveButton(UiLang.t("Remove", "삭제"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                     Launcher.deleteTree(dir()); l.app.edit().remove(ACCEPTED).apply(); Log.i(Launcher.TAG, "launcher: NPU runtime removed"); redraw(); } })
-                .setNegativeButton("Cancel", null).show();
+                .setNegativeButton(UiLang.t("Cancel", "취소"), null).show();
         } });
     }
 }

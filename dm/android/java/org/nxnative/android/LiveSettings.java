@@ -36,7 +36,7 @@ final class LiveSettings {
             if (r > 0) Gamepad.nativeLog("gamepad: launcher's " + key + "=" + v + " taken as the game runs");
             else if (r < 0) { Gamepad.nativeLog("gamepad: launcher's " + key + "=" + v + " not taken as the game runs: at the next start"); later.append(later.length() > 0 ? ", " : "").append(name(key)); }
         }
-        if (later.length() > 0) android.widget.Toast.makeText(a, later + ": at the game's next start", android.widget.Toast.LENGTH_LONG).show();
+        if (later.length() > 0) android.widget.Toast.makeText(a, later + UiLang.t(": at the game's next start", " 항목은 게임을 다시 시작할 때 적용됩니다."), android.widget.Toast.LENGTH_LONG).show();
     }
     // one key: 1 set now, 0 already so (or not a live key), -1 the game can't take it as it runs
     static int take(Activity a, String key, String v) {
@@ -75,10 +75,10 @@ final class LiveSettings {
     static int indexOf(String[] a, String v) { for (int i = 0; i < a.length; i++) if (a[i].equals(v)) return i; return -1; }
     static String name(String key) {
         switch (key) {
-            case "DM_RENDER_ROWS": return "3D resolution"; case "DM_FPS_CAP": return "Frame rate"; case "DM_VK_UPSCALER": return "Upscaler";
-            case "DM_ANTIALIAS": return "Anti-aliasing"; case "DM_HUD": return "Performance overlay"; case "DM_VK_NPU": return "Upscaler on the NPU";
-            case "DM_VK_GPU_FLOOR": return "Keep the GPU clock up"; case "DM_FAST_CORES": return "Fast CPU cores"; case "DM_PAD_ABXY": return "Controller face buttons";
-            case "DM_HUD_TRANSPARENCY": return "Overlay transparency";
+            case "DM_RENDER_ROWS": return UiLang.t("3D resolution", "3D 해상도"); case "DM_FPS_CAP": return UiLang.t("Frame rate", "프레임 제한"); case "DM_VK_UPSCALER": return UiLang.t("Upscaler", "업스케일러");
+            case "DM_ANTIALIAS": return UiLang.t("Anti-aliasing", "안티앨리어싱"); case "DM_HUD": return UiLang.t("Performance overlay", "성능 HUD"); case "DM_VK_NPU": return UiLang.t("Upscaler on the NPU", "NPU 업스케일링");
+            case "DM_VK_GPU_FLOOR": return UiLang.t("Keep the GPU clock up", "GPU 클럭 유지"); case "DM_FAST_CORES": return UiLang.t("Fast CPU cores", "고성능 CPU 코어"); case "DM_PAD_ABXY": return UiLang.t("Controller face buttons", "컨트롤러 버튼");
+            case "DM_HUD_TRANSPARENCY": return UiLang.t("Overlay transparency", "HUD 투명도");
             default: return key;
         }
     }

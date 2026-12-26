@@ -77,15 +77,16 @@ public class PackService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        UiLang.init(this);
         final String id = intent != null ? intent.getStringExtra("game") : null;
         if (id == null) { stopSelf(); return START_NOT_STICKY; }   // Android's restart of a run it ended: the launcher starts it again on the player's word
         try {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
-                NotificationChannel ch = new NotificationChannel(CHANNEL, "Preparing a game", NotificationManager.IMPORTANCE_LOW);
+                NotificationChannel ch = new NotificationChannel(CHANNEL, UiLang.t("Preparing a game", "게임 준비"), NotificationManager.IMPORTANCE_LOW);
                 ch.setShowBadge(false); nm.createNotificationChannel(ch);
             }
-            Notification n = note("Preparing the game", "Starting", 0, 0);
+            Notification n = note(UiLang.t("Preparing the game", "게임 준비 중"), UiLang.t("Starting", "시작 중"), 0, 0);
             if (Build.VERSION.SDK_INT >= 34) startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             else startForeground(ID, n);
         } catch (RuntimeException e) { Log.w(TAG, "prepare: could not go to the foreground: " + e); }
@@ -124,7 +125,7 @@ public class PackService extends Service {
             seen = st.lastModified();
             LauncherPrepare.Status s = LauncherPrepare.Status.read(st);
             if (s == null || !"running".equals(s.state)) continue;
-            nm.notify(ID, note("Preparing the game · step " + s.index + " of " + s.steps, s.name + (s.total > 0 ? " · " + s.amount() : ""), s.done, s.total));
+            nm.notify(ID, note(UiLang.t("Preparing the game · step ", "게임 준비 중 · 단계 ") + s.index + UiLang.t(" of ", " / ") + s.steps, s.name + (s.total > 0 ? " · " + s.amount() : ""), s.done, s.total));
         }
     }
 
@@ -136,11 +137,11 @@ public class PackService extends Service {
             File pack = packDir(this);
             unpack(pack);
             String uri = readText(uriFile(this));
-            if (uri == null) throw new IOException("no game file picked");
+            if (uri == null) throw new IOException(UiLang.t("no game file picked", "게임 파일을 선택하지 않았습니다"));
             ParcelFileDescriptor pfd;
             try { pfd = getContentResolver().openFileDescriptor(Uri.parse(uri.trim()), "r"); }
-            catch (Exception e) { throw new IOException("The game file you picked can't be opened any more (moved, deleted, or the card taken out): pick it again. " + e.getMessage()); }
-            if (pfd == null) throw new IOException("The game file you picked can't be opened: pick it again");
+            catch (Exception e) { throw new IOException(UiLang.t("The game file you picked can't be opened any more (moved, deleted, or the card taken out): pick it again. ", "게임 파일을 열 수 없습니다. 경로나 카드 연결을 확인한 뒤 다시 선택하세요. ") + e.getMessage()); }
+            if (pfd == null) throw new IOException(UiLang.t("The game file you picked can't be opened: pick it again", "게임 파일을 열 수 없습니다. 다시 선택하세요."));
             int fd = pfd.detachFd();   // open for the process's life: Python maps it, and the process ends with the run
             String libs = getApplicationInfo().nativeLibraryDir, tools = new File(pack, "tools").getPath();
             File tmp = new File(pack, "tmp"); tmp.mkdirs();
@@ -158,12 +159,12 @@ public class PackService extends Service {
             String[] args = {"python3", tools + "/dm/android/tools/phone_pack.py", "prepare", "fd:" + fd, work.getPath(), gameDir(this, id).getPath(),
                              "--xlate", libs + "/libdmsh_xlate.so", "--fonts", new File(pack, "fonts").getPath(), "--report", rep.getPath()};
             System.loadLibrary("ocn_pack");
-            Log.i(TAG, "prepare: " + id + " from " + uri.trim());
+            Log.i(TAG, "prepare: " + id);
             int code = python(vars.toArray(new String[0]), args, log.getPath());
             Log.i(TAG, "prepare: Python ended with " + code);
             if (code != 0) {
                 LauncherPrepare.Status s = LauncherPrepare.Status.read(new File(rep, "status.json"));
-                if (s == null || !"failed".equals(s.state)) why = "The Prepare stopped (" + code + "): its log is " + log.getPath();
+                if (s == null || !"failed".equals(s.state)) why = UiLang.t("The Prepare stopped (", "게임 준비 중단 (") + code + UiLang.t("): its log is ", ") · 로그 위치 ") + log.getPath();
             }
         } catch (Throwable e) {
             why = e.getMessage() != null ? e.getMessage() : e.toString();
@@ -174,8 +175,8 @@ public class PackService extends Service {
         LauncherPrepare.Status end = LauncherPrepare.Status.read(new File(rep, "status.json"));
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && end != null && ("done".equals(end.state) || "failed".equals(end.state))) {
-            Notification n = note("done".equals(end.state) ? "Your game is ready" : "The Prepare stopped",
-                                  "done".equals(end.state) ? "Tap to play" : end.error, 0, 0);
+            Notification n = note("done".equals(end.state) ? UiLang.t("Your game is ready", "게임 준비 완료") : UiLang.t("The Prepare stopped", "게임 준비 중단"),
+                                  "done".equals(end.state) ? UiLang.t("Tap to play", "눌러서 플레이") : end.error, 0, 0);
             n.flags = (n.flags & ~Notification.FLAG_ONGOING_EVENT) | Notification.FLAG_AUTO_CANCEL;
             nm.notify(ID + 1, n);
         }
@@ -186,7 +187,7 @@ public class PackService extends Service {
     void unpack(File pack) throws IOException {
         AssetManager am = getAssets();
         String want = readAsset(am, "pack/version.txt");
-        if (want == null) throw new IOException("this app was built without its packing tools (assets/pack)");
+        if (want == null) throw new IOException(UiLang.t("this app was built without its packing tools (assets/pack)", "게임 준비 도구가 없는 앱입니다 (assets/pack)"));
         if (want.equals(readText(new File(pack, "version.txt")))) return;
         new File(pack, "version.txt").delete();
         for (String z : new String[] {"python", "tools"}) {

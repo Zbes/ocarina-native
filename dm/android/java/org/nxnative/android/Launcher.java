@@ -59,13 +59,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import static org.nxnative.android.UiLang.t;
+
 public class Launcher extends Activity {
+    public static final String ACTION_RETURN = "org.nxnative.android.RETURN_TO_LAUNCHER";
     static final String TAG = "OcarinaNative";   // logcat's tag, as the host's (front_android.c); DroidPlay before 2026-12-15, nxnative before 0.5.0
 
     // nacp.py LANGUAGES: one bit of SupportedLanguageFlag (0x302C) per language, in this order
     static final String[][] LANGUAGES = {{"en-US", "American English"}, {"en-GB", "British English"}, {"ja", "Japanese"}, {"fr", "French"}, {"de", "German"},
         {"es-419", "Latin American Spanish"}, {"es", "Spanish"}, {"it", "Italian"}, {"nl", "Dutch"}, {"fr-CA", "Canadian French"}, {"pt", "Portuguese"}, {"ru", "Russian"},
         {"ko", "Korean"}, {"zh-Hant", "Traditional Chinese"}, {"zh-Hans", "Simplified Chinese"}, {"pt-BR", "Brazilian Portuguese"}};
+    static final String[] KOREAN_NAMES = {"영어 (미국)", "영어 (영국)", "일본어", "프랑스어", "독일어",
+        "스페인어 (중남미)", "스페인어", "이탈리아어", "네덜란드어", "프랑스어 (캐나다)", "포르투갈어", "러시아어",
+        "한국어", "중국어 (번체)", "중국어 (간체)", "포르투갈어 (브라질)"};
 
     // A setting: an environment variable the host reads, one row of the settings screen
     static final class Setting {
@@ -93,6 +99,7 @@ public class Launcher extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        UiLang.init(this);
         ext = getExternalFilesDir(null); if (ext == null) ext = getFilesDir();
         games = new File(ext, "games"); internal = getFilesDir(); saves = new LauncherSaves(this); remove = new LauncherRemove(this); npu = new LauncherNpu(this); driver = new LauncherDriver(this); prepare = new LauncherPrepare(this);
         new Thread(new Runnable() { public void run() { Removal.sweep(games); } }, "sweep").start();   // a game folder a removal cut short left (Removal.java)
@@ -100,7 +107,7 @@ public class Launcher extends Activity {
         final File tdpNote = new File(ext, "autotdp_check.txt");
         new Thread(new Runnable() { public void run() { String r = AutoTdp.leftover(files); if (r != null) { AutoTdp.checkOut = tdpNote; AutoTdp.note("launcher: " + r); } } }, "autotdp-leftover").start();
         AutoTdp.checkOut = tdpNote;
-        AutoTdp.lookup(new Runnable() { public void run() { ui.post(new Runnable() { public void run() {   // AYN's root helper answers: the toggle into a settings screen already up
+        if (AUTOTDP_ROW) AutoTdp.lookup(new Runnable() { public void run() { ui.post(new Runnable() { public void run() {   // AYN's root helper answers: the toggle into a settings screen already up
             boolean shown = false; for (Setting t : settings) shown |= t.key.equals("DM_AUTOTDP");
             if (AUTOTDP_ROW && game != null && list != null && !shown) showSettings(game); } }); } });
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -110,11 +117,72 @@ public class Launcher extends Activity {
         String note = restore();
         if (note != null) toast(note);
         showGames();
-        opened(getIntent());
+        Intent intent = getIntent();
+        if (intent == null || !ACTION_RETURN.equals(intent.getAction())) opened(intent);
+        // Only an explicit fresh app launch can skip. Recents, restored activities, the
+        // in-game menu, desktop requests and incoming save operations stay interactive.
+        quickPending = b == null && note == null && game != null && isAppLaunch(intent);
+    }
+
+    private boolean quickPending;
+    private boolean launchQueued;
+    static boolean isAppLaunch(Intent intent) {
+        return intent != null && isAppLaunch(intent.getAction(), intent.hasCategory(Intent.CATEGORY_LAUNCHER),
+            intent.getFlags(), intent.hasExtra("game") || intent.hasExtra("play")
+            || intent.hasExtra("show_when_locked") || intent.hasExtra("autotdp_check"));
+    }
+
+    static boolean isAppLaunch(String action, boolean launcher, int flags, boolean explicit) {
+        return Intent.ACTION_MAIN.equals(action) && launcher && !explicit
+            && (flags & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0;
+    }
+
+    private void quickPlay() {
+        if (!quickPending) return;
+        quickPending = false;
+        if (game == null || !game.hosted || !prefs.getBoolean("quick_play", false)
+                || saves.busy || saves.source != null || driver.busy || npu.busy
+                || prepare.active() || prepare.stale() || isFinishing() || isDestroyed()) return;
+        if (game.id.equals(runningGame())) {
+            // Leave the running session's choices untouched.
+            resume();
+            return;
+        }
+        if (gameLeftover()) return;  // cleaning up a leftover task requires a manual Play
+        long now = System.currentTimeMillis();
+        long last = prefs.getLong("quick_attempt", 0L);
+        if (recentAttempt(now, last)) {
+            // If the process died during launch, give the user a way back to settings.
+            prefs.edit().remove("quick_attempt").apply();
+            toast(t("Quick play paused after a recent launch. Press Play to try again.",
+                    "방금 게임을 실행했어요. 다시 시작하려면 게임 시작을 누르세요."));
+            return;
+        }
+        // Keep the same .nup, shader, NPU consent and restart checks as a manual Play.
+        // Store the guard before launching so that even a very early crash is recoverable.
+        if (prefs.edit().putLong("quick_attempt", now).commit()) play();
+    }
+
+    static boolean recentAttempt(long now, long last) {
+        return last > 0 && now >= last && now - last < 90000L;
     }
 
     // The desktop app's Play (scripts/nxnative_android.py: am start ... --es game <title ID> [--ez play true]): that game's settings, or the game itself
-    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); opened(i); saves.incoming(); }   // the computer's am start when the launcher is in front already
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        setIntent(i);
+        quickPending = false;
+        if (ACTION_RETURN.equals(i.getAction())) {
+            // The game writes its live choices to panel.txt in its own process.
+            // Rebuild even when this activity was already underneath the game.
+            onLock = false;
+            showGames();
+        } else {
+            opened(i);
+            quickPending = game != null && isAppLaunch(i);
+        }
+        saves.incoming();
+    }
     // --ez show_when_locked true (a test run over adb, as peanuts-native's control commands): the launcher and the game it starts show over the lock
     // screen and turn the screen on, so a run needs nobody at the device. Only that extra asks for it: a player's own start keeps the lock screen in front
     boolean onLock;
@@ -125,13 +193,20 @@ public class Launcher extends Activity {
         if (tdp != null) { i.removeExtra("autotdp_check"); new Thread(new Runnable() { public void run() { AutoTdp.check(tdp, new File(ext, "autotdp_check.txt")); } }, "autotdp-check").start(); }
         String id = i != null ? i.getStringExtra("game") : null; if (id == null) return;
         for (Game g : scan()) if (g.id.equalsIgnoreCase(id) && g.hosted) { showSettings(g); if (i.getBooleanExtra("play", false)) play(true); return; }
-        toast("The game " + id + " is not on this phone, or this app has no host for it");
+        toast(t("The game " + id + " is not installed or is unsupported.", id + " 게임이 설치되지 않았거나 이 앱에서 지원하지 않습니다."));
     }
 
-    @Override protected void onResume() { super.onResume(); saves.incoming(); }   // a save the computer sent (LauncherSaves.incoming)
+    @Override protected void onResume() {
+        super.onResume();
+        saves.incoming();
+        quickPlay();
+    }
     @Override public void onBackPressed() { super.onBackPressed(); }   // the game's screen is the first: Back leaves the app (there is no games list behind it)
     @Override protected void onActivityResult(int req, int res, Intent data) {
-        if (!saves.result(req, res, data) && !driver.result(req, res, data) && !prepare.result(req, res, data)) super.onActivityResult(req, res, data); }
+        if (GameLogs.result(this, req, res, data)) return;
+        if (!saves.result(req, res, data) && !driver.result(req, res, data) && !prepare.result(req, res, data))
+            super.onActivityResult(req, res, data);
+    }
 
     // ---------------- The games ----------------
     List<Game> scan() {
@@ -151,61 +226,154 @@ public class Launcher extends Activity {
     }
 
     // ---------------- The look ----------------
-    // The desktop app's (scripts/nxnative_android.py): ink ground, one cream action (Play), the game's own colours washed behind its screen
-    static final int INK = 0xFF0B0B0C, PANEL = 0xC7141416, LIFT = 0xFF1D1D20, SEG = 0xFF2A2A2E, LINE = 0x14FFFFFF;
-    static final int TEXT = 0xFFF4F4F5, TEXT2 = 0xFFA1A1AA, CREAM = 0xFFFDF3DC, READY = 0xFF3DDC84, BUILD = 0xFFF5B82E;
+    // Soft paper, ink and a single bright action. The shared constants also style
+    // the Prepare, driver, NPU and save panels.
+    static final int INK = 0xFFF7F5EE, PANEL = 0xFFFFFFFF, LIFT = 0xFFE6F2F1, SEG = 0xFFDDE8E9, LINE = 0x1F16303F;
+    static final int TEXT = 0xFF162E3D, TEXT2 = 0xFF48616A, CREAM = 0xFFCF2039, READY = 0xFF00746A, BUILD = 0xFFA04313;
+    static final int FOCUS = 0xFF028076, WHITE = 0xFFFFFFFF;
 
+    private int widthDp() { return Math.round(getResources().getDisplayMetrics().widthPixels / dp); }
+    private int heightDp() { return Math.round(getResources().getDisplayMetrics().heightPixels / dp); }
+    private int margin() { return widthDp() < 720 ? 15 : Math.min(48, widthDp() / 30); }
+
+    private void chooseLanguage() {
+        final CharSequence[] choices = {t("System default", "기기 설정 따르기"), "한국어", "English"};
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(t("Launcher language", "런처 언어"))
+            .setSingleChoiceItems(choices, UiLang.mode(), new DialogInterface.OnClickListener() { public void onClick(DialogInterface dialog, int which) {
+                dialog.dismiss();
+                if (which == UiLang.mode()) return;
+                if (!UiLang.set(Launcher.this, which)) {
+                    toast(t("Could not save the launcher language.", "런처 언어를 저장하지 못했습니다."));
+                    return;
+                }
+                // No recreate or restart intent. The user's game language stays untouched.
+                quickPending = false;
+                if (game == null) showGames(); else showSettings(game);
+            } }).show();
+    }
+
+    private TextView barAction(String title, View.OnClickListener action) {
+        TextView b = pill(title, PANEL, TEXT);
+        b.setPadding(px(widthDp() < 700 ? 10 : 16), 0, px(widthDp() < 700 ? 10 : 16), 0);
+        b.setMinHeight(px(42)); b.setOnClickListener(action);
+        return b;
+    }
+
+    private LinearLayout home() {
+        boolean small = heightDp() < 380;
+        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(INK);
+        root.setPadding(px(margin()), px(small ? 8 : 16), px(margin()), px(small ? 10 : 18));
+        LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView mark = new ImageView(this);
+        mark.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+        mark.setBackground(round(WHITE, 10, 0)); mark.setClipToOutline(true);
+        bar.addView(mark, new LinearLayout.LayoutParams(px(34), px(34)));
+        TextView word = text(getApplicationInfo().loadLabel(getPackageManager()).toString(), 18, TEXT, 700);
+        word.setLetterSpacing(-0.02f); word.setPadding(px(10), 0, px(8), 0);
+        word.setSingleLine(); word.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // Keep the package's version visible, even when there is no game installed.
+        String version = "";
+        try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
+        LinearLayout.LayoutParams label = new LinearLayout.LayoutParams(-2, -2);
+        word.setMaxWidth(px(Math.max(110, widthDp() - 410)));
+        bar.addView(word, label);
+        if (version != null && !version.isEmpty() && widthDp() >= 500) {
+            TextView badge = text("v" + version, 11, READY, 700);
+            badge.setBackground(round(0xFFD7F2E7, 10, 0));
+            badge.setPadding(px(8), px(4), px(8), px(4)); bar.addView(badge);
+        }
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        TextView logs = barAction(t("Export logs", "로그 내보내기"), new View.OnClickListener() { public void onClick(View v) { GameLogs.export(Launcher.this); } });
+        bar.addView(logs);
+        TextView lang = barAction(t("English", "한국어"), new View.OnClickListener() { public void onClick(View v) { chooseLanguage(); } });
+        lang.setContentDescription(t("Launcher language, English", "런처 언어, 한국어"));
+        lang.setCompoundDrawablesRelative(null, null, glyph(new float[]{4, 6, 8, 10, 12, 6}, READY, false), null);
+        lang.setCompoundDrawablePadding(px(6));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = px(8);
+        bar.addView(lang, lp);
+        bar.setPadding(0, 0, 0, px(small ? 7 : 14));
+        root.addView(bar);
+        return root;
+    }
+
+    // Start with an actual action, regardless of whether the player has installed a game yet.
     void showGames() {
         game = null;
-        if (prepare.active()) { prepare.show(); return; }   // a Prepare begun on this phone and not finished (LauncherPrepare)
-        if (prepare.stale()) { prepare.again(); return; }   // an app update brought other packing tools: the game is prepared again first (LauncherPrepare)
+        if (prepare.active()) { prepare.show(); return; }
+        if (prepare.stale()) { prepare.again(); return; }
         prepare.hide();
-        // One game, so the app opens on its screen (Play and its settings), with no list of games before it (2026-12-16). The list stays for a
-        // phone with no game yet (Pick your game's .nup) and for a game folder this app has no host for
-        for (Game g : scan()) if (g.hosted) { showSettings(g); return; }
-        int dpH = (int) (getResources().getDisplayMetrics().heightPixels / dp);
-        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(INK); root.setPadding(px(40), px(24), px(40), px(24));
-        LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView mark = new ImageView(this); mark.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));   // the app's icon, in the system's mask
-        bar.addView(mark, new LinearLayout.LayoutParams(px(26), px(26)));
-        TextView word = text(getApplicationInfo().loadLabel(getPackageManager()).toString(), 18, TEXT, 700);   // the app's name, as under its icon (build_apk.py: a test build's says which)
-        word.setLetterSpacing(-0.02f); word.setPadding(px(12), 0, 0, 0);
-        bar.addView(word, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        final String running = runningGame();
-        if (running != null) {
-            TextView r = pill("Resume " + nameOf(running), LIFT, TEXT); r.setCompoundDrawablesRelative(dot(READY), null, null, null); r.setCompoundDrawablePadding(px(8)); r.setPadding(px(12), 0, px(16), 0);
-            r.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { resume(); } });
-            bar.addView(r, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(36)));
-        }
-        TextView bk = pill("Back up saves", 0, TEXT2);
-        bk.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { String w = backup(); toast(w != null ? "Saves backed up to " + w : "Nothing to back up"); } });
-        bar.addView(bk, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(36)));
-        root.addView(bar);
         List<Game> gs = scan();
+        for (Game g : gs) if (g.hosted) { showSettings(g); return; }
+        LinearLayout root = home();
+        boolean small = heightDp() < 380;
+        ScrollView body = new ScrollView(this);
+        body.setFillViewport(true); body.setVerticalScrollBarEnabled(false);
+        body.setBackground(round(PANEL, 26, LINE)); body.setClipToOutline(true);
+        LinearLayout col = new LinearLayout(this); col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_VERTICAL);
+        int side = widthDp() < 740 ? 20 : 36;
+        col.setPadding(px(side), px(small ? 12 : 24), px(side), px(small ? 12 : 24));
+        body.addView(col);
         if (gs.isEmpty()) {
-            LinearLayout empty = new LinearLayout(this); empty.setOrientation(LinearLayout.VERTICAL); empty.setGravity(Gravity.CENTER_VERTICAL);
-            TextView h = text("No games on this phone yet", 22, TEXT, 700); h.setLetterSpacing(-0.02f); empty.addView(h);
-            TextView t = text("Pick your own copy of the game, a .nup file on this phone: the phone prepares the game from it, with no computer.", 14, TEXT2, 400);
-            t.setPadding(0, px(8), 0, px(20)); t.setLineSpacing(0, 1.3f); t.setMaxWidth(px(440)); empty.addView(t);
-            TextView add = pill("Pick your game's .nup", CREAM, INK);
-            add.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prepare.pick(); } });
-            empty.addView(add, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(44)));
-            TextView gap = new TextView(this); empty.addView(gap, new LinearLayout.LayoutParams(1, px(12)));
-            TextView st = pill("Run the self test", LIFT, TEXT);
-            st.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { selftest(); } });
-            empty.addView(st, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(44)));
-            root.addView(empty, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+            LinearLayout layout = new LinearLayout(this); layout.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout intro = new LinearLayout(this); intro.setOrientation(LinearLayout.VERTICAL);
+            TextView label = caps(t("Getting started", "처음 시작하기"));
+            label.setCompoundDrawablesRelative(dot(CREAM), null, null, null); label.setCompoundDrawablePadding(px(7));
+            intro.addView(label);
+            TextView h = text(t("Set up your game", "게임 준비하기"), small ? 25 : 31, TEXT, 700);
+            h.setLetterSpacing(-0.035f); h.setPadding(0, px(8), 0, 0); intro.addView(h);
+            TextView sub = text(t("Choose your own .nup file. Keep it on this device so the game can read it while you play.",
+                "보유한 .nup 파일을 선택하세요. 플레이 중에도 원본 파일을 읽으니 이 기기에 그대로 보관해 주세요."), 14, TEXT2, 400);
+            sub.setPadding(0, px(8), 0, px(small ? 12 : 22)); sub.setLineSpacing(0, 1.27f); sub.setMaxWidth(px(400));
+            intro.addView(sub);
+            TextView add = pill(t("Choose game file", "게임 파일 선택"), CREAM, WHITE);
+            add.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+            add.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            add.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, WHITE, false), null);
+            add.setCompoundDrawablePadding(px(9)); add.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prepare.pick(); } });
+            add.setMinWidth(px(180)); add.setMinHeight(px(48)); intro.addView(add, new LinearLayout.LayoutParams(-2, -2));
+            layout.addView(intro, new LinearLayout.LayoutParams(0, -2, 1));
+            if (widthDp() >= 540) {
+                int artHeight = Math.min(340, Math.min(widthDp() / 3, Math.max(145, heightDp() - 188)));
+                layout.addView(new ConsoleArt(this), new LinearLayout.LayoutParams(0, px(artHeight), 1.05f));
+            }
+            col.addView(layout);
         } else {
-            TextView label = caps("On this phone · " + gs.size() + (gs.size() == 1 ? " game" : " games")); label.setPadding(0, px(22), 0, px(22)); root.addView(label);
-            int cover = Math.max(120, Math.min(220, dpH - 214));   // as large as the screen's height leaves
-            HorizontalScrollView hs = new HorizontalScrollView(this); hs.setHorizontalScrollBarEnabled(false); hs.setClipToPadding(false);
+            TextView label = caps(t("On this device", "설치된 게임") + "  ·  " + gs.size());
+            label.setPadding(0, 0, 0, px(14)); col.addView(label);
+            int cover = Math.max(112, Math.min(220, heightDp() - 252));
+            HorizontalScrollView hs = new HorizontalScrollView(this); hs.setHorizontalScrollBarEnabled(false);
             LinearLayout row = new LinearLayout(this);
             for (int i = 0; i < gs.size(); i++) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(cover), LinearLayout.LayoutParams.WRAP_CONTENT); if (i > 0) lp.leftMargin = px(24);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(cover), -2);
+                if (i > 0) lp.leftMargin = px(24);
                 row.addView(tile(gs.get(i), cover), lp);
             }
-            hs.addView(row); root.addView(hs, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+            hs.addView(row); col.addView(hs);
         }
+        HorizontalScrollView actions = new HorizontalScrollView(this); actions.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(0, px(small ? 12 : 24), 0, 0);
+        final String running = runningGame();
+        if (running != null) {
+            TextView resumeButton = pill(t("Resume game", "게임 재개"), LIFT, READY);
+            resumeButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { resume(); } }); row.addView(resumeButton);
+        }
+        if (gs.isEmpty()) {
+            TextView test = pill(t("Run self-test", "자체 테스트"), LIFT, READY);
+            test.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { selftest(); } }); row.addView(test);
+        }
+        TextView backupButton = pill(t("Back up saves", "저장 데이터 백업"), 0, TEXT2);
+        backupButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            String path = backup();
+            toast(path == null ? t("Nothing to back up", "백업할 저장 데이터가 없습니다.")
+                    : t("Saves backed up to ", "저장 데이터 백업 위치  ") + path);
+        } });
+        row.addView(backupButton); actions.addView(row); col.addView(actions);
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
     }
 
@@ -215,15 +383,16 @@ public class Launcher extends Activity {
         if (!g.hosted) t.getChildAt(0).setAlpha(0.45f);
         TextView n = text(g.name, 15, g.hosted ? TEXT : TEXT2, 500); n.setMaxLines(2); n.setEllipsize(android.text.TextUtils.TruncateAt.END); n.setPadding(0, px(12), 0, px(3));
         t.addView(n);
-        String sub = g.hosted ? (g.version != null ? g.version + " · " : "") + String.format(Locale.ROOT, "%.1f GB", g.bytes / 1073741824.0) : "Update the app from your computer";
+        String sub = g.hosted ? (g.version != null ? g.version + " · " : "") + String.format(Locale.ROOT, "%.1f GB", g.bytes / 1073741824.0) : t("Update the app from your computer", "컴퓨터에서 앱을 업데이트하세요");
         TextView s = text(sub, 12, g.hosted ? TEXT2 : BUILD, 400); s.setFontFeatureSettings("tnum"); t.addView(s);
         press(t);
         t.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             if (!g.hosted) {   // no settings screen to remove it from, so here
                 new AlertDialog.Builder(Launcher.this, LauncherSaves.DIALOG).setTitle(g.name)
-                    .setMessage("This app has no host for it yet (libdmhost_" + g.id + ".so): update the app from your computer to play it, or remove the game from this phone.")
-                    .setPositiveButton("OK", null)
-                    .setNeutralButton("Remove…", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { remove.ask(g); } }).show();
+                    .setMessage(t("Update the app to play this game, or remove its files from this device.",
+                        "이 게임을 플레이하려면 앱을 업데이트하세요. 기기에서 게임 파일을 삭제할 수도 있습니다."))
+                    .setPositiveButton(t("OK", "확인"), null)
+                    .setNeutralButton(t("Remove…", "삭제…"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { remove.ask(g); } }).show();
                 return;
             }
             showSettings(g); } });
@@ -270,13 +439,14 @@ public class Launcher extends Activity {
         flags &= (1 << LANGUAGES.length) - 1;
         boolean unknown = flags == 0;
         if (Integer.bitCount(flags) == 1) return null;
-        Setting s = new Setting("DM_LANG", "choice", "Game", "Game language",
-            unknown ? "This game file lists no languages. Some choices may be unavailable. Restart the game to apply."
-                    : "Restart the game to apply.");
+        Setting s = new Setting("DM_LANG", "choice", "Game", t("Game language", "게임 언어"),
+            unknown ? t("This game file lists no languages. Some choices may be unavailable. Restart the game to apply.",
+                        "지원 언어 정보가 없어 일부 언어는 선택해도 적용되지 않을 수 있습니다. 게임을 다시 시작하면 반영됩니다.")
+                    : t("Restart the game to apply.", "게임을 다시 시작하면 적용됩니다."));
         int count = unknown ? LANGUAGES.length : Integer.bitCount(flags);
         s.values = new String[count]; s.labels = new String[count];
         for (int i = 0, j = 0; i < LANGUAGES.length; i++) if (unknown || (flags >> i & 1) != 0) {
-            s.values[j] = LANGUAGES[i][0]; s.labels[j++] = LANGUAGES[i][1];
+            s.values[j] = LANGUAGES[i][0]; s.labels[j++] = UiLang.ko() ? KOREAN_NAMES[i] : LANGUAGES[i][1];
         }
         // Accept the older codes like phone_pack.language_code.
         if ("zh-CN".equals(preset)) preset = "zh-Hans";
@@ -289,8 +459,10 @@ public class Launcher extends Activity {
         // No Console mode row: the profile's android_defaults.txt fixes the mode (DM_OPMODE=0: handheld, the screen's own 1080 rows)
         Setting s = gameLanguage(nacp, defaults.get("DM_LANG"));
         if (s != null) settings.add(s);
-        byte[] fx = readAll(new File(game.dir, "code/main.fixups.tsv"));   // the rewriter marks a build with a render-scale stub (patch_nso.py RENDER_SCALE n: it takes scales up to n)
-        int scaleMax = renderScaleMax(fx);
+        // Decode the profile table once for all three capability checks.
+        byte[] fx = readAll(new File(game.dir, "code/main.fixups.tsv"));
+        String capabilities = fx == null ? "" : new String(fx, StandardCharsets.UTF_8);
+        int scaleMax = scaleFromText(capabilities);
         int out = (int) parse(defaults.get("DM_OUTPUT_HEIGHT"), 1080);
         String[][] sz = scaleMax >= 1 && defaults.containsKey("DM_RENDER_SIZES") ? withDynamic(renderSizes(defaults.get("DM_RENDER_SIZES"), out, scaleMax), defaults.get("DM_RENDER_LEVELS")) : null;
         if (sz != null) {
@@ -298,7 +470,9 @@ public class Launcher extends Activity {
             // Original and the default. The choice is the size's rows (DM_RENDER_ROWS; loader.c takes it over the game's own rows).
             // Ocarina of Time on the Odin 3: 1707 x 960 (89 %), 1440 x 810 (75 %) the Original, 1280 x 720 and 960 x 540 (not 1920 x 1080: its android_defaults.txt says why)
             boolean dyn = indexOf(sz[0], "dynamic") >= 0;
-            s = new Setting("DM_RENDER_ROWS", "choice", "Game", "3D resolution",
+            s = new Setting("DM_RENDER_ROWS", "choice", "Game", t("3D resolution", "3D 해상도"),
+                UiLang.ko() ? "게임 화면을 " + out + "p로 확대하기 전의 해상도입니다. 낮추면 성능이 좋아지지만 화면이 흐려질 수 있습니다. HUD 해상도는 유지됩니다."
+                + (dyn ? " 가변 모드에서는 목표 프레임에 맞춰 " + sz[4][1] + "p에서 " + sz[4][0] + "p까지 조정합니다." : "") :
                 "The size the 3D scene is drawn at before the upscaler takes it to the " + out + "-row output (the HUD is always drawn at the output's own size). Smaller is faster and softer"
                 + (scaleMax >= 2 ? "; above the Original the game draws more than it was made to: sharper, slower." : ".")
                 + (dyn ? " Dynamic: the game's own sizes, " + sz[4][1] + " to " + sz[4][0] + " rows, the largest the frame rate you chose holds at, moment to moment (30 fps's while Unlocked)." : ""));
@@ -310,47 +484,58 @@ public class Launcher extends Activity {
                 ed.apply();
             }
         }
-        if (fx != null && new String(fx, StandardCharsets.UTF_8).contains("# FPS_UNLOCK\t1")) {   // a build whose frame step stub takes it (patch_nso.py capability FPS_UNLOCK; loader.c DM_FPS_UNLOCK)
+        if (capabilities.contains("# FPS_UNLOCK\t1")) {   // a build whose frame step stub takes it (patch_nso.py capability FPS_UNLOCK; loader.c DM_FPS_UNLOCK)
             // The frame rate (hle_nvn.c dm_fps_fixed, DM_FPS_CAP; the in-game menu has it too, GameMenu.java): unlocked, or one rate held fixed. Only the rates this
             // screen's refresh divides into a whole number of refreshes are offered (fpsChoices), so every frame is shown for the same time. Both run on the unlocked
             // frame step, which play() turns on beside it (DM_FPS_UNLOCK=1). It replaced the "Unlocked frame rate" toggle (2026-12-12): fixed
             // rates to choose from, and no limit the app sets by itself
             float hz = screenHz(); String[][] fc = fpsChoices(hz);
-            s = new Setting("DM_FPS_CAP", "choice", "Game", "Frame rate",
+            s = new Setting("DM_FPS_CAP", "choice", "Game", t("Frame rate", "프레임 제한"),
+                UiLang.ko() ? "게임의 목표 프레임 수입니다. 제한을 해제하면 기기 성능에 따라 달라집니다. "
+                + (hz > 0 ? String.format(Locale.ROOT, "화면 주사율 %.0fHz와 맞는 값만 표시합니다.", hz) : "화면 주사율을 알 수 없어 모든 값을 표시합니다.") :
                 "Unlocked: as fast as the phone runs the game, each frame a whole number of the screen's refreshes (60, 40, 30, 24 or 20 fps on a 120 Hz screen). "
                 + "A number holds that rate: the game never runs faster, and a frame the phone is late with shows at the next refresh. "
                 + (hz > 0 ? String.format(java.util.Locale.ROOT, "Listed: the rates this screen's %.0f Hz shows evenly.", hz) : "Listed: every rate (the screen's refresh is not known)."));
             s.values = fc[0]; s.labels = fc[1]; s.def = defaults.containsKey("DM_FPS_CAP") ? defaults.get("DM_FPS_CAP") : "0"; settings.add(s);
         }
-        if (fx != null && new String(fx, StandardCharsets.UTF_8).contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
+        s = new Setting("DM_VK_FG", "toggle", "Game", t("Frame generation 2× (experimental)", "프레임 생성 2배 (실험)"),
+            t("Generates a frame between two game frames. Try a 30 fps limit and a 60 Hz or faster display. May add latency, artifacts and power use. Restart to apply.",
+              "게임 프레임 사이에 중간 화면을 한 장 생성합니다. 30 FPS 제한과 60Hz 이상을 권장합니다. 입력 지연, 잔상과 전력 소모가 늘 수 있습니다. 게임을 다시 시작하면 적용됩니다."));
+        s.def = "0"; settings.add(s);
+        if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
             // named Low / Medium (Default) / High (2026-12-16), the sizes in the note
-            s = new Setting("DM_SHADOW_TIER", "choice", "Game", "Shadow quality",
+            s = new Setting("DM_SHADOW_TIER", "choice", "Game", t("Shadow quality", "그림자 품질"),
+                UiLang.ko() ? "그림자 해상도를 낮음 1000px, 보통 1600px, 높음 3072px 중에서 선택합니다. 해상도를 높이면 얇은 그림자의 흔들림이 줄어듭니다." :
                 "The size of the sun's shadow maps: Low 1000 px a side, as the Switch 2 draws them in handheld mode; Medium 1600 px, as it draws them docked; High 3072 px. Larger draws sharper, steadier shadows: at Low thin ones, such as chains and banners, change shape as the camera moves.");
-            s.values = new String[] {"0", "1", "2"}; s.labels = new String[] {"Low", "Medium (Default)", "High"};
+            s.values = new String[] {"0", "1", "2"}; s.labels = new String[] {t("Low", "낮음"), t("Medium (Default)", "보통 (기본)"), t("High", "높음")};
             s.def = defaults.containsKey("DM_SHADOW_TIER") ? defaults.get("DM_SHADOW_TIER") : "0"; settings.add(s);
         }
         if (defaults.containsKey("DM_VK_UPSCALER")) {   // a game whose upscaler network the host can replace (its android_defaults.txt carries the key; gfx_vk_upsq.inc)
-            s = new Setting("DM_VK_UPSCALER", "choice", "Game", "Upscaler",
+            s = new Setting("DM_VK_UPSCALER", "choice", "Game", t("Upscaler", "업스케일러"),
+                UiLang.ko() ? "게임 기본 방식은 내장 신경망을 사용합니다. 바이큐빅은 가볍고 부드러우며 GSR과 FSR 1은 가장자리를 선명하게 표현합니다. 플레이 중에도 변경할 수 있습니다." :
                 "The game's own: its network, as on the Switch 2 (about 6 ms of GPU time a frame on an Adreno 830). Bicubic: a plain scale, faster, a little softer. Snapdragon GSR and AMD FSR 1: "
                 + "edge-aware scales with sharpening, faster than the network. Back in the game slides in a menu to switch between them as it runs.");
-            s.values = new String[] {"game", "bicubic", "sgsr", "fsr"}; s.labels = new String[] {"Game's own", "Bicubic", "Snapdragon GSR", "AMD FSR 1"};
+            s.values = new String[] {"game", "bicubic", "sgsr", "fsr"}; s.labels = new String[] {t("Game's own", "게임 기본"), t("Bicubic", "바이큐빅"), "Snapdragon GSR", "AMD FSR 1"};
             s.def = defaults.get("DM_VK_UPSCALER"); settings.add(s);
-            s = new Setting("DM_ANTIALIAS", "choice", "Game", "Anti-aliasing",
+            s = new Setting("DM_ANTIALIAS", "choice", "Game", t("Anti-aliasing", "안티앨리어싱"),
+                UiLang.ko() ? "FXAA를 추가하면 확대 후 HUD를 그리기 전에 가장자리의 계단 현상을 줄입니다." :
                 "Original: the game's own. Original + FXAA: FXAA after the upscaler as well, before the HUD, for smoother edges; also in the in-game menu (Back in the game).");
-            s.values = new String[] {"game", "fxaa"}; s.labels = new String[] {"Original", "Original + FXAA"}; s.def = "game"; settings.add(s);   // gfx_vk_upsq.inc aa_mode
+            s.values = new String[] {"game", "fxaa"}; s.labels = new String[] {t("Original", "기본"), t("Original + FXAA", "기본 + FXAA")}; s.def = "game"; settings.add(s);   // gfx_vk_upsq.inc aa_mode
         }
         // No Game timing row (DM_AUDIO_PACE, hle_audren.c; env.txt still takes it): it held the music to the game's frames for games whose music-timed scenes ran ahead
         // of a slow picture (Super Mario Bros. Wonder). Ocarina of Time steps its time by the clock (1.001 of real time measured), so it only added silent gaps (not
         // offered since 2026-12-16)
         // The performance overlay (DM_HUD; Gamepad.hudSet, Hud.java): off, the frame rate alone, or all of it. It took the Frame-rate counter's place (DM_SHOW_FPS, drawn
         // by Gamepad in its own view) on 2026-12-13: a counter kept on becomes the frame rate alone, unless the whole overlay was on
-        s = new Setting("DM_HUD", "choice", "Game", "Performance overlay",
+        s = new Setting("DM_HUD", "choice", "Game", t("Performance overlay", "성능 HUD"),
+                UiLang.ko() ? "화면 왼쪽 위에 FPS만 표시하거나 프레임 시간, 하위 1%, CPU·GPU, 온도, 배터리 및 메모리 정보도 함께 표시합니다." :
             "Frame rate: the frame rate alone. Full: with a frame-time graph, the 1% low, the GPU's time a frame and its clock, the CPU, the temperature, the battery and the memory (as peanuts-native's overlay). "
             + "Top left, beside the in-game menu (Back in the game), which changes it as the game runs.");
-        s.values = new String[] {"0", "fps", "1"}; s.labels = new String[] {"Off", "Frame rate", "Full"}; s.def = "0"; settings.add(s);
+        s.values = new String[] {"0", "fps", "1"}; s.labels = new String[] {t("Off", "끄기"), t("Frame rate", "FPS"), t("Full", "상세")}; s.def = "0"; settings.add(s);
         // its background's transparency (DM_HUD_TRANSPARENCY, Hud.bg; the host blends the block over the picture: front_android.c hud_draw), since 2026-12-16
-        s = new Setting("DM_HUD_TRANSPARENCY", "range", "Game", "Overlay transparency",
+        s = new Setting("DM_HUD_TRANSPARENCY", "range", "Game", t("Overlay transparency", "HUD 배경 투명도"),
+                UiLang.ko() ? "0%는 단색 배경, 100%는 숫자만 표시합니다. 게임 중에도 변경할 수 있습니다." :
             "How much of the game shows through the performance overlay's background: 0% a solid block, 100% the numbers alone. Also in the in-game menu.");
         s.lo = 0; s.hi = 1; s.step = 0.05f; s.def = "0"; settings.add(s);
         if (prefs.contains("DM_SHOW_FPS")) {
@@ -362,35 +547,41 @@ public class Launcher extends Activity {
             // Its default from the profile's android_defaults.txt (DM_VK_GPU_FLOOR), else on, as Switch emulators hold the Adreno's clock up: the governor sizes the clock
             // to a busy share the replay never shows (the Odin3 Portal's 830 sat at 832-900 MHz with the GPU 77-88 % busy; held, the same scene took 34.8 ms of GPU time
             // instead of 37.5). Ocarina of Time's profile starts it off since 2026-12-16 (with its 30 fps cap)
-            s = new Setting("DM_VK_GPU_FLOOR", "toggle", "Game", "Keep the GPU clock up",
+            s = new Setting("DM_VK_GPU_FLOOR", "toggle", "Game", t("Keep the GPU clock up", "GPU 클럭 최대로 유지"),
+                UiLang.ko() ? "일부 장면의 성능이 향상될 수 있습니다. 발열과 전력 소모가 늘며 기기가 뜨거워지면 오히려 성능이 떨어질 수 있습니다." :
                 "Holds the GPU at its highest clock: faster in some games on some phones, no faster on others, and slower on a warm phone, which then limits its GPU harder. The phone runs warmer and uses more battery.");
             s.on = "100"; s.def = defaults.containsKey("DM_VK_GPU_FLOOR") ? defaults.get("DM_VK_GPU_FLOOR") : "100"; settings.add(s);
         }
         if (fastCores()) {   // any game, on a phone whose CPUs are not all as fast (plat_android.c DM_FAST_CORES: the replay and the recorder on the fastest of them); off
                              // unless the profile's android_defaults.txt starts it on (Ocarina of Time's since 2026-12-16)
-            s = new Setting("DM_FAST_CORES", "toggle", "Game", "Fast CPU cores for rendering",
+            s = new Setting("DM_FAST_CORES", "toggle", "Game", t("Fast CPU cores for rendering", "고성능 CPU 코어 사용"),
+                UiLang.ko() ? "렌더링 스레드 두 개를 빠른 코어에 배치합니다. CPU가 느린 장면에서 도움이 되지만 발열과 전력 소모가 늘 수 있습니다." :
                 "Runs the game's two rendering threads on the phone's fastest CPU cores: more frames where the CPU holds the GPU back (Ocarina of Time at Lake Hylia on an Odin 3: 29.8 fps instead of 28.5), for about a fifth more power and a warmer phone.");
             s.def = defaults.containsKey("DM_FAST_CORES") ? defaults.get("DM_FAST_CORES") : "0"; settings.add(s);
         }
         if (AUTOTDP_ROW && AutoTdp.seen == 1) {   // an AYN handheld: its root helper, PServerBinder (AutoTdp.java), lets the game set the CPU and GPU clocks itself while it is in front (autotdp.c);
                                    // looked up at the launcher's start on a thread of its own, the list drawn again when it answers (AutoTdp.lookup)
-            s = new Setting("DM_AUTOTDP", "toggle", "Game", "CPU/GPU AutoTDP for AYN devices",
+            s = new Setting("DM_AUTOTDP", "toggle", "Game", t("CPU/GPU AutoTDP for AYN devices", "AYN 기기 CPU·GPU 자동 전력 조절"),
+                UiLang.ko() ? "프레임 목표와 기기 온도에 따라 CPU와 GPU 클럭을 자동으로 조절합니다. 게임을 벗어나면 기기 설정으로 복원합니다." :
                 "The game sets the GPU's clock range and the CPU's clock caps as it runs: the least clock that holds its frame rate, and a higher frame rate where the phone is cool enough for it. Whenever the game is not in front, the phone's own clocks come back. While on, it takes the place of Keep the GPU clock up.");
             s.def = "0"; settings.add(s);
         }
-        s = new Setting("DM_PAD_ABXY", "choice", "Controls", "Controller face buttons",
+        s = new Setting("DM_PAD_ABXY", "choice", "Controls", t("Controller face buttons", "게임패드 버튼 배치"),
+                UiLang.ko() ? "Xbox식 패드는 버튼 위치 기준을, 이미 닌텐도식으로 설정한 패드는 버튼 문자 기준을 선택하세요." :
             "By label for a controller that already gives its buttons Nintendo's letters (a Retroid in its Retro layout); by position for an Xbox-style controller.");
-        s.values = new String[] {"position", "label"}; s.labels = new String[] {"By position", "By label"}; s.def = "position"; settings.add(s);   // front_android.c face_button
-        s = new Setting("DM_RUMBLE", "toggle", "Controls", "Game rumble", null); s.def = "1"; settings.add(s);
-        s = new Setting("DM_RUMBLE_GAIN", "range", "Controls", "Rumble strength", null); s.lo = 0; s.hi = 3; s.step = 0.1f; s.def = "1.0"; settings.add(s);
+        s.values = new String[] {"position", "label"}; s.labels = new String[] {t("By position", "위치 기준"), t("By label", "문자 기준")}; s.def = "position"; settings.add(s);   // front_android.c face_button
+        s = new Setting("DM_RUMBLE", "toggle", "Controls", t("Game rumble", "게임패드 진동"), null); s.def = "1"; settings.add(s);
+        s = new Setting("DM_RUMBLE_GAIN", "range", "Controls", t("Rumble strength", "진동 강도"), null); s.lo = 0; s.hi = 3; s.step = 0.1f; s.def = "1.0"; settings.add(s);
         // the touch controls' size and how far in from the sides they sit (Gamepad.java padScale, insetPx, raisePx): not offered while the app is for handhelds with
         // controls of their own (TOUCH_ROWS)
         if (TOUCH_ROWS) {
-        s = new Setting("DM_PAD_SCALE", "range", "Controls", "Touch control size", "Stops growing where the controls would meet."); s.lo = 0.6f; s.hi = 1.4f; s.step = 0.05f; s.def = "1.0"; settings.add(s);
-        s = new Setting("DM_PAD_INSET", "range", "Controls", "Touch control inset",
+        s = new Setting("DM_PAD_SCALE", "range", "Controls", t("Touch control size", "터치 버튼 크기"), t("Stops growing where the controls would meet.", "버튼이 겹치기 전까지만 커집니다.")); s.lo = 0.6f; s.hi = 1.4f; s.step = 0.05f; s.def = "1.0"; settings.add(s);
+        s = new Setting("DM_PAD_INSET", "range", "Controls", t("Touch control inset", "터치 버튼 안쪽 여백"),
+                UiLang.ko() ? "스틱과 방향키, 버튼을 화면 가장자리에서 중앙으로 이동합니다." :
             "Moves the stick, the D-pad and the buttons in from the sides. 0% is the standard layout, 100% brings them together in the middle.");
         s.lo = 0; s.hi = 1; s.step = 0.05f; s.def = "0"; settings.add(s);
-        s = new Setting("DM_PAD_RAISE", "range", "Controls", "Touch control height",
+        s = new Setting("DM_PAD_RAISE", "range", "Controls", t("Touch control height", "터치 버튼 높이"),
+                UiLang.ko() ? "값을 높이면 스틱과 방향키, 버튼이 위쪽으로 이동합니다." :
             "Moves the stick, the D-pad and the buttons up from the bottom. 0% is the standard layout; 100% stops just below the shoulder buttons.");
         s.lo = 0; s.hi = 1; s.step = 0.05f; s.def = "0"; settings.add(s);
         }
@@ -422,39 +613,89 @@ public class Launcher extends Activity {
     }
 
     View build(Game g) {
-        android.widget.FrameLayout root = new android.widget.FrameLayout(this); root.setBackgroundColor(INK);
-        // the game's colours washed over the ground: its icon (else the app's ocarina) shrunk to a few pixels and spread out, fading into ink on the right
-        Bitmap bm = BitmapFactory.decodeFile(new File(g.dir, "icon.jpg").getPath());
-        if (bm == null) bm = ocarina();
-        if (bm != null) {
-            ImageView wash = new ImageView(this); android.graphics.drawable.BitmapDrawable bd = new android.graphics.drawable.BitmapDrawable(getResources(), Bitmap.createScaledBitmap(bm, 12, 12, true));
-            bd.setFilterBitmap(true); wash.setImageDrawable(bd); wash.setScaleType(ImageView.ScaleType.FIT_XY); wash.setAlpha(0.32f);
-            root.addView(wash, new android.widget.FrameLayout.LayoutParams(-1, -1));
-            View fade = new View(this); fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[] {0x000B0B0C, 0xB30B0B0C, INK}));
-            root.addView(fade, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        }
-        LinearLayout body = new LinearLayout(this); body.setPadding(px(40), px(24), px(28), px(24));
-        // left: the game and Play (no link back to a games list: the app opens here, showGames)
-        LinearLayout left = new LinearLayout(this); left.setOrientation(LinearLayout.VERTICAL); left.setGravity(Gravity.CENTER_VERTICAL);
-        left.addView(art(g, 20), new LinearLayout.LayoutParams(px(112), px(112)));
-        TextView name = text(g.name, 26, TEXT, 700); name.setLetterSpacing(-0.02f); name.setLineSpacing(0, 1.05f); name.setPadding(0, px(16), 0, px(6)); left.addView(name);
-        TextView meta = text((g.version != null ? g.version + " · " : "") + String.format(Locale.ROOT, "%.1f GB", g.bytes / 1073741824.0), 12, TEXT2, 400); meta.setFontFeatureSettings("tnum"); left.addView(meta);
-        TextView play = pill("Play", CREAM, INK); play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16); play.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        play.setCompoundDrawablesRelative(glyph(new float[] {4.5f, 2.5f, 13, 8, 4.5f, 13.5f}, INK, true), null, null, null); play.setCompoundDrawablePadding(px(10));
-        play.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { play(); } }); press(play);
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, px(52)); plp.topMargin = px(16); left.addView(play, plp);
-        body.addView(left, new LinearLayout.LayoutParams(px(240), -1));
-        // right: the settings, on a panel that scrolls
-        ScrollView sv = new ScrollView(this); sv.setVerticalScrollBarEnabled(false); sv.setBackground(round(PANEL, 22, LINE)); sv.setClipToOutline(true); settingsScroll = sv;
-        list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL); list.setPadding(px(24), px(14), px(24), px(18));
+        LinearLayout root = home();
+        boolean small = heightDp() < 400;
+        int w = widthDp(), h = heightDp();
+        int leftWidth = Math.max(150, Math.min(320, Math.round(w * 0.32f)));
+        LinearLayout body = new LinearLayout(this);
+        ScrollView titlePanel = new ScrollView(this);
+        titlePanel.setFillViewport(true); titlePanel.setVerticalScrollBarEnabled(false);
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL); left.setGravity(Gravity.CENTER);
+        left.setPadding(px(4), px(4), px(4), px(4));
+        int artSize = Math.min(leftWidth - 24, Math.max(72, Math.min(242, h - 258)));
+        if (small) artSize = Math.min(110, Math.max(60, h - 246));
+        View image = art(g, 20); image.setElevation(px(4));
+        left.addView(image, new LinearLayout.LayoutParams(px(artSize), px(artSize)));
+
+        TextView name = text(g.name, small ? 17 : 21, TEXT, 700);
+        name.setGravity(Gravity.CENTER); name.setMaxLines(small ? 2 : 3);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setLetterSpacing(-0.025f); name.setLineSpacing(0, 1.05f);
+        name.setPadding(0, px(small ? 8 : 16), 0, px(5)); left.addView(name);
+        String version = g.version == null || g.version.isEmpty() ? "" : g.version + "  ·  ";
+        TextView meta = text(version + String.format(Locale.ROOT, "%.1f GB", g.bytes / 1073741824.0), 12, TEXT2, 500);
+        meta.setFontFeatureSettings("tnum"); meta.setGravity(Gravity.CENTER); left.addView(meta);
+
+        boolean running = g.id.equals(runningGame());
+        TextView play = pill(running ? t("Resume", "게임 재개") : t("Play", "게임 시작"), CREAM, WHITE);
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        play.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        play.setCompoundDrawablesRelative(glyph(new float[] {4.5f, 2.5f, 13, 8, 4.5f, 13.5f}, WHITE, true), null, null, null);
+        play.setCompoundDrawablePadding(px(9));
+        play.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { play(); } });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
+        plp.topMargin = px(small ? 10 : 18);
+        play.setMinHeight(px(small ? 46 : 52));
+        left.addView(play, plp);
+        titlePanel.addView(left);
+        body.addView(titlePanel, new LinearLayout.LayoutParams(px(leftWidth), -1));
+
+        ScrollView sv = new ScrollView(this); settingsScroll = sv;
+        sv.setBackground(round(PANEL, 24, LINE)); sv.setClipToOutline(true);
+        list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL);
+        int inset = w < 760 ? 15 : 24;
+        list.setPadding(px(inset), px(14), px(inset), px(18));
         sv.addView(list); fill();
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -1, 1); slp.leftMargin = px(32); body.addView(sv, slp);
-        root.addView(body, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -1, 1);
+        slp.leftMargin = px(w < 760 ? 12 : 24); body.addView(sv, slp);
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+        // The first D-pad action starts from Play rather than an unrelated toolbar item.
+        play.setFocusedByDefault(true);
         return root;
+    }
+
+    private View quickRow() {
+        LinearLayout r = new LinearLayout(this); r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(px(14), px(12), px(12), px(12)); r.setBackground(round(0xFFE7F7F2, 16, 0));
+        LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
+        String label = t("Quick play", "바로 실행");
+        words.addView(text(label, 15, READY, 700));
+        TextView hint = text(t("Skip the launcher when you open the app. To come back, press Back and select Return to launcher.",
+                 "앱을 열면 게임을 바로 시작합니다. 설정을 바꾸려면 뒤로 버튼을 누른 뒤 ‘런처로 돌아가기’를 선택하세요."), 12, TEXT2, 400);
+        hint.setPadding(0, px(3), px(12), 0); hint.setLineSpacing(0, 1.17f);
+        words.addView(hint); r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch sw = toggle(label, prefs.getBoolean("quick_play", false));
+        sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() { public void onCheckedChanged(android.widget.CompoundButton v, boolean on) { prefs.edit().putBoolean("quick_play", on).apply(); } });
+        words.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { sw.toggle(); } }); words.setFocusable(false);
+        r.addView(sw);
+        return r;
+    }
+
+    private Switch toggle(String label, boolean enabled) {
+        Switch sw = new Switch(this); sw.setChecked(enabled);
+        sw.setContentDescription(label); sw.setMinimumHeight(px(44));
+        int[][] st = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new android.content.res.ColorStateList(st, new int[] {READY, 0xFF71868F}));
+        sw.setTrackTintList(new android.content.res.ColorStateList(st, new int[] {0xFF89DCBF, SEG}));
+        sw.setTrackTintMode(android.graphics.PorterDuff.Mode.SRC);
+        focus(sw, 14);
+        return sw;
     }
 
     void fill() {
         list.removeAllViews();
+        list.addView(quickRow());
         String section = null;
         boolean drv = LauncherDriver.forPhone(), drvDone = false;   // the GPU driver section's rows go after its choice, or alone with their label before the NPU's
         for (Setting s : settings) {
@@ -466,7 +707,7 @@ public class Launcher extends Activity {
         }
         if (drv && !drvDone) list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section)));   // the GPU driver's packages: add, state, remove (LauncherDriver.java)
         if (npu.forGame(game, defaults)) list.addView(npu.rows(game, !"NPU".equals(section)));   // the NPU runtime: download, state, remove (LauncherNpu.java)
-        TextView reset = text("Reset to tested defaults", 13, TEXT2, 500); reset.setGravity(Gravity.CENTER_VERTICAL);
+        TextView reset = text(t("Restore default settings", "설정 초기화"), 14, READY, 500); reset.setGravity(Gravity.CENTER_VERTICAL); focus(reset, 12);
         reset.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prefs.edit().clear().apply(); for (Setting s : settings) chosen.put(s.key, s.def); fill(); } });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, px(44)); lp.topMargin = px(12);
         list.addView(reset, lp);
@@ -475,62 +716,101 @@ public class Launcher extends Activity {
     }
 
     View row(final Setting s) {
-        final String fk = fixedBy(s); final boolean fixed = fk != null; final String cur = s.key.equals(fk) ? envFile.get(fk) : chosen.get(s.key);
-        LinearLayout r = new LinearLayout(this); r.setGravity(Gravity.CENTER_VERTICAL); r.setMinimumHeight(px(48)); r.setPadding(0, px(6), 0, px(6));
+        final String fk = fixedBy(s); final boolean fixed = fk != null;
+        final String cur = s.key.equals(fk) ? envFile.get(fk) : chosen.get(s.key);
+        LinearLayout r = new LinearLayout(this); r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setMinimumHeight(px(52)); r.setPadding(0, px(9), 0, px(9));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
-        words.addView(text(s.label, 14, TEXT, 400));
-        String note = fixed ? "Set in env.txt: " + fk + "=" + envFile.get(fk) : s.note;
-        if (note != null) { TextView t = text(note, 11, TEXT2, 400); t.setPadding(0, px(2), px(12), 0); t.setLineSpacing(0, 1.2f); words.addView(t); }
-        r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        words.addView(text(s.label, 15, TEXT, 500));
+        String note = fixed ? t("Set in env.txt  ", "env.txt에서 지정됨  ") + fk + "=" + envFile.get(fk) : s.note;
+        if (note != null) {
+            TextView t = text(note, 12, TEXT2, 400);
+            t.setPadding(0, px(4), px(10), 0); t.setLineSpacing(0, 1.19f); words.addView(t);
+        }
+        // A narrow phone or enlarged text can leave the note only a word wide.
+        boolean stack = !s.kind.equals("toggle") &&
+            (widthDp() < 780 || getResources().getConfiguration().fontScale > 1.17f);
+        if (stack) r.setOrientation(LinearLayout.VERTICAL);
+        r.addView(words, stack ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(0, -2, 1));
         View ctl;
-        int chars = 0; if (s.labels != null) for (String x : s.labels) chars += x.length();
-        // a segmented control: every choice in sight, while their labels are short (30 characters in all; longer ones, as the shadow sizes' labels once (41) or two driver
-        // packages' names, left the note a column a few words wide)
-        if (s.kind.equals("choice") && s.values.length <= 3 && chars <= 30) {
-            final LinearLayout seg = new LinearLayout(this); seg.setPadding(px(3), px(3), px(3), px(3)); seg.setBackground(round(INK, 18, 0x0FFFFFFF));
-            int at = Math.max(indexOf(s.values, cur), 0);
+        int chars = 0;
+        if (s.labels != null) for (String x : s.labels) chars += x.length();
+        if (s.kind.equals("choice") && s.values.length <= 3 && chars <= 22
+                && getResources().getConfiguration().fontScale <= 1.17f && widthDp() >= 600) {
+            final LinearLayout seg = new LinearLayout(this);
+            seg.setPadding(px(3), px(3), px(3), px(3)); seg.setBackground(round(INK, 24, LINE));
             for (int i = 0; i < s.values.length; i++) {
-                final int k = i; TextView b = text(s.labels[i], 12, i == at ? TEXT : TEXT2, 500); b.setGravity(Gravity.CENTER); b.setPadding(px(14), 0, px(14), 0);
-                if (i == at) b.setBackground(round(SEG, 15, 0));
-                b.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { set(s, s.values[k]); fill(); } });
-                seg.addView(b, new LinearLayout.LayoutParams(-2, px(30)));
+                final int k = i;
+                TextView b = text(s.labels[i], 13, TEXT2, 500);
+                b.setGravity(Gravity.CENTER); b.setPadding(px(12), 0, px(12), 0);
+                b.setMinWidth(px(46)); b.setMinHeight(px(40)); focus(b, 22);
+                b.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { set(s, s.values[k]); highlight(seg, k); } });
+                seg.addView(b, new LinearLayout.LayoutParams(-2, -2));
             }
+            highlight(seg, Math.max(indexOf(s.values, cur), 0));
             ctl = seg;
-        } else if (s.kind.equals("choice")) {   // a longer list: the value, and a sheet to pick from
-            int at = Math.max(indexOf(s.values, cur), 0);
-            TextView v = text(s.labels[at], 13, TEXT2, 500); v.setGravity(Gravity.CENTER_VERTICAL); v.setPadding(px(12), 0, 0, 0);
-            v.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, TEXT2, false), null); v.setCompoundDrawablePadding(px(4));
+        } else if (s.kind.equals("choice")) {
+            final TextView v = text(s.labels[Math.max(indexOf(s.values, cur), 0)], 14, READY, 500);
+            v.setGravity(Gravity.CENTER_VERTICAL); v.setPadding(px(12), px(6), px(10), px(6));
+            v.setBackground(round(LIFT, 14, 0)); v.setMinHeight(px(44)); focus(v, 14);
+            v.setMaxWidth(px(Math.max(155, Math.min(285, widthDp() / 3))));
+            v.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, READY, false), null);
+            v.setCompoundDrawablePadding(px(6));
             v.setOnClickListener(new View.OnClickListener() { public void onClick(View x) {
-                new AlertDialog.Builder(Launcher.this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(s.label)
-                    .setSingleChoiceItems(s.labels, Math.max(indexOf(s.values, chosen.get(s.key)), 0), new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int i) { set(s, s.values[i]); d.dismiss(); fill(); } }).show(); } });
-            ctl = v; v.setMinHeight(px(44));
+                new AlertDialog.Builder(Launcher.this, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle(s.label)
+                .setSingleChoiceItems(s.labels, Math.max(indexOf(s.values, chosen.get(s.key)), 0), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int i) {
+                    set(s, s.values[i]); v.setText(s.labels[i]); d.dismiss();
+                } }).show();
+            } });
+            ctl = v;
         } else if (s.kind.equals("toggle")) {
-            Switch sw = new Switch(this); sw.setChecked(!"0".equals(cur));
-            int[][] st = {{android.R.attr.state_checked}, {}};
-            sw.setThumbTintList(new android.content.res.ColorStateList(st, new int[] {INK, TEXT2}));
-            sw.setTrackTintList(new android.content.res.ColorStateList(st, new int[] {CREAM, SEG})); sw.setTrackTintMode(android.graphics.PorterDuff.Mode.SRC);
+            Switch sw = toggle(s.label, !"0".equals(cur));
             sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() { public void onCheckedChanged(android.widget.CompoundButton v, boolean on) { set(s, on ? s.on : "0"); } });
             ctl = sw;
         } else {
             LinearLayout box = new LinearLayout(this); box.setGravity(Gravity.CENTER_VERTICAL);
-            final TextView val = text("", 13, TEXT2, 400); val.setMinWidth(px(44)); val.setGravity(Gravity.END); val.setFontFeatureSettings("tnum");
+            final TextView val = text("", 13, READY, 500);
+            val.setMinWidth(px(46)); val.setGravity(Gravity.END); val.setFontFeatureSettings("tnum");
             SeekBar sb = new SeekBar(this); final int n = Math.round((s.hi - s.lo) / s.step); sb.setMax(n);
-            sb.setProgressTintList(android.content.res.ColorStateList.valueOf(CREAM)); sb.setThumbTintList(android.content.res.ColorStateList.valueOf(CREAM));
-            sb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(SEG)); sb.setProgressBackgroundTintMode(android.graphics.PorterDuff.Mode.SRC);
+            sb.setMinimumHeight(px(42)); sb.setContentDescription(s.label); focus(sb, 14);
+            sb.setProgressTintList(android.content.res.ColorStateList.valueOf(READY));
+            sb.setThumbTintList(android.content.res.ColorStateList.valueOf(READY));
+            sb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(SEG));
+            sb.setProgressBackgroundTintMode(android.graphics.PorterDuff.Mode.SRC);
             float f = parse(cur, Float.parseFloat(s.def)); sb.setProgress(Math.round((f - s.lo) / s.step)); val.setText(pct(f));
             sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                public void onProgressChanged(SeekBar b, int p, boolean user) { float v = s.lo + p * s.step; val.setText(pct(v)); if (user) set(s, String.format(Locale.ROOT, "%.2f", v)); }
+                public void onProgressChanged(SeekBar b, int p, boolean user) {
+                    float v = s.lo + p * s.step;
+                    val.setText(pct(v));
+                    if (user) set(s, String.format(Locale.ROOT, "%.2f", v));
+                }
                 public void onStartTrackingTouch(SeekBar b) {}
                 public void onStopTrackingTouch(SeekBar b) {}
             });
-            box.addView(sb, new LinearLayout.LayoutParams(px(160), -2)); box.addView(val);
+            box.addView(sb, new LinearLayout.LayoutParams(px(144), -2)); box.addView(val);
             ctl = box;
         }
-        ctl.setEnabled(!fixed);
-        if (fixed) { ctl.setAlpha(0.45f); if (ctl instanceof LinearLayout) for (int i = 0; i < ((LinearLayout) ctl).getChildCount(); i++) { ((LinearLayout) ctl).getChildAt(i).setEnabled(false); ((LinearLayout) ctl).getChildAt(i).setClickable(false); } ctl.setClickable(false); }
-        r.addView(ctl);
+        if (fixed) {
+            ctl.setEnabled(false); ctl.setAlpha(0.55f);
+            if (ctl instanceof LinearLayout) for (int i = 0; i < ((LinearLayout) ctl).getChildCount(); i++) {
+                View c = ((LinearLayout) ctl).getChildAt(i);
+                c.setEnabled(false); c.setClickable(false); c.setFocusable(false);
+            }
+            ctl.setClickable(false); ctl.setFocusable(false);
+        }
+        LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(-2, -2);
+        if (stack) { slot.topMargin = px(7); slot.gravity = Gravity.START; }
+        r.addView(ctl, slot);
         return r;
+    }
+
+    private void highlight(LinearLayout group, int at) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            TextView b = (TextView) group.getChildAt(i);
+            b.setSelected(i == at); b.setTextColor(i == at ? WHITE : TEXT2);
+            b.setBackground(i == at ? round(READY, 22, 0) : null);
+        }
     }
 
     void set(Setting s, String v) { chosen.put(s.key, v); prefs.edit().putString(s.key, v).apply(); }
@@ -540,7 +820,9 @@ public class Launcher extends Activity {
     // desktop: the desktop app's Play started it (it said the first start takes a while before it did), so a first start gets a toast here, not a dialog to tap
     void play(final boolean desktop) {
         final Game g = game;
-        if (saves.busy) { toast("Wait for the save to finish copying, then press Play"); return; }
+        if (launchQueued) return;
+        if (saves.busy) { toast(t("Wait for the save to finish copying, then press Play",
+                "저장 데이터 복사가 끝난 뒤 게임 시작을 누르세요.")); return; }
         StringBuilder sb = new StringBuilder("# written by the settings screen (Launcher.java); env.txt wins over these\n");
         for (Setting s : settings) if (fixedBy(s) == null) sb.append(s.key).append('=').append(chosen.get(s.key)).append('\n');
         for (Setting s : settings) if (s.key.equals("DM_FPS_CAP")) sb.append("DM_FPS_UNLOCK=1\n");   // the frame rate's choices all run on the unlocked frame step (hle_nvn.c ul_fixed_hold)
@@ -549,9 +831,9 @@ public class Launcher extends Activity {
         if (running != null && running.equals(g.id)) { resumeOrRestart(g); return; }
         String gone = prepare.playable(g);   // a game read from its .nup: that file still opens (LauncherPrepare)
         if (gone != null) {
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Where is the game's file?").setMessage(gone)
-                .setPositiveButton("Pick it", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { prepare.pick(); } })
-                .setNegativeButton("Cancel", null).show();
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(t("Where is the game's file?", "게임 파일을 찾을 수 없습니다")).setMessage(gone)
+                .setPositiveButton(t("Choose file", "파일 선택"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { prepare.pick(); } })
+                .setNegativeButton(t("Cancel", "취소"), null).show();
             return;
         }
         // (running is this game or none: the app carries one game's host, which the self test runs too)
@@ -564,20 +846,23 @@ public class Launcher extends Activity {
             // about 18 minutes with the game stopping at places it reached first. Later starts find the pipelines in the cache. A player who isn't told what the wait is
             // takes it for a hang
             Log.i(TAG, "launcher: first start of " + g.id + " (no pipeline cache)");
-            if (desktop) toast(g.name + " prepares its shaders for this graphics driver before its first start, for about 15 minutes");
+            if (desktop) toast(t(g.name + " prepares its shaders for this graphics driver before its first start, for about 15 minutes", "이 드라이버로 처음 실행할 때 셰이더 준비에 약 15분이 걸립니다."));
             else begin = new Runnable() { public void run() { firstStartNotice(g, npuFirst); } };
         }
         if (!desktop && npu.offer(g, begin)) return;   // the NPU offered at the first Play where it can run (LauncherNpu.offer): Not now goes on from here
         begin.run();
     }
     void firstStartNotice(Game g, final Runnable then) {
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("The first start prepares the shaders")
-            .setMessage(g.name + " first prepares its shaders for this phone's graphics driver, before the game starts: about 15 minutes (longer on slower "
-                        + "phones), with how far it is on the screen. The phone gets warm meanwhile. You can leave and come back: what is done is kept. Then the game "
-                        + "plays without stopping to compile, and later starts take a few seconds.\n\n"
-                        + "Play now on that screen starts the game at once: the rest compiles while you play, with short stops in places seen first.")
-            .setPositiveButton("Start", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { then.run(); } })
-            .setNegativeButton("Cancel", null).show();
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(t("Preparing shaders on first launch", "첫 실행 시 셰이더 준비"))
+            .setMessage(t(g.name + " needs to prepare shaders for this driver. Allow about 15 minutes, or longer on a slower device. "
+                    + "You can leave and return without losing progress. The device may get warm.\n\n"
+                    + "Choose Play now to compile while playing. You may see short pauses in new areas.",
+                "이 그래픽 드라이버에 맞춰 게임 셰이더를 준비합니다. 약 15분이 걸리며 기기에 따라 더 오래 걸릴 수 있습니다. "
+                    + "준비 중에는 기기가 뜨거워질 수 있습니다. 앱에서 나가도 진행 상황이 저장됩니다.\n\n"
+                    + "준비 화면에서 바로 플레이를 선택하면 나머지는 게임 중에 처리합니다. 처음 가는 곳에서 잠깐 멈출 수 있습니다."))
+            .setPositiveButton(t("Start", "시작"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface dialog, int which) { then.run(); } })
+            .setNegativeButton(t("Cancel", "취소"), null).show();
     }
     // No driver pipeline cache of the game's in internal storage: cache/<id>/pipeline.cache, where front_android.c points DM_PIPELINE_CACHE, or with a custom Vulkan
     // driver's name after it (gfx_vk_draw.inc). pipeline.cache.keys4 beside it is the list of pipelines to make again, which a start without the driver's cache
@@ -588,11 +873,18 @@ public class Launcher extends Activity {
         return true;
     }
     void selftest() {
-        List<String> hosts = hosts(); if (hosts.isEmpty()) { toast("This app carries no game host"); return; }
+        List<String> hosts = hosts(); if (hosts.isEmpty()) { toast(t("This app carries no game host", "게임을 실행할 모듈이 없습니다.")); return; }
         if (gameLeftover()) endGame();
         later(hosts.get(0), true);
     }
-    void later(final String id, final boolean selftest) { ui.postDelayed(new Runnable() { public void run() { start(id, selftest); } }, 600); }   // after the old process is gone
+    void later(final String id, final boolean selftest) {
+        if (launchQueued) return;
+        launchQueued = true;
+        ui.postDelayed(new Runnable() { public void run() {
+            launchQueued = false;
+            if (!isFinishing() && !isDestroyed()) start(id, selftest);
+        } }, 600);   // after the old process is gone
+    }
     void start(String id, boolean selftest) {
         app.edit().putString("running", id).apply();
         File dir = PackService.gameDir(this, id), lt = new File(dir, "launcher.txt");   // what this start takes: resumeOrRestart compares later choices with it
@@ -614,14 +906,17 @@ public class Launcher extends Activity {
         }
         if (names.isEmpty()) { resume(); return; }
         StringBuilder list = new StringBuilder();
-        for (int i = 0; i < names.size(); i++) list.append(i == 0 ? "" : i == names.size() - 1 ? " and " : ", ").append(names.get(i));
+        for (int i = 0; i < names.size(); i++) list.append(i == 0 ? "" : !UiLang.ko() && i == names.size() - 1 ? " and " : ", ").append(names.get(i));
         Log.i(TAG, "launcher: " + g.id + " runs; changed since its start and taken only at a start: " + list);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Restart the game?")
-            .setMessage(list + (names.size() == 1 ? " changes" : " change") + " only when the game starts. Restart it now? Progress since your last save is lost.\n\n"
-                + "Your other changes apply without a restart.")
-            .setPositiveButton("Restart", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(t("Restart the game?", "게임을 다시 시작할까요?"))
+            .setMessage(t(list + (names.size() == 1 ? " changes" : " change")
+                    + " only when the game starts. Restarting loses unsaved progress. Other changes apply immediately.",
+                    "다시 시작해야 적용되는 설정\n" + list
+                    + "\n\n재시작하면 마지막 저장 이후의 진행 상황을 잃습니다. 다른 변경 사항은 바로 적용됩니다."))
+            .setPositiveButton(t("Restart", "다시 시작"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                 Log.i(TAG, "launcher: restarting " + g.id + " for its new settings"); endGame(); later(g.id, false); } })
-            .setNegativeButton("Not now", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { resume(); } })
+            .setNegativeButton(t("Resume", "그대로 재개"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { resume(); } })
             .show();
     }
     void resume() {
@@ -677,8 +972,8 @@ public class Launcher extends Activity {
         try {
             for (File f : src) copyTree(f, new File(to, f.getName()), xa, f.getName());
             writeText(new File(to, "xattrs.tsv"), xa.toString());
-            writeText(new File(to, "README.txt"), "Ocarina Native save backup: the app's internal save folders as they were. Copy this folder to backups/restore/ on the phone to put them back.\n");
-        } catch (IOException e) { Log.w(TAG, "backup: " + e); toast("Backup failed: " + e.getMessage()); return null; }
+            writeText(new File(to, "README.txt"), t("Ocarina Native save backup. Copy this folder to backups/restore/ on the phone to restore your saves.\n", "Ocarina Native 저장 데이터 백업입니다. 이 폴더를 기기의 backups/restore/에 복사하면 저장 데이터를 복원할 수 있습니다.\n"));
+        } catch (IOException e) { Log.w(TAG, "backup: " + e); toast(t("Backup failed: ", "백업 실패  ") + e.getMessage()); return null; }
         Log.i(TAG, "saves backed up to " + to);
         return to.getPath();
     }
@@ -686,7 +981,7 @@ public class Launcher extends Activity {
     // saves/ goes back a game at a time, so a game the backup has no save of keeps its own (a one-game backup from an import or an export holds saves/<title ID> alone)
     String restore() {
         File r = new File(ext, "backups/restore"); if (!r.isDirectory()) return null;
-        if (runningGame() != null) return "A game is running: the backup in backups/restore is restored at the next start";
+        if (runningGame() != null) return t("The game is running. Saves will be restored at the next start.", "게임이 실행 중입니다. 다음 실행 시 백업을 복원합니다.");
         String before = backup();
         Map<String, String[]> xa = readXattrs(new File(r, "xattrs.tsv"));
         File[] fs = r.listFiles(); if (fs == null) return null;
@@ -697,9 +992,10 @@ public class Launcher extends Activity {
                 File[] gs = f.listFiles(); if (gs != null) for (File g : gs)
                     if (g.isDirectory() && Saves.TITLE.matcher(g.getName()).matches()) restoreTree(g, new File(internal, "saves/" + g.getName()), "saves/" + g.getName(), xa);
             }
-        } catch (IOException e) { Log.w(TAG, "restore: " + e); return "Restore failed: " + e.getMessage(); }
+        } catch (IOException e) { Log.w(TAG, "restore: " + e); return t("Restore failed: ", "복원 실패  ") + e.getMessage(); }
         r.renameTo(new File(ext, "backups/restored-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date())));
-        return "Saves restored" + (before != null ? " (the ones before are in " + before + ")" : "");
+        return t("Saves restored" + (before != null ? " (earlier saves in " + before + ")" : ""),
+                "저장 데이터를 복원했습니다." + (before != null ? " 기존 데이터 위치  " + before : ""));
     }
     static void restoreTree(File src, File dst, String top, Map<String, String[]> xa) throws IOException {
         File tmp = new File(dst.getPath() + ".restoring");
@@ -752,10 +1048,34 @@ public class Launcher extends Activity {
         t.setTypeface(weight >= 700 ? Typeface.create("sans-serif", Typeface.BOLD) : weight >= 500 ? Typeface.create("sans-serif-medium", Typeface.NORMAL) : Typeface.create("sans-serif", Typeface.NORMAL));
         return t;
     }
-    TextView caps(String s) { TextView t = text(s.toUpperCase(Locale.ROOT), 11, TEXT2, 500); t.setLetterSpacing(0.12f); return t; }   // a section's label
-    TextView pill(String s, int bg, int fg) {   // a rounded button: filled (bg) or quiet (bg 0)
-        TextView t = text(s, 13, fg, 500); t.setGravity(Gravity.CENTER); t.setPadding(px(16), 0, px(16), 0); t.setMinHeight(px(36));
-        if (bg != 0) t.setBackground(round(bg, 999, 0)); press(t); return t;
+    TextView caps(String s) {
+        if ("Game".equals(s)) s = t("Game", "게임 설정");
+        if ("Controls".equals(s)) s = t("Controls", "조작");
+        if ("GPU driver".equals(s)) s = t("GPU driver", "GPU 드라이버");
+        if ("Save".equals(s)) s = t("Save", "저장 데이터");
+        if ("Remove".equals(s)) s = t("Remove", "게임 관리");
+        TextView heading = text(s.toUpperCase(Locale.ROOT), 13, READY, 700);
+        heading.setLetterSpacing(UiLang.ko() ? 0.01f : 0.06f);
+        heading.setAccessibilityHeading(true);
+        return heading;
+    }
+    TextView pill(String s, int bg, int fg) {
+        TextView button = text(s, 13, bg == CREAM ? WHITE : fg, 500);
+        button.setGravity(Gravity.CENTER); button.setPadding(px(15), 0, px(15), 0);
+        button.setMinHeight(px(40));
+        if (bg != 0) button.setBackground(round(bg, 999, 0));
+        press(button);
+        return button;
+    }
+    private void focus(View v, float radius) {
+        v.setFocusable(true);
+        android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+        GradientDrawable ring = round(0x14000000, radius, 0);
+        ring.setStroke(px(3), 0xFF009DE0);
+        states.addState(new int[]{android.R.attr.state_focused}, ring);
+        states.addState(new int[]{android.R.attr.state_pressed}, round(0x21002438, radius, 0));
+        states.addState(new int[]{}, round(0, radius, 0));
+        v.setForeground(states);
     }
     GradientDrawable round(int color, float radiusDp, int stroke) {
         GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(px(radiusDp)); if (stroke != 0) d.setStroke(Math.max(1, px(1)), stroke); return d;
@@ -769,21 +1089,28 @@ public class Launcher extends Activity {
         d.setBounds(0, 0, px(16), px(16)); return d;
     }
     // The game's icon, rounded, with a hairline edge. A .nup need not carry one (a packer may leave the control data out, as the one this app was made with did):
-    // then the app's ocarina on the icon's cream, and the game's name on a tile only in a build with an icon of its own (build_apk.py --icon)
+    // fall back to the app's own icon, including build_apk.py --icon for a custom build.
     View art(Game g, float radiusDp) {
         Bitmap bm = BitmapFactory.decodeFile(new File(g.dir, "icon.jpg").getPath());
         if (bm == null && ocarina() != null) {
             ImageView i = new ImageView(this); i.setImageBitmap(ocarina()); i.setScaleType(ImageView.ScaleType.FIT_CENTER);
             int pad = px(radiusDp * 0.55f); i.setPadding(pad, pad, pad, pad);
-            i.setBackground(round(CREAM, radiusDp, 0)); i.setClipToOutline(true); i.setForeground(round(0, radiusDp, LINE));
+            i.setBackground(round(INK, radiusDp, 0)); i.setClipToOutline(true); i.setForeground(round(0, radiusDp, LINE));
             return i;
         }
-        if (bm == null) { TextView t = text(g.name, 13, TEXT2, 500); t.setGravity(Gravity.BOTTOM); t.setPadding(px(14), px(14), px(14), px(14)); t.setBackground(round(LIFT, radiusDp, LINE)); return t; }
+        if (bm == null) {
+            ImageView icon = new ImageView(this);
+            icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+            icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            icon.setBackground(round(LIFT, radiusDp, LINE)); icon.setClipToOutline(true);
+            return icon;
+        }
         ImageView i = new ImageView(this); i.setImageBitmap(bm); i.setScaleType(ImageView.ScaleType.CENTER_CROP);
         i.setBackground(round(LIFT, radiusDp, 0)); i.setClipToOutline(true); i.setForeground(round(0, radiusDp, LINE));
         return i;
     }
-    void press(View v) {   // the tactile answer to a touch: a slight shrink while held
+    void press(View v) {
+        focus(v, v instanceof TextView ? 999 : 18);   // the tactile answer to a touch: a slight shrink while held
         v.setOnTouchListener(new View.OnTouchListener() { public boolean onTouch(View x, android.view.MotionEvent e) {
             int a = e.getActionMasked();
             if (a == android.view.MotionEvent.ACTION_DOWN) x.animate().scaleX(0.97f).scaleY(0.97f).setDuration(110).start();
@@ -816,7 +1143,7 @@ public class Launcher extends Activity {
     // over 120 Hz), unlocked first; {values, labels}. hz 0 (not known): every rate. The in-game menu (GameMenu.java) asks with the refresh the game measures
     static final int[] FPS_RATES = {60, 40, 30, 24, 20};
     static String[][] fpsChoices(float hz) {
-        List<String> v = new ArrayList<>(), l = new ArrayList<>(); v.add("0"); l.add("Unlocked");
+        List<String> v = new ArrayList<>(), l = new ArrayList<>(); v.add("0"); l.add(t("Unlocked", "제한 해제"));
         for (int f : FPS_RATES) { double n = hz / f; long k = Math.round(n); if (hz <= 0 || (k >= 1 && Math.abs(n - k) < 0.05)) { v.add(Integer.toString(f)); l.add(f + " fps"); } }
         return new String[][] {v.toArray(new String[0]), l.toArray(new String[0])};
     }
@@ -847,7 +1174,7 @@ public class Launcher extends Activity {
                 boolean original = Math.abs(f - 1f) < 1e-4f;
                 if (f > 1f && !original && scaleMax < 2) continue;
                 rows.add(Integer.toString(h)); scales.add(kv[1].trim()); if (original && own == null) own = Integer.toString(h);
-                labels.add(w + " × " + h + " (" + Math.round(100f * h / out) + " %" + (original ? ", Original)" : ")"));
+                labels.add(w + " × " + h + " (" + Math.round(100f * h / out) + " %" + (original ? t(", Original)", ", 기본)") : ")"));
             }
         } catch (RuntimeException e) { return null; }   // (a number that does not parse, a part that is missing)
         if (rows.isEmpty()) return null;
@@ -863,7 +1190,7 @@ public class Launcher extends Activity {
         if (n < 2) return sz;
         String[][] o = new String[5][];
         for (int k = 0; k < 3; k++) { o[k] = java.util.Arrays.copyOf(sz[k], sz[k].length + 1); }
-        o[0][sz[0].length] = "dynamic"; o[1][sz[0].length] = "Dynamic (" + lo + " to " + hi + " rows)"; o[2][sz[0].length] = "";
+        o[0][sz[0].length] = "dynamic"; o[1][sz[0].length] = t("Dynamic (" + lo + " to " + hi + " rows)", "가변 (" + lo + "~" + hi + "p)"); o[2][sz[0].length] = "";
         o[3] = sz[3]; o[4] = new String[] {Integer.toString(hi), Integer.toString(lo)};
         return o;
     }
@@ -875,10 +1202,18 @@ public class Launcher extends Activity {
     }
     // The largest scale a build's render-scale stub takes: the number of "# RENDER_SCALE<tab>n" in its main's fixups table (1: it only lowers the size); 0 without the line
     static int renderScaleMax(byte[] fixups) {
-        if (fixups == null) return 0;
-        for (String line : new String(fixups, StandardCharsets.UTF_8).split("\n")) {
-            String[] c = line.trim().split("\t");
-            if (c.length == 2 && c[0].equals("# RENDER_SCALE")) try { return Integer.decode(c[1].trim()); } catch (NumberFormatException e) { return 0; }
+        return fixups == null ? 0 : scaleFromText(new String(fixups, StandardCharsets.UTF_8));
+    }
+    static int scaleFromText(String table) {
+        // This table can contain thousands of offsets. Parse just the matching metadata.
+        final String tag = "# RENDER_SCALE\t";
+        for (int i = table.indexOf(tag); i >= 0; i = table.indexOf(tag, i + tag.length())) {
+            int start = table.lastIndexOf('\n', i) + 1;
+            if (!table.substring(start, i).trim().isEmpty()) continue;
+            int end = table.indexOf('\n', i);
+            String number = table.substring(i + tag.length(), end < 0 ? table.length() : end).trim();
+            if (number.indexOf('\t') >= 0) continue;
+            try { return Integer.decode(number); } catch (NumberFormatException e) { return 0; }
         }
         return 0;
     }

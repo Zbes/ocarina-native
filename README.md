@@ -1,102 +1,45 @@
-# Ocarina Native
+# Ocarina Native Z · 0.1
 
-The goal here was to play the **The Legend of Zelda: Ocarina of Time** remake on my AYN Odin 3 Portal. Not a version of it with
-corners cut until it runs, but the game as it was made: its original picture, with its own upscaler (running on the NPU), every plant and shadow in place, no input lag, at a frame rate that is real and
-evenly paced.
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.1) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-Made and tested on and for the AYN Odin 3 and Odin 3 Portal (Snapdragon 8 Elite, Adreno 830, 16 GB, Android 15) in Standard Performance mode, with help from Claude.
+**기존 앱은 삭제하지 마세요.** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
-## Where it comes from
+원본 게임은 포함되어 있지 않습니다. 본인이 보유한 게임 파일과 원본 프로젝트의 실행 조건이 필요합니다. 이 포크는 [Zbes의 언어 선택 수정본](https://github.com/Zbes/ocarina-native/commit/eb47b09fba27f715c1fdad0a25371ee70d91de08)을 바탕으로 합니다.
 
-Ocarina Native builds on [droidplay-core](https://github.com/enjoyerofslop/droidplay-core), an Android port of [nxnative](https://github.com/seedds/nxnative). Single fixes were taken from
-[BananaNative](https://git.eden-emu.dev/moceure/BananaNative) where they help this game. The shaders are translated with Ryujinx's shader translator, and the
-handheld's packing runs on python.org's Python for Android with Capstone, Zstandard's decoder and SPIRV-Tools. The NPU runtimes (Microsoft's ONNX Runtime and Qualcomm's AI runtime) are not in the app: it downloads them when accepting Qualcomm's license, which is one tap away.
+## 플레이 방법
 
-Other games' profiles, nxnative's Mac and iOS players and DroidPlay's desktop apps for
-Windows, Linux and the Mac, and other inherited parts this game does not use, were thinned out.
+1. 처음 실행하면 **게임 파일 선택**으로 보유한 파일을 열고 준비가 끝날 때까지 기다리세요. 원본 파일은 이후에도 같은 위치에 있어야 합니다.
+2. 상단의 언어 버튼에서 **한국어** 또는 **English**를 선택하세요. 런처 언어와 게임 언어는 각각 저장됩니다.
+3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
+4. 게임에서 뒤로 버튼을 누른 뒤 **런처로 돌아가기**를 선택하세요. 게임 프로세스가 살아 있으면 **게임 재개**로 돌아갈 수 있습니다. 장시간 절전이나 메모리 부족으로 프로세스가 종료될 수 있으므로 먼저 저장하세요.
 
-The game's own code runs natively on the handheld's CPU, and its graphics are replayed on the GPU through Vulkan, with its shaders
-translated for it. You bring your own copy of your game, the handheld prepares the rest. It is made for one game and one version (title
-`0400486024DEC000`, version 1.1.1), and neither this repository nor the app holds any game file, key or other Nintendo content.
+## 30 FPS와 프레임 생성
 
-## Authentic first
+**프레임 생성 2배 (실험)**는 기본으로 꺼져 있습니다. 게임을 30 FPS로 제한하고 60Hz 이상 화면에서 켜고 게임을 다시 시작하세요. 화면 두 장의 움직임을 추정해 중간 프레임을 만드는 Vulkan 구현입니다. 별도 DLL은 필요 없습니다. 게임 로직과 입력 주기는 원래 속도를 유지합니다. 실제 화면에 매초 60장이 표시된다는 보장은 없습니다. 빠른 회전이나 글자 주변에 잔상이 생기거나 입력 지연·전력 소모가 늘 수 있습니다.
 
-- **The game's own picture.** By default it draws at the game's original size, 1440x810, with its own anti-aliasing, and goes to the screen's 1080p
-  through the game's own upscaler, the neural network it ships with. On a Snapdragon 8 Elite that network can run on the NPU, which hands some ms of GPU time back to the game. Shadows default to the size a docked Switch 2 draws them.
-- **Nothing taken out.** No setting removes anything from the game or thins out its world. Settings change how it is drawn and paced, never what is in it.
-- **Real frames, evenly paced.** No frame generation and no interpolation: every frame shown is one the game made. The frame rates on offer are the ones the
-  screen shows evenly (30 fps is every frame for exactly four refreshes of the 120 Hz screen), and each frame is queued for its refresh through Vulkan's display
-  timing, so 30 fps looks like 30 fps and not like a stutter between 40 and 24.
-- **Speed found, not faked.** Where a place ran slow, the cause was found and fixed in the code with Perfetto system traces that carry the Adreno's counters
-  and the Vulkan render stages, read in Perfetto and Android Performance Analyzer. All of the game's 489 places were measured for shader and graphics pipeline optimization. The app reports each frame's CPU and GPU time separately to Android's performance hints (ADPF), so the handheld clocks for the work that is actually there.
-- **No gimmicks.** The app never slows the game by itself, does not pin the GPU's clock by default, and ships no additional driver: works out of the box with Qualcomm's system driver, but you can also try one you bring.
+| 설정 | 처리 방식 |
+| --- | --- |
+| 게임 기본 | 게임 자체 NDSR 네트워크. 지원 기기에서 일부 연산을 NPU로 처리할 수 있습니다. |
+| 바이큐빅 | 단순한 크기 변환 |
+| Snapdragon GSR | GSR 1 공간 확대 |
+| AMD FSR 1 | EASU와 RCAS 공간 처리 |
 
-**Status:** in development. In passes over the first place of each of the 45 stages, with the frame rate unlocked, 39 ran at 30 fps or more, 16 of them at 40 or more. Five were under 30: those are still getting worked on. But even steady 24 fps is very playable here.
+이 버전은 FSR 4.1을 제공하지 않습니다. 프레임 생성은 업스케일러와 별도로 동작합니다. 시작할 때는 기본 화질과 30 FPS로 두고 프레임 생성만 바꿔 같은 장소에서 비교하세요. 원본 프레임이 불안정하면 GSR 1 또는 낮은 3D 해상도도 시험해 보세요.
 
-## What you need
+## 로그와 확인 범위
 
-- **The game as a `.nup` file**, your own copy, version 1.1.1 (v131072): about 26 GB. Keep it on the device: the game reads its files from it.
-- **An Android handheld or phone with an Adreno GPU and 12 GB of RAM or more**, on Android 10 or later. Only the Odin 3 (Portal) on Android 15 has been tested; Mali GPUs
-  are not supported. The NPU upscaler needs a Snapdragon 8 Elite, and the NPU switch an AYN handheld.
-- **Free space:** about 8 GB besides the `.nup` while the device prepares the game, about 4 GB kept once it is ready, and about half a gigabyte for the shaders'
-  cache after the first start.
-- **The app:** grab it in [Releases](https://github.com/steinpdh/ocarina-native/releases), or build it ([Building the app](docs/android.md#building-the-app)).
+런처 상단 또는 게임의 사이드 메뉴에서 **로그 내보내기**를 누르고 저장 위치를 선택하세요. 현재와 직전 게임 로그의 일부를 필터링해 저장합니다. 전체 시스템 로그나 세이브 파일은 첨부하지 않습니다. 공유 전에 내용을 확인하세요.
 
-## Getting started
+- `source_fps`는 원본 프레임 속도이고 `present_fps`는 성공한 화면 제출 속도입니다. 패널에서 실제로 표시한 횟수와 다를 수 있습니다.
+- `[fg]`의 `generated`는 보간한 프레임 수입니다. `fallback=original`은 원본 화면으로 돌아간 상태입니다.
+- 화면 전체를 덮는 경우 불필요한 지우기 작업을 생략합니다. 게임이 백그라운드로 가면 센서와 HUD 조회를 멈추고, 돌아올 때 FPS 집계를 새로 시작합니다.
 
-1. **Install the APK** on the device.
-2. **Open Ocarina Native and tap "Pick your game's .nup"**, then choose the file. The device then prepares the game from it: checking the dump, code rewritten for Android, about 43,000
-   shaders translated for its GPU, and their pack. That takes about 40 minutes on an Odin 3, with its progress on the screen and in a notification. You can
-   pause it and leave. It resumes from where it was. The game then appears in the launcher.
-3. **Press Play.** On a device whose NPU can run the game's upscaler, the app first offers to set that up ([The NPU](docs/android.md#the-npu)). The first start
-   then prepares the shaders for the handheld's graphics driver, before the game starts: about 14 minutes on an Odin 3, with how far it is on the screen. You can
-   leave and come back. What is done is kept. **Play now** on that screen starts the game at once and compiles the rest while you play, with short stops in
-   places seen first. Later starts take a few seconds.
+안드로이드 가상 기기와 소프트웨어 Vulkan으로 검사한 버전입니다. Y700 4세대에서 실제 게임의 장시간 안정성, NPU 동작, 체감 지연 및 배터리 소모는 아직 확인하지 못했습니다.
 
-## Settings
+## English
 
-Most of the settings in the launcher can also be changed while the game runs: Back (the controller's or the handheld's) slides in the
-in-game menu. A new game starts with:
+[Download Ocarina Native Z 0.1](https://github.com/Zbes/ocarina-native/releases/download/0.1/ocarina-native-z-0.1.apk). This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-| Setting | Default | Choices |
-|---|---|---|
-| 3D resolution | 1440x810 (75 %, Original: the game's original size) | 1707x960, 1280x720, 960x540, Dynamic |
-| Frame rate | 30 fps | Unlocked, or a fixed rate the screen shows evenly (60, 40, 30, 24 or 20 fps on a 120 Hz screen) |
-| Shadow quality | Medium: 1600 px shadow maps, as a docked Switch 2 | Low: 1000 px, as in handheld mode; High: 3072 px |
-| Upscaler | Game's own | Bicubic, Snapdragon GSR, AMD FSR 1 |
-| Anti-aliasing | Original | Original + FXAA |
-| Performance overlay | Off | Frame rate, Full |
-| Overlay transparency | 0 % (a solid background) | up to 100 % (the numbers alone over the game) |
-| Keep the GPU clock up | Off | On (Adreno) |
-| Fast CPU cores for rendering | On | Off (devices whose CPU cores differ in speed) |
-| Controller face buttons | By position | By label |
-| Game rumble | On | Off |
-| Rumble strength | 100 % | 0 % up to 300 % |
-| Game's upscaler on the NPU | Off until set up | On (Snapdragon 8 Elite) |
-| GPU driver | The system's own | A driver package you add |
+Choose a launcher language independently of the game language. **Quick play** opens the prepared game from the app icon. Use Back → **Back to launcher** for settings. **Export logs** saves filtered diagnostics from the current and previous sessions. The optional 2× Vulkan interpolator targets a 30 FPS source on a 60 Hz or faster display. Restart the game to apply it. It uses its own motion estimation. Real device power, frame pacing, image quality and compatibility require testing.
 
-
-Each setting says what it does and costs on the settings screen. More on [docs/android.md](docs/android.md#settings). A setting changed in the launcher
-while the game runs reaches the game when you go back to it. The ones it reads only at its start (shadow resolution, GPU driver, rumble) offer a
-restart first.
-
-## Saves
-
-Your save stays in the app's own storage, so updating the app keeps it. The game's screen in the launcher exports it as a zip, imports one and puts back an earlier one. Uninstalling the app deletes the save:
-export it first. More: [Saves](docs/android.md#saves).
-
-## If something goes wrong
-
-The game's log is `Android/data/dev.ocarinanative/files/log.txt` on the device (the start before is kept as `log.prev.txt`), and the app logs to logcat as
-`OcarinaNative` (`adb logcat -s OcarinaNative`). Lines starting with `[RED]` say what went wrong. More: [Logs and diagnostics](docs/android.md#logs-and-diagnostics).
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send changes.
-
-## License
-
-GPL-3.0-or-later as a whole ([COPYING](COPYING)). The parts keep their own licenses: nxnative's and droidplay-core's code is MIT ([LICENSE](LICENSE)), and
-third-party code keeps its own (`dm/third_party`).
-
-Ocarina Native is not affiliated with or endorsed by Nintendo. Nintendo Switch and The Legend of Zelda are trademarks of Nintendo.
+The Android host and launcher are built from this fork. The packaging libraries, notices and self-test come from the matching [upstream 0.1.1 release](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1). The app icon is supplied separately at packaging time. [Upstream documentation and credits](docs/UPSTREAM.md) · [Source license](LICENSE) · [0.1 build notes](docs/BUILD-Z.md) · [Upstream Android guide](docs/android.md).

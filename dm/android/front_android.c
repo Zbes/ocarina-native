@@ -39,6 +39,7 @@ void guest_clock_freeze_for(int reason, int on);   // hle_os.c
 enum { ST_START, ST_SELFTEST, ST_PASS, ST_FAIL, ST_GAME, ST_ENDED, ST_CRASHED, ST_DEMO, ST_PREP };   // ST_PREP: the start-up list compiling before the game (prep_thread)
 static int g_demo_frames;   // frames the NVN picture check presented (nvn_demo.c)
 static _Atomic int g_state = ST_START;
+static _Atomic int g_bg;
 static _Atomic uint64_t g_frames;
 static char g_ext[512], g_int[512], g_game[600], g_last[160];   // g_game: <external files>/games/<title ID>
 const char *dm_android_ext_dir(void) { return g_ext; }   // sprof.c
@@ -324,7 +325,12 @@ static VkInstance g_inst; static VkPhysicalDevice g_pd; static VkDevice g_dev; s
 static VkSurfaceKHR g_surf; static VkSwapchainKHR g_sc; static VkImage g_img[8]; static uint32_t g_nimg; static VkFormat g_fmt; static VkExtent2D g_ext2;
 static int g_sc_srgb, g_sc_has_srgb;   // the swapchain made in R8G8B8A8_SRGB; the surface lists it (sc_encoding)
 static VkCommandPool g_cpool; static VkCommandBuffer g_cb; static VkBuffer g_stg; static VkDeviceMemory g_stgm; static void *g_stgp; static VkDeviceSize g_stg_sz;
-static VkFence g_fence; static VkSemaphore g_acq, g_done;
+// The submit fence protects the acquire semaphore. The compositor may
+// still be waiting on a render-finished semaphore after that fence. Reuse
+// each only when the matching swapchain image is acquired again.
+static VkFence g_fence; static VkSemaphore g_acq, g_done[8];
+static int g_submit_broken;
+static void fg_window_down(void);
 static char g_vk_why[160];   // the call that failed last, for the fallback's line (vk_window_first)
 static int vk_bad(const char *call, VkResult r) {
     LOG("[RED] Vulkan: %s = %d", call, r);
@@ -373,7 +379,7 @@ static int vk_init(void) {   // the NVN replay's device (gfx_vk.c vkb): the wind
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     VKC(vkAllocateCommandBuffers(g_dev, &ca, &g_cb));
     VkFenceCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}; VKC(vkCreateFence(g_dev, &fc, NULL, &g_fence));
-    VkSemaphoreCreateInfo sc = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VKC(vkCreateSemaphore(g_dev, &sc, NULL, &g_acq)); VKC(vkCreateSemaphore(g_dev, &sc, NULL, &g_done));
+    VkSemaphoreCreateInfo sc = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VKC(vkCreateSemaphore(g_dev, &sc, NULL, &g_acq));
     return 1;
 }
 static void hud_window_down(void);   // the performance overlay's views and framebuffers on the swapchain's images (below)
@@ -381,6 +387,11 @@ static void vk_window_down(void) {
     if (!g_dev) return;
     pthread_mutex_lock(&vkb()->qmu); vkDeviceWaitIdle(g_dev); pthread_mutex_unlock(&vkb()->qmu);
     hud_window_down();
+    fg_window_down();
+    for (unsigned i=0; i<8; ++i) {
+        if (g_done[i]) vkDestroySemaphore(g_dev,g_done[i],NULL);
+        g_done[i]=VK_NULL_HANDLE;
+    }
     if (g_stg) { vkDestroyBuffer(g_dev, g_stg, NULL); vkFreeMemory(g_dev, g_stgm, NULL); g_stg = VK_NULL_HANDLE; g_stgp = NULL; }
     if (g_sc) { vkDestroySwapchainKHR(g_dev, g_sc, NULL); g_sc = VK_NULL_HANDLE; }
     if (g_surf) { vkDestroySurfaceKHR(g_inst, g_surf, NULL); g_surf = VK_NULL_HANDLE; }
@@ -409,6 +420,15 @@ static int vk_window_up(ANativeWindow *w) {
     if (vk_driver_fail("swapchain")) { snprintf(g_vk_why, sizeof g_vk_why, "DM_VK_DRIVER_FAIL=swapchain"); return 0; }   // a test, with the surface made: its teardown is tried too
     VKC(vkCreateSwapchainKHR(g_dev, &sc, NULL, &g_sc));
     g_nimg = 8; VKC(vkGetSwapchainImagesKHR(g_dev, g_sc, &g_nimg, g_img));
+    VkSemaphoreCreateInfo done = {.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i=0; i<g_nimg; ++i) {
+        VkResult made = vkCreateSemaphore(g_dev,&done,NULL,&g_done[i]);
+        if (made!=VK_SUCCESS) {
+            g_done[i]=VK_NULL_HANDLE;
+            vk_window_down();
+            return vk_bad("vkCreateSemaphore",made);
+        }
+    }
     // Staging buffer the status picture is drawn into (host visible), copied to the swapchain image each refresh
     g_stg_sz = (VkDeviceSize)g_ext2.width * g_ext2.height * 4;
     VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = g_stg_sz, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
@@ -425,11 +445,10 @@ static void vk_front_down(void) {   // everything vk_init and vk_window_up made,
     vk_window_down();
     if (g_dev) {
         if (g_acq) vkDestroySemaphore(g_dev, g_acq, NULL);
-        if (g_done) vkDestroySemaphore(g_dev, g_done, NULL);
         if (g_fence) vkDestroyFence(g_dev, g_fence, NULL);
         if (g_cpool) vkDestroyCommandPool(g_dev, g_cpool, NULL);   // and g_cb with it
     }
-    g_acq = g_done = VK_NULL_HANDLE; g_fence = VK_NULL_HANDLE; g_cpool = VK_NULL_HANDLE; g_cb = VK_NULL_HANDLE;
+    g_acq = VK_NULL_HANDLE; g_fence = VK_NULL_HANDLE; g_cpool = VK_NULL_HANDLE; g_cb = VK_NULL_HANDLE;
     g_inst = VK_NULL_HANDLE; g_pd = VK_NULL_HANDLE; g_dev = VK_NULL_HANDLE; g_q = VK_NULL_HANDLE;
 }
 // The first window comes before the host starts (on_cmd), so the front end's are the only Vulkan objects yet. When a DM_VK_DRIVER driver makes the device but can't put a
@@ -609,9 +628,14 @@ shown:;
     vkEndCommandBuffer(g_cb);
     VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &g_cb,
-                       .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done};
-    pthread_mutex_lock(&vkb()->qmu); vkQueueSubmit(g_q, 1, &si, g_fence);
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done, .swapchainCount = 1, .pSwapchains = &g_sc, .pImageIndices = &idx};
+                       .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done[idx]};
+    pthread_mutex_lock(&vkb()->qmu);
+    VkResult submit=vkQueueSubmit(g_q, 1, &si, g_fence);
+    if (submit!=VK_SUCCESS) {
+        pthread_mutex_unlock(&vkb()->qmu); g_submit_broken=1;
+        vk_bad("vkQueueSubmit",submit); vk_driver_lost(submit); return;
+    }
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc, .pImageIndices = &idx};
     vkQueuePresentKHR(g_q, &pi); pthread_mutex_unlock(&vkb()->qmu);
 }
 
@@ -855,7 +879,7 @@ static uint64_t vs_show_at(uint64_t at, uint32_t id) {   // the main thread: the
 static pthread_mutex_t g_hud_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_hud_px; static int g_hud_w, g_hud_h; static size_t g_hud_cap; static uint64_t g_hud_gen, g_hud_up;   // the block as set: RGBA, premultiplied, as Hud.java drew it
 static VkBuffer g_hud_buf; static VkDeviceMemory g_hud_mem; static void *g_hud_map; static VkDeviceSize g_hud_bcap;
-static float g_ft[HUD_FT]; static _Atomic uint32_t g_ft_n; static uint64_t g_ft_last;   // the shown frames' intervals (ms), the newest at g_ft_n - 1 (frame_draw, the main thread)
+static _Atomic float g_ft[HUD_FT]; static _Atomic uint32_t g_ft_n; static uint64_t g_ft_last;   // the shown frames' intervals (ms), the newest at g_ft_n - 1 (frame_draw, the main thread)
 static int hud_bgra(void) { return g_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_fmt == VK_FORMAT_B8G8R8A8_SRGB; }
 static int hud_srgb(void) { return g_fmt == VK_FORMAT_R8G8B8A8_SRGB || g_fmt == VK_FORMAT_B8G8R8A8_SRGB; }
 static jboolean JNICALL n_hud_set(JNIEnv *e, jclass c, jobject buf, jint w, jint h, jint stride) {
@@ -1059,17 +1083,130 @@ static int hud_draw(uint32_t idx) {
     vkCmdEndRenderPass(g_cb);
     return 1;
 }
+#include "fg_clock.h"
+#include "gfx_vk_fg.inc"
+// Number of successful queue presents since process launch, distinct from
+// simulated frames and from the compositor's actual scanouts.
+static _Atomic int64_t g_fg_presented=-1;
+static jlong JNICALL n_presented(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    return (jlong)atomic_load(&g_fg_presented);
+}
+static struct {
+    int bad;
+    VkFormat failed_fmt;
+    uint32_t failed_w, failed_h;
+    fg_clock clock;
+    uint64_t due, half, start;
+    unsigned source, present, generated, skipped;
+    int crop[4], flip;
+    vkb_frame real;
+} fg_state;
+static int fg_enabled(void) {
+    static int on=-1;
+    if (on<0) {
+        const char *e=getenv("DM_VK_FG"); on=e && !strcmp(e,"1");
+        if (on) atomic_store(&g_fg_presented,0);
+        LOG("[fg] enabled=%d mode=motion2x",on);
+    }
+    return on;
+}
+static void fg_reset(void) {
+    fg_state.real.img=VK_NULL_HANDLE;
+    fg_state.clock=(fg_clock){0}; fg.valid=0;
+    fg_state.start=0;
+    fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
+}
+static void fg_window_down(void) {
+    fg_gpu_down(); fg_reset(); fg_state.bad=0;
+}
+static int fg_begin(const vkb_frame *fr) {
+    if (!fg_enabled() || atomic_load(&g_bg)) return 0;
+    if (fg_state.bad) {
+        if (fr->w==fg_state.failed_w && fr->h==fg_state.failed_h && fr->fmt==fg_state.failed_fmt) return 0;
+        fg_state.bad=0; fg_reset();
+    }
+    uint64_t now=mono_ns();
+    if (!fg_state.start) fg_state.start=now;
+    fg_state.source++;
+    fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, atomic_load(&g_vs_r));
+    if (!fg_state.half) { fg.valid=0; return 0; }
+    if (fr->fmt!=fg.fmt || fr->w!=fg.w || fr->h!=fg.h) {
+        fg_gpu_down();
+        if (!fg_setup(fr->fmt,fr->w,fr->h)) {
+            LOG("[RED] [fg] fallback=original size=%ux%u format=%d reason=unsupported_or_setup",fr->w,fr->h,(int)fr->fmt);
+            fg_gpu_down(); fg_state.bad=1;
+            fg_state.failed_w=fr->w; fg_state.failed_h=fr->h; fg_state.failed_fmt=fr->fmt;
+            return 0;
+        }
+        LOG("[fg] mode=motion2x size=%ux%u format=%d history=ready",fr->w,fr->h,(int)fr->fmt);
+    }
+    if (fg_state.flip!=fr->flip || memcmp(fg_state.crop,fr->crop,sizeof fr->crop)) {
+        fg.valid=0; fg_state.flip=fr->flip; memcpy(fg_state.crop,fr->crop,sizeof fr->crop);
+    }
+    return fg_record(fr->img);
+}
+static void fg_submitted(int generated, uint64_t now) {
+    if (atomic_load(&g_fg_presented)>=0) atomic_fetch_add(&g_fg_presented,1);
+    if (!fg_state.start || fg_state.bad) return;
+    fg_state.present++;
+    fg_state.generated+=generated;
+    if (now-fg_state.start>=5000000000ull) {
+        double dt=(double)(now-fg_state.start)*1e-9;
+        LOG("[fg] source_fps=%.2f present_fps=%.2f generated=%u skipped=%u unpaired=%u size=%ux%u",
+            fg_state.source/dt, fg_state.present/dt, fg_state.generated,fg_state.skipped,
+            fg_state.source-fg_state.generated,fg.w,fg.h);
+        fg_state.start=now;
+        fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
+    }
+}
+static void fg_schedule(vkb_frame fr, uint64_t now) {
+    // Queue the true picture at the next half-step. With no presentation
+    // timing extension the looper wakes for its deadline, still servicing
+    // input and releasing the replay's texture immediately after the copy.
+    uint64_t half=fg_state.half;
+    fr.img=fg.history[fg.index].img;
+    int timed = vkb()->has_display_timing && fr.show_at && fr.show_at+half>now && fr.show_at<now+40000000;
+    fr.show_at=timed ? fr.show_at+half : 0;
+    fg_state.real=fr;
+    fg_state.due=timed ? now : now+half;
+}
+static int fg_timeout(void) {
+    if (!fg_state.real.img) return 4;
+    uint64_t now=mono_ns();
+    if (now>=fg_state.due) return 1;
+    uint64_t ms=(fg_state.due-now+999999)/1000000;
+    return ms<4 ? (int)ms : 4;
+}
+
 static int frame_draw(void) {
     int st = atomic_load(&g_state);
     sc_follow_window();
-    if (!g_sc || (st != ST_GAME && st != ST_DEMO)) return 0;
-    vkb_frame fr; if (!vkb_frame_lock(&fr)) return 0;
-    if (fr.n == g_shown) { vkb_frame_unlock(); return 1; }
-    if (sc_encoding(fr.fmt)) { vkb_frame_unlock(); return 1; }   // shown once the swapchain is made again (sc_follow_window)
+    if (!g_sc || (st != ST_GAME && st != ST_DEMO)) { fg_reset(); return 0; }
+    vkb_frame fr;
+    int extra = fg_state.real.img != VK_NULL_HANDLE;
+    if (extra) {
+        uint64_t now=mono_ns();
+        if (now<fg_state.due) return 1;
+        if (now-fg_state.due>25000000) {
+            // A busy compositor should not build up a queue of old pictures.
+            // Redisplay the latest unmodified source even if the game stopped.
+            fg_state.real.img=VK_NULL_HANDLE; fg_state.skipped++;
+            fg.valid=0; g_shown=0; extra=0;
+        }
+    }
+    if (extra) fr=fg_state.real;
+    else {
+        if (!vkb_frame_lock(&fr)) return 0;
+        if (fr.n == g_shown || sc_encoding(fr.fmt)) { vkb_frame_unlock(); return 1; }
+    }
     vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
-    uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) g_sc_stale = 1;   // made again before the next frame (sc_follow_window); not on SUBOPTIMAL, which the identity transform in landscape gives every frame
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { vkb_frame_unlock(); return 1; }
+    uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, extra ? 0 : 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) g_sc_stale = 1;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        if (!extra) vkb_frame_unlock();
+        return 1;
+    }
     vkResetFences(g_dev, 1, &g_fence); vkResetCommandBuffer(g_cb, 0);
     VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(g_cb, &cbi);
@@ -1077,19 +1214,31 @@ static int frame_draw(void) {
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = g_img[idx], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    VkClearColorValue black = {{0, 0, 0, 1}}; VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(g_cb, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-    vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    int generated = !extra && fg_begin(&fr);
     // the crop rectangle into the window, scaled to fit with its aspect kept
     int cw = fr.crop[2] > 0 ? fr.crop[2] : (int)fr.w, ch = fr.crop[3] > 0 ? fr.crop[3] : (int)fr.h;
     double sx = (double)g_ext2.width / cw, sy = (double)g_ext2.height / ch, sc = sx < sy ? sx : sy;
     int dw = (int)(cw * sc), dh = (int)(ch * sc), dx = ((int)g_ext2.width - dw) / 2, dy = ((int)g_ext2.height - dh) / 2;
+    if (dw!=(int)g_ext2.width || dh!=(int)g_ext2.height) {
+        VkClearColorValue black = {{0, 0, 0, 1}}; VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(g_cb, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
     VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{fr.crop[0], fr.crop[1], 0}, {fr.crop[0] + cw, fr.crop[1] + ch, 1}},
                       .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
     if (fr.flip) { bl.srcOffsets[0].y = fr.crop[1] + ch; bl.srcOffsets[1].y = fr.crop[1]; }   // the window image is stored bottom-up (NVN's lower-left origin)
-    vkCmdBlitImage(g_cb, fr.img, VK_IMAGE_LAYOUT_GENERAL, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-    int drawn = hud_draw(idx); hud_note_frame();   // the performance overlay over the picture (Hud.java), and this frame's interval for its graph
+    if (!generated && !fr.flip && fr.fmt==g_fmt && cw==dw && ch==dh &&
+        fr.crop[0]>=0 && fr.crop[1]>=0 && (int64_t)fr.crop[0]+cw<=fr.w && (int64_t)fr.crop[1]+ch<=fr.h) {
+        VkImageCopy cp={.srcSubresource=bl.srcSubresource,.srcOffset=bl.srcOffsets[0],.dstSubresource=bl.dstSubresource,
+            .dstOffset=bl.dstOffsets[0],.extent={(uint32_t)dw,(uint32_t)dh,1}};
+        vkCmdCopyImage(g_cb,fr.img,VK_IMAGE_LAYOUT_GENERAL,g_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cp);
+    } else {
+        vkCmdBlitImage(g_cb, generated ? fg.mid.img : fr.img, VK_IMAGE_LAYOUT_GENERAL, g_img[idx],
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+    }
+    int drawn = hud_draw(idx);
+    if (!extra) hud_note_frame();   // Keep the graph in game frames, never synthetic FPS.
     if (!drawn) {   // (its render pass leaves the image ready to present)
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0; b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
@@ -1097,15 +1246,34 @@ static int frame_draw(void) {
     vkEndCommandBuffer(g_cb);
     VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &g_cb,
-                       .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done};
+                       .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done[idx]};
     vs_read(); uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
-    pthread_mutex_lock(&vkb()->qmu); vkQueueSubmit(g_q, 1, &si, g_fence);
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = vkb()->has_display_timing ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done, .swapchainCount = 1,
+    pthread_mutex_lock(&vkb()->qmu);
+    VkResult submit = vkQueueSubmit(g_q, 1, &si, g_fence);
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = vkb()->has_display_timing ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done[idx], .swapchainCount = 1,
                            .pSwapchains = &g_sc, .pImageIndices = &idx};
-    vkQueuePresentKHR(g_q, &pi); pthread_mutex_unlock(&vkb()->qmu);
-    vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);   // the texture is held until the GPU has read it
-    g_shown = fr.n; vkb_frame_unlock();
+    uint64_t queued = mono_ns();
+    r = submit == VK_SUCCESS ? vkQueuePresentKHR(g_q, &pi) : submit;
+    pthread_mutex_unlock(&vkb()->qmu);
+    if (submit != VK_SUCCESS) {
+        // A failed submit leaves the reset fence unsignalled forever.
+        g_submit_broken=1;
+        vk_bad("vkQueueSubmit",submit);
+        vk_driver_lost(submit);
+    } else {
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            fg_submitted(generated,queued);
+            if (generated) fg_schedule(fr,queued);
+        } else {
+            fg.valid=0;
+            if (r==VK_ERROR_OUT_OF_DATE_KHR || r==VK_ERROR_SURFACE_LOST_KHR) g_sc_stale=1;
+            else vk_bad("vkQueuePresentKHR",r);
+        }
+        if (!extra) vkWaitForFences(g_dev, 1, &g_fence, 1, UINT64_MAX);
+    }
+    if (extra) fg_state.real.img=VK_NULL_HANDLE;
+    else { g_shown=fr.n; vkb_frame_unlock(); }
     return 1;
 }
 
@@ -1118,7 +1286,7 @@ static uint64_t g_pad_btn, g_hat; static int32_t g_axis[4];   // g_hat: the butt
 static pthread_mutex_t g_in_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_touch_btn, g_shake_btn, g_pad_now; static int32_t g_touch_ax[4];
 static int tilted(int32_t x, int32_t y) { return (int64_t)x * x + (int64_t)y * y > (int64_t)4000 * 4000; }
 // g_bg: the app in the background (on_cmd). g_swallow: the buttons held when the in-game menu closed stay from the game until they are let go
-static _Atomic int g_bg; static uint64_t g_swallow;
+static uint64_t g_swallow;
 // The in-game menu (GameMenu.java: Back, a controller's Mode or Menu key, or the ≡ button opens it from the right; the picture, the frame rate, the touch layout, the save,
 // back to the launcher). The game is not held: it goes on drawing, so a picture choice shows at once. It takes no input while the menu is open: the menu's own window has
 // the focus and a controller's keys and sticks, and what this side last had of them would otherwise stay held. Until 2026-12-13 a pause menu drawn over the held game
@@ -1242,6 +1410,7 @@ static void gamepad_start(void) {
     if (!c) { LOG("[RED] no Java side in the app (classes.dex): no touch controls, no text input"); return; }
     static const JNINativeMethod nm[] = {{"nativeTouchPad", "(JIIII)V", (void *)n_touchpad}, {"nativeGameTouch", "([I[F[FI)V", (void *)n_gametouch},
         {"nativeShake", "(Z)V", (void *)n_shake}, {"nativeOpMode", "()I", (void *)n_opmode}, {"nativeDefaultLayout", "()I", (void *)n_layout}, {"nativeLog", "(Ljava/lang/String;)V", (void *)n_log}, {"nativeEnv", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_env}, {"nativeFrames", "()J", (void *)n_frames},
+        {"nativePresented", "()J", (void *)n_presented},
         {"nativeHudSet", "(Ljava/nio/ByteBuffer;III)Z", (void *)n_hud_set}, {"nativeFrameTimes", "([F)I", (void *)n_frame_times},
         {"nativeGpuMs", "()F", (void *)n_gpu_ms}, {"nativeNpu", "([F)I", (void *)n_npu}, {"nativePrewarm", "()J", (void *)n_prewarm},
         {"nativeSide", "(Z)V", (void *)n_side}, {"nativeUpscaler", "(I)I", (void *)n_upscaler}, {"nativeUpscalerInfo", "([I)V", (void *)n_upscaler_info},
@@ -1409,8 +1578,8 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         // side menu, which took no focus. Ocarina of Time asks for focus notifications (oe::SetFocusHandlingMode 2), so it would be told it lost the focus at every opening
         case APP_CMD_LOST_FOCUS: gamepad_reset(); if (game && !atomic_load(&g_side)) dm_focus_set(2); break;
         // AutoTDP (autotdp.c) gives the device its own clocks back before anything else: the activity's onPause waits for this, at most 1.5 s
-        case APP_CMD_PAUSE: dm_autotdp_foreground(0); { void vk_gpu_turbo_off(void); vk_gpu_turbo_off(); } vkb_pipeline_cache_save(); atomic_store(&g_bg, 1); if (game) { dm_focus_set(3); hold_sync(); void dm_slow_flush(void); dm_slow_flush(); } break;
-        case APP_CMD_RESUME: atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
+        case APP_CMD_PAUSE: dm_autotdp_foreground(0); fg_reset(); { void vk_gpu_turbo_off(void); vk_gpu_turbo_off(); } vkb_pipeline_cache_save(); atomic_store(&g_bg, 1); if (game) { dm_focus_set(3); hold_sync(); void dm_slow_flush(void); dm_slow_flush(); } break;
+        case APP_CMD_RESUME: fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
         case APP_CMD_STOP: dm_autotdp_foreground(0); break;
         default: break;
     }
@@ -1444,12 +1613,12 @@ void android_main(struct android_app *app) {
     for (;;) {
         int events; struct android_poll_source *src;
         int game = atomic_load(&g_state) == ST_GAME || atomic_load(&g_state) == ST_DEMO;
-        while (ALooper_pollOnce(g_sc ? (game ? 4 : 100) : -1, NULL, &events, (void **)&src) >= 0) {
+        while (ALooper_pollOnce(g_sc ? (game && !g_submit_broken ? fg_timeout() : 100) : -1, NULL, &events, (void **)&src) >= 0) {
             if (src) src->process(app, src);
             if (app->destroyRequested) { dm_autotdp_end(); vk_window_down(); (*app->activity->vm)->DetachCurrentThread(app->activity->vm); _exit(0); }
             if (g_sc) break;
         }
-        if (!frame_draw()) status_draw();
+        if (!g_submit_broken && !frame_draw()) status_draw();
         driver_proven(); vk_start_tick();
     }
 }

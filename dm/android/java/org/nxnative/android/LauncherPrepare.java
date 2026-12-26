@@ -27,6 +27,7 @@ import java.util.Locale;
 
 final class LauncherPrepare {
     static final int PICK = 0x5043;   // the file picker's request
+    static final String[] STEPS_KO = {"게임 파일 확인", "게임 코드 준비", "셰이더 검색", "셰이더 변환", "NPU용 업스케일러 준비", "셰이더 패키징", "마무리"};
     static final String[] STEPS = {"Checking the game's files", "Rewriting the game's code", "Finding the shaders", "Translating the shaders",
                                    "Preparing the upscaler for the NPU", "Packing the shaders", "Finishing"};   // phone_pack.py STEP_NAMES, in order
     final Launcher l;
@@ -57,9 +58,9 @@ final class LauncherPrepare {
         String amount() {   // the count, and the part of the step it is of (the shaders are counted again in each part)
             String p = phase.isEmpty() ? "" : "  ·  " + phase;
             if (total <= 0) return phase;
-            if (unit.equals("bytes")) return String.format(Locale.ROOT, "%.1f of %.1f GB", done / 1e9, total / 1e9) + p;
+            if (unit.equals("bytes")) return String.format(Locale.ROOT, UiLang.t("%.1f of %.1f GB", "%.1f / %.1f GB"), done / 1e9, total / 1e9) + p;
             if (unit.equals("%")) return (done * 100 / total) + " %" + p;   // the code step: its modules' rewrites, weighted by size (phone_pack.py rewrite)
-            return String.format(Locale.ROOT, "%,d of %,d %s", done, total, unit) + p;
+            return String.format(Locale.ROOT, UiLang.t("%,d of %,d %s", "%,d / %,d %s"), done, total, unit) + p;
         }
     }
 
@@ -93,23 +94,23 @@ final class LauncherPrepare {
 
     void pick() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
-        try { l.startActivityForResult(i, PICK); } catch (Exception e) { l.toast("This phone has no file picker: " + e.getMessage()); }
+        try { l.startActivityForResult(i, PICK); } catch (Exception e) { l.toast(UiLang.t("This phone has no file picker: ", "이 기기에 파일 선택 앱이 없습니다. ") + e.getMessage()); }
     }
 
     boolean result(int req, int res, Intent data) {
         if (req != PICK) return false;
         if (res != Activity.RESULT_OK || data == null || data.getData() == null) return true;
         Uri uri = data.getData(); String id = game();
-        if (id == null) { l.toast("This app carries no game host"); return true; }
+        if (id == null) { l.toast(UiLang.t("This app carries no game host", "게임을 실행할 모듈이 없습니다")); return true; }
         try { l.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
-        catch (SecurityException e) { l.toast("Android gave this app no lasting access to that file: pick it again from the file picker's own folders"); return true; }
+        catch (SecurityException e) { l.toast(UiLang.t("Android gave this app no lasting access to that file: pick it again from the file picker's own folders", "파일 접근 권한을 유지할 수 없습니다. 파일 선택 앱에서 원본 폴더를 열어 다시 선택하세요.")); return true; }
         String why = nup(uri);
         if (why != null) {
             release(uri);
-            new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Not a game file").setMessage(why).setPositiveButton("OK", null).show(); return true;
+            new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Not a game file", "게임 파일을 확인하세요")).setMessage(why).setPositiveButton("OK", null).show(); return true;
         }
         String before = PackService.readText(PackService.uriFile(l));
-        try { Launcher.writeText(PackService.uriFile(l), uri.toString()); } catch (IOException e) { l.toast("Can't keep the file's name: " + e.getMessage()); return true; }
+        try { Launcher.writeText(PackService.uriFile(l), uri.toString()); } catch (IOException e) { l.toast(UiLang.t("Can't keep the file's name: ", "파일 이름을 저장하지 못했습니다. ") + e.getMessage()); return true; }
         if (before != null && !before.equals(uri.toString())) release(Uri.parse(before));   // Android keeps a limited number of an app's lasting grants
         new File(PackService.report(l, id), "status.json").delete();   // a fresh screen; the steps' stamps stay (phone_pack.py takes them only for this same .nup)
         go();
@@ -123,21 +124,21 @@ final class LauncherPrepare {
     // A .nup's mark: "NUP" and format version 1 (pack_nup.py SUPER); null when it is one
     String nup(Uri uri) {
         try (ParcelFileDescriptor p = l.getContentResolver().openFileDescriptor(uri, "r")) {
-            if (p == null) return "The file can't be opened.";
+            if (p == null) return UiLang.t("The file can't be opened.", "파일을 열 수 없습니다.");
             byte[] h = new byte[4];
-            try (FileInputStream in = new FileInputStream(p.getFileDescriptor())) { if (in.read(h) != 4) return "The file is empty."; }
-            if (h[0] != 'N' || h[1] != 'U' || h[2] != 'P' || h[3] != 1) return "That is not a .nup file: pick your copy of the game, packed as one .nup.";
+            try (FileInputStream in = new FileInputStream(p.getFileDescriptor())) { if (in.read(h) != 4) return UiLang.t("The file is empty.", "파일이 비어 있습니다."); }
+            if (h[0] != 'N' || h[1] != 'U' || h[2] != 'P' || h[3] != 1) return UiLang.t("That is not a .nup file: pick your copy of the game, packed as one .nup.", ".nup 파일이 아닙니다. 보유한 게임을 하나로 묶은 .nup 파일을 선택하세요.");
             return null;
-        } catch (Exception e) { return "The file can't be opened: " + e.getMessage(); }
+        } catch (Exception e) { return UiLang.t("The file can't be opened: ", "파일을 열 수 없습니다. ") + e.getMessage(); }
     }
 
     // Before Play: a game made from a .nup (RomFS.nup.img in its folder) has that file opened once. null when it opens; else why not
     String playable(Launcher.Game g) {
         if (!new File(g.dir, "RomFS.nup.img").isFile()) return null;
         String u = PackService.readText(PackService.uriFile(l));
-        if (u == null) return "The app no longer knows which file holds the game: pick your .nup again.";
-        try (ParcelFileDescriptor p = l.getContentResolver().openFileDescriptor(Uri.parse(u), "r")) { return p == null ? "The game's file can't be opened." : null; }
-        catch (Exception e) { return "The game's file can't be opened (moved, deleted, or its card taken out): pick it again. " + e.getMessage(); }
+        if (u == null) return UiLang.t("The app no longer knows which file holds the game: pick your .nup again.", "게임 파일을 다시 연결해야 합니다. .nup 파일을 선택하세요.");
+        try (ParcelFileDescriptor p = l.getContentResolver().openFileDescriptor(Uri.parse(u), "r")) { return p == null ? UiLang.t("The game's file can't be opened.", "게임 파일을 열 수 없습니다.") : null; }
+        catch (Exception e) { return UiLang.t("The game's file can't be opened (moved, deleted, or its card taken out): pick it again. ", "파일 위치가 바뀌었거나 SD 카드가 분리되었습니다. 게임 파일을 다시 선택하세요. ") + e.getMessage(); }
     }
 
     void go() { String id = game(); if (id != null) { PackService.start(l, id); show(); } }
@@ -178,12 +179,12 @@ final class LauncherPrepare {
 
     String note(Status s, boolean running) {
         String t;
-        if (s == null) t = running ? "Starting…" : "Not started";
-        else if ("failed".equals(s.state)) t = "Stopped: " + s.error;
-        else if (!running) t = "Paused. It goes on from where it stopped.";
-        else if (before()) t = "This game was prepared before, by an earlier version of this app: what still holds is kept, so this takes a few minutes. You can leave this screen: it goes on, with a notification.";
-        else t = "About 40 minutes in all on an Odin 3; the phone gets warm. You can leave this screen: it goes on, with a notification.";
-        if (s != null && s.started > 0) t += String.format(Locale.ROOT, "  ·  %d min so far", (long) ((System.currentTimeMillis() / 1000.0 - s.started) / 60));
+        if (s == null) t = running ? UiLang.t("Starting…", "시작 중…") : UiLang.t("Not started", "시작 전");
+        else if ("failed".equals(s.state)) t = UiLang.t("Stopped: ", "중단됨 · ") + s.error;
+        else if (!running) t = UiLang.t("Paused. It goes on from where it stopped.", "일시 정지했습니다. 멈춘 지점에서 이어서 준비합니다.");
+        else if (before()) t = UiLang.t("This game was prepared before, by an earlier version of this app: what still holds is kept, so this takes a few minutes. You can leave this screen: it goes on, with a notification.", "이전 버전에서 준비한 파일을 확인 중입니다. 다시 쓸 수 있는 파일은 유지합니다. 다른 화면으로 이동해도 알림으로 진행 상황을 볼 수 있습니다.");
+        else t = UiLang.t("About 40 minutes in all on an Odin 3; the phone gets warm. You can leave this screen: it goes on, with a notification.", "Odin 3 기준 약 40분이 걸리며 기기가 뜨거워질 수 있습니다. 다른 화면으로 이동해도 알림에서 진행 상황을 확인할 수 있습니다.");
+        if (s != null && s.started > 0) t += String.format(Locale.ROOT, UiLang.t("  ·  %d min so far", "  ·  %d분 경과"), (long) ((System.currentTimeMillis() / 1000.0 - s.started) / 60));
         return t;
     }
 
@@ -202,13 +203,13 @@ final class LauncherPrepare {
             cols.addView(steps, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
             root.addView(cols);
         }
-        TextView h = l.text("Preparing your game", 22, Launcher.TEXT, 700); h.setLetterSpacing(-0.02f); left.addView(h);
-        TextView sub = l.text("Made on this phone from your own copy. The game's file stays where it is: the game reads it from there, so keep it on the phone.", 14, Launcher.TEXT2, 400);
+        TextView h = l.text(UiLang.t("Preparing your game", "게임 준비 중"), 22, Launcher.TEXT, 700); h.setLetterSpacing(-0.02f); left.addView(h);
+        TextView sub = l.text(UiLang.t("Made on this phone from your own copy. The game's file stays where it is: the game reads it from there, so keep it on the phone.", "보유한 파일로 이 기기에서 준비합니다. 플레이할 때도 원본 파일을 읽으므로 옮기거나 삭제하지 마세요."), 14, Launcher.TEXT2, 400);
         sub.setPadding(0, l.px(6), 0, l.px(wide ? 4 : 12)); sub.setLineSpacing(0, 1.25f); left.addView(sub);
         int at = s == null ? 0 : s.index;
         for (int i = 0; i < STEPS.length; i++) {
             boolean done = at > i + 1, now = at == i + 1;
-            TextView t = l.text((done ? "✓  " : now ? "●  " : "○  ") + STEPS[i], 15, done ? Launcher.READY : now ? Launcher.TEXT : Launcher.TEXT2, now ? 500 : 400);
+            TextView t = l.text((done ? "✓  " : now ? "●  " : "○  ") + UiLang.t(STEPS[i], STEPS_KO[i]), 15, done ? Launcher.READY : now ? Launcher.TEXT : Launcher.TEXT2, now ? 500 : 400);
             t.setPadding(0, l.px(4), 0, l.px(4)); steps.addView(t);
             if (now && !"failed".equals(s.state)) {
                 bar = new ProgressBar(l, null, android.R.attr.progressBarStyleHorizontal);
@@ -220,12 +221,12 @@ final class LauncherPrepare {
         note = l.text("", 13, s != null && "failed".equals(s.state) ? Launcher.BUILD : Launcher.TEXT2, 400);
         note.setPadding(0, l.px(12), 0, l.px(14)); note.setLineSpacing(0, 1.25f); note.setMaxWidth(l.px(640)); left.addView(note);
         LinearLayout buttons = new LinearLayout(l); buttons.setGravity(Gravity.CENTER_VERTICAL);
-        TextView main = l.pill(running ? "Pause" : "Go on", Launcher.CREAM, Launcher.INK);
+        TextView main = l.pill(running ? UiLang.t("Pause", "일시 정지") : UiLang.t("Go on", "계속하기"), Launcher.CREAM, Launcher.INK);
         main.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             if (PackService.running(l)) PackService.pause(l); else go(); } });
         buttons.addView(main, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, l.px(44)));
         if (!running) {
-            TextView other = l.pill("Pick another file", 0, Launcher.TEXT2);
+            TextView other = l.pill(UiLang.t("Pick another file", "다른 파일 선택"), 0, Launcher.TEXT2);
             other.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pick(); } });
             buttons.addView(other, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, l.px(44)));
         }

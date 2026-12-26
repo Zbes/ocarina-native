@@ -1,0 +1,53 @@
+#version 450
+// Each block finds a displacement around the midpoint, not at an
+// endpoint. Coarse search followed by a one-pixel refinement. The
+// residual and improvement over zero motion are confidence signals.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D previousFrame;
+layout(binding=1) uniform sampler2D currentFrame;
+layout(std430,binding=2) writeonly buffer Flow { vec4 motion[]; };
+shared float error[64];
+shared vec2 shift[64];
+shared float baseline;
+
+float score(vec2 p, vec2 d, vec2 stepSize) {
+    const vec2 tap[5] = vec2[](vec2(0), vec2(-4,-4), vec2(4,-4), vec2(-4,4), vec2(4,4));
+    float sum = 0.0;
+    for (int i=0; i<5; ++i) {
+        vec2 a = (p + tap[i] - d) * stepSize;
+        vec2 b = (p + tap[i] + d) * stepSize;
+        vec3 diff = abs(textureLod(previousFrame,a,0).rgb - textureLod(currentFrame,b,0).rgb);
+        sum += dot(diff,vec3(0.25,0.55,0.20));
+    }
+    return sum * 0.2 + dot(d,d) * 0.00012;
+}
+void best(uint id, vec2 d, float cost) {
+    shift[id] = d;
+    error[id] = cost;
+    barrier();
+    for (uint n=32u; n>0u; n>>=1u) {
+        if (id<n && error[id+n]<error[id]) {
+            shift[id] = shift[id+n];
+            error[id] = error[id+n];
+        }
+        barrier();
+    }
+}
+void main() {
+    uint id=gl_LocalInvocationIndex;
+    vec2 p = vec2(gl_WorkGroupID.xy * 16u) + 8.0;
+    vec2 stepSize = 1.0 / vec2(textureSize(currentFrame,0));
+    vec2 d = 2.0 * (vec2(id%7u,id/7u) - 3.0);
+    float cost = id<49u ? score(p,d,stepSize) : 2.0;
+    if (id==24u) baseline=cost;
+    best(id,d,cost);
+    vec2 center = shift[0];
+    barrier();
+    d = center + vec2(id%3u,id/3u) - 1.0;
+    best(id,d,id<9u ? score(p,d,stepSize) : 2.0);
+    if (id==0u) {
+        float valid = (1.0 - smoothstep(0.045,0.13,error[0])) *
+                      smoothstep(0.008,0.05,baseline-error[0]);
+        motion[gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x] = vec4(shift[0],valid,0);
+    }
+}

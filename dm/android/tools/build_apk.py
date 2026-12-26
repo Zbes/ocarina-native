@@ -58,8 +58,11 @@ def main():
     ap.add_argument('--lib', action='append', default=[], help='another native library for lib/arm64-v8a/ (libadrenotools.so and its hooks)')
     ap.add_argument('--npu-module', help='the NPU switch\'s kernel module, ocn_cdsp_on.ko (dm/android/CMakeLists.txt), for assets/npu with dm/android/npu/npu_on.sh')
     ap.add_argument('--pack', help="the packing app's parts (dm/android/ondevice/stage_pack.py's out dir): lib/ and assets/")
-    ap.add_argument('--keystore', required=True); ap.add_argument('-o', '--out', required=True)
-    ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Native, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG or PNG (the game's icon.jpg)")
+    sign = ap.add_mutually_exclusive_group(required=True)
+    sign.add_argument('--keystore')
+    sign.add_argument('--unsigned', action='store_true', help='output aligned bytes for offline release signing')
+    ap.add_argument('-o', '--out', required=True)
+    ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Native, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG, PNG or WebP (the game's icon.jpg)")
     ap.add_argument('--build-tools', default='36.0.0'); ap.add_argument('--platform', default='android-35')
     ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.1 otherwise)")
     a = ap.parse_args()
@@ -71,7 +74,7 @@ def main():
         if not (n.startswith('lib') and n.endswith('.so')) or n.startswith('libdmhost_') or n == 'libnxloader.so': sys.exit(f'--lib takes another lib<name>.so than a host or the loader: {lib}')
     bt = os.path.join(a.sdk, 'build-tools', a.build_tools)
     jar = os.path.join(a.sdk, 'platforms', a.platform, 'android.jar')
-    if not os.path.exists(a.keystore):
+    if a.keystore and not os.path.exists(a.keystore):
         run('keytool', '-genkeypair', '-keystore', a.keystore, '-storepass', 'android', '-keypass', 'android', '-alias', 'nxnative',
             '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=nxnative debug')
     with tempfile.TemporaryDirectory() as d:
@@ -84,7 +87,7 @@ def main():
         attrs, res = f' android:label={quoteattr(a.label or app_label(pkg))}', []
         if a.icon:
             ext = os.path.splitext(a.icon)[1].lower()
-            if ext not in ('.jpg', '.jpeg', '.png'): sys.exit(f'--icon must be a JPEG or PNG: {a.icon}')
+            if ext not in ('.jpg', '.jpeg', '.png', '.webp'): sys.exit(f'--icon must be a JPEG, PNG or WebP: {a.icon}')
             rd = os.path.join(d, 'res', 'drawable'); os.makedirs(rd); shutil.copyfile(a.icon, os.path.join(rd, 'icon' + ('.jpg' if ext == '.jpeg' else ext)))
             run(aapt2, 'compile', '--dir', os.path.join(d, 'res'), '-o', os.path.join(d, 'res.zip')); res = ['-R', os.path.join(d, 'res.zip'), '--auto-add-overlay']
             attrs += ' android:icon="@drawable/icon" android:roundIcon="@drawable/icon"'
@@ -142,7 +145,8 @@ def main():
                         z.write(path, f'assets/pack/{rel}', compress_type=zipfile.ZIP_STORED if f.endswith('.zip') else zipfile.ZIP_DEFLATED)
         aligned = os.path.join(d, 'aligned.apk')
         run(os.path.join(bt, 'zipalign'), '-f', '-P', '16', '4', base, aligned)   # stored entries (the pack's archives) on 4 bytes, the libraries on 16 KiB pages
-        run(os.path.join(bt, 'apksigner'), 'sign', '--ks', a.keystore, '--ks-pass', 'pass:android', '--key-pass', 'pass:android', '--out', a.out, aligned)
+        if a.unsigned: shutil.copyfile(aligned, a.out)
+        else: run(os.path.join(bt, 'apksigner'), 'sign', '--ks', a.keystore, '--ks-pass', 'pass:android', '--key-pass', 'pass:android', '--out', a.out, aligned)
     print(f'{a.out}: {os.path.getsize(a.out):,} bytes')
 
 if __name__ == '__main__':

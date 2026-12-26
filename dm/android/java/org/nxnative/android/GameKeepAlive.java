@@ -41,7 +41,7 @@ public class GameKeepAlive extends Service {
         try {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null && nm.getNotificationChannel(CHANNEL) == null) {
-                NotificationChannel ch = new NotificationChannel(CHANNEL, "Game running", NotificationManager.IMPORTANCE_MIN);
+                NotificationChannel ch = new NotificationChannel(CHANNEL, UiLang.t("Game running", "게임 실행 중"), NotificationManager.IMPORTANCE_MIN);
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
@@ -49,7 +49,7 @@ public class GameKeepAlive extends Service {
             Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(PackService.statusIcon(this, android.R.drawable.ic_media_play))
                 .setContentTitle(label)
-                .setContentText("The game stays in memory while it is in the background")
+                .setContentText(UiLang.t("The game stays in memory while it is in the background", "다른 화면에서도 게임을 메모리에 유지합니다."))
                 .setOngoing(true)
                 .build();
             if (Build.VERSION.SDK_INT >= 34) startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);

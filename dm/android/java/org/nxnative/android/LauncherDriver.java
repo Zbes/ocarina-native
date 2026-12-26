@@ -66,10 +66,10 @@ final class LauncherDriver {
     // The choice (Launcher.define, the GPU driver section): only once a package is added
     Launcher.Setting setting() {
         List<Pkg> ps = packages(); if (ps.isEmpty()) return null;
-        Launcher.Setting s = new Launcher.Setting(KEY, "choice", SECTION, "GPU driver",
-            "The phone's own: the driver it came with. Another: a driver package you added below. A driver that fails to start, or crashed the last start, "
-            + "is left out once and the game runs on the phone's own; the first start with a driver builds the game's shaders for it again, which takes a few minutes.");
-        s.values = new String[ps.size() + 1]; s.labels = new String[ps.size() + 1]; s.values[0] = ""; s.labels[0] = "Phone's own";
+        Launcher.Setting s = new Launcher.Setting(KEY, "choice", SECTION, UiLang.t("GPU driver", "GPU 드라이버"),
+            UiLang.t("The phone's own: the driver it came with. Another: a driver package you added below. A driver that fails to start, or crashed the last start, ", "기본 드라이버는 기기에 내장되어 있습니다. 아래에서 다른 드라이버를 추가할 수 있습니다. ")
+            + UiLang.t("is left out once and the game runs on the phone's own; the first start with a driver builds the game's shaders for it again, which takes a few minutes.", "드라이버 초기화에 실패했거나 직전 실행이 비정상 종료되면 한 번만 기본 드라이버로 실행합니다. 드라이버를 처음 사용하면 셰이더를 다시 만드느라 몇 분이 걸릴 수 있습니다."));
+        s.values = new String[ps.size() + 1]; s.labels = new String[ps.size() + 1]; s.values[0] = ""; s.labels[0] = UiLang.t("Phone's own", "기기 기본값");
         for (int i = 0; i < ps.size(); i++) { s.values[i + 1] = ps.get(i).value; s.labels[i + 1] = label(ps.get(i)); }
         s.def = ""; return s;
     }
@@ -84,22 +84,22 @@ final class LauncherDriver {
         for (final Pkg p : packages()) {
             String note = (p.vendor.isEmpty() ? "" : p.vendor + " · ") + (p.version.isEmpty() ? "" : p.version + " · ") + LauncherNpu.mb(LauncherNpu.bytesOf(p.dir));
             String drv = last.get("driver");
-            if (drv != null && drv.equals(p.dir.getName() + "." + p.lib)) note += ". Last start: " + said(last);
-            box.addView(l.saves.row(label(p), note, "Remove…", new Runnable() { public void run() { remove(p); } }));
+            if (drv != null && drv.equals(p.dir.getName() + "." + p.lib)) note += UiLang.t(". Last start: ", " · 최근 실행 ") + said(last);
+            box.addView(l.saves.row(label(p), note, UiLang.t("Remove…", "삭제…"), new Runnable() { public void run() { remove(p); } }));
         }
-        box.addView(l.saves.row("Add a driver package", busy ? "Adding…" : "A driver this app doesn't include, as an AdrenoTools package (.zip): Qualcomm's own, repacked from "
-            + "other phones, or Mesa's Turnip, for example from " + SOURCE + ". They are not made or checked by this app: use them at your own risk.",
-            "Add…", new Runnable() { public void run() { pick(); } }));
+        box.addView(l.saves.row(UiLang.t("Add a driver package", "드라이버 패키지 추가"), busy ? UiLang.t("Adding…", "추가 중…") : UiLang.t("A driver this app doesn't include, as an AdrenoTools package (.zip): Qualcomm's own, repacked from ", "AdrenoTools 형식의 드라이버 ZIP 파일을 직접 선택하세요. 다른 기기의 Qualcomm 드라이버나 ")
+            + UiLang.t("other phones, or Mesa's Turnip, for example from ", "Mesa Turnip 등을 사용할 수 있습니다. 배포처 예시 · ") + SOURCE + UiLang.t(". They are not made or checked by this app: use them at your own risk.", ". 이 앱은 외부 드라이버를 제작하거나 검증하지 않습니다. 사용에 유의하세요."),
+            UiLang.t("Add…", "추가…"), new Runnable() { public void run() { pick(); } }));
         return box;
     }
     static String said(Map<String, String> r) {
         String s = r.get("result"), why = r.get("reason");
         if (s == null) return "unknown";
         switch (s) {
-            case "ok": return "it ran";
-            case "fell back": return "it failed, the phone's own ran" + (why == null || why.isEmpty() ? "" : " (" + why + ")");
-            case "skipped": return "left out after a start that went wrong, the phone's own ran";
-            case "trying": return "it did not finish starting";
+            case "ok": return UiLang.t("it ran", "정상 실행");
+            case "fell back": return UiLang.t("it failed, the phone's own ran", "실패 후 기기 기본 드라이버로 실행") + (why == null || why.isEmpty() ? "" : " (" + why + ")");
+            case "skipped": return UiLang.t("left out after a start that went wrong, the phone's own ran", "이전 오류로 기본 드라이버 사용");
+            case "trying": return UiLang.t("it did not finish starting", "초기화 미완료");
             default: return s + (why == null || why.isEmpty() ? "" : " (" + why + ")");
         }
     }
@@ -109,7 +109,7 @@ final class LauncherDriver {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
             .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/x-zip-compressed", "application/octet-stream"});
         try { l.startActivityForResult(i, ADD); }
-        catch (android.content.ActivityNotFoundException e) { l.saves.info("No file picker", "This phone has no app that picks files: " + e.getMessage()); }
+        catch (android.content.ActivityNotFoundException e) { l.saves.info(UiLang.t("No file picker", "파일 선택 앱 없음"), UiLang.t("This phone has no app that picks files: ", "파일 선택 앱을 찾지 못했습니다. ") + e.getMessage()); }
     }
     boolean result(int req, int res, Intent data) {
         if (req != ADD) return false;
@@ -122,30 +122,30 @@ final class LauncherDriver {
         new Thread(new Runnable() { public void run() {
             File tmp = new File(root(), ".add"); Launcher.deleteTree(tmp); String err = null; Pkg p = null;
             try {
-                if (!tmp.mkdirs()) throw new IOException(tmp + ": not made");
+                if (!tmp.mkdirs()) throw new IOException(tmp + UiLang.t(": not made", " · 만들지 못함"));
                 unzip(u, tmp);
                 p = read(tmp);
-                if (p == null) throw new IOException("This is not a driver package: it has no meta.json naming a library it holds.");
-                if (!elf64(new File(tmp, p.lib))) throw new IOException(p.lib + " is not a 64-bit ARM library.");
+                if (p == null) throw new IOException(UiLang.t("This is not a driver package: it has no meta.json naming a library it holds.", "드라이버 패키지가 아닙니다. 포함된 라이브러리를 지정하는 meta.json이 필요합니다."));
+                if (!elf64(new File(tmp, p.lib))) throw new IOException(p.lib + UiLang.t(" is not a 64-bit ARM library.", " 파일은 64비트 ARM 라이브러리가 아닙니다."));
                 File to = new File(root(), folder(p));
                 if (to.exists()) { forget(to); Launcher.deleteTree(to); }
-                if (!tmp.renameTo(to)) throw new IOException(to + ": not written");
-                p = read(to); if (p == null) throw new IOException(to + ": not readable");
+                if (!tmp.renameTo(to)) throw new IOException(to + UiLang.t(": not written", " · 저장 실패"));
+                p = read(to); if (p == null) throw new IOException(to + UiLang.t(": not readable", " · 읽기 실패"));
             } catch (Exception e) { err = e.getMessage() != null ? e.getMessage() : e.toString(); }
             Launcher.deleteTree(tmp);
             final String why = err; final Pkg added = p;
             l.ui.post(new Runnable() { public void run() {
                 busy = false;
-                if (why != null) { Log.w(Launcher.TAG, "launcher: driver package not added: " + why); redraw(); l.saves.info("Driver package not added", why); return; }
+                if (why != null) { Log.w(Launcher.TAG, "launcher: driver package not added: " + why); redraw(); l.saves.info(UiLang.t("Driver package not added", "드라이버를 추가할 수 없습니다"), why); return; }
                 Log.i(Launcher.TAG, "launcher: driver package added: " + added.dir + " (" + LauncherNpu.bytesOf(added.dir) + " bytes)");
                 l.prefs.edit().putString(KEY, added.value).apply();   // chosen at once: adding one says the player wants to try it
-                redraw(); l.toast(label(added) + " added and chosen: Play starts the game with it");
+                redraw(); l.toast(label(added) + UiLang.t(" added and chosen: Play starts the game with it", " 드라이버를 선택했습니다. 다음 실행부터 적용됩니다."));
             } });
         } }, "driver-add").start();
     }
     void unzip(Uri u, File to) throws IOException {
         try (InputStream in = l.getContentResolver().openInputStream(u)) {
-            if (in == null) throw new IOException("The file could not be opened.");
+            if (in == null) throw new IOException(UiLang.t("The file could not be opened.", "파일을 열 수 없습니다."));
             unzip(in, to, MAX_BYTES);
         }
     }
@@ -157,9 +157,9 @@ final class LauncherDriver {
             while ((e = z.getNextEntry()) != null) {
                 String n = e.getName().replace('\\', '/'); n = n.substring(n.lastIndexOf('/') + 1);
                 if (e.isDirectory() || n.startsWith(".") || !(n.equals("meta.json") || n.endsWith(".so"))) continue;
-                File f = new File(to, n); if (f.exists()) throw new IOException("The zip holds two files named " + n + ".");
+                File f = new File(to, n); if (f.exists()) throw new IOException(UiLang.t("The zip holds two files named ", "이름이 같은 파일이 두 개 있습니다. ") + n + ".");
                 try (OutputStream out = new FileOutputStream(f)) {
-                    for (int k; (k = z.read(buf)) > 0; ) { if ((total += k) > max) throw new IOException("The package is larger than " + LauncherNpu.mb(max) + "."); out.write(buf, 0, k); }
+                    for (int k; (k = z.read(buf)) > 0; ) { if ((total += k) > max) throw new IOException(UiLang.t("The package is larger than ", "패키지 크기 제한 초과 · ") + LauncherNpu.mb(max) + "."); out.write(buf, 0, k); }
                 }
                 files++;
             }
@@ -177,14 +177,14 @@ final class LauncherDriver {
     }
 
     void remove(final Pkg p) {
-        l.saves.whenClosed(l.game, "remove " + label(p), new Runnable() { public void run() {
-            new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle("Remove " + label(p) + "?")
-                .setMessage("Deletes the driver package (" + LauncherNpu.mb(LauncherNpu.bytesOf(p.dir)) + ") and the game's shaders built for it. A game set to it runs on the phone's own driver again.")
-                .setPositiveButton("Remove", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+        l.saves.whenClosed(l.game, UiLang.t("remove ", "드라이버 삭제 · ") + label(p), new Runnable() { public void run() {
+            new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Remove ", "드라이버 삭제 · ") + label(p) + "?")
+                .setMessage(UiLang.t("Deletes the driver package (", "다음 드라이버 패키지와 관련 셰이더를 삭제합니다. (") + LauncherNpu.mb(LauncherNpu.bytesOf(p.dir)) + UiLang.t(") and the game's shaders built for it. A game set to it runs on the phone's own driver again.", ") 이 드라이버를 사용하는 게임은 기기 기본 드라이버로 돌아갑니다."))
+                .setPositiveButton(UiLang.t("Remove", "삭제"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
                     forget(p.dir); Launcher.deleteTree(p.dir);
                     if (p.value.equals(l.prefs.getString(KEY, ""))) l.prefs.edit().putString(KEY, "").apply();
                     Log.i(Launcher.TAG, "launcher: driver package removed: " + p.dir); redraw(); } })
-                .setNegativeButton("Cancel", null).show();
+                .setNegativeButton(UiLang.t("Cancel", "취소"), null).show();
         } });
     }
     // What the host made from a package (vk_driver.c open_custom, the pipeline caches gfx_vk_draw.inc names for its driver): its copy in vk_driver/<folder>/, in each
