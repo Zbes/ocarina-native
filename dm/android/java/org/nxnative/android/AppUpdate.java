@@ -49,8 +49,8 @@ final class AppUpdate {
 
     private boolean busy() {
         if (a.gameLeftover()) {
-            message(t("Save and close the game before updating. You can also remove it from Recent apps after saving.",
-                "게임을 저장하고 종료한 다음 업데이트해 주세요. 저장한 뒤 최근 앱에서 게임을 닫아도 됩니다."));
+            message(t("Save the game, then select Launcher in the side menu before updating.",
+                "게임을 저장하고 사이드 메뉴에서 런처를 선택한 뒤 업데이트해 주세요."));
             return true;
         }
         if (a.prepare.active() || a.npu.busy || a.driver.busy || a.saves.busy || a.saves.source != null) {
@@ -84,7 +84,7 @@ final class AppUpdate {
                             return;
                         }
                         dialog = new AlertDialog.Builder(a).setTitle(t("Update available", "새 버전이 있습니다"))
-                            .setMessage("Ocarina Native Z\nv" + installed.versionName + "  →  v" + latest.version
+                            .setMessage("Ocarina Android\nv" + installed.versionName + "  →  v" + latest.version
                                 + String.format(Locale.ROOT, "   (%.1f MB)", latest.bytes / 1000000.0)
                                 + "\n\n" + t("Android will ask you to confirm installation.", "다운로드 후 Android 설치 화면에서 업데이트를 확인해 주세요."))
                             .setPositiveButton(t("Download", "다운로드"), (d, w) -> run(latest))
@@ -96,7 +96,7 @@ final class AppUpdate {
                         if (!active(id)) return;
                         dialog.dismiss();
                         dialog = new AlertDialog.Builder(a).setTitle(t("Ready to install", "설치 준비 완료"))
-                            .setMessage("Ocarina Native Z  v" + release.version + "\n\n" +
+                            .setMessage("Ocarina Android  v" + release.version + "\n\n" +
                                 t("If asked, allow installs from this app and come back.",
                                   "권한을 요청하면 ‘이 출처 허용’을 켜고 돌아와 주세요."))
                             .setPositiveButton(t("Install", "설치"), (d, w) -> install(apk, true))

@@ -14,8 +14,8 @@ import java.util.Map;
 // other way (Home, Recents) finds the file unchanged, so the in-game menu's choices since stay
 final class LiveSettings {
     // the launcher.txt keys taken as the game runs (Launcher.resumeOrRestart offers a restart for any other that changed)
-    static final String[] LIVE = {"DM_RENDER_ROWS", "DM_FPS_CAP", "DM_VK_UPSCALER", "DM_ANTIALIAS", "DM_HUD", "DM_VK_NPU", "DM_VK_GPU_FLOOR", "DM_FAST_CORES", "DM_PAD_ABXY", "DM_FPS_UNLOCK", "DM_HUD_TRANSPARENCY"};
-    static final String[] UPS = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, AA = {"game", "fxaa"}, HUD = {"0", "fps", "1"};   // front_android.c k_upscalers, k_antialias, k_hud
+    static final String[] LIVE = {"DM_RENDER_ROWS", "DM_FPS_CAP", "DM_VK_FG", "DM_VK_UPSCALER", "DM_ANTIALIAS", "DM_HUD", "DM_VK_NPU", "DM_VK_GPU_FLOOR", "DM_FAST_CORES", "DM_PAD_ABXY", "DM_FPS_UNLOCK", "DM_HUD_TRANSPARENCY"};
+    static final String[] UPS = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, AA = {"game", "fxaa"}, HUD = {"0", "fps", "1", "wide"};   // front_android.c k_upscalers, k_antialias, k_hud
     static String seen;   // launcher.txt as the game last took it
 
     static void resumed(Activity a, String id) {
@@ -43,6 +43,11 @@ final class LiveSettings {
         try {
             switch (key) {
                 case "DM_RENDER_ROWS": return set(GameMenu.LV_ROWS, "dynamic".equals(v) ? 0 : num(v));
+                case "DM_VK_FG": {
+                    int want = num(v), cur = Gamepad.nativeFrameGeneration(-1);
+                    if (want < 0 || want > 1 || cur < 0) return -1;
+                    return cur == want ? 0 : Gamepad.nativeFrameGeneration(want) == want ? 1 : -1;
+                }
                 case "DM_FPS_CAP": { int want = num(v), cur = Gamepad.nativeFrameRate(-1); if (want < 0 || cur < 0) return -1; return cur == want ? 0 : Gamepad.nativeFrameRate(want) == want ? 1 : -1; }
                 case "DM_VK_UPSCALER": { int want = indexOf(UPS, v), cur = Gamepad.nativeUpscaler(-1); if (want < 0 || cur < 0) return -1; return cur == want ? 0 : Gamepad.nativeUpscaler(want) == want ? 1 : -1; }
                 case "DM_ANTIALIAS": { int want = indexOf(AA, v), cur = Gamepad.nativeAntialias(-1); if (want < 0 || cur < 0) return -1; return cur == want ? 0 : Gamepad.nativeAntialias(want) == want ? 1 : -1; }
@@ -78,6 +83,7 @@ final class LiveSettings {
             case "DM_RENDER_ROWS": return UiLang.t("3D resolution", "3D 해상도"); case "DM_FPS_CAP": return UiLang.t("Frame rate", "프레임 제한"); case "DM_VK_UPSCALER": return UiLang.t("Upscaler", "업스케일러");
             case "DM_ANTIALIAS": return UiLang.t("Anti-aliasing", "안티앨리어싱"); case "DM_HUD": return UiLang.t("Performance overlay", "성능 HUD"); case "DM_VK_NPU": return UiLang.t("Upscaler on the NPU", "NPU 업스케일링");
             case "DM_VK_GPU_FLOOR": return UiLang.t("Keep the GPU clock up", "GPU 클럭 유지"); case "DM_FAST_CORES": return UiLang.t("Fast CPU cores", "고성능 CPU 코어"); case "DM_PAD_ABXY": return UiLang.t("Controller face buttons", "컨트롤러 버튼");
+            case "DM_VK_FG": return UiLang.t("Frame generation", "프레임 생성");
             case "DM_HUD_TRANSPARENCY": return UiLang.t("Overlay transparency", "HUD 투명도");
             default: return key;
         }

@@ -617,7 +617,7 @@ static void status_draw(void) {
         if (note && warn) text(note, u, (float)g_ext2.height-0.4f*u, 0.45f*u, 0xFF9C3415);
         goto shown;
     }
-    text("Ocarina Native", u, y, 1.4f * u, 0xFFFFFFFF); y += 1.6f * u;
+    text("Ocarina Android", u, y, 1.4f * u, 0xFFFFFFFF); y += 1.6f * u;
     static const char *what[] = {"starting", "self test running", "self test PASSED", "self test FAILED", "game running", "host finished", "host crashed: see log.txt", "NVN picture check",
                                  "preparing"};
     char line[256];
@@ -1140,7 +1140,8 @@ static int hud_draw(uint32_t idx) {
 // Number of successful queue presents since process launch, distinct from
 // simulated frames and from the compositor's actual scanouts.
 static _Atomic int64_t g_submissions;
-static _Atomic int g_fg_active;
+// JNI owns the selection. The window thread owns all GPU resources.
+static _Atomic unsigned g_fg_request, g_fg_active;
 static jlong JNICALL n_submissions(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     return (jlong)atomic_load(&g_submissions);
@@ -1151,7 +1152,7 @@ static jboolean JNICALL n_preparing(JNIEnv *e, jclass c) {
 }
 static jlong JNICALL n_presented(JNIEnv *e, jclass c) {
     (void)e; (void)c;
-    return atomic_load(&g_fg_active) ? n_submissions(e,c) : -1;
+    return (atomic_load(&g_fg_active)&1u) ? n_submissions(e,c) : -1;
 }
 static struct {
     int bad;
@@ -1165,27 +1166,29 @@ static struct {
     int crop[4], flip;
     vkb_frame real;
 } fg_state;
-static int fg_enabled(void) {
-    static int on=-1;
-    if (on<0) {
-        const char *e=getenv("DM_VK_FG"); on=e && !strcmp(e,"1");
-        atomic_store(&g_fg_active,on);
-        LOG("[fg] enabled=%d mode=motion2x",on);
-    }
-    return on;
-}
 static void fg_reset(void) {
     fg_state.real.img=VK_NULL_HANDLE;
     fg_state.clock=(fg_clock){0}; fg.valid=0;
     fg_state.start=fg_state.resume_at=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
+// After the previous submission's fence, before taking the replay lock.
+// Complete an already generated pair with its original picture first.
+static void fg_apply_request(void) {
+    unsigned request=atomic_load(&g_fg_request);
+    if (request==atomic_load(&g_fg_active) || fg_state.real.img) return;
+    fg_reset();
+    fg_state.bad=0;
+    if (!(request&1u)) fg_gpu_down();
+    atomic_store(&g_fg_active,request);
+    LOG("[fg] enabled=%u mode=motion2x live=1",request&1u);
+}
 static void fg_window_down(void) {
     fg_gpu_down(); fg_reset(); fg_state.bad=0;
     scan=(struct display_samples){0};
 }
 static int fg_begin(const vkb_frame *fr) {
-    if (!fg_enabled() || atomic_load(&g_bg)) return 0;
+    if (!(atomic_load(&g_fg_active)&1u) || atomic_load(&g_bg)) return 0;
     if (fg_state.bad) {
         if (fr->w==fg_state.failed_w && fr->h==fg_state.failed_h && fr->fmt==fg_state.failed_fmt) return 0;
         fg_state.bad=0; fg_reset();
@@ -1204,7 +1207,7 @@ static int fg_begin(const vkb_frame *fr) {
             fg_state.failed_w=fr->w; fg_state.failed_h=fr->h; fg_state.failed_fmt=fr->fmt;
             return 0;
         }
-        LOG("[fg] mode=motion2x size=%ux%u format=%d history=ready",fr->w,fr->h,(int)fr->fmt);
+        LOG("[fg] mode=motion2x size=%ux%u format=%d history=ready mid_bytes=%d",fr->w,fr->h,(int)fr->fmt,fg.compact ? 4 : 8);
     }
     if (fg_state.flip!=fr->flip || memcmp(fg_state.crop,fr->crop,sizeof fr->crop)) {
         fg.valid=0; fg_state.flip=fr->flip; memcpy(fg_state.crop,fr->crop,sizeof fr->crop);
@@ -1295,6 +1298,7 @@ static int frame_draw(void) {
         g_async_fence=0;
         ready=mono_ns();
     }
+    fg_apply_request();
     vkb_frame fr;
     int extra = fg_state.real.img != VK_NULL_HANDLE;
     if (extra) {
@@ -1442,6 +1446,7 @@ static void hold_sync(void) {
     int bg = atomic_load(&g_bg), hold = bg && dm_focus_suspends();
     if (hold && !held) { dm_audio_suspend(1); guest_clock_freeze_for(1, 1); dm_haptics_suspend(DM_HAPTICS_INACTIVE, 1); }
     else if (!hold && held) { dm_haptics_suspend(DM_HAPTICS_INACTIVE, 0); guest_clock_freeze_for(1, 0); }
+    if (held != hold) LOG("[perf] background=%d clock_held=%d", bg, hold);
     held = hold;
     dm_audio_suspend(bg);
     pthread_mutex_unlock(&mu);
@@ -1458,8 +1463,8 @@ static void JNICALL n_side(JNIEnv *e, jclass c, jboolean on) {   // the in-game 
 static const char *const k_upscalers[] = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, *const k_antialias[] = {"game", "fxaa"};
 int vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void);
 static int abxy_live(int v);   // the controller's face buttons by position (0) or by label (1): DM_PAD_ABXY, below
-static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 0 off, 1 the frame rate, 2 all of it), for panel.txt; -1 not chosen there
-static const char *const k_hud[] = {"0", "fps", "1"};   // DM_HUD's values in that order
+static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 0 off, 1 the frame rate, 2 all of it, 3 horizontal), for panel.txt; -1 not chosen there
+static const char *const k_hud[] = {"0", "fps", "1", "wide"};   // DM_HUD's values in that order
 static int g_hud_see = -1;   // the menu's overlay transparency (n_live LV_HUD_SEE: its background, 0 solid to 100 none; Hud.java draws it), for panel.txt; -1 not chosen there
 static void panel_write(void) {   // every choice the menu has here, as it stands (the launcher takes the keys it has rows for)
     int vk_upscaler(int set), vk_antialias(int set), dm_fps_fixed(void); int u = vk_upscaler(-1), a = vk_antialias(-1), v;
@@ -1469,6 +1474,7 @@ static void panel_write(void) {   // every choice the menu has here, as it stand
     if (u >= 0 && u < (int)(sizeof k_upscalers / sizeof *k_upscalers)) fprintf(f, "DM_VK_UPSCALER=%s\n", k_upscalers[u]);
     if (a >= 0 && a < (int)(sizeof k_antialias / sizeof *k_antialias)) fprintf(f, "DM_ANTIALIAS=%s\n", k_antialias[a]);
     fprintf(f, "DM_FPS_CAP=%d\n", dm_fps_fixed());
+    fprintf(f, "DM_VK_FG=%u\n", atomic_load(&g_fg_request)&1u);
     if ((v = dm_render_rows_live(-1)) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v); else if (v == 0) fprintf(f, "DM_RENDER_ROWS=dynamic\n");   // (0: Dynamic)
     if ((v = vk_npu_live(-1)) >= 0) fprintf(f, "DM_VK_NPU=%s\n", v ? "npu" : "0");
     if ((v = vk_gpu_floor_live(-1)) >= 0) fprintf(f, "DM_VK_GPU_FLOOR=%d\n", v ? vk_gpu_floor_pct() : 0);
@@ -1479,7 +1485,7 @@ static void panel_write(void) {   // every choice the menu has here, as it stand
     fclose(f);
 }
 // The menu's other live choices (GameMenu.java LV_*): what 0 the NPU, 1 the GPU clock floor, 2 the fast CPU cores (each 1 on, 0 off; 3 was Fewer plants, taken out on 2026-12-16), 4 the 3D views'
-// rows (0: Dynamic, loader.c dm_render_rows_live), 5 the most rows taken (read only), 6 the performance overlay (0 off, 1 the frame rate, 2 all of it: Gamepad.hudSet draws it, this keeps it for panel.txt),
+// rows (0: Dynamic, loader.c dm_render_rows_live), 5 the most rows taken (read only), 6 the performance overlay (0 off, 1 the frame rate, 2 all of it, 3 horizontal: Gamepad.hudSet draws it, this keeps it for panel.txt),
 // 7 the controller's face buttons (0 by position, 1 by label: DM_PAD_ABXY), 8 the overlay's transparency (0 a solid background to 100 none: Hud.java draws it, this keeps it).
 // v < 0 only reads. -> the choice in effect, or -1 where there is none to make; a choice taken is written to panel.txt with the others
 static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
@@ -1490,7 +1496,7 @@ static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
     case 2: m = dm_android_fast_cores_live(v); break;
     case 4: m = dm_render_rows_live(v); break;
     case 5: return dm_render_rows_hi();
-    case 6: if (v >= 0 && v <= 2) g_hud_mode = v; m = g_hud_mode; break;
+    case 6: if (v >= 0 && v <= 3) g_hud_mode = v; m = g_hud_mode; break;
     case 7: m = abxy_live(v); break;
     case 8: if (v >= 0 && v <= 100) g_hud_see = v; m = g_hud_see; break;
     default: return -1;
@@ -1505,6 +1511,13 @@ static jint JNICALL n_antialias(JNIEnv *e, jclass c, jint set) { (void)e; (void)
 static jint JNICALL n_frame_rate(JNIEnv *e, jclass c, jint set) {   // -1: the game is not on the unlocked frame step, where no fixed rate is held
     (void)e; (void)c; int dm_fps_fixed(void), dm_fps_fixed_set(int), dm_fps_unlock_on(void); if (!dm_fps_unlock_on()) return -1;
     int m = set >= 0 ? dm_fps_fixed_set(set) : dm_fps_fixed(); if (set >= 0 && m == set) panel_write(); return m;
+}
+// Return the requested state immediately. Never touch Vulkan on the UI thread.
+static jint JNICALL n_frame_generation(JNIEnv *e, jclass c, jint set) {
+    (void)e; (void)c;
+    unsigned request=fg_select(&g_fg_request,set);
+    if (set==0 || set==1) panel_write();
+    return (jint)(request&1u);
 }
 static jfloat JNICALL n_refresh_hz(JNIEnv *e, jclass c) { (void)e; (void)c; uint64_t r = front_screen_refresh_ns(); return r ? (jfloat)(1e9 / (double)r) : 0; }
 static void JNICALL n_upscaler_info(JNIEnv *e, jclass c, jintArray out) {   // the scene's size and the upscaled one (0 before the game's first upscale)
@@ -1542,6 +1555,7 @@ static void gamepad_start(void) {
     static const JNINativeMethod nm[] = {{"nativeTouchPad", "(JIIII)V", (void *)n_touchpad}, {"nativeGameTouch", "([I[F[FI)V", (void *)n_gametouch},
         {"nativeShake", "(Z)V", (void *)n_shake}, {"nativeOpMode", "()I", (void *)n_opmode}, {"nativeDefaultLayout", "()I", (void *)n_layout}, {"nativeLog", "(Ljava/lang/String;)V", (void *)n_log}, {"nativeEnv", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_env}, {"nativeFrames", "()J", (void *)n_frames},
         {"nativePresented", "()J", (void *)n_presented}, {"nativeSubmissions", "()J", (void *)n_submissions},
+        {"nativeFrameGeneration", "(I)I", (void *)n_frame_generation},
         {"nativePreparing", "()Z", (void *)n_preparing},
         {"nativeHudSet", "(Ljava/nio/ByteBuffer;III)Z", (void *)n_hud_set}, {"nativeFrameTimes", "([F)I", (void *)n_frame_times},
         {"nativeGpuMs", "()F", (void *)n_gpu_ms}, {"nativeNpu", "([F)I", (void *)n_npu}, {"nativePrewarm", "()J", (void *)n_prewarm},
@@ -1696,7 +1710,7 @@ static void driver_proven(void) {
     if (atomic_load(&g_frames) >= 120 || mono_ns() - t0 >= 30000000000ull) { done = 1; vk_driver_ok(); }
 }
 static void on_cmd(struct android_app *app, int32_t cmd) {
-    int game = atomic_load(&g_state) == ST_GAME;
+    int state = atomic_load(&g_state), game = state == ST_GAME;
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
             status_next = 0;
@@ -1712,8 +1726,24 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         // side menu, which took no focus. Ocarina of Time asks for focus notifications (oe::SetFocusHandlingMode 2), so it would be told it lost the focus at every opening
         case APP_CMD_LOST_FOCUS: gamepad_reset(); if (game && !atomic_load(&g_side)) dm_focus_set(2); break;
         // AutoTDP (autotdp.c) gives the device its own clocks back before anything else: the activity's onPause waits for this, at most 1.5 s
-        case APP_CMD_PAUSE: dm_autotdp_foreground(0); fg_reset(); { void vk_gpu_turbo_off(void); vk_gpu_turbo_off(); } vkb_pipeline_cache_save(); atomic_store(&g_bg, 1); if (game) { dm_focus_set(3); hold_sync(); void dm_slow_flush(void); dm_slow_flush(); } break;
-        case APP_CMD_RESUME: status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()}; fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0); dm_autotdp_foreground(1); if (game) { hold_sync(); dm_focus_set(1); } break;
+        case APP_CMD_PAUSE:
+            dm_autotdp_foreground(0);
+            atomic_store(&g_bg, 1);
+            if (game) dm_focus_set(3);
+            // Also hold the clock if the prep worker starts the game while we are away.
+            if (game || state == ST_PREP) hold_sync();
+            fg_reset();
+            { void vk_gpu_turbo_off(void); vk_gpu_turbo_off(); }
+            vkb_pipeline_cache_save();
+            if (game) { void dm_slow_flush(void); dm_slow_flush(); }
+            break;
+        case APP_CMD_RESUME:
+            status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()};
+            fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0);
+            dm_autotdp_foreground(1);
+            if (game || state == ST_PREP) hold_sync();
+            if (game) dm_focus_set(1);
+            break;
         case APP_CMD_STOP: dm_autotdp_foreground(0); break;
         default: break;
     }
@@ -1727,9 +1757,14 @@ void android_main(struct android_app *app) {
     mkdirs(g_ext); mkdirs(g_int);
     char lp[620]; snprintf(lp, sizeof lp, "%s/log.txt", g_ext); int kept = keep_prev(lp);   // the previous start's log (prev_file.h), before log_reader truncates it
     log_start();
-    LOG("Ocarina Native: %s (%s), files %s, internal %s", DM_GAME_NAME, DM_GAME_ID, g_game, g_int);   // a log's first line
+    LOG("Ocarina Android: %s (%s), files %s, internal %s", DM_GAME_NAME, DM_GAME_ID, g_game, g_int);   // a log's first line
     // panel.txt: what the in-game menu last chose (n_upscaler), which the launcher's settings screen takes into its own and removes (Launcher.java mergePanel)
     env_file(g_ext, "env.txt", 1); env_file(g_game, "panel.txt", 0); env_file(g_game, "launcher.txt", 0); env_profile(); env_file(g_game, "defaults.txt", 0);
+    const char *initial_fg=getenv("DM_VK_FG");
+    unsigned enabled=initial_fg && !strcmp(initial_fg,"1");
+    atomic_store(&g_fg_request,enabled);
+    atomic_store(&g_fg_active,enabled);
+    LOG("[fg] enabled=%u mode=motion2x",enabled);
     {   // and its dumps, before the host opens them: the frame table, and each audio output's PCM (<file>, <file>.<N>)
         kept += keep_prev(getenv("DM_NVN_TSV")); const char *ad = getenv("DM_AUDIO_DUMP");
         if (ad && *ad) { kept += keep_prev(ad); for (int i = 1; i < 8; i++) { char p[1024]; snprintf(p, sizeof p, "%s.%d", ad, i); kept += keep_prev(p); } }

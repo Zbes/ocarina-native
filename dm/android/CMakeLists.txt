@@ -65,6 +65,10 @@ foreach(s ds_copy.vert ds_copy_export.frag ds_copy_bits.frag bc_decode.comp gmem
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
   list(APPEND SHADER_INC ${GEN}/shaders/${s}.inc)
 endforeach()
+add_custom_command(OUTPUT ${GEN}/shaders/fg_warp8.comp.inc
+  COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_UNORM=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp -o ${GEN}/shaders/fg_warp8.comp.inc
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp)
+list(APPEND SHADER_INC ${GEN}/shaders/fg_warp8.comp.inc)
 
 # Host sources: every dm/host/*.c, as the Mac Makefile's wildcard, less the ones Android replaces
 file(GLOB HOST_C ${DM}/host/*.c)

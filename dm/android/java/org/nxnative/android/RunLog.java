@@ -17,7 +17,7 @@ final class RunLog {
         "^(?:\\[ *[0-9]+\\.[0-9]+\\] )?(?:\\[dm\\] )?(?:\\[RED\\] )?(?:"
         + "\\[(?:fg|perf|front|hud|npu|pace)\\] |"
         + "\\[vk\\] (?:DM_VK_(?:NPU|FG|UPSCALER)|upscaler|anti-aliasing|FXAA|GPU|swapchain|pipeline|frame|"
-        + "driver ID [0-9]+: |the GPU |nn::vi's vsync event )|"
+        + "start-up list: |fragment shader [0-9a-fA-F]{16}: inputs at locations |driver ID [0-9]+: |the GPU |nn::vi's vsync event )|"
         + "\\[nvn\\] (?:frame rate: |unlocked frame rate: |3D resolution |thermal state |"
         + "present (?:cap|tick) |WindowAcquireTexture waited |SyncWait blocked |"
         + "(?:on-screen|timing|frame interval|pipelines) up to frame [0-9]+: )|"

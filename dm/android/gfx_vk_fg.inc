@@ -7,6 +7,9 @@ static const uint32_t fg_flow_code[] =
 static const uint32_t fg_warp_code[] =
 #include "shaders/fg_warp.comp.inc"
 ;
+static const uint32_t fg_warp8_code[] =
+#include "shaders/fg_warp8.comp.inc"
+;
 
 typedef struct {
     VkImage img;
@@ -17,6 +20,7 @@ typedef struct {
 typedef struct {
     uint32_t w, h;
     VkFormat fmt;
+    int compact;
     fg_image history[2], mid;
     VkBuffer vectors;
     VkDeviceMemory memory;
@@ -96,7 +100,7 @@ static int fg_pipeline(const uint32_t *words, size_t bytes, VkPipeline *p) {
     vkDestroyShaderModule(g_dev, mod, NULL);
     return r == VK_SUCCESS;
 }
-static int fg_setup(VkFormat fmt, uint32_t w, uint32_t h) {
+static int fg_setup_format(VkFormat fmt, uint32_t w, uint32_t h, int compact) {
     if (!fg_supported(fmt,w,h)) return 0;
     uint32_t n = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_pd, &n, NULL);
@@ -105,14 +109,14 @@ static int fg_setup(VkFormat fmt, uint32_t w, uint32_t h) {
     if (n > 32) n=32;
     vkGetPhysicalDeviceQueueFamilyProperties(g_pd, &n, queues);
     if (!(queues[g_qf].queueFlags & VK_QUEUE_COMPUTE_BIT)) return 0;
-    fg.w=w; fg.h=h; fg.fmt=fmt;
+    fg.w=w; fg.h=h; fg.fmt=fmt; fg.compact=compact;
     fg.destroy_sampler = (PFN_vkDestroySampler)vkGetDeviceProcAddr(g_dev, "vkDestroySampler");
     if (!fg.destroy_sampler) return 0;
     VkSamplerCreateInfo sc = {.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter=VK_FILTER_LINEAR, .minFilter=VK_FILTER_LINEAR,
         .addressModeU=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     if (vkCreateSampler(g_dev,&sc,NULL,&fg.sampler) != VK_SUCCESS) return 0;
     if (!fg_make_image(&fg.history[0],fmt,0) || !fg_make_image(&fg.history[1],fmt,0) ||
-        !fg_make_image(&fg.mid,VK_FORMAT_R16G16B16A16_SFLOAT,1)) return 0;
+        !fg_make_image(&fg.mid,compact ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT,1)) return 0;
     VkBufferCreateInfo bc = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .size=((w+15)/16)*((h+15)/16)*16};
     if (vkCreateBuffer(g_dev,&bc,NULL,&fg.vectors) != VK_SUCCESS) return 0;
@@ -130,7 +134,8 @@ static int fg_setup(VkFormat fmt, uint32_t w, uint32_t h) {
     if (vkCreateDescriptorSetLayout(g_dev,&lc,NULL,&fg.layout) != VK_SUCCESS) return 0;
     VkPipelineLayoutCreateInfo pl = {.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount=1, .pSetLayouts=&fg.layout};
     if (vkCreatePipelineLayout(g_dev,&pl,NULL,&fg.pl) != VK_SUCCESS) return 0;
-    if (!fg_pipeline(fg_flow_code,sizeof fg_flow_code,&fg.flow) || !fg_pipeline(fg_warp_code,sizeof fg_warp_code,&fg.warp)) return 0;
+    if (!fg_pipeline(fg_flow_code,sizeof fg_flow_code,&fg.flow) || !fg_pipeline(
+        compact ? fg_warp8_code : fg_warp_code, compact ? sizeof fg_warp8_code : sizeof fg_warp_code, &fg.warp)) return 0;
     VkDescriptorPoolSize sizes[] = {{texture,4},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2}};
     VkDescriptorPoolCreateInfo dp = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .poolSizeCount=3, .pPoolSizes=sizes, .maxSets=2};
     if (vkCreateDescriptorPool(g_dev,&dp,NULL,&fg.pool) != VK_SUCCESS) return 0;
@@ -153,6 +158,15 @@ static int fg_setup(VkFormat fmt, uint32_t w, uint32_t h) {
     return 1;
 }
 
+// Match the generated frame to linear RGBA8 inputs. Keep sRGB, HDR
+// and other formats on the float path, also used if setup fails.
+static int fg_setup(VkFormat fmt, uint32_t w, uint32_t h) {
+    if (fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+        if (fg_setup_format(fmt,w,h,1)) return 1;
+        fg_gpu_down();
+    }
+    return fg_setup_format(fmt,w,h,0);
+}
 static void fg_barrier(fg_image *a, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkImageMemoryBarrier b = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask=a->ready ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0, .dstAccessMask=access,

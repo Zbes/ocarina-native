@@ -67,8 +67,8 @@ final class GameMenu {
     static final String[] UPS_NOTE = {"The Switch 2's upscaler network", "Catmull-Rom, 16 texels", "Qualcomm's SGSR 1", "EASU + RCAS sharpening"};
     static final String[] AA_NAME = {"Original", "Original + FXAA"};
     static final String[] AA_NOTE = {"The game's own anti-aliasing", "And FXAA after the upscaler"};
-    static final String[] HUD_NAME = {"Off", "Frame rate", "Full"};
-    static final String[] HUD_NOTE = {"Nothing over the picture", "The frame rate alone, top left", "Frames, GPU, CPU, heat, battery, memory"};
+    static final String[] HUD_NAME = {"Off", "Frame rate", "Full", "Horizontal"};
+    static final String[] HUD_NOTE = {"Nothing over the picture", "The frame rate alone, top left", "Frames, GPU, CPU, heat, battery, memory", "One row along the top"};
     // front_android.c n_live's choices (Gamepad.nativeLive)
     static final int LV_NPU = 0, LV_GPU_FLOOR = 1, LV_FAST_CORES = 2, LV_ROWS = 4, LV_ROWS_HI = 5, LV_HUD = 6, LV_ABXY = 7, LV_HUD_SEE = 8;
     static final String[] ABXY_NAME = {"By position", "By label"};
@@ -213,8 +213,8 @@ final class GameMenu {
         String[] upNotes = ko ? new String[] {"게임에 내장된 확대 방식", "Catmull-Rom 방식 · 16텍셀", "퀄컴 SGSR 1", "EASU 확대와 RCAS 선명화"} : UPS_NOTE;
         String[] aa = ko ? new String[] {"기본", "기본 + FXAA"} : AA_NAME;
         String[] aaNotes = ko ? new String[] {"게임 기본 안티앨리어싱", "화면을 확대한 뒤 FXAA를 추가합니다."} : AA_NOTE;
-        String[] hud = ko ? new String[] {"끄기", "FPS", "전체"} : HUD_NAME;
-        String[] hudNotes = ko ? new String[] {"성능 정보를 숨깁니다.", "왼쪽 위에 FPS만 표시합니다.", "프레임, GPU, CPU, 온도, 배터리, 메모리"} : HUD_NOTE;
+        String[] hud = ko ? new String[] {"끄기", "FPS", "전체", "가로형"} : HUD_NAME;
+        String[] hudNotes = ko ? new String[] {"성능 정보를 숨깁니다.", "왼쪽 위에 FPS만 표시합니다.", "프레임, GPU, CPU, 온도, 배터리, 메모리", "화면 위쪽 한 줄에 핵심 정보를 표시합니다."} : HUD_NOTE;
         String[] ab = ko ? new String[] {"위치 기준", "표기 기준"} : ABXY_NAME;
         String[] abNotes = ko ? new String[] {"Xbox 계열 패드에서 오른쪽 버튼을 A로 사용합니다.", "닌텐도 배열 패드의 버튼 표기를 따릅니다."} : ABXY_NOTE;
 
@@ -269,6 +269,16 @@ final class GameMenu {
                 if (m != rates[i]) { Gamepad.nativeLog("[RED] menu: frame rate " + rates[i] + " not taken (the host has " + m + ")"); return false; }
                 Gamepad.nativeLog("gamepad: menu: frame rate " + (m == 0 ? "unlocked" : m + " fps")); return true; } }));
         }
+        int fg = -1;
+        try { fg = Gamepad.nativeFrameGeneration(-1); } catch (UnsatisfiedLinkError unavailable) {}
+        if (fg >= 0) list.addView(toggle(t("Frame generation 2× (experimental)", "프레임 생성 2배 (실험)"),
+            t("Generates an intermediate frame when timing allows.", "시간 여유가 있을 때 중간 프레임을 만듭니다. 바로 적용됩니다."),
+            fg > 0, new Flip() { public boolean flip(boolean on) {
+                int wanted = on ? 1 : 0;
+                if (Gamepad.nativeFrameGeneration(wanted) != wanted) return false;
+                Gamepad.nativeLog("gamepad: menu: frame generation " + wanted);
+                return true;
+            } }));
         int npu = live(LV_NPU, -1), floor = live(LV_GPU_FLOOR, -1), fast = live(LV_FAST_CORES, -1);
         if (npu >= 0) list.addView(liveToggle(t("Upscaler on the NPU", "NPU로 화면 확대"), t("Frees GPU time, at every 3D resolution", "게임 기본 확대 연산 일부를 NPU에 맡깁니다."), LV_NPU, npu, "the game's upscaler on the NPU"));
         if (floor >= 0) list.addView(liveToggle(t("Keep the GPU clock up", "GPU 고클럭 유지"), t("Its highest clock: warmer, more power", "발열과 전력 소모가 늘 수 있습니다."), LV_GPU_FLOOR, floor, "keep the GPU clock up"));
@@ -286,26 +296,42 @@ final class GameMenu {
 
         // ---- The game's screen in the launcher (its Save rows, LauncherSaves.java, ask before closing the game: a save is never swapped under a running host) ----
         list.addView(section(t("Game", "게임")));
-        list.addView(action(t("Export or import the save", "저장 데이터 관리"), t("On the game's screen in the launcher", "런처에서 내보내거나 가져올 수 있습니다."), new Runnable() { public void run() { close(); pad.toLauncher(true); } }));
+        list.addView(action(t("Export or import the save", "저장 데이터 관리"), t("On the game's screen in the launcher", "런처에서 내보내거나 가져올 수 있습니다."), new Runnable() { public void run() { confirmExit(true, true); } }));
 
         list.addView(action(t("Export logs", "로그 내보내기"),
             t("Save filtered performance logs from the last two runs.", "최근 두 번의 실행에서 성능과 오류 기록을 골라 저장합니다."),
             new Runnable() { public void run() { close(); GameLogs.export(act); } }));
 
-        // ---- The actions at the foot of the sheet (Material 3's side sheet: a divider, then its buttons, the main one last): the way back to the launcher, the game
-        // going on behind it (Play there comes back to it), and Resume ----
+        // Back or tapping outside resumes input. Both explicit exits need confirmation.
         View div = new View(ui); div.setBackgroundColor(outlineVar); sheet.addView(div, new LinearLayout.LayoutParams(-1, Math.max(1, px(1))));
         LinearLayout foot = new LinearLayout(ui); foot.setGravity(Gravity.CENTER_VERTICAL | Gravity.END); foot.setPadding(px(16), px(12), px(16), px(14));
-        foot.addView(button(t("Back to launcher", "런처로 돌아가기"), false,
-            new Runnable() { public void run() { close(); pad.toLauncher(); } }),
-            new LinearLayout.LayoutParams(0, -2, 5));
+        foot.addView(button(t("Launcher", "런처"), false,
+            new Runnable() { public void run() { confirmExit(true, false); } }),
+            new LinearLayout.LayoutParams(0, -2, 1));
         View gap = new View(ui); foot.addView(gap, new LinearLayout.LayoutParams(px(8), 1));
-        foot.addView(button(t("Resume", "계속하기"), true,
-            new Runnable() { public void run() { close(); } }),
-            new LinearLayout.LayoutParams(0, -2, 3));
+        foot.addView(button(t("Quit", "종료"), true,
+            new Runnable() { public void run() { confirmExit(false, false); } }),
+            new LinearLayout.LayoutParams(0, -2, 1));
         sheet.addView(foot);
         return root;
     }
+    private void confirmExit(final boolean launcher, final boolean saves) {
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(act, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(launcher ? t("End this game?", "게임을 종료할까요?") : t("Quit the app?", "앱을 종료할까요?"))
+            .setMessage(launcher
+                ? t("Return to settings. Unsaved progress will be lost.", "게임을 끝내고 설정으로 돌아갑니다. 저장하지 않은 진행 상황은 사라집니다.")
+                : t("Close the game and the launcher. Unsaved progress will be lost.", "게임과 런처를 모두 닫습니다. 저장하지 않은 진행 상황은 사라집니다."))
+            .setNegativeButton(t("Cancel", "취소"), null)
+            .setPositiveButton(launcher ? t("Launcher", "런처") : t("Quit", "종료"),
+                new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        close();
+                        pad.leaveGame(launcher, saves);
+                    }
+                }).show();
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus();
+    }
+
     // The 3D resolution's sizes: {rows, the drop-down's labels, the value box's (the pixels), the notes (the share and Original)}, the host's range kept; null: none
     String[][] sizes(int now) {
         String env = Gamepad.nativeEnv("DM_RENDER_SIZES"), oh = Gamepad.nativeEnv("DM_OUTPUT_HEIGHT"); if (env == null) return null;

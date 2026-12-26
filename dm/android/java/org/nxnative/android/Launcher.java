@@ -381,7 +381,7 @@ public class Launcher extends Activity {
         HorizontalScrollView actions = new HorizontalScrollView(this); actions.setHorizontalScrollBarEnabled(false);
         LinearLayout row = new LinearLayout(this);
         row.setPadding(0, px(small ? 12 : 24), 0, 0);
-        final String running = runningGame();
+        final String running = returningFromGame() ? null : runningGame();
         if (running != null) {
             TextView resumeButton = pill(t("Resume game", "게임 재개"), LIFT, READY);
             resumeButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { resume(); } }); row.addView(resumeButton);
@@ -512,8 +512,8 @@ public class Launcher extends Activity {
             settings.add(frameRateSetting(screenHz(), defaults.get("DM_FPS_CAP")));
         }
         s = new Setting("DM_VK_FG", "toggle", "Game", t("Frame generation 2× (experimental)", "프레임 생성 2배 (실험)"),
-            t("Generates a frame between two game frames. Try a 30 fps limit and a 60 Hz or faster display. May add latency, artifacts and power use. Restart to apply.",
-              "게임 프레임 사이에 중간 화면을 한 장 생성합니다. 30 FPS 제한과 60Hz 이상을 권장합니다. 입력 지연, 잔상과 전력 소모가 늘 수 있습니다. 게임을 다시 시작하면 적용됩니다."));
+            t("Generates a frame between two game frames. Try a 30 fps limit and a 60 Hz or faster display. May add latency, artifacts and power use. Also available in the side menu.",
+              "게임 프레임 사이에 중간 화면을 한 장 생성합니다. 30 FPS 제한과 60Hz 이상을 권장합니다. 입력 지연, 잔상과 전력 소모가 늘 수 있습니다. 사이드 메뉴에서도 바로 바꿀 수 있습니다."));
         s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
@@ -541,10 +541,10 @@ public class Launcher extends Activity {
         // The performance overlay (DM_HUD; Gamepad.hudSet, Hud.java): off, the frame rate alone, or all of it. It took the Frame-rate counter's place (DM_SHOW_FPS, drawn
         // by Gamepad in its own view) on 2026-12-13: a counter kept on becomes the frame rate alone, unless the whole overlay was on
         s = new Setting("DM_HUD", "choice", "Game", t("Performance overlay", "성능 HUD"),
-                UiLang.ko() ? "화면 왼쪽 위에 FPS만 표시하거나 프레임 시간, 하위 1%, CPU·GPU, 온도, 배터리 및 메모리 정보도 함께 표시합니다." :
-            "Frame rate: the frame rate alone. Full: with a frame-time graph, the 1% low, the GPU's time a frame and its clock, the CPU, the temperature, the battery and the memory (as peanuts-native's overlay). "
+                UiLang.ko() ? "FPS만 표시하거나 자세한 성능 정보를 표시합니다. 가로형은 화면 위쪽에 핵심 정보를 한 줄로 표시합니다." :
+            "Horizontal shows key readings in one row. Frame rate: the frame rate alone. Full: with a frame-time graph, the 1% low, the GPU's time a frame and its clock, the CPU, the temperature, the battery and the memory (as peanuts-native's overlay). "
             + "Top left, beside the in-game menu (Back in the game), which changes it as the game runs.");
-        s.values = new String[] {"0", "fps", "1"}; s.labels = new String[] {t("Off", "끄기"), t("Frame rate", "FPS"), t("Full", "상세")}; s.def = "0"; settings.add(s);
+        s.values = new String[] {"0", "fps", "1", "wide"}; s.labels = new String[] {t("Off", "끄기"), t("Frame rate", "FPS"), t("Full", "상세"), t("Horizontal", "가로형")}; s.def = "0"; settings.add(s);
         // its background's transparency (DM_HUD_TRANSPARENCY, Hud.bg; the host blends the block over the picture: front_android.c hud_draw), since 2026-12-16
         s = new Setting("DM_HUD_TRANSPARENCY", "range", "Game", t("Overlay transparency", "HUD 배경 투명도"),
                 UiLang.ko() ? "0%는 단색 배경, 100%는 숫자만 표시합니다. 게임 중에도 변경할 수 있습니다." :
@@ -552,7 +552,7 @@ public class Launcher extends Activity {
         s.lo = 0; s.hi = 1; s.step = 0.05f; s.def = "0"; settings.add(s);
         if (prefs.contains("DM_SHOW_FPS")) {
             SharedPreferences.Editor ed = prefs.edit().remove("DM_SHOW_FPS");
-            if ("1".equals(prefs.getString("DM_SHOW_FPS", null)) && !"1".equals(prefs.getString("DM_HUD", null))) ed.putString("DM_HUD", "fps");
+            if ("1".equals(prefs.getString("DM_SHOW_FPS", null)) && !"1".equals(prefs.getString("DM_HUD", null)) && !"wide".equals(prefs.getString("DM_HUD", null))) ed.putString("DM_HUD", "fps");
             ed.apply();
         }
         if (kgsl()) {   // any game, on a phone whose GPU clock the host can hold up (gfx_vk_floor.inc); on, the highest clock, as Ocarina of Time's Galaxy Z Fold 8 runs used.
@@ -654,7 +654,7 @@ public class Launcher extends Activity {
         TextView meta = text(version + String.format(Locale.ROOT, "%.1f GB", g.bytes / 1073741824.0), 12, TEXT2, 500);
         meta.setFontFeatureSettings("tnum"); meta.setGravity(Gravity.CENTER); left.addView(meta);
 
-        boolean running = g.id.equals(runningGame());
+        boolean running = !returningFromGame() && g.id.equals(runningGame());
         TextView play = pill(running ? t("Resume", "게임 재개") : t("Play", "게임 시작"), CREAM, WHITE);
         play.setElevation(px(2));
         play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
@@ -840,11 +840,20 @@ public class Launcher extends Activity {
     void set(Setting s, String v) { chosen.put(s.key, v); prefs.edit().putString(s.key, v).apply(); }
 
     // ---------------- Starting a game ----------------
+    // While the host is processing its final pause the task may still be listed.
+    // This hint only affects presentation. Save and update checks use the real process.
+    boolean returningFromGame() {
+        return getIntent() != null && ACTION_RETURN.equals(getIntent().getAction());
+    }
     void play() { play(false); }
     // desktop: the desktop app's Play started it (it said the first start takes a while before it did), so a first start gets a toast here, not a dialog to tap
     void play(final boolean desktop) {
         final Game g = game;
         if (launchQueued) return;
+        if (returningFromGame() && runningGame() != null) {
+            toast(t("Closing the previous game. Try again shortly.", "이전 게임을 종료하는 중입니다. 잠시 후 다시 시도하세요."));
+            return;
+        }
         if (saves.busy) { toast(t("Wait for the save to finish copying, then press Play",
                 "저장 데이터 복사가 끝난 뒤 게임 시작을 누르세요.")); return; }
         StringBuilder sb = new StringBuilder("# written by the settings screen (Launcher.java); env.txt wins over these\n");
@@ -1036,7 +1045,7 @@ public class Launcher extends Activity {
         try {
             for (File f : src) copyTree(f, new File(to, f.getName()), xa, f.getName());
             writeText(new File(to, "xattrs.tsv"), xa.toString());
-            writeText(new File(to, "README.txt"), t("Ocarina Native save backup. Copy this folder to backups/restore/ on the phone to restore your saves.\n", "Ocarina Native 저장 데이터 백업입니다. 이 폴더를 기기의 backups/restore/에 복사하면 저장 데이터를 복원할 수 있습니다.\n"));
+            writeText(new File(to, "README.txt"), t("Ocarina Android save backup. Copy this folder to backups/restore/ on the phone to restore your saves.\n", "Ocarina Android 저장 데이터 백업입니다. 이 폴더를 기기의 backups/restore/에 복사하면 저장 데이터를 복원할 수 있습니다.\n"));
         } catch (IOException e) { Log.w(TAG, "backup: " + e); toast(t("Backup failed: ", "백업 실패  ") + e.getMessage()); return null; }
         Log.i(TAG, "saves backed up to " + to);
         return to.getPath();

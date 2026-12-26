@@ -350,11 +350,12 @@ public final class Gamepad extends View {
         else if (prep != null) { try { if (!prep.tick()) prep = null; } catch (RuntimeException e) { nativeLog("[RED] preparing row: " + e); prep = null; Hud.off(); } }
         if (hud != null || prep != null) fpsH.postDelayed(fpsRun, 500);
     }
-    static final String[] HUD_NAME = {"off", "the frame rate", "all of it"};
+    static final String[] HUD_NAME = {"off", "the frame rate", "all of it", "horizontal"};
     void hudSet(Activity a, int mode) {   // the setting at the start; the menu's row as the game runs
-        if (mode < 0 || mode > 2) mode = 0;
+        if (mode < 0 || mode >= HUD_NAME.length) mode = 0;
         fpsH.removeCallbacks(fpsRun);
         if (mode != hudMode) {
+            Hud.horizontal(mode == 3);
             hud = mode > 0 ? new Hud(a, mode == 1 ? Hud.FPS : Hud.FULL) : null;
             if (mode == 0) Hud.off();
             if (hudMode >= 0 || mode > 0) nativeLog("[hud] performance overlay: " + HUD_NAME[mode] + (mode > 0 ? ", drawn into the presented images, top left" : ""));
@@ -364,7 +365,7 @@ public final class Gamepad extends View {
         if (hud != null || prep != null) fpsTick();
     }
     // DM_HUD's value: 1 (the settings screen's toggle before 2026-12-13, and its Full) all of it, fps the frame rate; DM_SHOW_FPS=1, the old counter, the frame rate too
-    static int hudMode(String hud, String showFps) { return "1".equals(hud) ? 2 : "fps".equals(hud) || "1".equals(showFps) ? 1 : 0; }
+    static int hudMode(String hud, String showFps) { return "wide".equals(hud) ? 3 : "1".equals(hud) ? 2 : "fps".equals(hud) || "1".equals(showFps) ? 1 : 0; }
 
     @Override protected void onDraw(Canvas c) {
         if (preparing) return;
@@ -391,6 +392,7 @@ public final class Gamepad extends View {
     // ---- The in-game menu (GameMenu.java): front_android.c's MK_SIDE (Back) and MK_TOGGLE (a controller's Mode or Menu key) open and close it ----
     static native int nativeFrameRate(int set);   // front_android.c n_frame_rate: 0 unlocked, else fps; -1 a game not on the unlocked frame step
     static native float nativeRefreshHz();   // the screen's refresh as the host's pacing counts it, 0 before it is known
+    static native int nativeFrameGeneration(int set);  // -1 queries the choice, 0/1 enqueue a change
     static native int nativeLive(int what, int v);   // front_android.c n_live: the menu's other live choices (GameMenu.LV_*), -1 none
     static native boolean nativePrepTap(float x, float y);   // front_android.c n_prep_tap: a tap on the start screen's Play now (x, y fractions of the screen) -> taken
     static final int MK_TOGGLE = 0, MK_SIDE = 7;   // front_android.c's (its others, from the menus drawn here, are gone: the menu's window takes a controller's keys itself)
@@ -399,25 +401,37 @@ public final class Gamepad extends View {
     void menuKeyUi(int k) { if (k == MK_SIDE || k == MK_TOGGLE) { reset(); menu().toggle(true); } }
     public static void menuKey(final int k) { new Handler(Looper.getMainLooper()).post(new Runnable() { public void run() { if (view != null) view.menuKeyUi(k); } }); }
 
-    // The launcher in front (the game's process keeps running behind it): Play there resumes this game, or asks before closing it for another (Launcher.java).
-    void toLauncher() { toLauncher(false); }
-    // game: on the running game's own screen (the launcher's "game" extra), which has its Save rows
-    void toLauncher(boolean game) {
+    // Explicit exits retire the game task. Home and screen-off still suspend it.
+    void leaveGame(boolean launcher, boolean saves) {
         Activity a = (Activity)getContext();
-        // Return to the existing launcher task, or rebuild it explicitly without
-        // triggering quick play after Android reclaimed its process. The separate
-        // game task remains intact; its normal onPause handles the suspension.
-        Intent i = new Intent(a, Launcher.class).setAction(Launcher.ACTION_RETURN)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        String id = game && a.getIntent() != null ? a.getIntent().getStringExtra("game") : null;
-        if (id != null) i.putExtra("game", id);
-        try {
-            a.startActivity(i);
-            nativeLog("gamepad: menu: back to the launcher");
-        } catch (RuntimeException e) {
-            nativeLog("[RED] gamepad: menu: launcher could not be opened");
-            android.widget.Toast.makeText(a, UiLang.t("Could not open the launcher.", "런처를 열 수 없습니다."), android.widget.Toast.LENGTH_LONG).show();
+        if (a.isFinishing()) return;
+        if (launcher) {
+            Intent i = new Intent(a, Launcher.class).setAction(Launcher.ACTION_RETURN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            String id = saves && a.getIntent() != null ? a.getIntent().getStringExtra("game") : null;
+            if (id != null) i.putExtra("game", id);
+            try {
+                a.startActivity(i);
+            } catch (RuntimeException e) {
+                nativeLog("[RED] gamepad: menu: launcher could not be opened");
+                android.widget.Toast.makeText(a, UiLang.t("Could not open the launcher.", "런처를 열 수 없습니다."), android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+        } else {
+            android.app.ActivityManager am = (android.app.ActivityManager)a.getSystemService(Activity.ACTIVITY_SERVICE);
+            if (am != null) for (android.app.ActivityManager.AppTask task : am.getAppTasks()) {
+                try {
+                    android.app.ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                    android.content.ComponentName base = info.baseActivity;
+                    if (base == null && info.baseIntent != null) base = info.baseIntent.getComponent();
+                    if (base != null && Launcher.class.getName().equals(base.getClassName())) task.finishAndRemoveTask();
+                } catch (IllegalArgumentException gone) { /* already removed */ }
+            }
         }
+        nativeLog("gamepad: menu: " + (launcher ? "end game and return to launcher" : "quit app"));
+        a.stopService(new Intent(a, GameKeepAlive.class));
+        // NativeActivity runs PAUSE and DESTROY, including the cache flush, before the host exits.
+        a.finishAndRemoveTask();
     }
 
     // ---- Self-check (env.txt DM_PAD_TEST=1): touches made up and sent to this view (not to the screen), each control's result checked ----

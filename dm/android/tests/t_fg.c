@@ -24,6 +24,12 @@ static uint32_t vkb_mem_type(uint32_t bits, VkMemoryPropertyFlags flags) {
 #define OK(call) do { VkResult result=(call); if (result!=VK_SUCCESS) { fprintf(stderr,"%s failed (%d)\n",#call,result); abort(); } } while(0)
 
 static void timing(void) {
+    _Atomic unsigned mode=0;
+    assert(fg_select(&mode,-1)==0 && fg_select(&mode,0)==0);
+    assert(fg_select(&mode,1)==1 && fg_select(&mode,-1)==1);
+    assert(fg_select(&mode,1)==1 && fg_select(&mode,2)==1);
+    assert(fg_select(&mode,0)==2 && fg_select(&mode,1)==3);
+    assert(fg_select(&mode,-1)==3); // still enabled, different history
     fg_clock c={0}; uint64_t t=1000000000;
     for (unsigned i=1;i<=5;i++) {
         t+=33333334;
@@ -109,14 +115,26 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
 }
 static void scenario(VkFormat fmt,VkBuffer io,uint32_t *data) {
     assert(fg_setup(fmt,W,H));
+    assert(fg.compact == (fmt == VK_FORMAT_R8G8B8A8_UNORM));
     fg_image a={0},b={0};
     assert(fg_make_image(&a,fmt,0) && fg_make_image(&b,fmt,0));
     for (int i=0;i<6;i++) {
         if (i==4) fg.valid=0;
         submit(data,io,&a,&b,i);
     }
+    // Disable after the last submission drains, then enable with no old
+    // pair. The first frame seeds the new history, the second interpolates.
+    fg_gpu_down();
+    assert(!fg.valid && !fg.mid.img && !fg.history[0].img && !fg.history[1].img);
+    assert(fg_setup(fmt,W,H));
+    submit(data,io,&a,&b,0);
+    submit(data,io,&a,&b,1);
     fg_image_free(&a); fg_image_free(&b);
     fg_gpu_down(); fg_gpu_down();
+    if (fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+        assert(fg_setup_format(fmt,W,H,0) && !fg.compact);
+        fg_gpu_down();
+    }
 }
 int main(void) {
     timing();

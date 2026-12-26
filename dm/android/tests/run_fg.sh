@@ -10,6 +10,9 @@ for s in fg_flow.comp fg_warp.comp; do
     spirv-val --target-env vulkan1.1 "$tmp/$s.spv"
     glslc --target-env=vulkan1.1 -O -mfmt=c "shaders/$s" -o "$tmp/shaders/$s.inc"
 done
+glslc --target-env=vulkan1.1 -O -DFG_UNORM=1 shaders/fg_warp.comp -o "$tmp/fg_warp8.spv"
+spirv-val --target-env vulkan1.1 "$tmp/fg_warp8.spv"
+glslc --target-env=vulkan1.1 -O -DFG_UNORM=1 -mfmt=c shaders/fg_warp.comp -o "$tmp/shaders/fg_warp8.comp.inc"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I. -I"$tmp" tests/t_fg.c -lvulkan -o "$tmp/fg"
 for icd in /usr/share/vulkan/icd.d/lvp*.json; do
     if test -f "$icd"; then export VK_ICD_FILENAMES="$icd"; break; fi

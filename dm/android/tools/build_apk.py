@@ -11,8 +11,8 @@
 # --pack: the packing app's parts, staged by dm/android/ondevice/stage_pack.py: its lib/ into lib/arm64-v8a/ (embedded Python, Capstone, the decoders, SPIRV-Tools, the
 #   translator) and its assets/ into assets/pack/ (Python's library, the tools, the fonts), with which the launcher prepares a game from the player's .nup
 #   (LauncherPrepare.java, PackService.java)
-# The app is "Ocarina Native" (package dev.ocarinanative, its classes org.nxnative.android's) with the adaptive icon in apk/res: its launcher shows the game's own
-# icon and name. NXNATIVE_ANDROID_PACKAGE gives a test build a package of its own, dev.ocarinanative.<what>, named "Ocarina Native <what>" under its icon and over
+# The app is "Ocarina Android" (package dev.ocarinanative, its classes org.nxnative.android's) with the adaptive icon in apk/res: its launcher shows the game's own
+# icon and name. NXNATIVE_ANDROID_PACKAGE gives a test build a package of its own, dev.ocarinanative.<what>, named "Ocarina Android <what>" under its icon and over
 # its game list, so no two apps on a phone share a name (DroidPlay's, which this app grew from, was on several before 2026-12-15). --label and --icon name it otherwise.
 # The keystore is made on first use (keytool, a debug key: alias nxnative, password "android"); keep it outside the repository.
 import argparse, glob, os, shutil, subprocess, sys, tempfile, zipfile
@@ -21,12 +21,12 @@ from xml.sax.saxutils import quoteattr
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-APP_PACKAGE, APP_NAME = 'dev.ocarinanative', 'Ocarina Native'
+APP_PACKAGE, APP_NAME = 'dev.ocarinanative', 'Ocarina Android'
 
-def package():   # the launcher app's package: Ocarina Native's, or a test build's own (NXNATIVE_ANDROID_PACKAGE, dev.ocarinanative.debug and the like)
+def package():   # the launcher app's package: Ocarina Android's, or a test build's own (NXNATIVE_ANDROID_PACKAGE, dev.ocarinanative.debug and the like)
     return os.environ.get('NXNATIVE_ANDROID_PACKAGE') or APP_PACKAGE
 
-def app_label(pkg):   # its name under the icon: a test build's says which ("Ocarina Native debug"), so two apps on one phone never share a name
+def app_label(pkg):   # its name under the icon: a test build's says which ("Ocarina Android debug"), so two apps on one phone never share a name
     return APP_NAME + (' ' + pkg[len(APP_PACKAGE) + 1:] if pkg.startswith(APP_PACKAGE + '.') else '' if pkg == APP_PACKAGE else f' ({pkg})')
 
 # The profile's Android switches a host was built with (game.py DM_GAME_ANDROID_DEFAULTS), read out of the host library itself: front_android.c g_android_profile puts
@@ -62,9 +62,9 @@ def main():
     sign.add_argument('--keystore')
     sign.add_argument('--unsigned', action='store_true', help='output aligned bytes for offline release signing')
     ap.add_argument('-o', '--out', required=True)
-    ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Native, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG, PNG or WebP (the game's icon.jpg)")
+    ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Android, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG, PNG or WebP (the game's icon.jpg)")
     ap.add_argument('--build-tools', default='36.0.0'); ap.add_argument('--platform', default='android-35')
-    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.2 otherwise)")
+    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.3 otherwise)")
     a = ap.parse_args()
     for so in a.so:
         n = os.path.basename(so)
@@ -98,8 +98,8 @@ def main():
         if os.environ.get('NXNATIVE_ANDROID_DEBUGGABLE') == '1':   # for system traces with the app's Vulkan data (Android Performance Analyzer, Perfetto) and run-as; not for play
             attrs += ' android:debuggable="true"'
         if attrs:
-            if '<application android:label="Ocarina Native"' not in manifest: sys.exit('AndroidManifest.xml: no <application android:label="Ocarina Native"> to name the app in')
-            manifest = manifest.replace('<application android:label="Ocarina Native"', '<application' + attrs, 1)
+            if '<application android:label="Ocarina Android"' not in manifest: sys.exit('AndroidManifest.xml: no <application android:label="Ocarina Android"> to name the app in')
+            manifest = manifest.replace('<application android:label="Ocarina Android"', '<application' + attrs, 1)
         mf = os.path.join(d, 'AndroidManifest.xml')
         with open(mf, 'w', encoding='utf-8') as f: f.write(manifest)
         # The manifest carries the monotonically increasing versionCode. Override the display version only.

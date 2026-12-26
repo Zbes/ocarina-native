@@ -1,6 +1,20 @@
 // Presentation time only. No changes to simulation, input or the game's clock.
 #pragma once
 #include <stdint.h>
+#include <stdatomic.h>
+
+// The low bit is the requested mode. Each actual switch advances the
+// revision, so a quick off/on between draws still invalidates old history.
+static inline unsigned fg_select(_Atomic unsigned *revision, int set) {
+    unsigned r=atomic_load(revision);
+    if (set==0 || set==1) {
+        while ((int)(r&1u)!=set) {
+            if (atomic_compare_exchange_weak(revision,&r,r+1u)) return r+1u;
+        }
+    }
+    return r;
+}
+
 // A timed frame may be queued long before its actual presentation target.
 // With host pacing, wait until the half step before attempting to acquire.
 typedef struct { uint64_t acquire, target; } fg_slot;

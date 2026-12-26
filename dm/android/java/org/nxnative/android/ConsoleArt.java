@@ -122,7 +122,7 @@ final class ConsoleArt extends View {
         float k=Math.min(w/1080f,h/560f), dx=(w-1080*k)/2, dy=(h-560*k)/2;
         c.drawColor(Launcher.INK); c.save(); c.translate(dx,dy); c.scale(k,k);
         Paint p=ink(Launcher.TEXT);
-        label(c,p,"Ocarina Native",44,57,23,Launcher.TEXT,true,265);
+        label(c,p,"Ocarina Android",44,57,23,Launcher.TEXT,true,265);
         c.drawRoundRect(795,24,1036,68,22,22,ink(Launcher.LIFT));
         c.drawCircle(819,46,5,ink(Launcher.READY));
         String driver=custom ? (ko?"사용자 GPU 드라이버":"Custom GPU driver") : (ko?"시스템 GPU 드라이버":"System GPU driver");

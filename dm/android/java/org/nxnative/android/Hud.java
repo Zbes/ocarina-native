@@ -39,6 +39,11 @@ import org.nxnative.android.hud.SocTemp;
  * the frame-rate counter Gamepad drew in its own view, DM_SHOW_FPS).
  */
 final class Hud {
+    // The menu selects this layout only for FULL. Compact FPS and PREP keep
+    // their own blocks. The UI tick keys the layout and current window size.
+    private static volatile boolean horizontal;
+    static void horizontal(boolean value) { horizontal = value; }
+
     static final int GREEN = 0xFF4CAF50, YELLOW = 0xFFFFC107, RED = 0xFFF44336, WHITE = 0xFFEEEEEE, GREY = 0xFF9E9E9E, BG = 0x101418;
     // The background's transparency (DM_HUD_TRANSPARENCY, the settings screen's and the in-game menu's Overlay transparency: 0 a solid block, 1 the text and graph
     // alone over the game), blended over the picture by the host (front_android.c hud_draw). Before 2026-12-16 the block was copied over black: solid
@@ -174,35 +179,124 @@ final class Hud {
         if (kind == FPS) { Row prep = prepRow(); if (prep != null) rows.add(prep); return show(rows); }
         int nf = Gamepad.nativeFrameTimes(ft);
         float gpu = Gamepad.nativeGpuMs();
+        Row graph = null, onePercent = null, frame = null;
         if (nf >= 10) {
             window.update(ft, nf);
             float target = window.medianMs, low = window.lowFps;
             float[] bars = new float[Math.min(BARS, nf)]; System.arraycopy(ft, nf - bars.length, bars, 0, bars.length);
-            rows.add(new Row("", "", 0, false, bars, target));
-            rows.add(new Row("1%L", Float.isNaN(low) ? "--" : String.format(Locale.ROOT, "%.0f", low), FrameStats.LABEL_FPS));
-            rows.add(new Row("FT", String.format(Locale.ROOT, "%.1f ms", target), FrameStats.LABEL_FPS));
+            graph = new Row("", "", 0, false, bars, target);
+            onePercent = new Row("1%L", Float.isNaN(low) ? "--" : String.format(Locale.ROOT, "%.0f", low), FrameStats.LABEL_FPS);
+            frame = new Row("FT", String.format(Locale.ROOT, "%.1f ms", target), FrameStats.LABEL_FPS);
         }
-        if (gpu >= 0) rows.add(new Row("GPU", String.format(Locale.ROOT, "%.1f ms", gpu), FrameStats.LABEL_GPU));
-        if (gpuHz > 0) rows.add(new Row("GPU", String.format(Locale.ROOT, "%d MHz", gpuHz / 1000000), FrameStats.LABEL_GPU));
-        if (Gamepad.nativeNpu(npu) > 0 && !Float.isNaN(fps)) rows.add(new Row("NPU", String.format(Locale.ROOT, "%.1f ms %.0f%%", npu[0], npu[1]), FrameStats.LABEL_NPU));   // only while it works
-        if (capKHz > 0 && maxKHz > 0) rows.add(new Row("CPU", String.format(Locale.ROOT, "%.2f GHz", capKHz / 1e6), FrameStats.LABEL_CPU));
+        Row gpuTime = gpu >= 0 ? new Row("GPU", String.format(Locale.ROOT, "%.1f ms", gpu), FrameStats.LABEL_GPU) : null;
+        Row clock = gpuHz > 0 ? new Row("GPU", String.format(Locale.ROOT, "%d MHz", gpuHz / 1000000), FrameStats.LABEL_GPU) : null;
+        // Reading nativeNpu consumes this interval's sample. Read it once regardless of layout.
+        Row neural = Gamepad.nativeNpu(npu) > 0 && !Float.isNaN(fps)
+            ? new Row("NPU", String.format(Locale.ROOT, "%.1f ms %.0f%%", npu[0], npu[1]), FrameStats.LABEL_NPU) : null;
+        Row cpu = capKHz > 0 && maxKHz > 0 ? new Row("CPU", String.format(Locale.ROOT, "%.2f GHz", capKHz / 1e6), FrameStats.LABEL_CPU) : null;
         int soc = SocTemp.celsius();
-        if (soc != SocTemp.NONE) rows.add(new Row(UiLang.t("TEMP", "온도"), soc + "°", FrameStats.LABEL_SOC));
-        if (batLevel >= 0) rows.add(new Row(UiLang.t("BAT", "배터리"), (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f° ", batTemp)) + batLevel + "%", FrameStats.LABEL_SOC));
-        if (rss >= 0) rows.add(new Row(UiLang.t("GAME", "게임"), String.format(Locale.ROOT, "%.1fG", rss / GIB), FrameStats.LABEL_MEM));
-        if (memTotal > 0) rows.add(new Row("RAM", String.format(Locale.ROOT, "%.1f/%.1fG", (memTotal - memAvail) / GIB, memTotal / GIB) + (memLow ? " low" : ""), FrameStats.LABEL_MEM));
-        rows.add(new Row(UiLang.t("DRV", "드라이버"), driver, GREY));
-        Row prep = prepRow(); if (prep != null) rows.add(prep);
+        Row temp = soc != SocTemp.NONE ? new Row(UiLang.t("TEMP", "온도"), soc + "°", FrameStats.LABEL_SOC) : null;
+        Row battery = batLevel >= 0 ? new Row(UiLang.t("BAT", "배터리"),
+            (Float.isNaN(batTemp) ? "" : String.format(Locale.ROOT, "%.0f° ", batTemp)) + batLevel + "%", FrameStats.LABEL_SOC) : null;
+        Row memory = rss >= 0 ? new Row(UiLang.t("GAME", "게임"), String.format(Locale.ROOT, "%.1fG", rss / GIB), FrameStats.LABEL_MEM) : null;
+        Row ram = memTotal > 0 ? new Row("RAM", String.format(Locale.ROOT, "%.1f/%.1fG", (memTotal - memAvail) / GIB, memTotal / GIB)
+            + (memLow ? " low" : ""), FrameStats.LABEL_MEM) : null;
+        Row drv = new Row(UiLang.t("DRV", "드라이버"), driver, GREY), prep = prepRow();
+        if (horizontal) {
+            // The source and submitted rates are already first. Keep frame costs
+            // ahead of clocks, memory and other secondary information on phones.
+            return strip(rows, prep, gpuTime, neural, onePercent, frame, temp, battery, graph, cpu, clock, memory, ram, drv);
+        }
+        for (Row row : new Row[] {graph, onePercent, frame, gpuTime, clock, neural, cpu, temp, battery, memory, ram, drv, prep})
+            if (row != null) rows.add(row);
         return show(rows);
     }
     private boolean show(List<Row> rows) {   // drawn and handed over when the rows changed
         StringBuilder key = new StringBuilder();
-        key.append(bg()).append(';');   // a new transparency draws it again
+        key.append('V').append(bg()).append(';');   // a new transparency draws it again
         for (Row r : rows) { key.append(r.label).append('=').append(r.value).append(';'); if (r.bars != null) for (float b : r.bars) key.append(FrameStats.level(b, r.target)); }
         String k = key.toString();
         if (k.equals(lastKey)) return true;
         lastKey = k;
         draw(rows);
+        return true;
+    }
+
+    // Each numeric field has room for its normal range. For example, 99 → 100
+    // won't move the fields to its right. Measure the actual value too so a
+    // longer value, a localized caption, or a custom driver never overlaps.
+    private float cellWidth(Row r) {
+        if (r.bars != null && r.target >= 0) return BARS * 1.5f * dp;
+        Paint p = r.big ? big : text;
+        float width = p.measureText(r.value);
+        if (r.big || r.label.equals("1%L")) width = Math.max(width, p.measureText("888"));
+        else if (r.value.endsWith(" ms")) width = Math.max(width, p.measureText("88.8 ms"));
+        else if (r.value.endsWith(" MHz")) width = Math.max(width, p.measureText("8888 MHz"));
+        else if (r.color == FrameStats.LABEL_NPU) width = Math.max(width, p.measureText("88.8 ms 888%"));
+        return label.measureText(r.label) + 4 * dp + width;
+    }
+
+    private boolean strip(List<Row> rows, Row... extra) {
+        int width = act.getWindow().getDecorView().getWidth();
+        if (width <= 0) width = act.getResources().getDisplayMetrics().widthPixels;
+        int limit = Math.max(1, Math.min(width, 4096));
+        float pad = 8 * dp, gap = 15 * dp;
+        float used = 2 * pad - gap;
+        for (Row r : rows) used += gap + cellWidth(r);
+        for (Row r : extra) {
+            if (r == null) continue;
+            float next = used + gap + cellWidth(r);
+            if (next > limit) continue;   // omit entire fields, never a unit or half a value
+            used = next;
+            rows.add(r);
+        }
+        int w = Math.min(limit, (int) Math.ceil(used));
+        int h = (int) Math.ceil(Math.max(big.getFontSpacing(), label.getFontSpacing()) + 8 * dp);
+        StringBuilder key = new StringBuilder("H").append(bg()).append(':').append(w);
+        for (Row r : rows) {
+            key.append(';').append(r.label).append('=').append(r.value);
+            if (r.bars != null && r.target >= 0)
+                key.append(FrameStats.placeholder(r.bars, 0, r.bars.length, r.target));
+        }
+        String current = key.toString();
+        if (current.equals(lastKey)) return true;
+        lastKey = current;
+        begin(w, h);
+        int save = canvas.save();
+        // Even an unusually narrow floating window keeps both FPS counters.
+        if (used > w) canvas.scale(w / used, 1);
+        float x = pad, mid = h / 2f;
+        float captionBase = mid - (label.ascent() + label.descent()) / 2;
+        for (int i = 0; i < rows.size(); i++) {
+            Row r = rows.get(i);
+            float cell = cellWidth(r);
+            if (i > 0) {
+                float divider = x - gap / 2;
+                fill.setColor(0x527D9EAE);
+                canvas.drawRect(divider, mid - 6 * dp, divider + Math.max(1, dp * .7f), mid + 6 * dp, fill);
+            }
+            if (r.bars != null && r.target >= 0) {
+                float step = cell / BARS, gh = 14 * dp;
+                for (int b = 0; b < r.bars.length; b++) {
+                    float left = x + (BARS - r.bars.length + b) * step;
+                    float bar = gh * (FrameStats.bucket(r.bars[b], r.target) + 1) / FrameStats.BUCKETS;
+                    fill.setColor(LEVEL[FrameStats.level(r.bars[b], r.target)]);
+                    canvas.drawRect(left, mid + gh / 2 - bar, left + step * .75f, mid + gh / 2, fill);
+                }
+            } else {
+                label.setColor(r.color);
+                canvas.drawText(r.label, x, captionBase, label);
+                Paint p = r.big ? big : text;
+                canvas.drawText(r.value, x + cell - p.measureText(r.value), mid - (p.ascent() + p.descent()) / 2, p);
+                if (r.bars != null) {   // shader preparation
+                    fill.setColor(r.color);
+                    canvas.drawRect(x, h - 3 * dp, x + cell * r.bars[0], h - dp, fill);
+                }
+            }
+            x += cell + gap;
+        }
+        canvas.restoreToCount(save);
+        upload(w, h);
         return true;
     }
 
@@ -213,13 +307,7 @@ final class Hud {
         if (graph) vw = Math.max(vw, BARS * 1.5f * dp - lw);   // the frames' graph wide enough for its bars
         float h = pad * 2; for (Row r : rows) h += r.big ? bh : r.bars != null && r.target < 0 ? lh + 7 * dp : r.bars != null ? lh * 1.4f : lh;
         int w = (int) Math.ceil(pad * 2 + lw + vw), hh = (int) Math.ceil(h);
-        if (bm == null || bm.getWidth() < w || bm.getHeight() < hh) {
-            bm = Bitmap.createBitmap(w + 16, hh + 16, Bitmap.Config.ARGB_8888); canvas = new Canvas(bm); px = ByteBuffer.allocateDirect(bm.getByteCount());
-        }
-        bm.eraseColor(Color.TRANSPARENT);
-        fill.setColor(bg()); canvas.drawRoundRect(new RectF(0, 0, w, hh), 6 * dp, 6 * dp, fill);
-        // with the background see-through, a soft dark halo keeps the words readable over a bright sky; none on the solid block (it would not show)
-        for (Paint p : new Paint[] {text, label, big}) if (transparency() > 0) p.setShadowLayer(1.5f * dp, 0, 0, 0xFF000000); else p.clearShadowLayer();
+        begin(w, hh);
         float y = pad;
         for (Row r : rows) {
             if (r.bars != null && r.target < 0) {   // a progress row: its label and value, and under them a bar across the block, the done share filled
@@ -244,6 +332,20 @@ final class Hud {
             canvas.drawText(r.value, w - pad - vp.measureText(r.value), base, vp);
             y += rh;
         }
+        upload(w, hh);
+    }
+
+    private void begin(int w, int hh) {
+        if (bm == null || bm.getWidth() < w || bm.getHeight() < hh) {
+            bm = Bitmap.createBitmap(w + 16, hh + 16, Bitmap.Config.ARGB_8888); canvas = new Canvas(bm); px = ByteBuffer.allocateDirect(bm.getByteCount());
+        }
+        bm.eraseColor(Color.TRANSPARENT);
+        fill.setColor(bg()); canvas.drawRoundRect(new RectF(0, 0, w, hh), 6 * dp, 6 * dp, fill);
+        // with the background see-through, a soft dark halo keeps the words readable over a bright sky; none on the solid block (it would not show)
+        for (Paint p : new Paint[] {text, label, big}) if (transparency() > 0) p.setShadowLayer(1.5f * dp, 0, 0, 0xFF000000); else p.clearShadowLayer();
+    }
+
+    private void upload(int w, int hh) {
         px.rewind(); bm.copyPixelsToBuffer(px);   // premultiplied RGBA, as the present blends it over the picture (front_android.c hud_draw)
         Gamepad.nativeHudSet(px, w, hh, bm.getRowBytes());
     }

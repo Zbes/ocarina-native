@@ -1,8 +1,8 @@
-# Ocarina Native Z · 0.2
+# Ocarina Android · 0.3
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.2/ocarina-native-z-0.2.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.2) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.3) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**Z 0.1에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 Z 0.1·0.2에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -13,15 +13,22 @@
 1. 처음 실행하면 **게임 파일 선택**으로 보유한 파일을 열고 준비가 끝날 때까지 기다리세요. 원본 파일은 이후에도 같은 위치에 있어야 합니다.
 2. 상단의 언어 버튼에서 **한국어** 또는 **English**를 선택하세요. 런처 언어와 게임 언어는 각각 저장됩니다.
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
-4. 게임에서 뒤로 버튼을 누른 뒤 **런처로 돌아가기**를 선택하세요. 게임 프로세스가 살아 있으면 **게임 재개**로 돌아갈 수 있습니다. 장시간 절전이나 메모리 부족으로 프로세스가 종료될 수 있으므로 먼저 저장하세요.
+4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
+5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 0.3 변경 사항
+
+- [원본 v0.2.0의 풀 파편 수정](https://github.com/steinpdh/ocarina-native/commit/5475f484d9b61de742edc493aa261d5187090b87)을 반영했습니다. 셰이더에서 누락된 입력의 기본 알파를 바로잡습니다.
+- **성능 HUD → 가로형**을 런처와 사이드 메뉴에서 선택할 수 있습니다. 표시 폭에 맞춰 한 줄에 들어가는 항목만 보여 줍니다.
+- 1회 처리로 끝나는 GSR 경로는 보조 버퍼를 따로 할당하지 않습니다. RGBA8 UNORM 화면에서는 생성 프레임도 같은 형식으로 저장하고, 지원하지 않으면 기존 부동소수점 경로를 사용합니다. 실제 FPS와 소비 전력은 기기에서 확인해야 합니다.
 
 ## 30 FPS와 프레임 생성
 
 Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생성 끔으로 먼저 확인하세요. 0.1에서 24 FPS를 저장했다면 직접 30 FPS를 선택하세요. 프레임 제한을 지원하는 게임에서는 화면 주사율과 관계없이 60·40·30·24·20 FPS와 제한 해제를 선택할 수 있습니다. 런처의 주사율 표시는 참고용입니다. 120Hz에서 30 FPS는 화면 갱신 4번당 1장입니다.
 
-0.2는 기본 드라이버에서 화면을 옮길 때 원본 앱의 필터링 경로를 사용합니다. 프레임 생성 중에는 변화가 작은 영역의 계산을 줄이고, 표시 시각이 지난 뒤 더 새 원본이 준비돼 있으면 밀린 화면 대기를 줄입니다. 실제 개선 폭과 화면 오류 여부는 기기별로 확인이 필요합니다.
+기본 드라이버에서 화면을 옮길 때 원본 앱의 필터링 경로를 사용합니다. 프레임 생성 중에는 변화가 작은 영역의 계산을 줄이고, 표시 시각이 지난 뒤 더 새 원본이 준비돼 있으면 밀린 화면 대기를 줄입니다. 실제 개선 폭과 화면 오류 여부는 기기별로 확인이 필요합니다.
 
-**프레임 생성 2배 (실험)**는 기본으로 꺼져 있습니다. 게임을 30 FPS로 제한하고 60Hz 이상 화면에서 켜고 게임을 다시 시작하세요. 화면 두 장의 움직임을 추정해 중간 프레임을 만드는 Vulkan 구현입니다. 별도 DLL은 필요 없습니다. 게임 로직과 입력 주기는 원래 속도를 유지합니다. 실제 화면에 매초 60장이 표시된다는 보장은 없습니다. 빠른 회전이나 글자 주변에 잔상이 생기거나 입력 지연·전력 소모가 늘 수 있습니다.
+**프레임 생성 2배 (실험)**는 기본으로 꺼져 있습니다. 게임을 30 FPS로 제한하고 60Hz 이상 화면에서 사용해 보세요. 사이드 메뉴에서도 재시작 없이 켜고 끌 수 있습니다. 화면 두 장의 움직임을 추정해 중간 프레임을 만드는 Vulkan 구현입니다. 별도 DLL은 필요 없습니다. 게임 로직과 입력 주기는 원래 속도를 유지합니다. 실제 화면에 매초 60장이 표시된다는 보장은 없습니다. 빠른 회전이나 글자 주변에 잔상이 생기거나 입력 지연·전력 소모가 늘 수 있습니다.
 
 | 설정 | 처리 방식 |
 | --- | --- |
@@ -45,8 +52,8 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 ## English
 
-[Download Ocarina Native Z 0.2](https://github.com/Zbes/ocarina-native/releases/download/0.2/ocarina-native-z-0.2.apk). Install over Z 0.1 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 0.3](https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk). Install over Z 0.1 or 0.2 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-Choose a launcher language independently of the game language. **Quick play** opens the prepared game from the app icon. Use Back → **Back to launcher** for settings. **Export logs** saves filtered diagnostics from the current and previous sessions. The optional 2× Vulkan interpolator targets a 30 FPS source on a 60 Hz or faster display. Restart the game to apply it. It uses its own motion estimation. Real device power, frame pacing, image quality and compatibility require testing.
+Choose a launcher language independently of the game language. **Quick play** opens the prepared game from the app icon. Save first. Back → **Launcher** ends the game and opens settings. **Quit** also closes the launcher. Back or tap outside the panel to keep playing. **Export logs** saves filtered diagnostics from the current and previous sessions. The optional 2× Vulkan interpolator targets a 30 FPS source on a 60 Hz or faster display. Toggle it in the side menu and try the horizontal HUD. It uses its own motion estimation. Real device power, frame pacing, image quality and compatibility require testing.
 
-The Android host and launcher are built from this fork. The packaging libraries, notices and self-test come from the matching [upstream 0.1.1 release](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1). The app icon is supplied separately at packaging time. [Upstream documentation and credits](docs/UPSTREAM.md) · [Source license](LICENSE) · [0.2 build notes](docs/BUILD-Z.md) · [Upstream Android guide](docs/android.md).
+The Android host and launcher are built from this fork. The packaging libraries, notices and self-test come from the matching [upstream 0.1.1 release](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1). The app icon is supplied separately at packaging time. [Upstream documentation and credits](docs/UPSTREAM.md) · [Source license](LICENSE) · [0.3 build notes](docs/BUILD-Z.md) · [Upstream Android guide](docs/android.md).

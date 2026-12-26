@@ -223,7 +223,7 @@ static int upsq_run(const vshader *sh) {
     float rcas = m == UP_FSR ? up_envf("DM_VK_UPSCALER_FSR_SHARP", 0.25f) : -1;
     VkPipeline p1 = up_pipe(m), p2 = m == UP_FSR && rcas >= 0 ? up_pipe(UP_RCAS) : VK_NULL_HANDLE, pf = aa_mode() == AA_FXAA ? up_pipe(UP_FXAA) : VK_NULL_HANDLE;
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!p1 || (m == UP_FSR && rcas >= 0 && !p2) || !up_img_at(&g_upsq_tmp, d->w, d->h, use) || !up_img_at(&g_up_mid, d->w, d->h, use)) return 0;
+    if (!p1 || (m == UP_FSR && rcas >= 0 && !p2) || !up_img_at(&g_upsq_tmp, d->w, d->h, use) || ((p2 || pf) && !up_img_at(&g_up_mid, d->w, d->h, use))) return 0;
     VkCommandBuffer c = cb(); if (!c) return 0;
     // The passes in order, each into the other intermediate: the upscaler (FSR: EASU, then RCAS), then FXAA; the last one squares (bilinear's shader squares itself, so FXAA
     // after it reads through square roots)

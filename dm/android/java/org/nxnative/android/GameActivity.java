@@ -136,7 +136,7 @@ final class GameLogs {
     static void export(Activity activity) {
         String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date());
         Intent choose = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("text/plain").putExtra(Intent.EXTRA_TITLE, "Ocarina-Native-" + stamp + ".txt");
+            .setType("text/plain").putExtra(Intent.EXTRA_TITLE, "Ocarina-Android-" + stamp + ".txt");
         try {
             activity.startActivityForResult(choose, SAVE);
         } catch (RuntimeException e) {
@@ -164,7 +164,7 @@ final class GameLogs {
                     OutputStream stream = app.getContentResolver().openOutputStream(uri, "wt");
                     if (stream == null) throw new IOException("No output stream");
                     try (BufferedWriter out = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
-                        out.write("Ocarina Native " + version + "\n");
+                        out.write("Ocarina Android " + version + "\n");
                         out.write("Android SDK " + android.os.Build.VERSION.SDK_INT + " | " + android.os.Build.MODEL + "\n");
                         out.write("Filtered diagnostics for the current and previous game sessions.\n");
                         out.write("source_fps counts game frames. A negative GPU time means no reading.\n");

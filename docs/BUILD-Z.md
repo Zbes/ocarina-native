@@ -1,8 +1,8 @@
-# Building Ocarina Native Z
+# Building Ocarina Android
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
-The [0.2 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.2/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.2 uses versionCode 2. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.3 and attach exactly `ocarina-native-z-0.3.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
+The [0.3 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.3/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.3 uses versionCode 3. The APK file naming convention preserves update compatibility with 0.2. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.4 and attach exactly `ocarina-native-z-0.4.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
 
 The [0.1 build workflow](https://github.com/Zbes/ocarina-native/blob/9aebe7961ced07ca1936f5a23f4b2bfffb32c1a0/.github/workflows/port.yml) pins the NDK, CMake and Android SDK, checks both compute passes on software Vulkan, and builds the Android launcher, game host, loader and driver integration from source. It uses the self-test and on-device preparation tools from [upstream 0.1.1](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1), including their notices. SHA-256 for that APK is `f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6`. The profile, tools and host correspond to the same upstream base.
 
