@@ -52,6 +52,9 @@ jobs:
           mkdir -p "$ANDROID_AVD_HOME"
           sdkmanager --install "$image" emulator platform-tools > /dev/null
           echo no | avdmanager create avd -f -n test -k "$image" --device pixel_5
+          cfg="$ANDROID_AVD_HOME/test.avd/config.ini"
+          sed -i -E '/^hw.lcd.(width|height|density)[[:space:]]*=/d' "$cfg"
+          printf '\nhw.lcd.width=800\nhw.lcd.height=1280\nhw.lcd.density=175\n' >> "$cfg"
           emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -no-metrics -memory 3072 >/tmp/avd.log 2>&1 &
           pid=$!
           trap 'tail -12 /tmp/avd.log; adb emu kill || true' EXIT
@@ -66,8 +69,9 @@ jobs:
             sleep 2
           done
           adb shell input keyevent 82
-          adb shell wm size 1200x1920
-          adb shell wm density 260
+          # Keep the Pixel home screen out of the disposable test session, where it can lose focus during emulated rotations.
+          adb shell pm disable-user --user 0 com.google.android.apps.nexuslauncher || true
+          adb shell settings put system screen_off_timeout 900000
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0

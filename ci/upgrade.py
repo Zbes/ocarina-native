@@ -27,7 +27,7 @@ def view():
                     if name:out[name]=node
             # A just-booted Google APIs AVD can still have Pixel's home process starting.
             if "Pixel Launcher isn't responding" in out and "Wait" in out:
-                touch(out["Wait"])
+                touch(out.get("Close app",out["Wait"]))
                 time.sleep(3)
                 continue
             if out:return out
@@ -54,14 +54,13 @@ identity=uid()
 if previous: assert 'versionName=0.1' in shell('dumpsys','package',pkg)
 start()
 d=wait('Choose game file','Export logs')
-touch(d['Launcher language, English'] if 'Launcher language, English' in d else d['English'])
-touch(wait('한국어')['한국어'])
+for attempt in range(4):
+    if '한국어' in d:break
+    touch(d.get('Launcher language, English',d['English']))
+    d=view()
+touch(d['한국어'])
 d=wait('게임 파일 선택','로그 내보내기')
 print('PASS: launcher goes from English to Korean on an empty device')
-touch(d['로그 내보내기'])
-assert 'documentsui' in shell('dumpsys','activity','activities').lower()
-shell('input','keyevent','BACK')
-time.sleep(1)
 shell('am','force-stop',pkg)
 assert 'Success' in adb('install','-r',apk)
 assert uid()==identity
@@ -83,6 +82,7 @@ touch(d['확인'])
 wait('게임 파일 선택','로그 내보내기')
 print('PASS: update dialog opens, responds and returns to launcher')
 touch(wait('로그 내보내기')['로그 내보내기'])
+time.sleep(2)
 assert 'documentsui' in shell('dumpsys','activity','activities').lower()
 shell('input','keyevent','BACK')
 time.sleep(1)
