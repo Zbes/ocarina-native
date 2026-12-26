@@ -1,123 +1,96 @@
-name: Android 0.3 build and verification
+name: Verify Ocarina Android 0.3
 on:
   push:
     branches: [ci-0.3]
-  workflow_dispatch:
 permissions:
   contents: read
-env:
-  NDK_VERSION: 28.2.13676358   # build_android_from_nsp.py check()'s
-  CMAKE_VERSION: 3.22.1
-  GAME: 0400486024DEC000   # Ocarina of Time: the profile the host is built for
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  host:
+  apk:
     if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
-    name: Android host build and packing tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/cache/restore@v4
         with:
-          python-version: '3.14'
-      - name: Python modules the packing script imports
-        run: python -m pip install lz4 capstone fonttools zbic
-      - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends spirv-tools glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers > /dev/null && spirv-opt --version
-      - name: Validate frame interpolation on software Vulkan
-        run: bash dm/android/tests/run_fg.sh
-      - name: Check launcher, locale, telemetry and preferences
-        run: |
-          jar="$ANDROID_HOME/platforms/android-36/android.jar"
-          mkdir -p /tmp/launcher-jvm
-          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar:$ANDROID_HOME/build-tools/36.0.0/core-lambda-stubs.jar" -d /tmp/launcher-jvm $(find dm/android/java -name '*.java') dm/android/tests/{GameLanguageTest,LauncherHomeTest,UpdateReleaseTest,RunLogTest,HudStatsTest}.java
-          for t in UpdateReleaseTest RunLogTest HudStatsTest GameLanguageTest; do java -ea -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.$t; done
-          for l in en ko; do java -ea -Duser.language=$l -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.LauncherHomeTest; done
-      - name: Collect external icon and verified preparation toolchain
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p inputs/{pack/lib,pack/assets,selftest}
-          gh api repos/Zbes/ocarina-native/git/blobs/7a6f6e53a96c12191d20af0f80e5a152f41f9aee --jq .content | base64 -d > inputs/icon.webp
-          echo '493933bd44cceacf1bbe97ade49f0c4cc44bac9ccdc35b61ec40f2cc5c8f9433  inputs/icon.webp' | sha256sum -c -
-          set -euo pipefail
-          curl -fLsS --retry 3 --max-time 180 'https://github.com/steinpdh/ocarina-native/releases/download/v0.1.1/ocarina-native-0.1.1.apk' -o "$RUNNER_TEMP/upstream.apk"
-          echo "f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6  $RUNNER_TEMP/upstream.apk" | sha256sum -c -
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/upstream.apk" | tee /tmp/cert
-          grep -Fx 'Signer #1 certificate SHA-256 digest: 1eae8ea19c9e688b66bb70e0e7b8813afd8d6bf49af4a7fcde2964193255a089' /tmp/cert
-          python - <<'PY'
-          from pathlib import Path
-          import os,zipfile
-          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"])/"upstream.apk") as upstream:
-              for lib in "capstone crypto_python dmsh_xlate ocn_pack ocn_spirv ocn_unpack python3.14 sqlite3_python ssl_python".split():
-                  name=f"lib{lib}.so"
-                  Path("inputs/pack/lib",name).write_bytes(upstream.read("lib/arm64-v8a/"+name))
-              for path in upstream.namelist():
-                  if path.startswith("assets/pack/") or path.startswith("assets/selftest/main."):
-                      name=Path("inputs/pack/assets",path[12:]) if path.startswith("assets/pack/") else Path("inputs/selftest",Path(path).name)
-                      name.parent.mkdir(exist_ok=True,parents=True);name.write_bytes(upstream.read(path))
-          PY
-      - name: NDK and CMake
-        if: ${{ !cancelled() }}
-        run: |
-          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          (yes || true) | "$sdk" --licenses > /dev/null   # yes ends on a broken pipe once the licences are taken, which pipefail would count as a failure
-          "$sdk" --install "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
-      - name: Check shader input defaults and host tools
-        working-directory: dm/tools/tests
-        run: |
-          mkdir -p "$RUNNER_TEMP/cc" && ln -sf "$(command -v clang)" "$RUNNER_TEMP/cc/cc"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
-          PATH="$RUNNER_TEMP/cc:$PATH" python -m unittest -v test_spv_dropin test_android_cli test_android_shaders
-      - name: Build the Android host (the game library, the loader and libadrenotools with its hooks)
-        if: ${{ !cancelled() }}
-        run: |
-          CM="$ANDROID_HOME/cmake/$CMAKE_VERSION/bin"
-          "$CM/cmake" -G Ninja -S dm/android -B build -DCMAKE_MAKE_PROGRAM="$CM/ninja" \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DGAME="$GAME" -DPython3_EXECUTABLE="$(command -v python)"
-          "$CM/ninja" -C build dmhost_app nxloader adrenotools hook_impl main_hook file_redirect_hook binder36_hook ocn_cdsp_on
-      - name: Build the 0.3 unsigned release with its own application ID
-        env:
-          NXNATIVE_ANDROID_PACKAGE: dev.ocarinanative.zbes
-        run: |
-          mkdir out
-          libs=()
-          for lib in adrenotools binder36_hook file_redirect_hook hook_impl main_hook; do libs+=(--lib "build/lib$lib.so"); done
-          python dm/android/tools/build_apk.py --sdk "$ANDROID_HOME" --platform android-36 --selftest inputs/selftest --loader build/libnxloader.so \
-            --so "build/libdmhost_$GAME.so" "${libs[@]}" --pack inputs/pack --npu-module build/ocn_cdsp_on.ko \
-            --icon inputs/icon.webp --version-name 0.3 --label 'Ocarina Android' --unsigned -o out/port.bin
-          bt="$ANDROID_HOME/build-tools/36.0.0"
-          "$bt/aapt" dump badging out/port.bin > /tmp/id
-          grep -F "package: name='dev.ocarinanative.zbes' versionCode='3' versionName='0.3'" /tmp/id
-          grep -F "application-label:'Ocarina Android'" /tmp/id
-          "$bt/aapt" dump xmltree out/port.bin AndroidManifest.xml > /tmp/xml
-          grep -F 'dev.ocarinanative.zbes.update' /tmp/xml
-          grep -F 'android.permission.REQUEST_INSTALL_PACKAGES' /tmp/xml
-          "$bt/zipalign" -P 16 -c 4 out/port.bin
-          python - <<'PY'
-          import zipfile,pathlib
-          with zipfile.ZipFile('out/port.bin') as apk:
-              assert apk.read('res/drawable/icon.webp') == pathlib.Path('inputs/icon.webp').read_bytes()
-              assert apk.read('assets/pack/tools.zip') and apk.read('assets/pack/NOTICES.txt') and apk.read('lib/arm64-v8a/libocn_pack.so')
-              assert not any(n.endswith(('.nup','.keys','.jks','.pem','.pfx')) for n in apk.namelist())
-              assert b'DM_VK_FG' in apk.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
-              for key in ('nativeFrameGeneration','가로형','게임을 종료할까요?','DM_VK_FG','quick_play','게임 파일 선택','런처','로그 내보내기','업데이트 확인','https://api.github.com/repos/Zbes/ocarina-native/releases/latest'):
-                  assert key.encode() in apk.read('classes.dex'),key
-          print('PASS: byte-exact supplied icon, native interpolation, launcher options and preparation tools')
-          PY
-          sha256sum out/port.bin
-          javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
-          java -cp "$bt/lib/apksigner.jar:/tmp/offline" OfflineApk ci/port.pem out/port.bin /tmp/request.apk
-      - uses: actions/cache/save@v4
-        with:
+          key: ocn-be9a7e4013b8f4d816d382557a150233d4f900e5-51982514729-1
           path: out
-          key: ocn-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Verify offline signed app identity and Android SDK version
+        run: |
+          set -euo pipefail
+          echo '98ecb3c8b7e0616a110026c5b15a0c14928e9f1916e03326a8bb48763483a334  out/port.bin' | sha256sum -c -
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          mkdir delivery
+          apk=delivery/ocarina-native-z-0.3.apk
+          javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
+          java -cp "$bt/lib/apksigner.jar:/tmp/offline" OfflineApk ci/port.pem out/port.bin "$apk" ci/port.sig
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging "$apk" > /tmp/id
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='3' versionName='0.3'" /tmp/id
+          "$bt/zipalign" -P 16 -c 4 "$apk"
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile('out/port.bin') as a, ZipFile('delivery/ocarina-native-z-0.3.apk') as b:
+              assert a.namelist()==b.namelist()
+              for n in a.namelist(): assert a.read(n)==b.read(n),n
+          print('PASS: every packaged file matches the tested unsigned input')
+          PY
+          (cd delivery && sha256sum ocarina-native-z-0.3.apk | tee SHA256SUMS)
+      - name: Test the signed release on Android 14
+        run: |
+          set -eu
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then sudo -n setfacl -m "u:$USER:rw" /dev/kvm; fi
+          image="system-images;android-34;google_apis;x86_64"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          sdkmanager --install "$image" emulator platform-tools > /dev/null
+          echo no | avdmanager create avd -f -n test -k "$image" --device pixel_5
+          cfg="$ANDROID_AVD_HOME/test.avd/config.ini"
+          sed -i -E '/^hw.lcd.(width|height|density)[[:space:]]*=/d' "$cfg"
+          printf '\nhw.lcd.width=800\nhw.lcd.height=1280\nhw.lcd.density=175\n' >> "$cfg"
+          emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -no-metrics -memory 3072 >/tmp/avd.log 2>&1 &
+          pid=$!
+          trap 'tail -12 /tmp/avd.log; adb emu kill || true' EXIT
+          for i in {1..100}; do
+            kill -0 "$pid"
+            if adb devices | grep -q '^emulator-'; then break; fi
+            sleep 2
+          done
+          timeout 30 adb wait-for-device
+          for i in {1..120}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 900000
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/0.2/ocarina-native-z-0.2.apk' -o /tmp/previous.apk
+          echo '4adc265143449361a6d31564239acc7e4a59f28291a68739aeaf98e20b594929  /tmp/previous.apk' | sha256sum -c -
+          sleep 18
+          python3 -u ci/upgrade.py delivery/ocarina-native-z-0.3.apk /tmp/previous.apk || { adb logcat -b crash -d; adb shell dumpsys window | grep mCurrentFocus; exit 1; }
+      - name: Record test screens without any game data
+        if: always()
+        run: |
+          for item in home settings setup update; do
+            if test -s "/tmp/$item.png"; then
+              echo "SCREEN-$item"
+              if command -v convert; then convert "/tmp/$item.png" -resize 860x -quality 86 jpg:- | base64; else base64 "/tmp/$item.png"; fi
+              echo "END-$item"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-ocarina-0.3
+          path: delivery
+          retention-days: 10
