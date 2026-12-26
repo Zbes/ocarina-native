@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import zipfile
 
-from test_android_saves import ANDROID_JAR, JDK
+from android_jvm import ANDROID_JAR, JDK, compile_probe
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -61,8 +61,7 @@ class DriverPackage(unittest.TestCase):
         (src / 'org/json').mkdir(parents=True); (src / 'org/json/JSONObject.java').write_text(JSON)
         (src / 'org/json/JSONException.java').write_text('package org.json;\npublic class JSONException extends Exception { public JSONException(String s) { super(s); } }\n')
         javas = [str(p) for p in (REPO / 'dm/android/java').rglob('*.java')] + [str(src / 'DriverCheck.java')]
-        subprocess.run([JDK[0], '-source', '8', '-target', '8', '-Xlint:none', '-nowarn', '-encoding', 'UTF-8', '-bootclasspath', str(ANDROID_JAR), '-cp', str(ANDROID_JAR),
-                        '-d', str(out), *javas], check=True, capture_output=True)
+        compile_probe(out, javas)
         shim = cls.build / 'json'; shim.mkdir()   # compiled apart from the launcher's classes (they use more of org.json), first on the run's class path
         subprocess.run([JDK[0], '-source', '8', '-target', '8', '-Xlint:none', '-nowarn', '-d', str(shim), str(src / 'org/json/JSONObject.java'), str(src / 'org/json/JSONException.java')],
                        check=True, capture_output=True)

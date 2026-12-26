@@ -15,6 +15,8 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from android_jvm import ANDROID_JAR, JDK, compile_probe
+
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / 'scripts/build_android_from_nsp.py'
 spec = importlib.util.spec_from_file_location('build_android_from_nsp', SCRIPT)
@@ -53,27 +55,15 @@ class NxExtract(unittest.TestCase):
         self.assertFalse(Path(obj).resolve().is_relative_to(REPO)); self.assertTrue(obj.endswith(os.sep))
 
 
-def jdk() -> 'tuple[str, str] | None':   # (javac, java) of JAVA_HOME, else of PATH, when javac runs (a Mac's /usr/bin/javac is there with no JDK behind it); else None
-    home = os.environ.get('JAVA_HOME')
-    javac, java = (str(Path(home, 'bin', 'javac')), str(Path(home, 'bin', 'java'))) if home else (shutil.which('javac'), shutil.which('java'))
-    if not javac or not java: return None
-    try: return (javac, java) if subprocess.run([javac, '-version'], capture_output=True, timeout=60).returncode == 0 else None
-    except (OSError, subprocess.SubprocessError): return None
-
-
-JDK = jdk()
-ANDROID_JAR = next(iter(sorted(Path(os.environ.get('ANDROID_HOME') or Path.home() / 'Library/Android/sdk').glob('platforms/android-*/android.jar'), reverse=True)), None)
-
-
 class Launcher(Base):   # the launcher's settings, and the host's settings files they are written to
     def jvm(self, cls, code, *args):   # a class of the app's package compiled with the app's Java and run on a JVM over the SDK's android.jar stubs → its output
         assert JDK is not None and ANDROID_JAR is not None   # (the callers' skip)
-        javac, java = JDK; jar = ANDROID_JAR
+        java, jar = JDK[1], ANDROID_JAR
         src = self.tmp / f'jsrc_{cls}'; out = self.tmp / f'jout_{cls}'; src.mkdir(); out.mkdir()
         (src / f'{cls}.java').write_text('package org.nxnative.android;   // Launcher\'s helpers are package-private\n' + code)
         javas = [str(p) for p in (REPO / 'dm/android/java').rglob('*.java')] + [str(src / f'{cls}.java')]
-        subprocess.run([javac, '-source', '8', '-target', '8', '-Xlint:none', '-nowarn', '-bootclasspath', str(jar), '-cp', str(jar), '-d', str(out), *javas], check=True, capture_output=True)
-        return subprocess.run([java, '-cp', f'{jar}{os.pathsep}{out}', f'org.nxnative.android.{cls}', *map(str, args)], check=True, capture_output=True, text=True).stdout
+        compile_probe(out, javas)
+        return subprocess.run([java, '-Duser.language=en', '-cp', f'{out}{os.pathsep}{jar}', f'org.nxnative.android.{cls}', *map(str, args)], check=True, capture_output=True, text=True).stdout
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_lists_3d_sizes_by_what_the_rewrite_takes(self):
@@ -115,21 +105,21 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_frame_rate_starts_at_the_profiles_rate(self):
-        # The Frame rate's default (Launcher.fpsChoices, nearest) from Ocarina of Time's android_defaults.txt DM_FPS_CAP, 30 since 2026-12-16: kept
-        # where the screen's refresh lists it; on a 144 Hz screen, which shows 30 unevenly, the nearest rate it lists (24), never Unlocked; every rate where the refresh is
-        # not known. The profile also starts Keep the GPU clock up off and Fast CPU cores on (the toggles' values)
+        # The launcher can report a different refresh rate from the game. Keep the full list,
+        # the profile's 30 FPS default and the player's saved 24 FPS on every display.
         prof = dict(ln.split('=', 1) for ln in (REPO / 'dm/games/0400486024DEC000/android_defaults.txt').read_text(encoding='utf-8').splitlines()
                     if ln and not ln.startswith('#') and '=' in ln)
         self.assertEqual((prof['DM_FPS_CAP'], prof['DM_VK_GPU_FLOOR'], prof['DM_FAST_CORES']), ('30', '0', '1'))
         out = self.jvm('FpsCheck', r"""public class FpsCheck { public static void main(String[] a) {
     for (float hz : new float[] {120, 90, 60, 144, 0}) {
-        String[][] fc = Launcher.fpsChoices(hz);
-        Launcher.Setting s = new Launcher.Setting("DM_FPS_CAP", "choice", "Game", "Frame rate", null); s.values = fc[0]; s.labels = fc[1];
-        System.out.println((int) hz + " " + String.join(",", fc[0]) + " -> " + Launcher.nearest(s, a[0]));
+        Launcher.Setting s = Launcher.frameRateSetting(hz, a[0]);
+        System.out.println((int) hz + " " + String.join(",", s.values) + " -> " + s.def
+            + " kept " + Launcher.nearest(s, "24"));
     }
 } }
 """, prof['DM_FPS_CAP'])
-        self.assertEqual(out.split('\n'), ['120 0,60,40,30,24,20 -> 30', '90 0,30 -> 30', '60 0,60,30,20 -> 30', '144 0,24 -> 24', '0 0,60,40,30,24,20 -> 30', ''])
+        expected = [f'{hz} 0,60,40,30,24,20 -> 30 kept 24' for hz in (120, 90, 60, 144, 0)]
+        self.assertEqual(out.splitlines(), expected)
 
     @unittest.skipUnless(shutil.which('cc'), 'needs a C compiler')
     def test_the_3d_size_is_one_setting_across_the_settings_files(self):

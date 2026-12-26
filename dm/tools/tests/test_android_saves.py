@@ -16,21 +16,12 @@ import unittest
 from unittest import mock
 import zipfile
 
+from android_jvm import ANDROID_JAR, JDK, compile_probe
+
 REPO = Path(__file__).resolve().parents[3]
 TID, OTHER = '0100000011D90000', '01006F8002326000'
 UID1, UID2 = '36A250565B2EA2C6F4603C0A7FA0AACD', '00000000000000010000000000000002'
 
-
-def jdk() -> 'tuple[str, str] | None':   # as test_android_cli.py's: JAVA_HOME's javac and java, else PATH's, when javac runs
-    home = os.environ.get('JAVA_HOME')
-    javac, java = (str(Path(home, 'bin', 'javac')), str(Path(home, 'bin', 'java'))) if home else (shutil.which('javac'), shutil.which('java'))
-    if not javac or not java: return None
-    try: return (javac, java) if subprocess.run([javac, '-version'], capture_output=True, timeout=60).returncode == 0 else None
-    except (OSError, subprocess.SubprocessError): return None
-
-
-JDK = jdk()
-ANDROID_JAR = next(iter(sorted(Path(os.environ.get('ANDROID_HOME') or Path.home() / 'Library/Android/sdk').glob('platforms/android-*/android.jar'), reverse=True)), None)
 
 # A driver of Saves' package-private methods: one command per run, its results one per line
 DRIVER = r'''package org.nxnative.android;
@@ -117,8 +108,7 @@ class Saves(unittest.TestCase):
         src = cls.build / 'src'; out = cls.build / 'out'; src.mkdir(); out.mkdir()
         (src / 'SaveCheck.java').write_text(DRIVER)
         javas = [str(p) for p in (REPO / 'dm/android/java').rglob('*.java')] + [str(src / 'SaveCheck.java')]
-        subprocess.run([JDK[0], '-source', '8', '-target', '8', '-Xlint:none', '-nowarn', '-encoding', 'UTF-8', '-bootclasspath', str(ANDROID_JAR), '-cp', str(ANDROID_JAR),
-                        '-d', str(out), *javas], check=True, capture_output=True)
+        compile_probe(out, javas)
         cls.classes = out
 
     @classmethod

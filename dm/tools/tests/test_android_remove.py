@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
-from test_android_saves import ANDROID_JAR, JDK, files_of, tree
+from android_jvm import ANDROID_JAR, JDK, compile_probe
+from test_android_saves import files_of, tree
 
 REPO = Path(__file__).resolve().parents[3]
 TID, OTHER = '0100000011D90000', '01006F8002326000'
@@ -51,8 +52,7 @@ class Remove(unittest.TestCase):
         src = cls.build / 'src'; out = cls.build / 'out'; src.mkdir(); out.mkdir()
         (src / 'RemoveCheck.java').write_text(DRIVER)
         javas = [str(p) for p in (REPO / 'dm/android/java').rglob('*.java')] + [str(src / 'RemoveCheck.java')]
-        subprocess.run([JDK[0], '-source', '8', '-target', '8', '-Xlint:none', '-nowarn', '-encoding', 'UTF-8', '-bootclasspath', str(ANDROID_JAR), '-cp', str(ANDROID_JAR),
-                        '-d', str(out), *javas], check=True, capture_output=True)
+        compile_probe(out, javas)
         cls.classes = out
 
     @classmethod
