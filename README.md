@@ -1,8 +1,8 @@
-# Ocarina Android · 0.6
+# Ocarina Android · 0.7
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.6/ocarina-native-z-0.6.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.6) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.7/ocarina-native-z-0.7.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.7) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~0.5에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~0.6에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,18 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 0.7 변경 사항
+
+목표는 혼잡한 장면에서 CPU가 반복하는 작업을 줄이는 것입니다. 기존 해상도, 그래픽 설정, 프레임 제한과 클럭 정책을 유지합니다.
+
+- Vulkan에 연속해서 전달할 수 있는 셰이더 데이터 갱신 요청을 모아서 보냅니다.
+- ARM64에서 256바이트 이상인 16·32비트 인덱스의 복사와 범위 계산을 NEON으로 한 번에 처리합니다.
+- 같은 명령 버퍼 안에서 버퍼 위치와 텍스처 등 모든 연결 정보가 일치하면 기존 디스크립터 세트를 다시 사용합니다.
+- 플레이 중 프레임이 계속 밀릴 때 기존 캐시의 컴퓨트 파이프라인을 준비하는 작업자 수를 일시적으로 줄입니다. 첫 컴파일과 우선 준비 목록은 유지합니다.
+- ARM64 빌드의 텍스처 배치 계산 및 변환 코드에 컴파일러 최적화 수준 `-O2`를 적용합니다.
+
+로그에는 Android 게임 모드와 발열 상태 단계, 절전 여부를 추가했습니다. 제조사 성능 모드와 Android의 보고값은 다를 수 있습니다. Y700 4세대의 지속 성능과 전력 차이는 같은 장소와 동일 설정에서 별도로 비교해야 합니다.
 
 ## 0.6 변경 사항
 
@@ -93,7 +105,7 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 0.6](https://github.com/Zbes/ocarina-native/releases/download/0.6/ocarina-native-z-0.6.apk). Install over versions 0.1 through 0.5 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 0.7](https://github.com/Zbes/ocarina-native/releases/download/0.7/ocarina-native-z-0.7.apk). Install over versions 0.1 through 0.6 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
 The launcher follows device rotation while the game stays in landscape. Under Controls, **Test rumble** targets only the gamepad for 300 ms. Adjust **GSR sharpness** in either menu. With original AA, compatible GPUs can write directly to the scene output. Check for `SGSR direct=1` in the exported log. Switch it off and restart the game if you see artifacts. The Android build caches Vulkan format capabilities and prioritizes retained graphics pipelines during background preparation. No resolution reduction or sustained 30 FPS is assumed.
 

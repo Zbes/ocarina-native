@@ -67,6 +67,27 @@ public class GameActivity extends NativeActivity {
     // The host registers Gamepad's natives at its first window. Poll its counters
     // only while foregrounded, including when the on-screen HUD is hidden. The NPU
     // counter is consumed on read, so leave it to the HUD and use the host's [npu] log.
+    // Android's game mode can differ from the tablet vendor's own profile.
+    // Read only alongside the five-second foreground sample. No device settings
+    // are written, and absent or restricted services yield -1.
+    private void logDeviceState() {
+        int mode = -1, thermal = -1, saver = -1;
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            try {
+                android.app.GameManager manager = getSystemService(android.app.GameManager.class);
+                if (manager != null) mode = manager.getGameMode();
+            } catch (RuntimeException ignored) {}
+        }
+        try {
+            android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+            if (power != null) {
+                saver = power.isPowerSaveMode() ? 1 : 0;
+                if (android.os.Build.VERSION.SDK_INT >= 29) thermal = power.getCurrentThermalStatus();
+            }
+        } catch (RuntimeException ignored) {}
+        Gamepad.nativeLog("[perf] android_game_mode=" + mode + " thermal_status=" + thermal + " power_save=" + saver);
+    }
+
     private final Handler clock = new Handler(Looper.getMainLooper());
     private long lastTime, lastFrame, lastOutput = -1;
     private final int[] dimensions = new int[4];
@@ -81,6 +102,7 @@ public class GameActivity extends NativeActivity {
                 // Only read live settings once the game has started. A read
                 // never applies a preference or consumes an NPU HUD sample.
                 if (frames > 0) {
+                    logDeviceState();
                     long prewarm = Gamepad.nativePrewarm();
                     Gamepad.nativeLog("[perf] fps_cap=" + Gamepad.nativeFrameRate(-1)
                         + " upscaler_id=" + Gamepad.nativeUpscaler(-1)

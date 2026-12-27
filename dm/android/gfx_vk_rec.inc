@@ -21,7 +21,7 @@
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
 enum { R_BEGINQ = 1, R_BEGINRP, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP,
        R_BARRIER, R_PUSH, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB, R_SETVI, R_BINDPW, R_SETEV, R_RESETEV, R_WAITEV, R_DISPBASE };
-typedef struct { uint32_t fn, n; VkCommandBuffer cb; } rq_hdr;   // n: the record's bytes, header included, a multiple of 16
+#include "rec_batch.h"
 static uint8_t *g_rq;
 static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
 static _Atomic int g_rq_csleep, g_rq_pwait;   // the recorder waits for records / the replay waits for room or for the ring to empty
@@ -383,7 +383,25 @@ static VkResult rec_vkEndCommandBuffer(VkCommandBuffer cb) {   // the command bu
 // DM_VK_REC_DESC=0 (env.txt): the writes stay on the replay thread, as before
 static int rec_desc(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_REC_DESC"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_REC_DESC=0: descriptor sets are written on the replay thread"); } return v; }
 static uint64_t g_rq_desc, g_rq_desc_direct;   // descriptor set writes queued / made directly after a drain
-typedef struct { uint32_t n, pad; } a_updds;
+// vk-record is the sole writer. Publish cumulative counters once per
+// submission, so interval logging never adds an atomic to each draw.
+typedef struct { uint64_t calls, saved, groups; } rq_batch_stats;
+static rq_batch_stats g_rq_batch;
+static _Atomic uint64_t g_rq_calls, g_rq_saved, g_rq_groups;
+static int g_rq_combine;   // initialized by vk-record
+static void rec_batch_stat(unsigned long long frame) {
+    static unsigned long long last;
+    static rq_batch_stats prev;
+    if (!g_rq || frame <= last) return;
+    rq_batch_stats now = {atomic_load_explicit(&g_rq_calls, memory_order_relaxed),
+                          atomic_load_explicit(&g_rq_saved, memory_order_relaxed),
+                          atomic_load_explicit(&g_rq_groups, memory_order_relaxed)};
+    LOG("[perf] rec_batch_frames=%llu desc_calls=%llu desc_saved=%llu desc_groups=%llu",
+        frame - last, (unsigned long long)(now.calls - prev.calls),
+        (unsigned long long)(now.saved - prev.saved), (unsigned long long)(now.groups - prev.groups));
+    last = frame;
+    prev = now;
+}
 static void rec_vkUpdateDescriptorSets(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
     if (!nw && !nc) return;
     if (!rec_on() || !rec_desc()) { vkUpdateDescriptorSets(dev, nw, w, nc, c); return; }
@@ -396,7 +414,9 @@ static void rec_vkUpdateDescriptorSets(VkDevice dev, uint32_t nw, const VkWriteD
 // ---- The recorder thread ----
 static inline uint64_t tl_now(void);   // gfx_vk.c: the system counter (the timeline's clock)
 static uint64_t g_rq_t_wake;   // tl_now() when the recorder last woke from its sleep (the profiled frame's timeline)
-static void rq_make(const uint8_t *rec) {   // one record's call
+// Return the number of bytes consumed by one driver call. published
+// counts bytes from rec to the producer's already acquired cursor.
+static uint32_t rq_make(const uint8_t *rec, uint32_t published) {
     const rq_hdr *h = (const rq_hdr *)(const void *)rec; const uint8_t *s = rec + sizeof(rq_hdr); VkCommandBuffer cb = h->cb;
     switch (h->fn) {
         case R_BEGINQ: { const a_beginq *a = (const void *)s; vkCmdBeginQuery(cb, a->p, a->q, a->f); break; }
@@ -446,10 +466,20 @@ static void rq_make(const uint8_t *rec) {   // one record's call
         case R_SETEV: { const a_ev *a = (const void *)s; vkCmdSetEvent(cb, a->e, a->st); break; }
         case R_RESETEV: { const a_ev *a = (const void *)s; vkCmdResetEvent(cb, a->e, a->st); break; }
         case R_WAITEV: { const a_wev *a = (const void *)s; vkCmdWaitEvents(cb, 1, &a->e, a->ss, a->ds, a->nm, a->nm ? &a->m : NULL, 0, NULL, 0, NULL); break; }
-        case R_UPDDS: { const a_updds *a = (const void *)s; VkWriteDescriptorSet w[RD_MAX]; rd_unpack(s + sizeof *a, a->n, w); vkUpdateDescriptorSets(g_vk.dev, a->n, w, 0, NULL); break; }
+        case R_UPDDS: {
+            uint32_t saved, contiguous = RQ_SIZE - (uint32_t)(rec - g_rq);
+            uint32_t used = rq_desc_updates(g_vk.dev, rec, published, contiguous, g_rq_combine, &saved);
+            g_rq_batch.calls++;
+            g_rq_batch.saved += saved;
+            g_rq_batch.groups += saved != 0;
+            return used;
+        }
         case R_BEGINCB: g_rq_nodraw = 0; vkBeginCommandBuffer(cb, (const VkCommandBufferBeginInfo *)(const void *)s); break;
         case R_ENDCB: g_rq_end = vkEndCommandBuffer(cb); break;
         case R_SUBMIT: { const a_submit *a = (const void *)s;
+                         atomic_store_explicit(&g_rq_calls, g_rq_batch.calls, memory_order_relaxed);
+                         atomic_store_explicit(&g_rq_saved, g_rq_batch.saved, memory_order_relaxed);
+                         atomic_store_explicit(&g_rq_groups, g_rq_batch.groups, memory_order_relaxed);
                          // a command buffer that did not end is not submitted: its fence goes alone, so the chunk still completes (its work dropped) and no wait hangs on it
                          if (a->t_push) { uint64_t d = clock_gettime_nsec_np(CLOCK_MONOTONIC) - a->t_push; g_rqs_h[rq_bin(d)]++; g_rqs_ns += d; }   // (DM_VK_REC_TIME)
                          if (a->ts) { a->ts[4] = g_rq_t_wake; a->ts[2] = tl_now(); }
@@ -461,6 +491,7 @@ static void rq_make(const uint8_t *rec) {   // one record's call
                          break; }
         default: break;   // R_WRAP: nothing to make
     }
+    return h->n;
 }
 // DM_VK_REC_TIME=1 (env.txt): the recorder's time in each kind of call, summed, with the longest, in the stats line (rec_time_stat): which calls the driver is slow at.
 // Two clock reads a call (about 40 ns each)
@@ -502,11 +533,14 @@ static void rec_time_stat(void) {   // the calls that took longest in all, since
 }
 static void *rq_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-record");
+    const char *opt = getenv("DM_VK_REC_BATCH");
+    g_rq_combine = !opt || strcmp(opt, "0") != 0;
+    LOG("[perf] DM_VK_REC_BATCH=%d", g_rq_combine);
     { void dm_android_host_thread_cpus(const char *who); dm_android_host_thread_cpus("vk-record"); }   // its CPUs (plat_android.c: DM_HOST_CPUS, below the fastest cluster by default)
     void nvn_stage_thread(void); nvn_stage_thread();   // its CPU time a frame is a cost term of the unlocked pacer (hle_nvn.c ul_tick)
     for (;;) {
-        uint64_t r = atomic_load(&g_rq_r);
-        if (r == atomic_load(&g_rq_w)) {   // nothing queued: wait for a record (the replay wakes it after each one, when it sleeps)
+        uint64_t r = atomic_load(&g_rq_r), w = atomic_load(&g_rq_w);
+        if (r == w) {   // nothing queued: wait for a record (the replay wakes it after each one, when it sleeps)
             int spun = 0, ns = rq_spin(); while (spun++ < ns && r == atomic_load(&g_rq_w)) sched_yield();   // briefly: the replay wakes it for a batch or a submission
             if (r == atomic_load(&g_rq_w)) { pthread_mutex_lock(&g_rq_mu); atomic_store(&g_rq_csleep, 1); atomic_fetch_add_explicit(&g_rq_sleeps, 1, memory_order_relaxed);
                 while (r == atomic_load(&g_rq_w)) pthread_cond_wait(&g_rq_cdata, &g_rq_mu);
@@ -515,10 +549,12 @@ static void *rq_thread(void *arg) {
             continue; }
         const uint8_t *rec = g_rq + (size_t)(r % RQ_SIZE);
         hint_note();
-        if (rec_time_on()) { uint32_t fn = ((const rq_hdr *)(const void *)rec)->fn; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); rq_make(rec); uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        uint32_t used, published = (uint32_t)(w - r);
+        if (rec_time_on()) { uint32_t fn = ((const rq_hdr *)(const void *)rec)->fn; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); used = rq_make(rec, published); uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
             if (fn >= RQ_NT) fn = 0; g_rqt_ns[fn] += dt; g_rqt_n[fn]++; if (dt > g_rqt_max[fn]) g_rqt_max[fn] = dt; }
-        else rq_make(rec);
-        atomic_store(&g_rq_r, r + ((const rq_hdr *)(const void *)rec)->n);
+        else used = rq_make(rec, published);
+        // Every unpacked descriptor array still aliases the ring until the driver returns.
+        atomic_store(&g_rq_r, r + used);
         if (atomic_load(&g_rq_pwait)) { pthread_mutex_lock(&g_rq_mu); pthread_cond_signal(&g_rq_cspace); pthread_mutex_unlock(&g_rq_mu); }
     }
     return NULL;

@@ -1686,19 +1686,29 @@ static gc_ent *gc_get(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, 
     return e;
 }
 static VkBuffer gc_buf(const gc_ent *e) { return g_gc_blk[e->blk].b; }
-// The vertex range of n indices of isz bytes (2 or 4) into *mn / *mx, the restart index left out (16-bit: when rs; 32-bit: always), *mn and *mx as they were when there is
-// none. Selects, not branches, so that the compiler vectorizes the loops (a min and a max reduction): vk_draw_ copies the indices beside it with memcpy
-static void idx_range(const void *src, uint32_t n, int isz, int rs, uint32_t *mn, uint32_t *mx) {
-    if (isz == 2) {
-        const uint16_t *s = (const uint16_t *)src; uint16_t lo = 0xffff, hi = 0;
-        if (rs) for (uint32_t j = 0; j < n; j++) { uint16_t x = s[j], h = x == 0xffff ? 0 : x; lo = x < lo ? x : lo; hi = h > hi ? h : hi; }
-        else for (uint32_t j = 0; j < n; j++) { uint16_t x = s[j]; lo = x < lo ? x : lo; hi = x > hi ? x : hi; }
-        if (n && (!rs || lo != 0xffff)) { *mn = lo; *mx = hi; }   // with rs, a smallest of 0xffff: every index a restart
-    } else {
-        const uint32_t *s = (const uint32_t *)src; uint32_t lo = UINT32_MAX, hi = 0;
-        for (uint32_t j = 0; j < n; j++) { uint32_t x = s[j], h = x == UINT32_MAX ? 0 : x; lo = x < lo ? x : lo; hi = h > hi ? h : hi; }
-        if (lo != UINT32_MAX) { *mn = lo; *mx = hi; }
+#include "idx_copy.h"
+// One relaxed counter per native upload. Cached geometry already has its range.
+static _Atomic unsigned long long g_idx_bytes[3];   // small, eligible plain, fused
+static void idx_upload(void *dst, const void *src, uint32_t n, int isz, int rs, uint32_t *mn, uint32_t *mx) {
+    static int enable = -1;   // replay thread
+    if (enable < 0) {
+        const char *e = getenv("DM_VK_IDX_NEON");
+        enable = !e || strcmp(e, "0");
     }
+    size_t bytes = (size_t)n * isz;
+    int fused = idx_copy_range(dst, src, n, isz, rs, enable, mn, mx);
+    int bucket = bytes < IDX_NEON_MIN_BYTES ? 0 : 1 + fused;
+    atomic_fetch_add_explicit(&g_idx_bytes[bucket], bytes, memory_order_relaxed);
+}
+static void idx_copy_stat(unsigned long long frame) {
+    static unsigned long long last;
+    if (frame <= last) return;
+    unsigned long long small = atomic_exchange_explicit(&g_idx_bytes[0], 0, memory_order_relaxed);
+    unsigned long long plain = atomic_exchange_explicit(&g_idx_bytes[1], 0, memory_order_relaxed);
+    unsigned long long fused = atomic_exchange_explicit(&g_idx_bytes[2], 0, memory_order_relaxed);
+    LOG("[perf] index_frames=%llu index_copy_bytes=%llu index_eligible_bytes=%llu index_neon_bytes=%llu",
+        frame - last, small + plain + fused, plain + fused, fused);
+    last = frame;
 }
 // A storage buffer a shader only reads is kept the same way, as its raw bytes (kind 0, so a buffer also read as a vertex stream has one copy). It was copied into the arena once
 // in every chunk that read it and compared with its shadow (ucopy) at every other draw of the chunk: Super Smash Bros. Ultimate's battles read about 44 storage buffers a frame
@@ -3250,6 +3260,22 @@ static int pw_hot(void) {
     return on && dm_thermal_now() >= PW_HOT;
 }
 #include "pw_order.h"
+#include "pw_load.h"
+static _Atomic uint64_t g_pw_yield_until, g_pw_yields;
+static _Atomic int g_pw_watch;
+
+// No work on a first compile. During a refresh, let workers 0 and 1
+// continue, and restore parallelism on recovery or if presents stop.
+static void pw_frame_load(uint64_t now, uint64_t period) {
+    if (!atomic_load_explicit(&g_pw_watch, memory_order_acquire)) return;
+    static pw_load_window load;
+    int was = load.limited;
+    int limit = pw_pressure(&load, now, period);
+    if (limit || was)
+        atomic_store_explicit(&g_pw_yield_until, limit ? now + 250000000ull : 0, memory_order_relaxed);
+    if (was != limit)
+        LOG("[perf] prewarm_pressure=%d target_ms=%.2f", limit, period * 1e-6);
+}
 static int pw_taken(void) { return atomic_load(&g_pw.next) >= g_pw.ccnt + g_pw.cnt; }
 int vk_prewarm_state(void) { return atomic_load(&g_pw_state); }
 // The list compiles something the driver's cache doesn't have: a seed (the first start of a host build, or of a cache the driver refused). Without one it only makes
@@ -3278,6 +3304,15 @@ static void *pw_worker(void *arg) {
         // what the others leave. A worker that took one first and then waited held it until memory freed up: on the Portal in play (MemAvailable about 2.6 GB, under
         // worker 3's 3.5) the list's last entry waited for good, the overlay's PREP row stayed at 13603 of 13604, and the seeds' markers were never written
         if (w) for (uint64_t m; !pw_taken() && (m = ph_avail_mib()) && m < 2048 + 512ull * (uint64_t)w; ) usleep(200000);
+        if (w >= 2 && g_pw.early_graphics) {
+            uint64_t until = atomic_load_explicit(&g_pw_yield_until, memory_order_relaxed);
+            if (until && pw_yield_seed(w, atomic_load(&g_pw.next), g_pw.ccnt, g_ck_own,
+                                     g_pw.early_graphics, clock_gettime_nsec_np(CLOCK_MONOTONIC), until)) {
+                atomic_fetch_add_explicit(&g_pw_yields, 1, memory_order_relaxed);
+                usleep(8000);
+                continue;
+            }
+        }
         size_t ticket = atomic_fetch_add(&g_pw.next, 1);
         if (ticket >= g_pw.ccnt + g_pw.cnt) break;
         size_t j = pw_order(ticket, g_pw.ccnt, g_ck_own, g_pw.early_graphics);
@@ -3288,6 +3323,8 @@ static void *pw_worker(void *arg) {
         usleep(1000);
     }
     if (atomic_fetch_sub(&g_pw.left, 1) != 1) return NULL;   // the last worker out reports
+    atomic_store(&g_pw_watch, 0);
+    LOG("[perf] prewarm_yields=%llu worker_delay_us=8000", (unsigned long long)atomic_load(&g_pw_yields));
     atomic_store(&g_pw_state, 2);
     if (g_pw.ccnt > g_ck_own || g_pw.cnt > g_pk_own) vkb_pipeline_cache_save();   // the seeds' compiles in the cache file first, then their markers (one that failed would fail again)
     if (g_pw.ccnt > g_ck_own) cs_seed_done(1);
@@ -3425,6 +3462,12 @@ static void *pw_go(int nw) {   // the list made on nw workers: this thread is th
     if ((size_t)nw > g_pw.cnt + g_pw.ccnt) nw = (int)(g_pw.cnt + g_pw.ccnt);
     if (nw < 1) nw = 1;
     g_pw.t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);   // (a plan made before the game may wait for its 30th present)
+    const char *adaptive = getenv("DM_VK_PW_LOAD");
+    int watch = nw > 2 && !g_pw_compile && g_pw.early_graphics && (!adaptive || strcmp(adaptive, "0"));
+    atomic_store(&g_pw_yield_until, 0);
+    atomic_store(&g_pw_watch, watch);
+    LOG("[perf] prewarm_adaptive=%d workers=%d cached_compute=%zu", watch, nw,
+        g_pw.early_graphics ? g_pw.ccnt - g_ck_own : (size_t)0);
     atomic_store(&g_pw.next, 0); atomic_store(&g_pw.left, nw); atomic_store(&g_pw_state, 1);
     LOG("[vk] start-up list: %zu compute and %zu graphics pipelines to make on %d worker%s (DM_VK_PREWARM_THREADS)", g_pw.ccnt, g_pw.cnt, nw, nw == 1 ? "" : "s");
     if (g_pw.early_graphics) LOG("[vk] start-up list: %zu local compute and %zu retained graphics before %zu cached compute seeds",
@@ -4876,6 +4919,7 @@ static int c1_memo(const prog_t *pr, int st, uint32_t *o, uint32_t *e) {
     return -1;
 }
 static int has_c1(const vshader *s) { for (int i = 0; i < s->ncb; i++) if (s->cb[i].slot == 1) return 1; return 0; }
+#include "set_repeat.h"
 // ---- Sets written in this recording, by what they hold (set_reuse) ----
 // Direct-mapped by a hash of the layout and the descriptors (binding, type, count, then each buffer, offset and range, sampler and view, or texel buffer view; a dynamic
 // buffer's offset is 0 there), compared whole on a hit. An entry holds only while its recording does (seq): a set is one chunk's, written once in a recording and free again
@@ -5189,13 +5233,17 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         uint32_t nd = 0; for (uint32_t i = 0; i < nw; i++) nd += wr[i].descriptorCount;
         g_ds_checked++; if (nd + (s->b0 || !support_skip() ? 0u : 1u) != s->ndesc && g_ds_short++ < 16) LOG("[RED] [vk] shader %s: its descriptor set written with %u of its layout's %u descriptors", s->key, nd, s->ndesc); }
     // the chunk dseq names, still recorded: with DM_VK_SET_RECYCLE=0 ds_moved is always 0, and a sync inside stage_set may have closed it (C NULL, or another chunk)
-    int hit = 0; sr_ent *e = !tf && set_reuse() && C && C->seq == dseq ? sr_find(s->dsl, wr, nw, &hit) : NULL;
+    int reuse = set_reuse(), hit = 0;
+    sr_ent *e = !tf && reuse && C && C->seq == dseq ? sr_find(s->dsl, wr, nw, &hit) : NULL;
     if (hit) { *pset = e->set; g_sr_hit++; if (own) { free(ii); free(bvs); } return 1; }
+    set_repeat_entry *recent = set_repeat_probe(s, tf, g_bind_bad, reuse, C ? C->seq : 0, dseq, wr, nw);
+    if (recent && recent->set) { *pset = recent->set; if (own) { free(ii); free(bvs); } return 1; }
     if (!(set = ds_get(s, tf))) { if (own) { free(ii); free(bvs); } return 0; }
     for (uint32_t i = 0; i < nw; i++) wr[i].dstSet = set;
     vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
     if (own) { free(ii); free(bvs); }
     if (e) { sr_put(e, s->dsl, set); g_sr_miss++; }
+    if (recent) recent->set = set;
     *pset = set;
     return 1;
 }
@@ -6053,8 +6101,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         int native = isz != 1;
         uint8_t *fill = NULL; gc_ent *ge = quads || qstrip ? NULL : gc_get((uintptr_t)src, (uint64_t)count * isz, 1u + 2u * isz + ((isz == 2 && rv == 0xffff) || (isz == 1 && rv == 0xff) ? 32u : 0u), (uint64_t)count * (native ? isz : 4), &fill);
         if (ge && fill && native) {   // copied as they are, the vertex range scanned once
-            memcpy(fill, src, (size_t)count * isz);
-            idx_range(src, count, isz, D.restart.on && rv == 0xffff, &mn, &mx);
+            idx_upload(fill, src, count, isz, D.restart.on && rv == 0xffff, &mn, &mx);
             if (mn == UINT32_MAX) mn = mx = 0;
             ge->mn = mn; ge->mx = mx; fill = NULL;
         }
@@ -6070,8 +6117,8 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         static int idx_nat = -1; if (idx_nat < 0) { const char *e = getenv("DM_VK_IDX_NATIVE"); idx_nat = !(e && *e == '0'); if (!idx_nat) LOG("[vk] DM_VK_IDX_NATIVE=0: copied indices are widened to 32 bits"); }
         if (idx_nat && native && !quads && !qstrip && (isz == 4 || !D.restart.on || rv == 0xffff)) {
             void *o = ar_alloc((VkDeviceSize)count * isz, &ib, &ioff); if (!o) return 0;
-            memcpy(o, src, (size_t)count * isz); g_gc_copy++; i32 = isz == 4;
-            idx_range(src, count, isz, D.restart.on && rv == 0xffff, &mn, &mx);
+            idx_upload(o, src, count, isz, D.restart.on && rv == 0xffff, &mn, &mx);
+            g_gc_copy++; i32 = isz == 4;
         } else {
         uint32_t *o = fill ? (uint32_t *)fill : (uint32_t *)ar_alloc((VkDeviceSize)icount * 4, &ib, &ioff); if (!o) return 0; i32 = 1;
         if (fill) { ib = gc_buf(ge); ioff = ge->off; } else g_gc_copy++;

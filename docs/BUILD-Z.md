@@ -2,7 +2,7 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
-The [0.6 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.6/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.6 uses versionCode 6. The APK file naming convention preserves update compatibility with 0.2 through 0.5. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.7 and attach exactly `ocarina-native-z-0.7.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
+The [0.7 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.7/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.7 uses versionCode 7. The APK file naming convention preserves update compatibility with 0.2 through 0.6. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.8 and attach exactly `ocarina-native-z-0.8.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
 
 The [0.1 build workflow](https://github.com/Zbes/ocarina-native/blob/9aebe7961ced07ca1936f5a23f4b2bfffb32c1a0/.github/workflows/port.yml) pins the NDK, CMake and Android SDK, checks both compute passes on software Vulkan, and builds the Android launcher, game host, loader and driver integration from source. It uses the self-test and on-device preparation tools from [upstream 0.1.1](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1), including their notices. SHA-256 for that APK is `f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6`. The profile, tools and host correspond to the same upstream base.
 
@@ -30,6 +30,24 @@ done
 The SGSR test reads both the RGBA16F intermediate and direct R11G11B10 result, allowing one packed step per channel. It does not assume a packed blit is supported. The format cache is valid for one physical device and resets before driver fallback starts rendering. The [menu fixture](https://github.com/Zbes/ocarina-native/tree/ci-menu-vc4/ci) substitutes a test host without any game files. The signed upgrade check uses the published 0.3 APK.
 
 Real game tests on the Y700 Gen 4 are still pending. Record the graphics driver, refresh rate, scene, render resolution, thermal conditions, source FPS, presentation rate and battery power for both runs. Compare with interpolation off and on without changing another setting. Verify output cadence by capturing a trace. The presentation counter alone cannot prove physical display timing.
+
+### 0.7 ARM64 and Vulkan checks
+
+Run `bash dm/android/tests/run_arm_replay.sh` on Linux with Vulkan headers, GCC, `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross` and `qemu-user`. It checks the actual queue and cache helpers on the host, the index paths on the host and ARM64, and both texture units at both optimization levels under AArch64 emulation.
+
+Use the same scene, save, driver, device power mode and FPS limit. Compare source frame times separately from the output cadence. Disable one change at a time in the developer environment. Avoid comparing a first-time pipeline compile with a warm start.
+
+| Change | Disable for comparison | Diagnostic |
+| --- | --- | --- |
+| Adjacent queued descriptor writes | `DM_VK_REC_BATCH=0` | `desc_calls` and `desc_saved` |
+| Fused 16/32-bit index copy and reduction | `DM_VK_IDX_NEON=0` | `index_neon_bytes` and `index_eligible_bytes` |
+| Same-chunk static VS and PS descriptor reuse | `DM_VK_SET_REPEAT=0` | `reused` and `misses` |
+| Cached compute prewarm under frame pressure | `DM_VK_PW_LOAD=0` | `prewarm_pressure` and `prewarm_yields` |
+| Texture conversion and layout compilation | CMake `-DDM_ARM_TEXTURE_O2=OFF` | check the last optimization flag in compile_commands.json |
+
+The 24-frame window slows only workers beyond the first two when at least six frames miss by over 1 ms and the mean overrun exceeds 0.75 ms. Two recovered windows clear the limit. A pause or a cadence change resets history. No worker holds a ticket while yielding.
+
+The foreground sample includes `android_game_mode`, `thermal_status` and `power_save`. These are Android service readings, with -1 for unavailable data. Thermal status is a severity level. A vendor-specific performance mode might not affect the Android game mode. The app does not set these values.
 
 ### 0.6 Vulkan and stall checks
 

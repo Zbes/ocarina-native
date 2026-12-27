@@ -123,6 +123,12 @@ add_compile_options(-fsigned-char)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gfx_vk.c PROPERTIES COMPILE_OPTIONS "-O2" OBJECT_DEPENDS "${SHADER_INC}")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/front_android.c PROPERTIES COMPILE_OPTIONS "-O2" OBJECT_DEPENDS "${SHADER_INC}")   # hud.vert, hud.frag: the performance overlay's blend
 set_source_files_properties(${DM}/gfx/nvn/hle_nvn.c PROPERTIES COMPILE_OPTIONS "-O2;-fno-omit-frame-pointer")   # frame records: DM_NVN_SIZE_TRACE walks the game's call chain from them
+# Optimize the two texture conversion/layout units on the ARM64 host. Keep
+# the target ISA, frame pointers and floating point rules unchanged.
+option(DM_ARM_TEXTURE_O2 "Optimize Android texture addressing and deswizzle" ON)
+if(DM_ARM_TEXTURE_O2 AND ANDROID_ABI STREQUAL "arm64-v8a")
+  set_source_files_properties(${DM}/gfx/nvn/nvn_tex.c ${DM}/gfx/tex/nvn_deswizzle.c PROPERTIES COMPILE_OPTIONS "-O2")
+endif()
 add_library(dmcore OBJECT ${HOST_C} ${GFX_C} ${ANDROID_C} ${ASM_ELF} ${SHADER_INC})
 add_dependencies(dmcore game_profile build_stamp)
 target_include_directories(dmcore PUBLIC

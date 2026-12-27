@@ -3530,6 +3530,7 @@ void mtl_present_pace(void) {
     if (!g_pace_due) return;
     g_pace_due = 0;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    pw_frame_load(now, g_pace_per);
     hint_frame(now, slept);
     int locked = vs_snap(&next, g_pace_per);   // next on the display's vsyncs (gfx_vk_vsync.inc)
     static int nosleep = -1; if (nosleep < 0) { const char *e = getenv("DM_VK_PACE_SLEEP"); nosleep = e && *e == '0'; if (nosleep) LOG("[vk] DM_VK_PACE_SLEEP=0: the replay does not sleep to its grid after a present (an experiment)"); }
@@ -3639,7 +3640,10 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     if (wb_revert_on()) rv_stat(frame);
     cg_stat(frame);
     rt_early_stat(frame);
-    gfx_bind_stat(frame);   // the GPU's idle between chunks, the fences' publish delay
+    gfx_bind_stat(frame);
+    rec_batch_stat(frame);
+    idx_copy_stat(frame);
+    set_repeat_stat(frame);
     if (DM_GAME_RENDER_COND) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
                                  "(cumulative)", (unsigned long long)g_rc_skipped, (unsigned long long)g_rc_landed, (unsigned long long)g_rc_flying, g_rc_n);
     if (g_rcf_max > 0) LOG("[rc] DM_VK_RC_FLIP: conditions drawn after one on their record was dropped in the same frame %llu, drawn after one was drawn %llu; dropped on an earlier frame's timestamp report still in flight while memory held the CPU's request %llu (cumulative)", (unsigned long long)g_rcf_again, (unsigned long long)g_rcf_twice, (unsigned long long)g_rcf_stale);
