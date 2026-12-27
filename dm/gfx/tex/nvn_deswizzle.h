@@ -9,6 +9,17 @@
 // 3D textures: all depth slices of this level are decoded at once; slice k is at dst_linear + k × dst_pitch × block row count of this level.
 // Not supported: multisampling, the LINEAR flag (already linear), BUFFER; returns -1 on these, 0 on success.
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear, size_t dst_pitch);
+// Prepare the geometry once when dividing a large level into disjoint output ranges.
+// Use the same pointers as nvn_deswizzle for every call. [first, limit) is in block
+// rows in each slice. Only the end of the last range may split an eight-row GOB.
+typedef struct {
+    uint32_t row_bytes, rows, slices, storage_width;
+    uint64_t base;
+    unsigned th, td;
+} nvn_row_layout;
+int nvn_prepare_rows(const nvn_texdesc *d, unsigned level, unsigned layer, nvn_row_layout *layout);
+int nvn_deswizzle_rows(const nvn_row_layout *layout, const void *src, void *dst, size_t pitch,
+                        uint32_t first, uint32_t limit);
 // Reverse (for unit test round trips): linear src_linear → written into the corresponding level / layer of the whole-texture storage dst_storage
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_linear, size_t src_pitch, void *dst_storage);
 // Every step-th block of every step-th block row of a level and layer, the block in the middle of each step x step cell: nx x ny blocks into dst, rows of nx blocks (a small picture of a

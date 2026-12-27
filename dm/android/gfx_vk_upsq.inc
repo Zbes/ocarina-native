@@ -39,6 +39,18 @@ static const uint32_t k_up_sgsr[] =
 static const uint32_t k_up_sgsr_direct[] =
 #include "shaders/up_sgsr_direct.comp.inc"
 ;
+static const uint32_t k_up_sgsr_plain[] =
+#include "shaders/up_sgsr_plain.comp.inc"
+;
+static const uint32_t k_up_sgsr_direct_plain[] =
+#include "shaders/up_sgsr_direct_plain.comp.inc"
+;
+static const uint32_t k_up_fxaa_plain[] =
+#include "shaders/up_fxaa_plain.comp.inc"
+;
+static const uint32_t k_up_fxaa_direct_plain[] =
+#include "shaders/up_fxaa_direct_plain.comp.inc"
+;
 static const uint32_t k_up_rcas_direct[] =
 #include "shaders/up_rcas_direct.comp.inc"
 ;
@@ -163,24 +175,47 @@ static int upsq_init(void) {   // the bilinear shader, the sampler, the layouts 
     if (!ok) { failed = 1; g_upsq_p = VK_NULL_HANDLE; RED_ONCE(126, "upscaler replacement: its shader, layouts or pipeline could not be made: the network runs"); }
     return ok;
 }
+typedef struct { const uint32_t *code; size_t size; } up_module;
+static int up_compile(int k, up_module module) {
+    VkShaderModuleCreateInfo mc = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = module.size, .pCode = module.code};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g_vk.dev, &mc, NULL, &m) != VK_SUCCESS) return 0;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g_upsq_pl,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}};
+    VkResult result = vkCreateComputePipelines(g_vk.dev, pcache(), 1, &ci, NULL, &g_up_p[k]);
+    vkDestroyShaderModule(g_vk.dev, m, NULL);
+    return result == VK_SUCCESS;
+}
 static VkPipeline up_pipe(int k) {   // UP_BICUBIC, UP_SGSR, UP_FSR (EASU), UP_RCAS or UP_BILINEAR, made at first use; VK_NULL_HANDLE when it cannot be (the network then runs)
     if (!upsq_init()) return VK_NULL_HANDLE;
     if (k == UP_BILINEAR) return g_upsq_p;
     if (g_up_p[k] || g_up_failed[k]) return g_up_p[k];
     // Shader pointer and length stay paired for every pipeline variant.
 #define UP_SHADER(id, spv) [id] = {spv, sizeof spv}
-    static const struct { const uint32_t *code; size_t size; } modules[UP_PIPE_COUNT] = {
+    static const up_module modules[UP_PIPE_COUNT] = {
         UP_SHADER(UP_BICUBIC, k_up_bicubic), UP_SHADER(UP_SGSR, k_up_sgsr), UP_SHADER(UP_FSR, k_up_easu),
         UP_SHADER(UP_RCAS, k_up_rcas), UP_SHADER(UP_FXAA, k_up_fxaa), UP_SHADER(UP_SGSR_DIRECT, k_up_sgsr_direct),
         UP_SHADER(UP_RCAS_DIRECT, k_up_rcas_direct), UP_SHADER(UP_FXAA_DIRECT, k_up_fxaa_direct)
     };
+    static const up_module plain[UP_PIPE_COUNT] = {
+        UP_SHADER(UP_SGSR, k_up_sgsr_plain), UP_SHADER(UP_SGSR_DIRECT, k_up_sgsr_direct_plain),
+        UP_SHADER(UP_FXAA, k_up_fxaa_plain), UP_SHADER(UP_FXAA_DIRECT, k_up_fxaa_direct_plain)
+    };
 #undef UP_SHADER
-    VkShaderModuleCreateInfo mc = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = modules[k].size, .pCode = modules[k].code};
-    VkShaderModule m = VK_NULL_HANDLE; int ok = vkCreateShaderModule(g_vk.dev, &mc, NULL, &m) == VK_SUCCESS;
-    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g_upsq_pl,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}};
-    ok = ok && vkCreateComputePipelines(g_vk.dev, pcache(), 1, &ci, NULL, &g_up_p[k]) == VK_SUCCESS;
-    if (m) vkDestroyShaderModule(g_vk.dev, m, NULL);
+    int ok;
+    if (!plain[k].code) ok = up_compile(k, modules[k]);
+    else {
+        const char *opt = getenv("DM_VK_UP_TILES");
+        int tiled = !vk_safe() && (!opt || strcmp(opt, "0"));
+        ok = tiled && up_compile(k, modules[k]);
+        if (!ok) {
+            if (tiled) LOG("[RED] [vk] upscaler: shared shader creation failed, trying per-pixel shader");
+            tiled = 0;
+            ok = up_compile(k, plain[k]);
+        }
+        if (ok) LOG("[vk] upscaler: stage=%s direct=%d tiles=%d",
+            k == UP_SGSR || k == UP_SGSR_DIRECT ? "SGSR" : "FXAA", k >= UP_SGSR_DIRECT, tiled);
+    }
     if (!ok) {
         g_up_p[k] = VK_NULL_HANDLE; g_up_failed[k] = 1;
         const char *name = k == UP_SGSR_DIRECT ? "GSR direct" : k == UP_RCAS_DIRECT ? "RCAS direct" : k == UP_FXAA_DIRECT ? "FXAA direct" :
@@ -234,9 +269,11 @@ static VkDescriptorSet upsq_set_to(VkImageView src, VkImageView dst) {   // one 
     vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
     return set;
 }
-static int up_pass(VkCommandBuffer c, VkPipeline p, VkImageView src, VkImageView dst, const up_pc *pc) {   // one pass over the output's pixels, after a full barrier
+#include "up_dependency.h"
+static int up_pass(VkCommandBuffer c, VkPipeline p, VkImageView src, VkImageView dst, const up_pc *pc, int after_gsr) {
     VkDescriptorSet set = upsq_set_to(src, dst); if (!set) return 0;
-    cb_barrier();
+    if (after_gsr) up_compute_dependency(c);
+    else cb_barrier();
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, g_upsq_pl, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c, g_upsq_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *pc, pc);
@@ -263,12 +300,14 @@ static int upsq_run(const vshader *sh) {
     if (m == UP_GAME) { g_up_post = d; return 0; }   // the network runs (FXAA after it: upsq_post)
     // Snapshot the menu once so a toggle cannot change the last pass mid-dispatch.
     const int aa = aa_mode(), fxaa = aa != AA_GAME;
-    static int allow_direct = -1, allow_final = -1, direct_last = -1;
+    static int allow_direct = -1, allow_final = -1, direct_last = -1, compute_dep;
     if (allow_direct < 0) {
         const char *opt = getenv("DM_VK_SGSR_DIRECT");
         allow_direct = !opt || strcmp(opt, "0");
         opt = getenv("DM_VK_UP_FINAL_DIRECT");
         allow_final = !opt || strcmp(opt, "0");
+        opt = getenv("DM_VK_UP_DEP");
+        compute_dep = !vk_safe() && (!opt || strcmp(opt, "0"));
     }
     VkFormatProperties ip, op, tp; dm_format_props(g_vk.pd, s->fmt, &ip); dm_format_props(g_vk.pd, d->fmt, &op);
     const int can_store = g_vk_feat.shaderStorageImageExtendedFormats && d->layers == 1 &&
@@ -280,7 +319,7 @@ static int upsq_run(const vshader *sh) {
         VkImageView dst = direct ? storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt) : VK_NULL_HANDLE;
         VkCommandBuffer cmd = dst ? cb() : VK_NULL_HANDLE;
         up_pc pc = {.w = d->w, .h = d->h, .sharp = up_sgsr_sharp(), .flags = 1};
-        if (cmd && up_pass(cmd, direct, siv, dst, &pc)) {
+        if (cmd && up_pass(cmd, direct, siv, dst, &pc, 0)) {
             cb_barrier(); bf_reset();
             crumb('c', k_up_name[m], "direct", (d->w+7)/8, (d->h+7)/8);
             if (direct_last != 1) LOG("[vk] upscaler: SGSR direct=1 input=%ux%u output=%ux%u", s->w,s->h,d->w,d->h);
@@ -349,10 +388,13 @@ static int upsq_run(const vshader *sh) {
     if (pf) { pass[n] = pf; pc[n].w = d->w; pc[n].h = d->h; pc[n].flags = (m == UP_BILINEAR ? 2 : 0) | (aa == AA_LIGHT ? 4 : 0); n++; }
     pc[n - 1].flags |= 1;
     up_img *img[2] = {&g_upsq_tmp, &g_up_mid};
+    // This route owns its intermediate. Other upscalers, blits and any
+    // fallback retain the existing full synchronization.
+    const int gsr_pair = compute_dep && m == UP_SGSR && pf && n == 2;
     int ok = 1, wrote_final = 0;
     for (int i = 0; i < n && ok; i++) {
         VkImageView src = i ? img[(i - 1) & 1]->iv : siv;
-        if (i == n - 1 && final_dst && src != final_dst && up_pass(c, final_pipe, src, final_dst, &pc[i])) {
+        if (i == n - 1 && final_dst && src != final_dst && up_pass(c, final_pipe, src, final_dst, &pc[i], i == 1 && gsr_pair)) {
             wrote_final = 1;
             break;
         }
@@ -360,7 +402,7 @@ static int upsq_run(const vshader *sh) {
         // scratch image for a two-pass fallback, never for a successful direct store.
         if (i == n - 1 && !can_blit) { ok = 0; break; }
         if (i == 1 && n == 2 && !up_img_at(&g_up_mid, d->w, d->h, use)) { ok = 0; break; }
-        ok = up_pass(c, pass[i], src, img[i & 1]->iv, &pc[i]);
+        ok = up_pass(c, pass[i], src, img[i & 1]->iv, &pc[i], 0);
     }
     if (!ok) { bf_reset(); return 0; }   // (a pass may have bound its pipeline: the network's dispatch binds its own again)
     if (!wrote_final) {
@@ -371,9 +413,9 @@ static int upsq_run(const vshader *sh) {
     }
     cb_barrier(); bf_reset();   // the next draw or dispatch binds its own state again (a compute pipeline and push constants through another layout)
     static int last_final = -1;
-    int route = (pf ? 4 : p2 ? 2 : 0) + wrote_final + (packed << 3) + (aa << 4);
+    int route = (pf ? 4 : p2 ? 2 : 0) + wrote_final + (packed << 3) + (aa << 4) + (gsr_pair << 6);
     if (route != last_final && (pf || p2))
-        LOG("[vk] upscaler: %s final_direct=%d output=%ux%u aa=%s mid_bits=%d", pf ? "FXAA" : "RCAS", wrote_final, d->w, d->h, k_aa_name[aa], packed ? 32 : 64);
+        LOG("[vk] upscaler: %s final_direct=%d output=%ux%u aa=%s mid_bits=%d compute_dep=%d", pf ? "FXAA" : "RCAS", wrote_final, d->w, d->h, k_aa_name[aa], packed ? 32 : 64, wrote_final && gsr_pair);
     last_final = route;
     crumb('c', k_up_name[m], pf ? "fxaa" : "", (d->w + 7) / 8, (d->h + 7) / 8);
     static int logged_mode = -1; static uint32_t logged_w;
@@ -401,7 +443,7 @@ static void upsq_post(const vshader *sh) {
     cb_barrier();
     vkCmdBlitImage(c, d->img, VK_IMAGE_LAYOUT_GENERAL, g_up_mid.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
     up_pc pc = {.w = d->w, .h = d->h, .flags = 3 | (aa == AA_LIGHT ? 4 : 0)};   // square roots in, squares out
-    if (!up_pass(c, pf, g_up_mid.iv, g_upsq_tmp.iv, &pc)) { bf_reset(); return; }
+    if (!up_pass(c, pf, g_up_mid.iv, g_upsq_tmp.iv, &pc, 0)) { bf_reset(); return; }
     cb_barrier();
     vkCmdBlitImage(c, g_upsq_tmp.img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
     cb_barrier(); bf_reset();

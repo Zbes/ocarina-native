@@ -27,17 +27,38 @@ static uint32_t vkb_mem_type(uint32_t bits, VkMemoryPropertyFlags flags) {
 static unsigned gpu_reads;
 static double fake_gpu;
 static double gpu_sample(void) { gpu_reads++; return fake_gpu; }
+static int tick(fg_load *l, uint64_t step, int generated) {
+    if (generated) l->pairs++;
+    return fg_load_tick(l,1,l->serial+1,l->last+step,gpu_sample);
+}
 static int run_window(fg_load *l, uint64_t step, double ms, int generated) {
     fake_gpu=ms;
     unsigned before=gpu_reads;
     int held=l->hold;
-    for (unsigned i=0;i<16;i++) {
-        if (generated) l->pairs++;
-        int h=fg_load_tick(l,1,l->last+step,gpu_sample);
-        if (i<15) assert(h==held);
+    unsigned extra=l->settle;
+    // These two intervals must not contribute to the estimate.
+    for (unsigned i=0;i<extra;i++) {
+        int h=tick(l,82000000,generated);
+        assert(h==held && !l->n && !l->pairs && !l->reason);
+    }
+    for (unsigned i=0;i<FG_LOAD_WINDOW;i++) {
+        int h=tick(l,step,generated);
+        if (i+1<FG_LOAD_WINDOW) assert(h==held && !l->reason);
     }
     assert(gpu_reads==before+1);
     return l->hold;
+}
+static void trial(fg_load *l) {
+    assert(!run_window(l,38000000,30,1));
+    assert(run_window(l,40000000,31,1));
+    assert(l->baseline_ms==39.0 && l->mean_ms==40.0 && l->settle==2);
+    assert(l->reason && !strcmp(l->reason,"trial"));
+}
+static void rearm(fg_load *l) {
+    assert(l->bypass);
+    for (int i=0;i<2;i++) assert(!run_window(l,33333333,25,1) && l->bypass);
+    assert(!run_window(l,33333333,25,1) && !l->bypass);
+    assert(l->reason && !strcmp(l->reason,"rearmed"));
 }
 static void adaptive(void) {
     assert(fg_load_eligible(30,8333333) && fg_load_eligible(30,16666667));
@@ -45,38 +66,71 @@ static void adaptive(void) {
     assert(!fg_load_eligible(30,20000000) && !fg_load_eligible(30,13333333));
     assert(!fg_load_eligible(24,8333333) && !fg_load_eligible(0,8333333));
     fg_load l={0};
-    assert(!fg_load_tick(&l,1,1000000000,gpu_sample));
+    assert(!fg_load_tick(&l,1,1,1000000000,gpu_sample));
     for (int i=0;i<3;i++) assert(!run_window(&l,33333333,31,1)); // on time
     for (int i=0;i<3;i++) assert(!run_window(&l,39000000,18,1)); // CPU bound
     for (int i=0;i<3;i++) assert(!run_window(&l,39000000,-1,1)); // no timestamps
     for (int i=0;i<3;i++) assert(!run_window(&l,39000000,33,0)); // no pairs
-    for (int i=0;i<32;i++) {
-        fake_gpu=33;
-        l.pairs++;
-        assert(!fg_load_tick(&l,1,l.last+(i%16==0 ? 90000000 : 33333333),gpu_sample));
-    }
+    fake_gpu=33;
+    for (int i=0;i<32;i++)
+        assert(!tick(&l,i%16==0 ? 90000000 : 33333333,1));
+    assert(l.mean_ms<33.34 && !l.slow);
     assert(!run_window(&l,38000000,30,1));
-    assert(!run_window(&l,33333333,29,1)); // transient, reset
-    assert(!run_window(&l,38000000,30,1));
-    assert(run_window(&l,38000000,30,1));
-    assert(run_window(&l,33333333,29,0)); // no headroom
+    assert(!run_window(&l,33333333,29,1)); // transient pressure
+
+    // A heavy scene where disabling interpolation does not help.
+    trial(&l);
+    assert(!run_window(&l,40000000,32,0));
+    assert(l.bypass && l.reason && !strcmp(l.reason,"no_gain"));
+    assert(l.mean_ms==40.0 && l.baseline_ms==39.0 && l.gpu_ms==32.0);
+    for (int i=0;i<40;i++) assert(!run_window(&l,39000000,31,1) && l.bypass);
+    assert(!run_window(&l,33333333,22,1) && l.bypass);
+    assert(!run_window(&l,33333333,22,1) && l.bypass);
+    assert(!run_window(&l,39000000,30,1) && !l.ready);
+    assert(!tick(&l,105000000,1) && l.bypass);
+    rearm(&l);
+
+    // Real improvement. Hold beyond four seconds only while it helps,
+    // then wait for two good windows of GPU headroom before resuming.
+    trial(&l);
+    for (int i=0;i<12;i++) assert(run_window(&l,33333333,29,0));
     assert(run_window(&l,33333333,25,0));
-    assert(run_window(&l,37000000,25,0)); // no recovery yet
+    assert(run_window(&l,33333333,29,0));
     assert(run_window(&l,33333333,25,0));
     assert(!run_window(&l,33333333,25,0));
-    assert(!run_window(&l,38000000,31,1));
-    assert(run_window(&l,38000000,30,1));
-    fake_gpu=-1;
-    for (unsigned i=1;i<=99;i++) assert(fg_load_tick(&l,1,l.last+40000000,gpu_sample));
-    assert(!fg_load_tick(&l,1,l.last+40000000,gpu_sample)); // bounded probe
-    assert(!run_window(&l,38000000,31,1));
-    assert(run_window(&l,38000000,30,1));
-    assert(!fg_load_tick(&l,1,l.last+200000000,gpu_sample)); // pause
-    assert(!run_window(&l,38000000,31,1));
-    assert(run_window(&l,38000000,30,1));
-    assert(!fg_load_tick(&l,0,l.last+33333333,gpu_sample)); // rate changed
-    assert(!l.last && !l.pairs && !l.hold);
-    puts("PASS: adaptive interpolation load, cooldown, bounded probe, pause and rate changes");
+    assert(l.bypass && l.reason && !strcmp(l.reason,"headroom"));
+    rearm(&l);
+    trial(&l);
+    assert(run_window(&l,34000000,30,0));
+    assert(!run_window(&l,36500000,30,0)); // gained time but still far from 30
+    assert(l.reason && !strcmp(l.reason,"no_gain"));
+    rearm(&l);
+
+    assert(!run_window(&l,36000000,30,1));
+    assert(run_window(&l,36000000,30,1));
+    assert(!run_window(&l,34500000,29,0)); // gain below 2 ms
+    assert(l.reason && !strcmp(l.reason,"no_gain"));
+    rearm(&l);
+    trial(&l);
+    assert(!run_window(&l,33333333,-1,0));
+    assert(l.reason && !strcmp(l.reason,"no_sample"));
+    rearm(&l);
+    trial(&l);
+    assert(!fg_load_tick(&l,1,l.serial+2,l.last+33333333,gpu_sample));
+    assert(l.reason && !strcmp(l.reason,"discontinuity") && l.bypass);
+    rearm(&l);
+    trial(&l);
+    assert(!tick(&l,200000000,0) && l.bypass); // interrupted trial
+    l=(fg_load){0}; // foreground / FG switch reseeds all state
+    assert(!tick(&l,33333333,0) && !l.bypass && !l.n);
+    trial(&l);
+    assert(!fg_load_tick(&l,1,l.serial+1,l.last-1,gpu_sample)); // clock reset
+    assert(!l.bypass && l.reason && !strcmp(l.reason,"clock_reset"));
+    trial(&l);
+    assert(!fg_load_tick(&l,0,l.serial+1,l.last+33333333,gpu_sample)); // changed cap
+    assert(!l.last && !l.pairs && !l.hold && !l.bypass);
+    assert(l.reason && !strcmp(l.reason,"ineligible"));
+    puts("PASS: adaptive interpolation load, measured gain, bypass, recovery, pause and rate changes");
 }
 
 static void timing(void) {

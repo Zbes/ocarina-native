@@ -551,8 +551,8 @@ public class Launcher extends Activity {
               "게임 프레임 사이에 중간 화면을 한 장 생성합니다. 30 FPS 제한과 60Hz 이상을 권장합니다. 입력 지연, 잔상과 전력 소모가 늘 수 있습니다. 사이드 메뉴에서도 바로 바꿀 수 있습니다."));
         s.def = "0"; settings.add(s);
         s = new Setting("DM_VK_FG_ADAPTIVE", "toggle", "Game", t("Prioritize 30 game FPS", "원본 30 FPS 우선"),
-            t("With 2× and a 30 FPS limit, pause interpolation under sustained GPU load and retry when it eases. Takes effect at game start.",
-              "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 계속 높으면 프레임 생성을 잠시 멈추고 다시 시도합니다. 게임 시작 시 적용됩니다."));
+            t("With 2× and the 30 FPS limit, briefly pause interpolation under sustained GPU load. Keep it paused only while game FPS improves enough. Applies at game start.",
+              "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
         s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest

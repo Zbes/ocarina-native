@@ -1242,13 +1242,15 @@ static int fg_begin(vkb_frame *fr) {
         fg_load *l=&fg_state.load;
         int was=l->hold;
         int eligible=fg_load_eligible(dm_fps_fixed(),refresh) && dm_fps_unlock_on();
-        int hold=fg_load_tick(l,eligible,now,vk_hud_gpu_ms);
+        int hold=fg_load_tick(l,eligible,fr->n,now,vk_hud_gpu_ms);
         if (hold!=was) {
             // fg_begin is only reached after completing any pending original.
             // Retain the resources, but never interpolate across a hold.
             fg_state.clock=(fg_clock){0}; fg.valid=0;
-            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f",hold,l->mean_ms,l->gpu_ms);
         }
+        if (l->reason)
+            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d",
+                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass);
         if (hold) return 0;
     }
     if (now<fg_state.resume_at) return 0;

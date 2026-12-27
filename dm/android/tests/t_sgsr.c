@@ -1,6 +1,7 @@
 // Compare both Android output routes on synthetic RGB9E5 (SGSR) and FP16 (RCAS and FXAA).
 // The comparison is in the actual destination's unsigned floating-point codes.
 #include <vulkan/vulkan.h>
+#include "../up_dependency.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -165,17 +166,19 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     VkClearColorValue sentinel={.float32={512,512,512,1}};
     vkCmdClearColorImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
     vkCmdClearColorImage(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
-    barrier();
-    dispatch(0,src,temp,w,h,sharp,flags);
-    dispatch(1,src,alt,w,h,sharp,flags);
-    barrier();
     if (chain) {
         // Same light FXAA after both intermediates, without a blit or extra square.
         ref=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         compact=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         vkCmdClearColorImage(cmd,ref.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
         vkCmdClearColorImage(cmd,compact.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
-        barrier();
+    }
+    barrier();
+    dispatch(0,src,temp,w,h,sharp,flags);
+    dispatch(1,src,alt,w,h,sharp,flags);
+    if (chain && getenv("UP_TEST_NARROW")) up_compute_dependency(cmd);
+    else barrier();
+    if (chain) {
         dispatch(2,temp,ref,w,h,0,5);
         dispatch(3,alt,compact,w,h,0,5);
         barrier();
@@ -199,6 +202,14 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
     CHECK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));
     CHECK(vkQueueWaitIdle(queue));
+    const char *path=getenv("UP_TEST_DUMP");
+    if (path) {
+        FILE *dump=fopen(path,"ab");
+        assert(dump);
+        assert(fwrite(data+2*n,(chain||can_blit)?4:8,n,dump)==(size_t)n);
+        assert(fwrite(data+4*n,4,n,dump)==(size_t)n);
+        assert(!fclose(dump));
+    }
     int changed=0,worst=0,errors=0,distinct=0;
     double err=0,signal=0;
     for(int i=0;i<n;i++) {
@@ -318,6 +329,8 @@ int main(void) {
         chain=TEST_MODE==SGSR;
         scenario(128,72,192,108,0,1.6f);
         scenario(93,57,139,85,2,1.6f);
+        scenario(127,73,128,81,1,1.6f);
+        scenario(16,9,37,21,2,1.6f);
         scenario(1280,720,1920,1080,1,1.6f);
         if (chain) puts("PASS: 64 vs 32 bit GSR intermediate with light FXAA");
         if (light) puts("PASS: light FXAA via FP16 and direct outputs");

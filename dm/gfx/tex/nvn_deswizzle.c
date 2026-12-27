@@ -70,12 +70,22 @@ int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
     return 0;
 }
 
-static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch, int to_linear) {   // bl: the storage from byte bl_at on
-    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
-    if (pitch < row_bytes || base < bl_at) return -1;
-    bl += base - bl_at; uint32_t lb = nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (padded in a sparse texture's tiled levels)
-    if (lb < row_bytes) lb = row_bytes;
+int nvn_prepare_rows(const nvn_texdesc *d, unsigned level, unsigned layer, nvn_row_layout *r) {
+    uint32_t bpb;
+    if (nvn_deswizzle_geom(d, level, layer, &r->row_bytes, &r->rows, &r->slices,
+                            &r->base, &r->th, &r->td, &bpb)) return -1;
+    r->storage_width = nvn_tex_level_gobs(d, level) * 64;   // sparse tiled levels can have padding
+    if (r->storage_width < r->row_bytes) r->storage_width = r->row_bytes;
+    return 0;
+}
+
+static int move_rows(const nvn_row_layout *r, uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch,
+                     int to_linear, uint32_t first, uint32_t limit) {
+    uint32_t row_bytes = r->row_bytes, rows = r->rows, slices = r->slices, lb = r->storage_width;
+    unsigned th = r->th, td = r->td;
+    if (pitch < row_bytes || r->base < bl_at || first >= limit || limit > rows ||
+        (first & 7) || (limit != rows && (limit & 7))) return -1;
+    bl += r->base - bl_at;
     // Hoist nvn_bl_offset's slice and row terms out of the segment loop. The block height and depth are powers of two,
     // so their division / remainder become shifts and masks. At x = 16*j the block column is j >> 2, and the segment
     // has one of four positions inside the GOB (x%64 = 0/16/32/48 -> 0/32/256/288); the y part depends only on y%8.
@@ -99,7 +109,7 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint32_t ngx = nvn_gob_switch2 ? row_bytes >> 6 : 0;   // whole GOB columns of a row (none: row by row)
     for (uint32_t z = 0; z < slices; z++) {
         uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
-        for (uint32_t y = 0; y < rows; y++) {
+        for (uint32_t y = first; y < limit; y++) {
             int whole = (y | 7) < rows;   // the row is in a whole GOB row: its whole GOBs were copied with the GOB row's first row
             if (whole && !(y & 7) && ngx) {
                 uint64_t g = zb + (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512;   // the GOB row's first GOB
@@ -115,6 +125,7 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
                     }
                     else for (unsigned k = 0; k < 32; k++) memcpy(s + k * 16, d0 + gy[k] * pitch + gx[k], 16);
                 }
+                if (!(row_bytes & 63)) { y += 7; continue; }   // no column tail on any of these eight rows
             }
             uint64_t p = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + koy[y & 7];
             uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
@@ -132,6 +143,18 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
         }
     }
     return 0;
+}
+
+int nvn_deswizzle_rows(const nvn_row_layout *layout, const void *src, void *dst, size_t pitch,
+                        uint32_t first, uint32_t limit) {
+    return move_rows(layout, (uint8_t *)src, 0, dst, pitch, 1, first, limit);
+}
+
+static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint64_t bl_at,
+                uint8_t *lin, size_t pitch, int to_linear) {
+    nvn_row_layout layout;
+    if (nvn_prepare_rows(d, level, layer, &layout)) return -1;
+    return move_rows(&layout, bl, bl_at, lin, pitch, to_linear, 0, layout.rows);
 }
 
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, void *dst, size_t dst_pitch) {

@@ -2151,13 +2151,15 @@ static int upload_batch_on(void) {
 // Successful uploads, sampled alongside g_up_bytes on the replay thread.
 // View includes any waits on guest writes. Setup includes page protection,
 // sparse gather and staging. Copy includes decoding and command recording.
-typedef struct { uint64_t view_end, copy_start; uint32_t regions, calls; } up_timing;
-static struct { uint64_t count, view, setup, copy, peak, regions, calls; } g_up_window;
+#include "upload_stripes.h"
+typedef struct { uint64_t view_end, copy_start; uint32_t regions, calls; up_strip_stats strips; } up_timing;
+static struct { uint64_t count, view, setup, copy, peak, regions, calls; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
-    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu",
+    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
-        g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls);
+        g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
+        (unsigned long long)g_up_window.strips.jobs, g_up_window.strips.bytes / 1048576.0, g_up_window.strips.helper_bytes / 1048576.0);
     memset(&g_up_window, 0, sizeof g_up_window);
 }
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
@@ -2165,6 +2167,15 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
 // DM_VK_UP_FAULTS=1 (diagnostic): each upload over 20 ms logged with the major page faults the uploading thread took in it (flash reads of a file-backed pool's dropped pages,
 // or swap back in), up to 300 lines
 static int up_faults_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UP_FAULTS"); v = e && *e == '1'; } return v; }
+static int upload_parallel_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_UPLOAD_PARALLEL");
+        // Per-thread major fault diagnostics need all reads on replay.
+        enabled = !vk_safe() && !up_faults_on() && (!e || strcmp(e, "0")) && sysconf(_SC_NPROCESSORS_ONLN) >= 4;
+    }
+    return enabled;
+}
 static int vt_upload(vtex *v, const tex_t *t, int track) {
     struct rusage ru0, ru1; int fl = up_faults_on(); if (fl) getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
@@ -2180,6 +2191,19 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         if (dt > g_up_window.peak) g_up_window.peak = dt;
         g_up_window.regions += times.regions;
         g_up_window.calls += times.calls;
+        g_up_window.strips.jobs += times.strips.jobs;
+        g_up_window.strips.bytes += times.strips.bytes;
+        g_up_window.strips.helper_bytes += times.strips.helper_bytes;
+        if (dt >= 8000000) {
+            static unsigned logged;
+            if (logged < 80) {
+                logged++;
+                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f",
+                    t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
+                    (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
+                    times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0);
+            }
+        }
     }
     if (fl && !getrusage(RUSAGE_THREAD, &ru1) && dt >= 20000000) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 300)
         LOG("[vk] upload %ux%u format %#x, %.1f MiB: %.1f ms, %ld major faults", t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, ru1.ru_majflt - ru0.ru_majflt); }
@@ -2263,7 +2287,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
                     tmp = malloc(n ? n : 1);
                     if (!tmp) { free(sp); return 0; }
                 }
-                if (nvn_deswizzle(&t->d, l, y, src, tmp, pitch)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
+                if (up_strip_decode(&t->d, l, y, src, tmp, pitch, pitch * rows * z, upload_parallel_on(), &times->strips)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
                 for (uint32_t k = 0; k < z; k++) bc_decode(v->conv, tmp + k * pitch * rows, pitch, w, h, s.p + off + (size_t)k * w * v->px * h, (size_t)w * v->px, v->px);
             } else if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) tbr_fill(s.p + off, out, t->mem, t->L.size);   // rows of 16384 texels (vt_create): the buffer's bytes as they lie
             else if (is_linear(t)) {   // linear: block rows at the texture's stride (its layer's bytes over its block rows, as GetStorageSize gives them)
@@ -2275,7 +2299,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
                     for (size_t r = 0; r < rows; r++) { size_t at = r * srow, k = at < left ? (left - at < pitch ? left - at : pitch) : 0;
                         memcpy(s.p + off + r * pitch, src + at, k); memset(s.p + off + r * pitch + k, 0, pitch - k); }
                 } else up_copy_rows(s.p + off, src, rows, pitch, srow);
-            } else if (nvn_deswizzle(&t->d, l, y, src, s.p + off, pitch)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
+            } else if (up_strip_decode(&t->d, l, y, src, s.p + off, pitch, pitch * rows * z, upload_parallel_on(), &times->strips)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
             if (v->rbx) rb16_rows(s.p + off, out, 1, out, v->rbx);   // the guest's order into the image's (rb16.h)
             VkBufferImageCopy r = {.bufferOffset = s.off + off, .imageSubresource = {v->aspect, l, y, 1}, .imageExtent = {w, h, z}};
             up_regions_add(&copies, c, s.b, v->img, &r);

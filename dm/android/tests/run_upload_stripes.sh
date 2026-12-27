@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Host sanitizers plus the AArch64 fast path. Run with bash from the repository.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+src="dm/android/tests/t_upload_stripes.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
+cc -std=gnu11 -O2 -pthread -fno-omit-frame-pointer -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all $src -lm -o "$tmp/stripes"
+"$tmp/stripes"
+"$tmp/stripes" fail
+aarch64-linux-gnu-gcc -std=gnu11 -O2 -static -fsigned-char -march=armv8.2-a+lse -pthread $src -lm -o "$tmp/arm"
+qemu-aarch64 "$tmp/arm"
+qemu-aarch64 "$tmp/arm" fail

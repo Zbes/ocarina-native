@@ -1,8 +1,8 @@
-# Ocarina Android · 0.8
+# Ocarina Android · 0.9
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.8/ocarina-native-z-0.8.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.8) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.9/ocarina-native-z-0.9.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/0.9) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~0.7에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~0.8에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,16 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 0.9 변경 사항
+
+해상도, GSR 선명도, 약한 FXAA의 보정 강도와 저장된 설정을 그대로 유지합니다.
+
+- **원본 30 FPS 우선**을 켜면 고부하에서 잠깐 프레임 생성을 멈춰 효과를 확인합니다. 원본 프레임 시간이 2ms 이상 줄고 평균 35ms 이내일 때만 중단을 유지합니다. 효과가 없으면 곧바로 생성을 재개하고, 부하가 가라앉기 전에는 같은 시도를 반복하지 않습니다. 기본값은 꺼짐입니다.
+- 큰 2D 텍스처를 불러올 때 보조 스레드 하나가 메모리 복사를 나눠 맡습니다. 작은 텍스처는 기존 방식으로 처리합니다.
+- **GSR과 FXAA**에서 인접 픽셀이 같은 값을 다시 읽는 횟수를 줄였습니다. GSR에서 FXAA로 바로 이어지는 경우 두 단계 사이의 GPU 동기화 범위도 줄였습니다.
+
+기기별 효과는 달라질 수 있습니다. 같은 장면과 전력 모드에서 원본 프레임(`source_fps`)과 생성 프레임을 포함한 표시 속도(`present_fps`)를 구분해 비교하세요.
 
 ## 0.8 변경 사항
 
@@ -116,7 +126,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 0.8](https://github.com/Zbes/ocarina-native/releases/download/0.8/ocarina-native-z-0.8.apk). Install over versions 0.1 through 0.7 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 0.9](https://github.com/Zbes/ocarina-native/releases/download/0.9/ocarina-native-z-0.9.apk). Install over versions 0.1 through 0.8 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+0.9 keeps your resolution, sharpness and Light FXAA settings. The optional 30 FPS guard now checks whether pausing interpolation actually helps. Large 2D texture copies can use one helper thread. GSR and FXAA share nearby samples within each workgroup and use a narrower dependency between consecutive compute passes. Performance depends on your device and scene.
 
 0.8 adds **Light FXAA** in the launcher and in-game picture menu. It mixes in 65% of the filtered result and can use a packed 32-bit GSR intermediate. Turn off GSR direct output and restart to compare with FP16. **Prioritize 30 game FPS** is optional. With 2× and the 30 FPS cap, it pauses interpolation during sustained GPU pressure and probes for recovery. Texture uploads and graphics pipeline restoration also have new fast paths.
 

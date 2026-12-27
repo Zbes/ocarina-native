@@ -2,7 +2,7 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
-The [0.8 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.8/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.8 uses versionCode 8. The APK file naming convention preserves update compatibility with 0.2 through 0.7. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.9 and attach exactly `ocarina-native-z-0.9.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
+The [0.9 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.9/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.9 uses versionCode 9. The APK file naming convention preserves update compatibility with 0.2 through 0.8. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.10 and attach exactly `ocarina-native-z-0.10.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
 
 The [0.1 build workflow](https://github.com/Zbes/ocarina-native/blob/9aebe7961ced07ca1936f5a23f4b2bfffb32c1a0/.github/workflows/port.yml) pins the NDK, CMake and Android SDK, checks both compute passes on software Vulkan, and builds the Android launcher, game host, loader and driver integration from source. It uses the self-test and on-device preparation tools from [upstream 0.1.1](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1), including their notices. SHA-256 for that APK is `f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6`. The profile, tools and host correspond to the same upstream base.
 
@@ -31,6 +31,14 @@ The SGSR test reads both the RGBA16F intermediate and direct R11G11B10 result, a
 
 Real game tests on the Y700 Gen 4 are still pending. Record the graphics driver, refresh rate, scene, render resolution, thermal conditions, source FPS, presentation rate and battery power for both runs. Compare with interpolation off and on without changing another setting. Verify output cadence by capturing a trace. The presentation counter alone cannot prove physical display timing.
 
+### 0.9 performance and image checks
+
+Run `bash dm/android/tests/run_fg.sh`, `bash dm/android/tests/run_upload_stripes.sh` and `bash dm/android/tests/run_sgsr.sh` from the root. The last command compares tiled and per-pixel outputs byte for byte. Pass the path to the 0.8 shader directory as its first argument for a second comparison, including 720p to 1080p. The texture test uses host ASan and UBSan, then AArch64 GCC and qemu-aarch64.
+
+- With `DM_VK_FG_ADAPTIVE=1`, two overloaded windows start a trial. Skip two intervals, then discard the shortest and longest of 16 intervals, as in the baseline. Keep the hold only for a gain of at least 2 ms and a mean no higher than 35 ms. Two cool windows release it. After resuming, wait for three healthy windows with generated pairs before another trial. Compare `reason`, `baseline_ms`, `source_ms` and `bypass` in the adaptive log. This replaces the 0.8 four-second probe.
+- Compare `DM_VK_UPLOAD_PARALLEL=0` against the default on devices with four or more cores. The worker takes independent, roughly 128 KiB strips of eligible block-linear levels of at least 512 KiB. Check `tex_slow`, `copy_record_ms`, `strip_jobs`, `strip_mib` and `helper_mib`. Fault tracing and safe mode use serial decoding.
+- `DM_VK_UP_TILES=0` requests the previous per-pixel shaders. `DM_VK_UP_DEP=0` uses full barriers even between the GSR and direct FXAA dispatches. Safe mode does both. Check `tiles=` on pipeline creation. Compare on the same device, camera route and power mode, using source FPS and stalls separately from generated frames.
+
 ### 0.8 image and frame time checks
 
 Run the ARM, graphics, and launcher checks below. For texture batches and pipeline handover, also run from the repository root on Linux with Vulkan headers and Clang installed.
@@ -42,7 +50,7 @@ CC=clang sh dm/android/tests/run_aprestore.sh
 ```
 
 - `DM_ANTIALIAS=fxaa_light` retains 35% of the original filtered scene sample. With Snapdragon GSR, `mid_bits=32` indicates a packed R11G11B10 intermediate. Both direct-storage and linear-filter support are required. `DM_VK_SGSR_DIRECT=0` selects the FP16 route. Compare the two with the same exposure and camera. Packed input rounding can change the decision at a contrast threshold.
-- `DM_VK_FG_ADAPTIVE=1` applies only with motion 2× and a 30 FPS limit at a compatible refresh. Two 16-interval windows with a mean of at least 36 ms, at least four late arrivals, four generated pairs and GPU time of at least 28 ms each suspend interpolation. Two healthy windows or a four-second probe allow a retry. Check `adaptive_hold` and actual source and display rates.
+- `DM_VK_FG_ADAPTIVE=1` applies only with motion 2× and a 30 FPS limit at a compatible refresh. Two 16-interval windows with a mean of at least 36 ms, at least four late arrivals, four generated pairs and GPU time of at least 28 ms each suspend interpolation. In 0.8, two healthy windows or a four-second probe allowed a retry. Check `adaptive_hold` and actual source and display rates.
 - `DM_VK_UPLOAD_BATCH=0` forces a single copy region per command. Compare `tex_uploads`, `peak_ms`, `regions` and `copy_calls` for one route. Reads of complete block-linear groups on AArch64 use fixed offsets. Define `DM_TEX_GOB_SCALAR` at compile time for the loop.
 - `DM_VK_ASYNC_RESTORE=0` forces synchronous graphics pipeline recovery. Watch `pipeline_restore_queued`, `restore_sync` and `restore_wait_ms`. Cache hits, first compilations and memory pressure must be compared separately.
 

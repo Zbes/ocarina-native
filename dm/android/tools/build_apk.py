@@ -65,7 +65,7 @@ def main():
     ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Android, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG, PNG or WebP (the game's icon.jpg)")
     ap.add_argument('--build-tools', default='36.0.0'); ap.add_argument('--platform', default='android-35')
     ap.add_argument('--icon-aspect',type=float,help="width / height of a landscape icon to center on a transparent square (e.g. 500/305 = 1.63934)")
-    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.8 otherwise)")
+    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.9 otherwise)")
     a = ap.parse_args()
     for so in a.so:
         n = os.path.basename(so)

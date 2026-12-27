@@ -92,6 +92,23 @@ foreach(s up_rcas up_fxaa)
   list(APPEND SHADER_INC ${GEN}/shaders/${s}_direct.comp.inc)
 endforeach()
 
+# Keep the per-pixel shaders for compatibility on drivers which reject
+# workgroup shared storage. Both variants have the same descriptor layout.
+foreach(s up_sgsr up_fxaa)
+  if(s STREQUAL "up_sgsr")
+    set(direct_define -DUP_SGSR_DIRECT=1)
+  else()
+    set(direct_define -DUP_FINAL_DIRECT=1)
+  endif()
+  add_custom_command(OUTPUT ${GEN}/shaders/${s}_plain.comp.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DUP_UNTILED=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.comp -o ${GEN}/shaders/${s}_plain.comp.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
+  add_custom_command(OUTPUT ${GEN}/shaders/${s}_direct_plain.comp.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DUP_UNTILED=1 ${direct_define} -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.comp -o ${GEN}/shaders/${s}_direct_plain.comp.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
+  list(APPEND SHADER_INC ${GEN}/shaders/${s}_plain.comp.inc ${GEN}/shaders/${s}_direct_plain.comp.inc)
+endforeach()
+
 # Host sources: every dm/host/*.c, as the Mac Makefile's wildcard, less the ones Android replaces
 file(GLOB HOST_C ${DM}/host/*.c)
 # Graphics: the NVN interface layer and texture code (the Metal replay layer, the Vulkan and GL layers are Objective-C on Metal: backend_*.c stand in)

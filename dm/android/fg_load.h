@@ -4,11 +4,13 @@
 // Optional guard for a 30 fps source with motion interpolation. Observe
 // real arrivals only, never the requested display grid or generated frames.
 // Each sample reads existing completed GPU timestamps without a queue wait.
+enum { FG_LOAD_WINDOW = 16 };
 typedef struct {
-    uint64_t last, span, probe;
-    unsigned n, late, pairs, slow, ready;
-    int hold;
-    double mean_ms, gpu_ms;
+    uint64_t last, serial, span, shortest, longest;
+    unsigned n, late, pairs, slow, ready, settle;
+    int hold, bypass;
+    double mean_ms, gpu_ms, baseline_ms;
+    const char *reason;
 } fg_load;
 
 // A panel where 30 fps cannot be scheduled exactly (e.g. a 50 Hz panel)
@@ -20,43 +22,80 @@ static inline int fg_load_eligible(int cap, uint64_t refresh) {
     return period >= 32700000 && period <= 34000000;
 }
 
-static inline int fg_load_tick(fg_load *l, int eligible, uint64_t now, double (*read_ms)(void)) {
-    if (!eligible || !l->last || now <= l->last || now - l->last >= 100000000) {
-        *l = (fg_load){.last = eligible ? now : 0, .gpu_ms = -1};
+// 0.8 retried every four seconds even when removing interpolation did
+// nothing for the source rate. Keep generating after an unsuccessful trial
+// until there is a new episode of load. Ignore the first two intervals
+// across a change so draining and priming the history don't bias the test.
+static inline void fg_load_resume(fg_load *l, const char *reason) {
+    l->reason = reason;
+    l->bypass = 1;
+    l->hold = 0;
+    l->ready = 0;
+    l->settle = 2;
+}
+
+static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64_t now, double (*read_ms)(void)) {
+    l->reason = 0;
+    if (!eligible || !l->last || now <= l->last) {
+        int held = l->hold;
+        *l = (fg_load){.last = eligible ? now : 0, .serial = serial, .gpu_ms = -1};
+        if (held) l->reason = eligible ? "clock_reset" : "ineligible";
         return 0;
     }
     uint64_t dt = now - l->last;
-    l->last = now;
-    // Never latch off on stale GPU samples. An unsuccessful trial still
-    // needs two full windows of GPU pressure before suppressing another pair.
-    if (l->hold && now >= l->probe) {
-        *l = (fg_load){.last = now, .gpu_ms = -1};
+    // A skipped source is not a slow frame. Discard partial windows, not
+    // the decision to bypass this episode. Actual pauses call fg_reset.
+    if (dt >= 100000000 || serial != l->serial + 1) {
+        int held = l->hold;
+        *l = (fg_load){.last = now, .serial = serial, .gpu_ms = -1,
+                       .bypass = l->bypass, .baseline_ms = l->baseline_ms, .mean_ms = l->mean_ms};
+        if (held) fg_load_resume(l, "discontinuity");
         return 0;
     }
+    l->last = now;
+    l->serial = serial;
+    if (l->settle) { l->settle--; l->pairs = 0; return l->hold; }
     l->late += dt > 35000000;
+    if (!l->n || dt < l->shortest) l->shortest = dt;
+    if (!l->n || dt > l->longest) l->longest = dt;
     l->span += dt;
-    if (++l->n < 16) return l->hold;
+    if (++l->n < FG_LOAD_WINDOW) return l->hold;
 
-    l->mean_ms = l->span / 16000000.0;
+    // Use the same trimmed interval estimate on both sides. A single
+    // upload stall and the fast catch-up frame do not count as a gain.
+    l->mean_ms = (l->span - l->shortest - l->longest) / ((FG_LOAD_WINDOW - 2) * 1e6);
     l->gpu_ms = read_ms();
-    if (!l->hold) {
-        // Require active interpolation, persistent misses, <28 real fps
-        // and matching GPU load. Ignore a CPU stall or a single slow frame.
+    int cool = l->mean_ms <= 34.5 && l->gpu_ms >= 0 && l->gpu_ms <= 26.5;
+    if (l->bypass) {
+        l->ready = cool && l->pairs >= 4 ? l->ready + 1 : 0;
+        if (l->ready >= 3) {
+            l->ready = 0;
+            l->bypass = 0;
+            l->reason = "rearmed";
+        }
+    } else if (!l->hold) {
         int hot = l->pairs >= 4 && l->late >= 4 && l->mean_ms >= 36.0 && l->gpu_ms >= 28.0;
-        l->slow = hot ? l->slow + 1 : 0;
-        if (l->slow >= 2) {
-            l->hold = 1;
+        if (!hot) l->slow = 0;
+        else if (!l->slow) {
+            l->baseline_ms = l->mean_ms;
+            l->slow = 1;
+        } else {
+            l->baseline_ms = (l->baseline_ms + l->mean_ms) * 0.5;
             l->slow = 0;
-            l->probe = now + 4000000000ull;
+            l->hold = 1;
+            l->settle = 2;
+            l->reason = "trial";
         }
     } else {
-        // Leave room for the extra pass. Two healthy windows avoid toggling
-        // between modes when the cost hovers around the 33.3 ms budget.
-        int cool = l->mean_ms <= 34.5 && l->gpu_ms >= 0 && l->gpu_ms <= 26.5;
-        l->ready = cool ? l->ready + 1 : 0;
-        if (l->ready >= 2) {
-            l->hold = 0;
-            l->ready = 0;
+        // Completed GPU timestamps lag arrivals. Judge the benefit by
+        // source cadence, and use GPU time only to detect spare capacity.
+        if (l->mean_ms > 35.0 || l->baseline_ms - l->mean_ms < 2.0)
+            fg_load_resume(l, "no_gain");
+        else if (!(l->gpu_ms >= 0))
+            fg_load_resume(l, "no_sample");
+        else {
+            l->ready = cool ? l->ready + 1 : 0;
+            if (l->ready >= 2) fg_load_resume(l, "headroom");
         }
     }
     l->span = 0;

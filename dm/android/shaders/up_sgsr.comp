@@ -39,11 +39,39 @@ vec2 edgeDirection(vec4 left, vec4 right) {
     return dir;
 }
 
+#ifndef UP_UNTILED
+// here: the 8x8 workgroup shares just the green component of the original
+// 12-tap footprint. 36 gathers supply a 12x12 patch including its halo.
+// The sampler clamps at the source border. Coordinates are integer texel
+// boundaries, so all four components come from the same texels as before.
+shared float green[12 * 12];
+void loadGreen(vec2 first, vec2 invSize) {
+    int lane = int(gl_LocalInvocationIndex);
+    if (lane < 36) {
+        ivec2 q = 2 * ivec2(lane % 6, lane / 6);
+        vec2 uv = (first + vec2(q) - vec2(0.0, 1.0)) * invSize;
+        vec4 g = textureGather(src, uv, OperationMode);
+        int i = 12 * q.y + q.x;
+        green[i]      = g.w;
+        green[i + 1]  = g.z;
+        green[i + 12] = g.x;
+        green[i + 13] = g.y;
+    }
+}
+#endif
+
 void main() {
     uvec2 up = gl_GlobalInvocationID.xy;                                                         // here: a compute pass
-    if (any(greaterThanEqual(up, pc.size))) return;
     vec2 isz = vec2(textureSize(src, 0));
     vec4 ViewportInfo0 = vec4(1.0 / isz, isz);                                                   // here: from the input's size
+#ifndef UP_UNTILED
+    // Keep the barrier ahead of both the output bounds and contrast tests.
+    vec2 groupUV = (vec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) + 0.5) / vec2(pc.size);
+    vec2 first = floor(groupUV * isz + vec2(-0.5, 0.5));
+    loadGreen(first, ViewportInfo0.xy);
+    barrier();
+#endif
+    if (any(greaterThanEqual(up, pc.size))) return;
     vec2 in_TEXCOORD0 = (vec2(up) + 0.5) / vec2(pc.size);
     float EdgeSharpness = pc.sharp;                                                              // here: a push constant (Qualcomm's sample: 2.0)
     vec4 color;
@@ -53,18 +81,37 @@ void main() {
     vec2 imgCoordPixel = floor(imgCoord);
     vec2 coord = (imgCoordPixel*ViewportInfo0.xy);
     vec2 pl = imgCoord - imgCoordPixel;
-    vec4  left = textureGather(src, coord, OperationMode);
+    vec4 left;
+#ifndef UP_UNTILED
+    // The host only upscales. Allow one extra texel of separation for
+    // rounding at unit scale. If reused for downscaling, any footprint
+    // outside this patch takes the original gathers instead.
+    ivec2 offset = ivec2(imgCoordPixel - first);
+    bool inPatch = all(lessThanEqual(uvec2(offset), uvec2(8u)));
+    int base = 12 * offset.y + offset.x;
+    if (inPatch)
+        left = vec4(green[base+24], green[base+25], green[base+13], green[base+12]);
+    else
+#endif
+        left = textureGather(src, coord, OperationMode);
     float edgeVote = abs(left.z - left.y) + abs(color[OperationMode] - left.y)  + abs(color[OperationMode] - left.z) ;
     if(edgeVote > EdgeThreshold) {
-        coord.x += ViewportInfo0.x;
-
-        vec2 IR_highp_vec2_0 = coord + vec2(ViewportInfo0.x, 0.0);
-        vec4 right = textureGather(src, IR_highp_vec2_0, OperationMode);
-        vec4 upDown;
-        vec2 IR_highp_vec2_1 = coord + vec2(0.0, -ViewportInfo0.y);
-        upDown.xy = textureGather(src, IR_highp_vec2_1, OperationMode).wz;
-        vec2 IR_highp_vec2_2 = coord + vec2(0.0, ViewportInfo0.y);
-        upDown.zw  = textureGather(src, IR_highp_vec2_2, OperationMode).yx;
+        vec4 right, upDown;
+#ifndef UP_UNTILED
+        if (inPatch) {
+            right = vec4(green[base+26], green[base+27], green[base+15], green[base+14]);
+            upDown = vec4(green[base+1], green[base+2], green[base+38], green[base+37]);
+        } else
+#endif
+        {
+            coord.x += ViewportInfo0.x;
+            vec2 IR_highp_vec2_0 = coord + vec2(ViewportInfo0.x, 0.0);
+            right = textureGather(src, IR_highp_vec2_0, OperationMode);
+            vec2 IR_highp_vec2_1 = coord + vec2(0.0, -ViewportInfo0.y);
+            upDown.xy = textureGather(src, IR_highp_vec2_1, OperationMode).wz;
+            vec2 IR_highp_vec2_2 = coord + vec2(0.0, ViewportInfo0.y);
+            upDown.zw = textureGather(src, IR_highp_vec2_2, OperationMode).yx;
+        }
 
         float mean = (left.y+left.z+right.x+right.w)*0.25;
         left = left - vec4(mean);

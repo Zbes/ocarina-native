@@ -61,7 +61,7 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   High about 0.3 ms more at the castle.
 - **Upscaler** and **Anti-aliasing:** the game's own upscaler network by default, as on the Switch 2; Bicubic, Snapdragon GSR and AMD FSR 1 are faster scales.
   Original + FXAA smooths edges after the upscaler. Light FXAA blends in 65% of that result before the HUD. With GSR direct output enabled, supported GPUs use a 32-bit intermediate for Light FXAA.
-  The launcher option Prioritize 30 game FPS can pause 2× frame generation under sustained GPU pressure at the 30 FPS cap. It is off by default and applies at game start.
+  The optional Prioritize 30 game FPS setting applies at game start. At the 30 FPS cap, it briefly pauses 2× interpolation under sustained GPU pressure. If source intervals fail to improve by at least 2 ms to 35 ms or less, it resumes interpolation and waits for load to ease before testing again.
 - **Performance overlay:** off by default; Frame rate shows the frame rate alone, Full adds a frame-time graph, the GPU's time and clock, the CPU, the temperature,
   the battery and the memory. **Overlay transparency** lets the game show through its background: 0 % (the default) a solid block, 100 % the numbers alone,
   with a dark halo that keeps them readable.
