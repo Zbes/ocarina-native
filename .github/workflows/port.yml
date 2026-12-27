@@ -117,7 +117,7 @@ jobs:
           import zipfile,pathlib
           with zipfile.ZipFile('out/port.bin') as apk:
               assert 'res/drawable/launcher.xml' in apk.namelist()
-          assert apk.read('res/drawable/icon.webp') == pathlib.Path('inputs/icon.webp').read_bytes()
+              assert apk.read('res/drawable/icon.webp') == pathlib.Path('inputs/icon.webp').read_bytes()
               assert apk.read('assets/pack/tools.zip') and apk.read('assets/pack/NOTICES.txt') and apk.read('lib/arm64-v8a/libocn_pack.so')
               assert not any(n.endswith(('.nup','.keys','.jks','.pem','.pfx')) for n in apk.namelist())
               assert b'DM_VK_FG' in apk.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
