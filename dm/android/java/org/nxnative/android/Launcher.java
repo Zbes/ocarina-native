@@ -294,9 +294,12 @@ public class Launcher extends Activity {
         root.setPadding(px(margin()), px(small ? 8 : 16), px(margin()), px(small ? 10 : 18));
         LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mark = new ImageView(this);
-        mark.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
-        mark.setBackground(round(WHITE, 10, 0)); mark.setClipToOutline(true);
-        bar.addView(mark, new LinearLayout.LayoutParams(px(34), px(34)));
+        // Use the artwork itself. The system may put the app icon in a mask.
+        Bitmap instrument = ocarina();
+        if (instrument != null) mark.setImageBitmap(instrument);
+        else mark.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+        mark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        bar.addView(mark, new LinearLayout.LayoutParams(px(widthDp() >= 620 ? 46 : 34), px(34)));
         TextView word = text(getApplicationInfo().loadLabel(getPackageManager()).toString(), 18, TEXT, 700);
         word.setLetterSpacing(-0.02f); word.setPadding(px(10), 0, px(8), 0);
         word.setSingleLine(); word.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -690,8 +693,9 @@ public class Launcher extends Activity {
             detail.setGravity(Gravity.CENTER_VERTICAL);
             detail.setPadding(px(16), 0, 0, 0);
         }
-        View image = art(g, 8); image.setElevation(px(4));
-        left.addView(image, new LinearLayout.LayoutParams(px(artSize), px(artSize)));
+        ImageView image = art(g, 8);
+        if (!image.getAdjustViewBounds()) image.setElevation(px(4));
+        left.addView(image, new LinearLayout.LayoutParams(px(artSize), image.getAdjustViewBounds() ? -2 : px(artSize)));
 
         if (portrait) left.addView(detail, new LinearLayout.LayoutParams(0,-2,1));
         TextView name = text(g.name, small || w < 480 ? 16 : 21, TEXT, 700);
@@ -1260,14 +1264,15 @@ public class Launcher extends Activity {
         if (!fill) { d.getPaint().setStyle(android.graphics.Paint.Style.STROKE); d.getPaint().setStrokeWidth(1.6f); d.getPaint().setStrokeCap(android.graphics.Paint.Cap.ROUND); d.getPaint().setStrokeJoin(android.graphics.Paint.Join.ROUND); }
         d.setBounds(0, 0, px(16), px(16)); return d;
     }
-    // The game's icon, rounded, with a hairline edge. A .nup need not carry one (a packer may leave the control data out, as the one this app was made with did):
-    // fall back to the app's own icon, including build_apk.py --icon for a custom build.
-    View art(Game g, float radiusDp) {
+    // Preserve actual game covers. Float the fallback artwork directly on
+    // the parchment, without a second panel, outline or elevation shadow.
+    ImageView art(Game g, float radiusDp) {
         Bitmap bm = BitmapFactory.decodeFile(new File(g.dir, "icon.jpg").getPath());
         if (bm == null && ocarina() != null) {
-            ImageView i = new ImageView(this); i.setImageBitmap(ocarina()); i.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            int pad = px(radiusDp * 0.55f); i.setPadding(pad, pad, pad, pad);
-            i.setBackground(round(INK, radiusDp, 0)); i.setClipToOutline(true); i.setForeground(round(0, radiusDp, LINE));
+            ImageView i = new ImageView(this);
+            i.setImageBitmap(ocarina());
+            i.setAdjustViewBounds(true);
+            i.setScaleType(ImageView.ScaleType.FIT_CENTER);
             return i;
         }
         if (bm == null) {
@@ -1289,14 +1294,21 @@ public class Launcher extends Activity {
             else if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) x.animate().scaleX(1).scaleY(1).setDuration(160).start();
             return false; } });
     }
-    // The ocarina of the app's icon (apk/res/mipmap-*/ic_launcher_fg.png) cut to the drawing itself, for a game without an icon of its own; null in a build
-    // with another icon (build_apk.py --icon), which has no such layer
+    // Custom builds have the original transparent bitmap in drawable/icon.
+    // The default icon's padded foreground is cropped once per activity.
     private Bitmap ocarinaBm; private boolean ocarinaRead;
     Bitmap ocarina() {
         if (ocarinaRead) return ocarinaBm;
         ocarinaRead = true;
         int id = getResources().getIdentifier("ic_launcher_fg", "mipmap", getPackageName());
-        if (id == 0) return null;
+        if (id == 0) {
+            id = getResources().getIdentifier("icon", "drawable", getPackageName());
+            if (id == 0) return null;
+            BitmapFactory.Options opt = new BitmapFactory.Options();
+            opt.inScaled = false;
+            ocarinaBm = BitmapFactory.decodeResource(getResources(), id, opt);
+            return ocarinaBm;
+        }
         android.graphics.drawable.Drawable d = getResources().getDrawableForDensity(id, android.util.DisplayMetrics.DENSITY_XXXHIGH, null);
         if (!(d instanceof android.graphics.drawable.BitmapDrawable)) return null;
         Bitmap b = ((android.graphics.drawable.BitmapDrawable) d).getBitmap();
