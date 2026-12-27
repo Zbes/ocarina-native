@@ -1,0 +1,94 @@
+name: Publish Ocarina Android 0.9
+on:
+  push:
+    branches: [build-0.9]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-0.9
+          run-id: 52062322846
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo 'd097d087c94f440f4992bc1c95ac99c605bf2689b62418fd87a548c8489b78f9  ocarina-native-z-0.9.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-0.9.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-0.9.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='9' versionName='0.9'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '2d2711a487b86fe22585a7e9bd5e2f3bddff8c43'
+          test "$(gh api "$base/git/ref/heads/release/0.9" --jq .object.sha)" = '2d2711a487b86fe22585a7e9bd5e2f3bddff8c43'
+          test "$(gh api "$base/actions/runs/52062322846" --jq .head_sha)" = '48b75c1497a36aa61c3b1066846f575e5caf41bf'
+          test "$(gh api "$base/actions/runs/52062322846" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/17957028248" --jq .digest)" = 'sha256:bce753ccb7f29a63c416277444c9716d5c00047945e03c368722f196c248c7ef'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '0.8'
+          if gh release view 0.9 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "0.9")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 0.9 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/0.9/ocarina-native-z-0.9.apk)** · [사용 가이드](https://github.com/Zbes/ocarina-native/blob/0.9/README.md)
+
+          기존 앱에서 저장하고 게임을 종료한 뒤 런처에서 **업데이트 → 다운로드 → 설치**를 선택하세요. 0.8 위에 바로 설치할 수 있습니다. 기존 앱을 삭제하면 저장 데이터가 사라질 수 있습니다.
+
+          ### 변경 사항
+
+          해상도와 GSR 선명도, 약한 FXAA의 65% 보정 강도를 그대로 유지했습니다.
+
+          1. **원본 30 FPS 우선**을 켠 경우, 고부하에서 프레임 생성을 잠시 멈춰 원본 프레임 시간을 비교합니다. 2ms 이상 단축되고 평균 35ms 이내일 때만 중단을 유지합니다. 효과가 없으면 프레임 생성을 재개하고 부하가 가라앉을 때까지 반복 전환을 막습니다. 30 FPS 제한과 프레임 생성 2배를 함께 써야 하며 기본값은 꺼짐입니다.
+          2. **텍스처 로딩** 시 큰 2D 텍스처의 복사를 보조 스레드 하나와 나눠 처리합니다. 작은 텍스처나 보조 스레드를 사용할 수 없는 경우에는 기존 방식으로 처리합니다.
+          3. **GSR과 FXAA**가 인접 픽셀의 값을 공유해 반복해서 읽는 횟수를 줄였습니다. 두 단계가 직접 연결될 때만 GPU 동기화 범위를 좁혔습니다.
+
+          ### 검증 범위
+
+          - 720p에서 1080p로 확대하는 경우를 포함한 소프트웨어 Vulkan 테스트에서 GSR, FXAA와 GSR + 약한 FXAA의 출력이 0.8과 바이트 단위로 일치했습니다.
+          - ARM64 에뮬레이션, 텍스처 복사 및 예외 처리, 프레임 생성 중단과 복귀, Android 14 가상 기기에서 0.8 덮어 설치, 한국어 설정 유지, 위젯 실행을 확인했습니다.
+          - Y700 실기의 도시 구간 프레임, 발열, 전력 변화는 아직 측정하지 않았습니다. 같은 전력 모드와 동선에서 원본 FPS와 생성 프레임을 포함한 표시 FPS를 구분해 비교해 주세요.
+
+          본인 소유의 게임 파일이 필요합니다. APK에 게임 데이터는 포함되어 있지 않습니다.
+
+          ### English
+
+          Save and quit, then install over 0.8 or use **Update** in the launcher. This release keeps the existing resolution, sharpening and Light FXAA blend. The optional 30 FPS guard measures the benefit of pausing 2× interpolation before it keeps the pause. Large texture copies can use one helper thread. GSR and FXAA share samples within each workgroup.
+
+          The Vulkan reference tests produced byte-identical output to 0.8 on the tested inputs. The signed upgrade was checked on an Android 14 emulator. Y700 performance and power consumption still need device measurements. Game data is not included.
+
+          [Upstream](https://github.com/steinpdh/ocarina-native) · [Build and tests](https://github.com/Zbes/ocarina-native/blob/0.9/docs/BUILD-Z.md)
+          NOTES
+          gh release create 0.9 delivery/ocarina-native-z-0.9.apk --target 2d2711a487b86fe22585a7e9bd5e2f3bddff8c43 --title 'Ocarina Android 0.9' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="0.9" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:d097d087c94f440f4992bc1c95ac99c605bf2689b62418fd87a548c8489b78f9" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="0.9" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:d097d087c94f440f4992bc1c95ac99c605bf2689b62418fd87a548c8489b78f9" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/0.9 --jq .object.sha)" = '2d2711a487b86fe22585a7e9bd5e2f3bddff8c43'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/0.9/ocarina-native-z-0.9.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/0.9/ocarina-native-z-0.9.apk' -o /tmp/public.apk
+          echo 'd097d087c94f440f4992bc1c95ac99c605bf2689b62418fd87a548c8489b78f9  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
