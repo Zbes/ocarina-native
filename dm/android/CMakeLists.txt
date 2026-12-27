@@ -59,12 +59,16 @@ file(MAKE_DIRECTORY ${GEN}/shaders)
 set(SHADER_INC)
 # up_*.comp: the upscalers in place of a game's network (gfx_vk_upsq.inc); up_easu.comp includes AMD's FSR 1 headers (dm/third_party/fidelityfx-fsr1)
 foreach(s ds_copy.vert ds_copy_export.frag ds_copy_bits.frag bc_decode.comp gmem_test.comp gmem_test_noptr.comp gmem_probe.comp upscale_square.comp ndve_resample.comp
-          up_bicubic.comp up_sgsr.comp up_easu.comp up_rcas.comp up_fxaa.comp hud.vert hud.frag fg_flow.comp fg_warp.comp)
+          up_bicubic.comp up_sgsr.comp up_easu.comp up_rcas.comp up_fxaa.comp hud.vert hud.frag compose.frag fg_flow.comp fg_warp.comp)
   add_custom_command(OUTPUT ${GEN}/shaders/${s}.inc
     COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c -I ${DM}/third_party/fidelityfx-fsr1 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s} -o ${GEN}/shaders/${s}.inc
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
   list(APPEND SHADER_INC ${GEN}/shaders/${s}.inc)
 endforeach()
+add_custom_command(OUTPUT ${GEN}/shaders/fg_legacy.comp.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_LEGACY=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_flow.comp -o ${GEN}/shaders/fg_legacy.comp.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_flow.comp)
+list(APPEND SHADER_INC ${GEN}/shaders/fg_legacy.comp.inc)
 add_custom_command(OUTPUT ${GEN}/shaders/fg_warp8.comp.inc
   COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_UNORM=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp -o ${GEN}/shaders/fg_warp8.comp.inc
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp)

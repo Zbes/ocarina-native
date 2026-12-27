@@ -329,9 +329,12 @@ static VkCommandPool g_cpool; static VkCommandBuffer g_cb; static VkBuffer g_stg
 // The submit fence protects the acquire semaphore. The compositor may
 // still be waiting on a render-finished semaphore after that fence. Reuse
 // each only when the matching swapchain image is acquired again.
+static VkCommandBuffer fg_prefix;
+static VkFence g_copy_fence;
 static VkFence g_fence; static VkSemaphore g_acq, g_done[8];
 static int g_submit_broken, g_async_fence; // status or FG history still in flight
 static void fg_window_down(void);
+static void compose_down(void);
 static char g_vk_why[160];   // the call that failed last, for the fallback's line (vk_window_first)
 static int vk_bad(const char *call, VkResult r) {
     LOG("[RED] Vulkan: %s = %d", call, r);
@@ -380,6 +383,10 @@ static int vk_init(void) {   // the NVN replay's device (gfx_vk.c vkb): the wind
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     VKC(vkAllocateCommandBuffers(g_dev, &ca, &g_cb));
     VkFenceCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}; VKC(vkCreateFence(g_dev, &fc, NULL, &g_fence));
+    // Keep the one-submit path on allocation failure or explicit opt-out.
+    const char *split=getenv("DM_VK_FG_SPLIT");
+    if ((!split || strcmp(split,"0")) && vkAllocateCommandBuffers(g_dev,&ca,&fg_prefix)==VK_SUCCESS &&
+        vkCreateFence(g_dev,&fc,NULL,&g_copy_fence)!=VK_SUCCESS) fg_prefix=VK_NULL_HANDLE;
     VkSemaphoreCreateInfo sc = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VKC(vkCreateSemaphore(g_dev, &sc, NULL, &g_acq));
     return 1;
 }
@@ -446,6 +453,9 @@ static int vk_window_up(ANativeWindow *w) {
 static void vk_front_down(void) {   // everything vk_init and vk_window_up made, so the device can be made again (vk_window_first)
     vk_window_down();
     if (g_dev) {
+        compose_down();
+        if (g_copy_fence) vkDestroyFence(g_dev,g_copy_fence,NULL);
+        fg_prefix=VK_NULL_HANDLE; g_copy_fence=VK_NULL_HANDLE;
         if (g_acq) vkDestroySemaphore(g_dev, g_acq, NULL);
         if (g_fence) vkDestroyFence(g_dev, g_fence, NULL);
         if (g_cpool) vkDestroyCommandPool(g_dev, g_cpool, NULL);   // and g_cb with it
@@ -964,6 +974,7 @@ static void hud_window_down(void) {   // vk_window_down: the swapchain's images 
         g_hud_fb[i] = VK_NULL_HANDLE; g_hud_view[i] = VK_NULL_HANDLE;
     }
 }
+#include "gfx_vk_compose.inc"
 static int hud_blend_ready(void) {   // -> 1: the render pass and pipeline for the swapchain's format are made
     if (g_hud_blend_bad) return 0;
     if (g_hud_dev != g_dev) {   // a device made anew (vkb_fallback): the old one's objects went with it
@@ -971,6 +982,7 @@ static int hud_blend_ready(void) {   // -> 1: the render pass and pipeline for t
         memset(g_hud_view, 0, sizeof g_hud_view); memset(g_hud_fb, 0, sizeof g_hud_fb); g_hud_dev = g_dev;
     }
     if (g_hud_pipe && g_hud_rp_fmt == g_fmt) return 1;
+    compose_down();
     hud_window_down();   // framebuffers of the render pass that goes
     if (g_hud_pipe) { vkDestroyPipeline(g_dev, g_hud_pipe, NULL); g_hud_pipe = VK_NULL_HANDLE; }
     if (g_hud_rp) { vkDestroyRenderPass(g_dev, g_hud_rp, NULL); g_hud_rp = VK_NULL_HANDLE; }
@@ -988,7 +1000,8 @@ static int hud_blend_ready(void) {   // -> 1: the render pass and pipeline for t
         VkDescriptorSetAllocateInfo da = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_hud_dp, .descriptorSetCount = 1, .pSetLayouts = &g_hud_dsl};
         if (r == VK_SUCCESS) r = vkAllocateDescriptorSets(g_dev, &da, &g_hud_ds);
     }
-    if (r == VK_SUCCESS) {   // LOAD keeps the picture; left ready to present
+    // The attachment and subpass also describe the optional clear pass.
+    {   // LOAD keeps the picture; left ready to present
         VkAttachmentDescription at = {.format = g_fmt, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
@@ -997,9 +1010,8 @@ static int hud_blend_ready(void) {   // -> 1: the render pass and pipeline for t
         VkSubpassDependency dep = {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, 0};
         VkRenderPassCreateInfo rp = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &at, .subpassCount = 1, .pSubpasses = &sp,
                                      .dependencyCount = 1, .pDependencies = &dep};
-        r = vkCreateRenderPass(g_dev, &rp, NULL, &g_hud_rp);
-    }
-    if (r == VK_SUCCESS) {
+        if (r == VK_SUCCESS) r = vkCreateRenderPass(g_dev, &rp, NULL, &g_hud_rp);
+        if (r == VK_SUCCESS) {
         VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
         VkShaderModuleCreateInfo mv = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof k_hud_vs, .pCode = k_hud_vs},
                                  mf = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof k_hud_fs, .pCode = k_hud_fs};
@@ -1023,9 +1035,11 @@ static int hud_blend_ready(void) {   // -> 1: the render pass and pipeline for t
                 .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &ds,
                 .layout = g_hud_pl, .renderPass = g_hud_rp, .subpass = 0};
             r = vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &g_hud_pipe);
+            if (r == VK_SUCCESS && g_fmt == VK_FORMAT_R8G8B8A8_UNORM) compose_create(rp,gp);
         }
         if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
         if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
+        }
     }
     if (r != VK_SUCCESS || !g_hud_pipe) {
         g_hud_blend_bad = 1; g_hud_up = 0;   // uploaded again in the copy's form
@@ -1056,11 +1070,13 @@ static jlong JNICALL n_prewarm(JNIEnv *e, jclass c) {
 static void hud_note_frame(void) { uint64_t t = mono_ns(); if (g_ft_last && t - g_ft_last < 5000000000ull) { g_ft[atomic_load(&g_ft_n) % HUD_FT] = (float)((t - g_ft_last) / 1e6); atomic_fetch_add(&g_ft_n, 1); } g_ft_last = t; }
 // in frame_draw, after the frame's blit (the image in TRANSFER_DST_OPTIMAL); the last present's draw is done (its fence was waited for).
 // -> 1: the block was blended in and the image left ready to present (the render pass's final layout); 0: the image still in TRANSFER_DST_OPTIMAL
-static int hud_draw(uint32_t idx) {
+static int hud_draw(uint32_t idx, VkImageView image, VkSampler sampler, VkRect2D picture, int flip) {
     pthread_mutex_lock(&g_hud_mu);
     int w = g_hud_w, h = g_hud_h; if (w > (int)g_ext2.width) w = (int)g_ext2.width; if (h > (int)g_ext2.height) h = (int)g_ext2.height;
     if (w <= 0 || h <= 0 || idx >= 8) { pthread_mutex_unlock(&g_hud_mu); return 0; }
     int blend = hud_blend_ready();
+    // A failed composition probe must record nothing: the caller still blits.
+    if (image && (!blend || !g_mix.pipe)) { pthread_mutex_unlock(&g_hud_mu); return 0; }
     VkDeviceSize need = (VkDeviceSize)g_hud_w * (VkDeviceSize)g_hud_h * 4;
     if (need > g_hud_bcap) {
         if (g_hud_buf) { vkDestroyBuffer(g_dev, g_hud_buf, NULL); vkFreeMemory(g_dev, g_hud_mem, NULL); g_hud_buf = VK_NULL_HANDLE; g_hud_mem = VK_NULL_HANDLE; g_hud_map = NULL; g_hud_bcap = 0; }
@@ -1126,7 +1142,15 @@ static int hud_draw(uint32_t idx) {
     vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);   // after the clear and the blit
     VkRect2D area = {{0, 0}, {(uint32_t)w, (uint32_t)h}};   // the block's rectangle alone: the rest of the picture is neither loaded nor stored
     VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_hud_rp, .framebuffer = g_hud_fb[idx], .renderArea = area};
+    VkClearValue black = {.color={{0,0,0,1}}};
+    if (image) {
+        compose_source(image,sampler);
+        rb.renderPass=g_mix.rp;
+        rb.renderArea.extent=g_ext2;
+        rb.clearValueCount=1; rb.pClearValues=&black;
+    }
     vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    if (image) compose_draw(picture,flip);
     vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_hud_pipe);
     vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_hud_pl, 0, 1, &g_hud_ds, 0, NULL);
     VkViewport v = {0, 0, (float)w, (float)h, 0, 1}; vkCmdSetViewport(g_cb, 0, 1, &v); vkCmdSetScissor(g_cb, 0, 1, &area);
@@ -1260,7 +1284,7 @@ static int fg_timeout(void) {
 // Group statistics after unlocking the source, excluding generated outputs.
 static struct present_stats {
     uint64_t start, last, gap, fence, acquire, record, queue, present, finish;
-    unsigned count, slow, timeout, direct, retries, fence_busy;
+    unsigned count, slow, timeout, direct, retries, fence_busy, composed, split;
 } ps;
 
 static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_start, uint64_t acquired, uint64_t submit_start,
@@ -1281,6 +1305,7 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         "prev_fence_ms=%.2f acquire_ms=%.2f record_ms=%.2f submit_ms=%.2f present_ms=%.2f finish_ms=%.2f",
         vk_driver_name() ? "custom" : "system", ps.count, ps.gap*1e-6, ps.slow, ps.timeout, ps.direct,
         ps.fence*to_ms, ps.acquire*to_ms, ps.record*to_ms, ps.queue*to_ms, ps.present*to_ms, ps.finish*to_ms);
+    LOG("[perf] composed_outputs=%u split_copies=%u",ps.composed,ps.split);
     LOG("[perf] swap_images=%u timing=%d display_gaps=%u display_fps=%.2f display_gap_max_ms=%.1f "
         "display_over50=%u fg_acquire_retries=%u async_fence_timeouts=%u",
         g_nimg, (int)vkb()->has_display_timing, scan.gaps, scan.total ? scan.gaps*1e9/scan.total : 0.0,
@@ -1352,42 +1377,60 @@ static int frame_draw(void) {
     int cw = fr.crop[2] > 0 ? fr.crop[2] : (int)fr.w, ch = fr.crop[3] > 0 ? fr.crop[3] : (int)fr.h;
     double sx = (double)g_ext2.width / cw, sy = (double)g_ext2.height / ch, sc = sx < sy ? sx : sy;
     int dw = (int)(cw * sc), dh = (int)(ch * sc), dx = ((int)g_ext2.width - dw) / 2, dy = ((int)g_ext2.height - dh) / 2;
-    if (dw!=(int)g_ext2.width || dh!=(int)g_ext2.height) {
-        VkClearColorValue black = {{0, 0, 0, 1}}; VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(g_cb, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
-        vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    int drawn=0, direct=0;
+    VkRect2D picture={{dx,dy},{(uint32_t)dw,(uint32_t)dh}};
+    if ((generated || extra) && fg.compact && g_fmt==VK_FORMAT_R8G8B8A8_UNORM &&
+        !fr.crop[0] && !fr.crop[1] && dw>0 && dh>0 && (uint32_t)cw==fg.w && (uint32_t)ch==fg.h) {
+        VkImageView src=generated ? fg.mid.view : fg.history[fg.index].view;
+        drawn=hud_draw(idx,src,fg.sampler,picture,fr.flip);
+        ps.composed+=drawn;
     }
-    VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{fr.crop[0], fr.crop[1], 0}, {fr.crop[0] + cw, fr.crop[1] + ch, 1}},
-                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
-    if (fr.flip) { bl.srcOffsets[0].y = fr.crop[1] + ch; bl.srcOffsets[1].y = fr.crop[1]; }   // the window image is stored bottom-up (NVN's lower-left origin)
-    // Use the original filtered blit on the system driver, including 1:1.
-    int direct = 0;
-    if (!generated && !fr.flip && fr.fmt==g_fmt && cw==dw && ch==dh && vk_driver_name() &&
-        fr.crop[0]>=0 && fr.crop[1]>=0 && (int64_t)fr.crop[0]+cw<=fr.w && (int64_t)fr.crop[1]+ch<=fr.h) {
-        direct=1;
-        VkImageCopy cp={.srcSubresource=bl.srcSubresource,.srcOffset=bl.srcOffsets[0],.dstSubresource=bl.dstSubresource,
-            .dstOffset=bl.dstOffsets[0],.extent={(uint32_t)dw,(uint32_t)dh,1}};
-        vkCmdCopyImage(g_cb,fr.img,VK_IMAGE_LAYOUT_GENERAL,g_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cp);
-    } else {
-        vkCmdBlitImage(g_cb, generated ? fg.mid.img : fr.img, VK_IMAGE_LAYOUT_GENERAL, g_img[idx],
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+    if (!drawn) {
+        if (dw!=(int)g_ext2.width || dh!=(int)g_ext2.height) {
+            VkClearColorValue black = {{0, 0, 0, 1}}; VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(g_cb, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+            VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+            vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
+        VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{fr.crop[0], fr.crop[1], 0}, {fr.crop[0] + cw, fr.crop[1] + ch, 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
+        if (fr.flip) { bl.srcOffsets[0].y = fr.crop[1] + ch; bl.srcOffsets[1].y = fr.crop[1]; }   // the window image is stored bottom-up (NVN's lower-left origin)
+        // Use the original filtered blit on the system driver, including 1:1.
+        if (!generated && !fr.flip && fr.fmt==g_fmt && cw==dw && ch==dh && vk_driver_name() &&
+            fr.crop[0]>=0 && fr.crop[1]>=0 && (int64_t)fr.crop[0]+cw<=fr.w && (int64_t)fr.crop[1]+ch<=fr.h) {
+            direct=1;
+            VkImageCopy cp={.srcSubresource=bl.srcSubresource,.srcOffset=bl.srcOffsets[0],.dstSubresource=bl.dstSubresource,
+                .dstOffset=bl.dstOffsets[0],.extent={(uint32_t)dw,(uint32_t)dh,1}};
+            vkCmdCopyImage(g_cb,fr.img,VK_IMAGE_LAYOUT_GENERAL,g_img[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cp);
+        } else {
+            vkCmdBlitImage(g_cb, generated ? fg.mid.img : fr.img, VK_IMAGE_LAYOUT_GENERAL, g_img[idx],
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        }
+        drawn=hud_draw(idx,VK_NULL_HANDLE,VK_NULL_HANDLE,picture,0);
     }
-    int drawn = hud_draw(idx);
     if (!extra) hud_note_frame();   // Keep the graph in game frames, never synthetic FPS.
     if (!drawn) {   // (its render pass leaves the image ready to present)
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0; b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     }
     vkEndCommandBuffer(g_cb);
-    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &g_cb,
                        .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done[idx]};
     vs_read(); uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
     uint64_t submit_start = mono_ns();
     pthread_mutex_lock(&vkb()->qmu);
-    VkResult submit = vkQueueSubmit(g_q, 1, &si, g_fence);
+    int split=generated && fg_split;
+    VkResult submit=VK_SUCCESS;
+    int copy_pending=0;
+    if (split) {
+        VkSubmitInfo prefix={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&fg_prefix};
+        submit=vkResetFences(g_dev,1,&g_copy_fence);
+        if (submit==VK_SUCCESS) submit=vkQueueSubmit(g_q,1,&prefix,g_copy_fence);
+        copy_pending=submit==VK_SUCCESS;
+    }
+    if (submit==VK_SUCCESS) submit=vkQueueSubmit(g_q,1,&si,g_fence);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = vkb()->has_display_timing ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done[idx], .swapchainCount = 1,
                            .pSwapchains = &g_sc, .pImageIndices = &idx};
     uint64_t queued = mono_ns();
@@ -1395,6 +1438,8 @@ static int frame_draw(void) {
     pthread_mutex_unlock(&vkb()->qmu);
     uint64_t presented = mono_ns();
     if (submit != VK_SUCCESS) {
+        // A successful prefix still owns the source if the second submit fails.
+        if (copy_pending) vkWaitForFences(g_dev,1,&g_copy_fence,1,UINT64_MAX);
         // A failed submit leaves the reset fence unsignalled forever.
         g_submit_broken=1;
         vk_bad("vkQueueSubmit",submit);
@@ -1411,7 +1456,8 @@ static int frame_draw(void) {
         if (extra) g_async_fence=1;
         else {
             // The source texture belongs to replay until this copy completes.
-            VkResult wait=vkWaitForFences(g_dev,1,&g_fence,1,UINT64_MAX);
+            VkResult wait=vkWaitForFences(g_dev,1,split ? &g_copy_fence : &g_fence,1,UINT64_MAX);
+            if (split) { ps.split++; g_async_fence=1; }
             if (wait!=VK_SUCCESS) {
                 g_submit_broken=1;
                 vk_bad("vkWaitForFences",wait); vk_driver_lost(wait);

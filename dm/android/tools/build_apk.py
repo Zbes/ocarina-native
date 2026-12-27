@@ -64,7 +64,8 @@ def main():
     ap.add_argument('-o', '--out', required=True)
     ap.add_argument('--label', help="the app's name in the launcher (default: Ocarina Android, app_label)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG, PNG or WebP (the game's icon.jpg)")
     ap.add_argument('--build-tools', default='36.0.0'); ap.add_argument('--platform', default='android-35')
-    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.4 otherwise)")
+    ap.add_argument('--icon-aspect',type=float,help="width / height of a landscape icon to center in an adaptive background (e.g. 500/305 = 1.63934)")
+    ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's 0.5 otherwise)")
     a = ap.parse_args()
     for so in a.so:
         n = os.path.basename(so)
@@ -90,8 +91,24 @@ def main():
             ext = os.path.splitext(a.icon)[1].lower()
             if ext not in ('.jpg', '.jpeg', '.png', '.webp'): sys.exit(f'--icon must be a JPEG, PNG or WebP: {a.icon}')
             rd = os.path.join(d, 'res', 'drawable'); os.makedirs(rd); shutil.copyfile(a.icon, os.path.join(rd, 'icon' + ('.jpg' if ext == '.jpeg' else ext)))
+            if a.icon_aspect:
+                if not 1 <= a.icon_aspect <= 4: sys.exit('--icon-aspect expects a landscape aspect ratio between 1 and 4')
+                # Keep even the corners inside Android's 66dp safe circle.
+                half = 29.5 / (1 + a.icon_aspect ** -2) ** .5
+                x, y = 50 - half, 50 - half / a.icon_aspect
+                with open(os.path.join(rd, 'launcher.xml'),'w',encoding='utf-8') as xml:
+                    xml.write(f'''<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background><shape android:shape="rectangle"><solid android:color="#FFF2D7"/></shape></background>
+    <foreground>
+        <inset android:insetLeft="{x:.4f}%" android:insetRight="{x:.4f}%"
+               android:insetTop="{y:.4f}%" android:insetBottom="{y:.4f}%">
+            <bitmap android:src="@drawable/icon" android:gravity="fill" android:filter="true"/>
+        </inset>
+    </foreground>
+</adaptive-icon>''')
             run(aapt2, 'compile', '--dir', os.path.join(d, 'res'), '-o', os.path.join(d, 'res.zip')); res = ['-R', os.path.join(d, 'res.zip'), '--auto-add-overlay']
-            attrs += ' android:icon="@drawable/icon" android:roundIcon="@drawable/icon"'
+            name = '@drawable/launcher' if a.icon_aspect else '@drawable/icon'
+            attrs += f' android:icon="{name}" android:roundIcon="{name}"'
         else:   # the app's own adaptive icon (apk/res: the ocarina on cream, with a one-colour layer for themed icons)
             run(aapt2, 'compile', '--dir', os.path.join(HERE, '..', 'apk', 'res'), '-o', os.path.join(d, 'res.zip')); res = ['-R', os.path.join(d, 'res.zip'), '--auto-add-overlay']
             attrs += ' android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"'

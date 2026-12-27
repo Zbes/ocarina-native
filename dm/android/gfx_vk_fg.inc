@@ -4,6 +4,9 @@
 static const uint32_t fg_flow_code[] =
 #include "shaders/fg_flow.comp.inc"
 ;
+static const uint32_t fg_legacy_code[] =
+#include "shaders/fg_legacy.comp.inc"
+;
 static const uint32_t fg_warp_code[] =
 #include "shaders/fg_warp.comp.inc"
 ;
@@ -81,7 +84,7 @@ static int fg_make_image(fg_image *out, VkFormat fmt, int mid) {
     if ((props.optimalTilingFeatures & need) != need) return 0;
     VkImageCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType=VK_IMAGE_TYPE_2D, .format=fmt,
         .extent={fg.w, fg.h, 1}, .mipLevels=1, .arrayLayers=1, .samples=VK_SAMPLE_COUNT_1_BIT, .tiling=VK_IMAGE_TILING_OPTIMAL,
-        .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (mid ? VK_IMAGE_USAGE_STORAGE_BIT :
+        .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (mid ? VK_IMAGE_USAGE_STORAGE_BIT | (fg.compact ? VK_IMAGE_USAGE_SAMPLED_BIT : 0) :
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)};
     if (vkCreateImage(g_dev, &ci, NULL, &out->img) != VK_SUCCESS) return 0;
     VkMemoryRequirements req;
@@ -135,7 +138,13 @@ static int fg_setup_format(VkFormat fmt, uint32_t w, uint32_t h, int compact) {
     if (vkCreateDescriptorSetLayout(g_dev,&lc,NULL,&fg.layout) != VK_SUCCESS) return 0;
     VkPipelineLayoutCreateInfo pl = {.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount=1, .pSetLayouts=&fg.layout};
     if (vkCreatePipelineLayout(g_dev,&pl,NULL,&fg.pl) != VK_SUCCESS) return 0;
-    if (!fg_pipeline(fg_flow_code,sizeof fg_flow_code,&fg.flow) || !fg_pipeline(
+    const char *shared = getenv("DM_VK_FG_SHARED");
+    int cached = (!shared || strcmp(shared,"0")) && fg_pipeline(fg_flow_code,sizeof fg_flow_code,&fg.flow);
+    if (!cached && !fg_pipeline(fg_legacy_code,sizeof fg_legacy_code,&fg.flow)) return 0;
+#ifdef __ANDROID__
+    LOG("[fg] shared_grid=%d",cached);
+#endif
+    if (!fg_pipeline(
         compact ? fg_warp8_code : fg_warp_code, compact ? sizeof fg_warp8_code : sizeof fg_warp_code, &fg.warp)) return 0;
     VkDescriptorPoolSize sizes[] = {{texture,4},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2}};
     VkDescriptorPoolCreateInfo dp = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .poolSizeCount=3, .pPoolSizes=sizes, .maxSets=2};
@@ -168,14 +177,42 @@ static int fg_setup(VkFormat fmt, uint32_t w, uint32_t h) {
     }
     return fg_setup_format(fmt,w,h,0);
 }
-static void fg_barrier(fg_image *a, VkPipelineStageFlags dst, VkAccessFlags access) {
+static void fg_barrier_on(VkCommandBuffer cb, fg_image *a, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkImageMemoryBarrier b = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask=a->ready ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0, .dstAccessMask=access,
         .oldLayout=a->ready ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, .newLayout=VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
         .image=a->img, .subresourceRange=fg_all};
-    vkCmdPipelineBarrier(g_cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,dst,0,0,NULL,0,NULL,1,&b);
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,dst,0,0,NULL,0,NULL,1,&b);
     a->ready=1;
+}
+static void fg_barrier(fg_image *a,VkPipelineStageFlags dst,VkAccessFlags access) {
+    fg_barrier_on(g_cb,a,dst,access);
+}
+
+// Optional prefix submit on the same queue. The game's image is only
+// referenced here. The second submission reads private images exclusively.
+static VkCommandBuffer fg_prefix;
+static int fg_split;
+static void fg_capture(VkCommandBuffer cb, VkImage src, fg_image *current) {
+    VkMemoryBarrier mb={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&mb,0,NULL,0,NULL);
+    fg_barrier_on(cb,current,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageSubresourceLayers layer={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+    VkImageCopy copy={.srcSubresource=layer, .srcOffset={fg.left,fg.top,0},
+        .dstSubresource=layer, .extent={fg.w,fg.h,1}};
+    vkCmdCopyImage(cb,src,VK_IMAGE_LAYOUT_GENERAL,current->img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+}
+static int fg_capture_prefix(VkImage src,fg_image *current) {
+    if (!fg_prefix || !fg.valid) return 0;
+    VkCommandBufferBeginInfo bi={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (vkResetCommandBuffer(fg_prefix,0)!=VK_SUCCESS || vkBeginCommandBuffer(fg_prefix,&bi)!=VK_SUCCESS) return 0;
+    int ready=current->ready;
+    fg_capture(fg_prefix,src,current);
+    if (vkEndCommandBuffer(fg_prefix)==VK_SUCCESS) return 1;
+    current->ready=ready;
+    return 0;
 }
 // The source rectangle passed to vkCmdBlitImage is in image coordinates,
 // even for bottom-up pictures. Never turn an invalid crop into a GPU copy.
@@ -198,11 +235,8 @@ static int fg_record(VkImage src, uint32_t w, uint32_t h, int crop[4], int flip)
     }
     unsigned i = fg.index ^= 1u;
     fg_image *current=&fg.history[i];
-    fg_barrier(current,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkImageSubresourceLayers layer={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    VkImageCopy copy={.srcSubresource=layer, .srcOffset={fg.left,fg.top,0},
-        .dstSubresource=layer, .extent={fg.w,fg.h,1}};
-    vkCmdCopyImage(g_cb,src,VK_IMAGE_LAYOUT_GENERAL,current->img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+    fg_split=fg_capture_prefix(src,current);
+    if (!fg_split) fg_capture(g_cb,src,current);
     fg_barrier(current,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT);
     if (!fg.valid) { fg.valid=1; return 0; }
     crop[0]=crop[1]=0;   // flip is applied once at presentation, as for a seed

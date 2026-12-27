@@ -948,6 +948,13 @@ static void gpu_fault_log(VkResult r) {   // once, from whichever thread sees th
 // DM_VK_REFUSE_SUBMIT=n (env.txt), to test this: the nth submission is refused with -3 as that one was, and its fence alone goes; -n refuses that too
 static int refuse_at(void) { static int v = -1; static int n; if (v < 0) { const char *e = getenv("DM_VK_REFUSE_SUBMIT"); n = e ? atoi(e) : 0; v = 1; } return n; }
 static _Atomic uint64_t g_q_subs, g_q_done;   // chunks handed to the queue (submit_or_fence) and completed (chunk_thread): the GPU has nothing of the replay's to run while they are equal (dm_sprof_tag)
+// A scheduling hint only. Use the existing atomic counters, never the mutex-protected
+// FIFO. A stale snapshot can only affect the optional early signal.
+static inline int rq_gpu_shallow(void) {
+    uint64_t done = atomic_load_explicit(&g_q_done, memory_order_relaxed);
+    uint64_t submitted = atomic_load_explicit(&g_q_subs, memory_order_relaxed);
+    return submitted >= done && submitted - done <= 1;
+}
 static VkResult submit_or_fence(VkCommandBuffer cb, VkFence f, const char *who, uint64_t *ts) {   // ts: when vkQueueSubmit was called and returned (the timeline), or NULL
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = cb ? 1u : 0u, .pCommandBuffers = &cb};
     static long nsub; int ra = refuse_at();
@@ -2888,8 +2895,10 @@ static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER; static int32_t g_h
 static void hint_note(void) {   // the calling thread works on this frame (once per thread and frame)
     static __thread uint64_t seen; uint64_t g = atomic_load_explicit(&g_hint_gen, memory_order_relaxed);
     if (seen == g) return;
-    seen = g; int32_t t = gettid();
+    int32_t t = gettid();
     pthread_mutex_lock(&g_hint_mu);
+    // A present may have rotated the list while this thread waited for the lock.
+    seen = atomic_load_explicit(&g_hint_gen, memory_order_relaxed);
     int i = 0; while (i < g_hint_ntid && g_hint_tid[i] != t) i++;
     if (i == g_hint_ntid && i < 4) g_hint_tid[g_hint_ntid++] = t;
     pthread_mutex_unlock(&g_hint_mu);
@@ -2908,10 +2917,8 @@ double mtl_gpu_ms(uint64_t f);   // (below)
 // Whether the GPU holds the frame: its busy time in the newest frame measured (mtl_gpu_ms, as ul_tick takes it) above the target, and once it is, until it falls under 90% of it.
 // Only then does the frame end at the GPU's: with room to spare the GPU's tail after the replay's last submit is set by its own clock, which its governor lowers to fill the frame
 // (Ocarina of Time's title on the Odin 3: 8.7 ms at 160 MHz in a 16.7 ms frame), not by the CPU's, and counted it kept cpu0-5 at 2.23 GHz for nothing (4.3 W against 4.0)
-static int hint_gpu_held(uint64_t target) {
+static int hint_gpu_held(uint64_t target, double g) {
     static int held; static unsigned nlog;
-    uint64_t f = atomic_load(&g_cur_frame); double g = -1;
-    for (uint64_t k = 1; k <= 8 && f >= k && g < 0; k++) g = mtl_gpu_ms(f - k);
     if (g < 0 || !target) return held;
     double t = target / 1e6; int h = held ? g > 0.9 * t : g > t;
     if (h != held && nlog++ < 16) LOG("[vk] the GPU %s the frame (%.2f ms busy against the performance hint's target of %.2f ms): the hint's frame ends at %s%s", h ? "holds" : "no longer holds",
@@ -2921,17 +2928,22 @@ static int hint_gpu_held(uint64_t target) {
 static void hint_frame(uint64_t now, uint64_t from) {   // the present thread, before its pacing sleep; from: when the last one ended (0 = no present yet)
     void dm_android_hint_frame(uint64_t work_ns, uint64_t start_ns, uint64_t cpu_ns, uint64_t gpu_ns, const int32_t *tids, int n, uint64_t hold_ns, int thermal, int gpu_held);
     uint64_t nvn_fstep_hold(int *k, int *kmin, int *thermal);
-    int32_t t[4]; pthread_mutex_lock(&g_hint_mu); int n = g_hint_ntid; memcpy(t, g_hint_tid, sizeof t); g_hint_ntid = 0; pthread_mutex_unlock(&g_hint_mu);
+    int32_t t[4]; pthread_mutex_lock(&g_hint_mu);
+    int n = g_hint_ntid; memcpy(t, g_hint_tid, (size_t)n * sizeof *t); g_hint_ntid = 0;
     atomic_fetch_add_explicit(&g_hint_gen, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&g_hint_mu);
     uint64_t paced = atomic_exchange_explicit(&g_hint_paced, 0, memory_order_relaxed), span = from && now > from ? now - from : 0;
     int k, kmin, th; uint64_t vs = nvn_fstep_hold(&k, &kmin, &th), hold = vs ? (uint64_t)(FSTEP_FIT * (k - 1 > kmin ? k - 1 : kmin) * (double)vs) : 0;
     uint64_t work = span > paced && span < 1000000000ull ? span - paced : 0;   // a second or more since the last present (loading, the app in the background) is no frame
     uint64_t cpu = work, gns = 0;   // for Android 15's report (plat_android.c hint_gpu_time_on): the CPU's part, to the present, and the newest measured frame's GPU time
-    { uint64_t f = atomic_load(&g_cur_frame); double g = -1; for (uint64_t k = 1; k <= 8 && f >= k && g < 0; k++) g = mtl_gpu_ms(f - k); if (g > 0) gns = (uint64_t)(g * 1e6); }
+    // Share the same sample for the Android work report and the hold decision.
+    uint64_t f = atomic_load(&g_cur_frame); double g = -1;
+    for (uint64_t j = 1; j <= 8 && f >= j && g < 0; j++) g = mtl_gpu_ms(f - j);
+    if (g > 0) gns = (uint64_t)(g * 1e6);
     int held = 0;
     if (hint_gpu_on()) {   // to the GPU's end of the frame, reported once it is known, while the GPU holds the frame (and the session's target is then lowered: plat_android.c hint_retarget)
         uint64_t ge = hint_gpu_end(work ? atomic_load(&g_presents) : 0, from, paced);
-        if ((held = hint_gpu_held(hold))) work = ge;
+        if ((held = hint_gpu_held(hold, g))) work = ge;
     }
     dm_android_hint_frame(work, from, cpu, gns, t, n, hold, th, held);
 }
@@ -3623,7 +3635,8 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     atomic_load(&g_lwb_ns) / 1e6);
     ev_stat(); ph_stat(); spare_stat(); ih_stat(); fb_stat(); mp_stat();
     if (wb_revert_on()) rv_stat(frame);
-    cg_stat(frame);   // the GPU's idle between chunks, the fences' publish delay
+    cg_stat(frame);
+    gfx_bind_stat(frame);   // the GPU's idle between chunks, the fences' publish delay
     if (DM_GAME_RENDER_COND) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
                                  "(cumulative)", (unsigned long long)g_rc_skipped, (unsigned long long)g_rc_landed, (unsigned long long)g_rc_flying, g_rc_n);
     if (g_rcf_max > 0) LOG("[rc] DM_VK_RC_FLIP: conditions drawn after one on their record was dropped in the same frame %llu, drawn after one was drawn %llu; dropped on an earlier frame's timestamp report still in flight while memory held the CPU's request %llu (cumulative)", (unsigned long long)g_rcf_again, (unsigned long long)g_rcf_twice, (unsigned long long)g_rcf_stale);
@@ -3665,6 +3678,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
                   (unsigned long long)g_rq_records, (unsigned long long)g_rq_desc, (unsigned long long)g_rq_desc_direct, (unsigned long long)g_rq_drains, (unsigned long long)g_rq_direct, atomic_load(&g_rq_waits_ns) / 1e6,
                   (unsigned long long)atomic_load(&g_rq_sleeps), (unsigned long long)g_rq_wakes);
     if (g_rq) rec_time_stat();   // DM_VK_REC_TIME=1 (gfx_vk_rec.inc)
+    if (g_rq) rq_wake_stat(frame);
     if (set_reuse()) { static unsigned long long f0; static uint64_t h0, m0;   // per frame since the last line
         if (frame > f0) { double nf = (double)(frame - f0), h = (double)(g_sr_hit - h0) / nf, m = (double)(g_sr_miss - m0) / nf;
             LOG("[vk] descriptor sets a frame over the last %llu frames: %.0f bound again with the same descriptors, %.0f written (%.1f%% bound again); %llu too large to keep "

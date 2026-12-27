@@ -5547,6 +5547,21 @@ static int tf_capture(vshader *vs, const prog_t *pr, int pst, const p_draw *dw, 
     g_captures++;
     return ok;
 }
+#include "bind_pair.h"
+static _Atomic unsigned long long g_bind_draw_count[2];   // indexed by whether this draw saved one bind
+static int gfx_bind_pair_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_BIND_PAIR"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
+static void gfx_bind_stat(unsigned long long frame) {
+    static unsigned long long last;
+    if (frame <= last) return;
+    unsigned long long pairs = atomic_exchange_explicit(&g_bind_draw_count[1], 0, memory_order_relaxed);
+    unsigned long long other = atomic_exchange_explicit(&g_bind_draw_count[0], 0, memory_order_relaxed);
+    LOG("[perf] bind_frames=%llu bind_pairs=%llu bind_other_draws=%llu", frame - last, pairs, other);
+    last = frame;
+}
 static uint64_t g_draws, g_draws_dropped;
 static int vk_draw_(const p_draw *dw, const p_draw_idx *di);
 static void rd_close(void);
@@ -6015,7 +6030,8 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     vin_set(c, k.sh[0]);   // its vertex input (g_vin_dyn)
     if (pp->alpha) vkCmdPushConstants(c, pp->pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof D.alpha_ref, &D.alpha_ref);   // the alpha test's reference, data rather than a key (spv_alpha.h)
     if (pp->lbpc) { int32_t b0 = 0; vkCmdPushConstants(c, pp->pl, pp->lbpc, SPV_LBASE_PC, 4, &b0); }   // the layer base: none (spv_fit_lbase)
-    for (int i = 0; i < 4; i++) if (k.sh[i]) vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl, (uint32_t)(k.sh[i]->set & 3), 1, &sets[i], k.sh[i]->ndyn, dyn[i]);
+    int paired = gfx_bind_stages(c, pp->pl, k.sh, sets, dyn, gfx_bind_pair_on());
+    atomic_fetch_add_explicit(&g_bind_draw_count[paired], 1, memory_order_relaxed);
     if (pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { g_drop[3]++; return 0; }
     if (g_gm_np) { int gm = 0; for (int i = 0; i < 4; i++) gm |= k.sh[i] && k.sh[i]->gm; if (gm) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl); }   // (gfx_vk_gmem_noptr.inc)
     VkViewport v; VkRect2D sc; draw_dyn_state(c, &v, &sc, rd);
@@ -6265,8 +6281,27 @@ static int vk_dispatch(const p_dispatch *dp) {
     if (!g_d_init) draw_state_reset();
     rp_end(); tc_clear();
     const prog_t *pr = D.cprog; if (!pr) { RED_ONCE(106, "dispatch with no compute program bound"); return 0; }
+    // As for graphics (prog_memo_on), only the replay thread touches this table.
+    // A single compute stage has a fixed index. Resolve all other programs as before.
+    // Nothing tied to a chunk, a binding or an evictable pipeline goes in the memo.
+    typedef struct { const prog_t *pr; uint64_t serial, gen; vshader *sh; } cs_memo_t;
+    enum { CS_MEMO = 256 };
+    static cs_memo_t cs_memo[CS_MEMO];
     vshader *s = NULL; int pst = -1;
-    for (unsigned i = 0; i < pr->nstage && i < 6 && !s; i++) { uint8_t key[8]; char hx[17]; if (!prog_key(pr, i, key)) continue; key_hex(key, hx); vshader *x = sh_get(hx); if (x && x->stage == SH_CS) { s = x; pst = (int)i; } }
+    cs_memo_t *entry = NULL; uint64_t gen = 0, serial = 0;
+    if (prog_memo_on()) {
+        gen = atomic_load_explicit(&g_prog_gen, memory_order_acquire);
+        if (pr->nstage == 1 && (serial = pr->serial) != 0) {
+            uint64_t h = ((uintptr_t)pr ^ serial * 0x9e3779b97f4a7c15ull) * 0xff51afd7ed558ccdull;
+            entry = &cs_memo[(h >> 40) & (CS_MEMO - 1)];
+            if (entry->gen == gen && entry->pr == pr && entry->serial == serial) { s = entry->sh; pst = 0; }
+        }
+    }
+    if (!s) {
+        for (unsigned i = 0; i < pr->nstage && i < 6 && !s; i++) { uint8_t key[8]; char hx[17]; if (!prog_key(pr, i, key)) continue; key_hex(key, hx); vshader *x = sh_get(hx); if (x && x->stage == SH_CS) { s = x; pst = (int)i; } }
+        if (entry && s && pst == 0 && gen == atomic_load_explicit(&g_prog_gen, memory_order_acquire))
+            *entry = (cs_memo_t){pr, serial, gen, s};
+    }
     if (!s) { RED_ONCE(107, "compute program without a translated compute shader"); return 0; }
     if (push_log_on()) LOG("[vk] dispatch %s, present %ld: %u x %u x %u groups%s", s->key, (long)atomic_load(&g_presents) + 1, (unsigned)dp->x, (unsigned)dp->y, (unsigned)dp->z, dp->ind ? ", indirect" : "");
     if (ndve_left_out(s->key)) { if (!g_ndve_skipped++) LOG("[vk] nn::ndve movie network: its dispatches are left out (its picture stayed black without the U-Net, which Qualcomm's compiler does not finish, and the rest cost up to 1.2 s a frame; DM_VK_NDVE=1 runs them): first %s", s->key); return 1; }
@@ -6287,7 +6322,20 @@ static int vk_dispatch(const p_dispatch *dp) {
     if (dp->ind && !gpu_args) ind_log(s->key, g);
     if (!gpu_args && (!g[0] || !g[1] || !g[2])) return 1;
     if (gpu_args) { g[0] = 0xFFFFFFFFu; g[1] = (uint32_t)++g_ind_seq; g[2] = 0; g_ind_gpu++; }   // a c0 bank of its own (ucopy shares equal banks): the GPU writes the counts into it below
-    cpipe_t *cp = s->upsq >= 3 ? NULL : cpipe_get(s); if (!cp && s->upsq < 3) return 0;   // (a movie network dispatch replaced by ndve_run makes no pipeline)
+    // stage_set needs the shader layout but not the game's network pipeline. Keep
+    // known failures and the crash guard ahead of bindings, and defer cold builds
+    // and evicted pipelines until we know the original network will actually run.
+    cpipe_t *cp = NULL;
+    if (!s->upsq) {
+        cp = cpipe_get(s); if (!cp) return 0;
+    } else if (s->upsq < 3) {
+        cp = nvn_hm_get(&g_cpipes, &s);
+        if (cp && !cp->p && !cp->ev) return 0;
+        if (!cp) {
+            const char *keys[4] = {s->key};
+            pk_guard(); if (pgd_skipped('c', keys)) return 0;
+        }
+    }   // movie replacements (>= 3) never need a game pipeline
     stage_textures(s);
     if (s->pool) pool_sync();
     memcpy(g_cdim, g, sizeof g_cdim);
@@ -6308,6 +6356,7 @@ static int vk_dispatch(const p_dispatch *dp) {
     if (s->upsq >= 3) { if (ndve_run(s)) { g_dispatches++; C->ndraw++; } return 1; }   // the movie network's picture through (gfx_vk_upsq.inc), whatever the set: no pipeline binds it; left out when it cannot be
     if (!ok) return 0;
     if (s->upsq && upsq_run(s)) { g_dispatches++; C->ndraw++; return 1; }   // a game's upscaler network replaced (gfx_vk_upsq.inc)
+    if (!cp || !cp->p) { cp = cpipe_get(s); if (!cp) return 0; }
     if (s->upsq && !g_e5_need && !gpu_args && !dp->ind && npu_run(s, set, dyn, g, cp->p, cp->pl)) { g_dispatches++; if (C) C->ndraw++; upsq_post(s); return 1; }   // the game's network in parts, its matrix work apart (gfx_vk_npu.inc)
     if (g_e5_need) { cpipe_t *ce = cpipe_e5(s, g_e5_need); if (!ce) return 0; cp = ce; }   // E5B9G9R9 storage images: the pipeline that packs RGB9E5 into their R32_UINT views
     g_cs_in_disp = 1; VkCommandBuffer c = cb(); g_cs_in_disp = 0; if (!c) return 0;

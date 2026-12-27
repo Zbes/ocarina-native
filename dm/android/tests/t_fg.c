@@ -86,6 +86,12 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
     fg_barrier(src,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdCopyBufferToImage(g_cb,io,src->img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     fg_barrier(src,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    if (fg_prefix) {
+        OK(vkEndCommandBuffer(g_cb));
+        VkSubmitInfo upload={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g_cb};
+        OK(vkQueueSubmit(queue,1,&upload,VK_NULL_HANDLE)); OK(vkQueueWaitIdle(queue));
+        OK(vkResetCommandBuffer(g_cb,0)); OK(vkBeginCommandBuffer(g_cb,&start));
+    }
     int generated=fg_record(src->img,W,H,crop,flip);
     assert(crop[0]==(generated ? 0 : left) && crop[1]==(generated ? 0 : top));
     assert(generated==(step!=0 && step!=4));
@@ -104,7 +110,20 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
     vkCmdPipelineBarrier(g_cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&read,0,NULL,0,NULL);
     OK(vkEndCommandBuffer(g_cb));
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g_cb};
-    OK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE)); OK(vkQueueWaitIdle(queue));
+    assert(fg_split==(generated && fg_prefix!=VK_NULL_HANDLE));
+    VkFence capture=VK_NULL_HANDLE;
+    if (fg_split) {
+        VkFenceCreateInfo fc={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        OK(vkCreateFence(g_dev,&fc,NULL,&capture));
+        VkSubmitInfo prefix={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&fg_prefix};
+        OK(vkQueueSubmit(queue,1,&prefix,capture));
+    }
+    OK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));
+    if (capture) {
+        OK(vkWaitForFences(g_dev,1,&capture,1,UINT64_MAX));
+        vkDestroyFence(g_dev,capture,NULL);
+    }
+    OK(vkQueueWaitIdle(queue));
     for (int y=0;y<h;y++) {
         // The real image queued for the following present is unchanged.
         assert(!memcmp(data+(top+y)*W+left,data+N*2+y*w,(size_t)w*4));
@@ -180,6 +199,7 @@ int main(void) {
     OK(vkCreateCommandPool(g_dev,&p,NULL,&pool));
     VkCommandBufferAllocateInfo cb={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.commandBufferCount=1,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY};
     OK(vkAllocateCommandBuffers(g_dev,&cb,&g_cb));
+    if (getenv("TEST_FG_SPLIT")) { OK(vkAllocateCommandBuffers(g_dev,&cb,&fg_prefix)); }
     VkBufferCreateInfo b={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=N*12,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkBuffer io;
     OK(vkCreateBuffer(g_dev,&b,NULL,&io));

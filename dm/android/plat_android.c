@@ -70,8 +70,9 @@ qos_class_t dm_android_qos_get(void) { return t_qos ? t_qos : QOS_CLASS_DEFAULT;
 // GPU holds the frame, without the pacing sleeps) against a target, and the power HAL raises the threads' clock and placement (uclamp.min) while the work runs over it, and
 // lowers them while it runs under. The target: under the frame step, the cost its fit trial needs to try the next hold down (gfx_vk.c
 // hint_frame, from hle_nvn.c nvn_fstep_hold), so it follows the hold and the boost scales with the gap to the next hold; otherwise the declared period. Its threads: the ones
-// that acquired, replayed or presented the frame, and the replay's completion thread (gfx_vk.c vk-done: the write-backs the replay waits for). Android 13 has no
-// APerformanceHint_setThreads, so frames that run on another set for HINT_STABLE presents in a row get a new session. No thread is pinned to a core.
+// that acquired, replayed or presented the frame, and the replay's completion thread (gfx_vk.c vk-done: the write-backs the replay waits for). API 34+ can update
+// the session in place. Additions alone need HINT_JOIN identical frames. Dropping any thread and the fallback for older systems still need HINT_STABLE.
+// DM_VK_ADPF_THREADS=0 keeps the original session replacement policy. No thread is pinned to a core.
 // A new session is made before the one it replaces is closed, so a make that fails (a binder or power HAL error, a thread that exited before the system took it) leaves the old
 // one and its threads in place. Before, the old one was closed first: one failure left the process with no session for the rest of the run, as frames on the same threads never
 // asked again. A failed make is tried again after HINT_STABLE presents, doubling, and after HINT_TRIES failures in a row no more (logged). A power HAL without hint sessions
@@ -93,6 +94,7 @@ static struct {
     APerformanceHintManager *(*manager)(void);
     APerformanceHintSession *(*create)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
     int64_t (*rate)(APerformanceHintManager *);
+    int (*threads)(APerformanceHintSession *, const int32_t *, size_t);
     int (*target)(APerformanceHintSession *, int64_t);
     int (*report)(APerformanceHintSession *, int64_t);
     // Android 15 (API 35): a frame's work as its start, its total, its CPU and its GPU time (APerformanceHint_reportActualWorkDuration2; hint_gpu_time_on)
@@ -101,7 +103,7 @@ static struct {
     void (*wd_start)(AWorkDuration *, int64_t), (*wd_total)(AWorkDuration *, int64_t), (*wd_cpu)(AWorkDuration *, int64_t), (*wd_gpu)(AWorkDuration *, int64_t);
     void (*close)(APerformanceHintSession *);
 } g_ph;
-enum { HINT_MAXT = 6, HINT_STABLE = 60, HINT_TRIES = 6 };
+enum { HINT_MAXT = 6, HINT_JOIN = 12, HINT_STABLE = 60, HINT_TRIES = 6 };
 static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER;   // everything below; a session is not thread-safe
 static int g_hint_on;   // 0 = not looked at yet (nothing declared), 1 = sessions can be made, −1 = none (DM_VK_ADPF=0, Android before 13, no manager, a power HAL without
                         // hint sessions, or HINT_TRIES failed makes in a row with no session left)
@@ -142,6 +144,7 @@ static int hint_load(void) {   // under g_hint_mu
 #define PH_SYM(f, name) g_ph.f = h ? (__typeof__(g_ph.f))dlsym(h, name) : NULL
     PH_SYM(manager, "APerformanceHint_getManager"); PH_SYM(create, "APerformanceHint_createSession"); PH_SYM(rate, "APerformanceHint_getPreferredUpdateRateNanos");
     PH_SYM(target, "APerformanceHint_updateTargetWorkDuration"); PH_SYM(report, "APerformanceHint_reportActualWorkDuration"); PH_SYM(close, "APerformanceHint_closeSession");
+    if (hint_env_on("DM_VK_ADPF_THREADS")) { PH_SYM(threads, "APerformanceHint_setThreads"); }
     PH_SYM(report2, "APerformanceHint_reportActualWorkDuration2"); PH_SYM(wd_create, "AWorkDuration_create"); PH_SYM(wd_start, "AWorkDuration_setWorkPeriodStartTimestampNanos");
     PH_SYM(wd_total, "AWorkDuration_setActualTotalDurationNanos"); PH_SYM(wd_cpu, "AWorkDuration_setActualCpuDurationNanos"); PH_SYM(wd_gpu, "AWorkDuration_setActualGpuDurationNanos");
 #undef PH_SYM
@@ -185,6 +188,30 @@ static int hint_make(const int32_t *t, int n) {
     return 1;
 }
 static int hint_due(void) { if (g_hint_wait > 0) g_hint_wait--; return !g_hint_wait; }   // under g_hint_mu, once per present that wants a make: whether a failed make's wait is over
+// Under g_hint_mu. The first declaration can precede the recorder and the other
+// workers. Admit a stable superset sooner without dropping an existing worker
+// on a quiet frame. Both lists are sorted and contain distinct thread ids.
+static int hint_expands(const int32_t *t, int n) {
+    if (n <= g_hint_nt) return 0;
+    int i = 0;
+    for (int j = 0; j < n && i < g_hint_nt; j++) if (t[j] == g_hint_t[i]) i++;
+    return i == g_hint_nt;
+}
+static int hint_update_threads(const int32_t *t, int n) {
+    if (!g_ph.threads) return 0;
+    int r = g_ph.threads(g_hint, t, (size_t)n);
+    if (r) {
+        LOG("[hint] setThreads failed (%d), keeping the session until a stable replacement", r);
+        g_ph.threads = NULL;   // keep the old retry and backoff path on this device
+        return 0;
+    }
+    static unsigned nlog;
+    if (nlog++ < 8) LOG("[hint] ADPF threads updated in place after %d presents (%d -> %d)", g_hint_same, g_hint_nt, n);
+    memcpy(g_hint_t, t, (size_t)n * sizeof *t);
+    g_hint_nt = n;
+    g_hint_same = g_hint_fail = g_hint_wait = 0;
+    return 1;
+}
 // While the GPU holds the frame (gfx_vk.c hint_gpu_held: its own busy time over the frame step's target) and for HINT_STABLE presents after it last did, the session's target is
 // HINT_HELD_PCT of the frame step's. The CPU's clock cannot shorten the GPU's work there, only the GPU's waits for the frame's first chunk and for each one the replay and the
 // recorder commit late, which lie on the frame's path (the game waits on the frame it just submitted). Held against the frame step's target, the frame's work (to the GPU's end)
@@ -415,9 +442,12 @@ void dm_android_hint_frame(uint64_t work_ns, uint64_t start_ns, uint64_t cpu_ns,
                 hint_make(w, nw);
             }
         } else if (!g_hint) { if (hint_due()) hint_make(w, nw); }   // none: the declaration's make failed, or the last one did
-        else if (!hint_eq(w, nw, g_hint_t, g_hint_nt)) {   // a frame on other threads than the session's: a new session once that holds
+        else if (!hint_eq(w, nw, g_hint_t, g_hint_nt)) {   // wait for a stable set before changing the session
             if (hint_eq(w, nw, g_hint_w, g_hint_nw)) { if (g_hint_same < HINT_STABLE) g_hint_same++; } else { memcpy(g_hint_w, w, (size_t)nw * sizeof *w); g_hint_nw = nw; g_hint_same = 1; }
-            if (g_hint_same >= HINT_STABLE && hint_due()) hint_make(w, nw);
+            if (g_hint_same == HINT_JOIN && g_ph.threads && !g_hint_wait && hint_expands(w, nw))
+                hint_update_threads(w, nw);
+            else if (g_hint_same >= HINT_STABLE && hint_due() && !hint_update_threads(w, nw))
+                hint_make(w, nw);
         } else g_hint_same = 0;
         if (g_hint && work_ns) {
             int r;

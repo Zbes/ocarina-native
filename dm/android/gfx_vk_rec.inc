@@ -28,6 +28,9 @@ static _Atomic int g_rq_csleep, g_rq_pwait;   // the recorder waits for records 
 static pthread_mutex_t g_rq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rq_cdata = PTHREAD_COND_INITIALIZER, g_rq_cspace = PTHREAD_COND_INITIALIZER;
 static VkResult g_rq_end;   // the last vkEndCommandBuffer's result (the recorder's, read after rec_drain)
 static uint64_t g_rq_records, g_rq_drains, g_rq_direct; static _Atomic uint64_t g_rq_waits_ns;   // records queued, drains, calls made directly (pNext); the replay's time waiting for the recorder
+static int g_rq_early_on;   // set on recorder startup, only the replay uses it
+static _Atomic uint64_t g_rq_early_signals;
+static inline int rq_gpu_shallow(void);   // gfx_vk.c: submitted but not yet retired
 static void *rq_thread(void *arg);
 static void hint_note(void);   // gfx_vk.c: the recorder is in the frame's performance hint session, with the threads it records for
 static void gpu_fault_log(VkResult r);   // gfx_vk.c: what VK_EXT_device_fault says of a lost device, once
@@ -36,7 +39,8 @@ static int rec_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_VK_RECORDER"); v = e && *e == '1';
         if (v) { g_rq = malloc(RQ_SIZE); pthread_t t; if (!g_rq || pthread_create(&t, NULL, rq_thread, NULL)) { free(g_rq); g_rq = NULL; v = 0; LOG("[RED] [vk] DM_VK_RECORDER=1: the recorder thread could not start"); }
-                 else { pthread_detach(t); LOG("[vk] DM_VK_RECORDER=1: the vkCmd* calls are made on a recorder thread"); } } }
+                 else { const char *early = getenv("DM_VK_REC_EARLY"); g_rq_early_on = !(early && !strcmp(early, "0"));
+                        pthread_detach(t); LOG("[vk] DM_VK_RECORDER=1: the vkCmd* calls are made on a recorder thread, DM_VK_REC_EARLY=%d", g_rq_early_on); } } }
     return v;
 }
 static int rec_time_on(void);   // DM_VK_REC_TIME (below)
@@ -44,7 +48,26 @@ static _Atomic uint64_t g_rq_sig_ns;   // with DM_VK_REC_TIME: when the replay l
 static uint64_t g_rqw_h[5], g_rqw_ns, g_rqs_h[5], g_rqs_ns;   // the recorder's wakes after a signal and the submissions' lags (queued to made): < 0.1, 0.3, 1, 3 ms, more; their sums
 static int rq_bin(uint64_t ns) { return ns < 100000 ? 0 : ns < 300000 ? 1 : ns < 1000000 ? 2 : ns < 3000000 ? 3 : 4; }
 static uint64_t g_rq_wakes; static _Atomic uint64_t g_rq_sleeps;   // the replay's wakes of the recorder; the recorder's sleeps (the stats line)
-static void rq_wake_c(void) { if (atomic_load(&g_rq_csleep)) { g_rq_wakes++; if (rec_time_on()) atomic_store(&g_rq_sig_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC)); pthread_mutex_lock(&g_rq_mu); pthread_cond_signal(&g_rq_cdata); pthread_mutex_unlock(&g_rq_mu); } }
+static int rq_wake_c(void) {
+    if (!atomic_load(&g_rq_csleep)) return 0;
+    g_rq_wakes++;
+    if (rec_time_on()) atomic_store(&g_rq_sig_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+    pthread_mutex_lock(&g_rq_mu);
+    pthread_cond_signal(&g_rq_cdata);
+    pthread_mutex_unlock(&g_rq_mu);
+    return 1;
+}
+static void rq_wake_stat(unsigned long long frame) {
+    static unsigned long long last;
+    static uint64_t wait0;
+    if (frame <= last) return;
+    uint64_t wait = atomic_load_explicit(&g_rq_waits_ns, memory_order_relaxed);
+    uint64_t early = atomic_exchange_explicit(&g_rq_early_signals, 0, memory_order_relaxed);
+    LOG("[perf] rec_frames=%llu rec_early_signals=%llu rec_wait_ms_per_frame=%.3f",
+        frame - last, (unsigned long long)early, (wait - wait0) / (1e6 * (frame - last)));
+    last = frame;
+    wait0 = wait;
+}
 // The recorder's yields before it sleeps when the ring is empty. Each record found while yielding starts them again, so with records coming every few dozen microseconds it
 // polled for the whole frame: sched_yield was 16 % of its CPU time with Ocarina of Time at Lake Hylia, 37 % with a slower replay (dm/android/sprof.c). Without the yields
 // (the replay wakes it for a batch, RQ_BATCH, or a submission) it slept 2.6 times as often and the replay waited for it a third longer (0.06 ms a frame), for no
@@ -73,12 +96,24 @@ static uint8_t *rq_take(uint32_t fn, VkCommandBuffer cb, size_t n) {
     rq_hdr *h = (rq_hdr *)(void *)(g_rq + at); h->fn = fn; h->n = (uint32_t)n; h->cb = cb;
     return g_rq + at;
 }
-// published; the recorder woken (when asleep) once RQ_BATCH bytes wait or at a submission: a wake per call cost a futex call each, and the recorder idling between them spun
-enum { RQ_BATCH = 64u << 10 };
+// Publish first. The normal 64 KiB batch, end and submission keep their unconditional
+// wake policy. For a sleeping recorder with <=1 GPU chunk in flight, signal once
+// at 16 KiB as well. The consumer advances r before sleeping again. The single
+// producer remembers r to avoid signalling per call while the recorder wakes.
+enum { RQ_BATCH = 64u << 10, RQ_EARLY = 16u << 10 };
 static void rq_push(const uint8_t *rec) {
+    static uint64_t early_r = UINT64_MAX;
     const rq_hdr *h = (const rq_hdr *)(const void *)rec; g_rq_records++;
+    int force = h->fn == R_SUBMIT || h->fn == R_ENDCB;
     uint64_t w = atomic_load(&g_rq_w) + h->n; atomic_store(&g_rq_w, w);
-    if (h->fn == R_SUBMIT || h->fn == R_ENDCB || w - atomic_load(&g_rq_r) >= RQ_BATCH) rq_wake_c();
+    if (force) { rq_wake_c(); return; }
+    uint64_t r = atomic_load(&g_rq_r);
+    if (w - r >= RQ_BATCH) { rq_wake_c(); return; }
+    if (w - r >= RQ_EARLY && g_rq_early_on && r != early_r &&
+        atomic_load(&g_rq_csleep) && rq_gpu_shallow() && rq_wake_c()) {
+        early_r = r;
+        atomic_fetch_add_explicit(&g_rq_early_signals, 1, memory_order_relaxed);
+    }
 }
 #define RQ_ARR(dst, p, cnt) do { if (cnt) memcpy(dst, p, (size_t)(cnt) * sizeof *(p)); dst += (size_t)(cnt) * sizeof *(p); } while (0)   // an array into the record, dst advanced
 #define RQ_GET(src, T, cnt) ((const T *)(const void *)((src += (size_t)(cnt) * sizeof(T)) - (size_t)(cnt) * sizeof(T)))   // an array out of it, src advanced
