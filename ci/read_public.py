@@ -55,25 +55,36 @@ def uid():return shell('pm','list','packages','-U',pkg)
 
 assert 'Success' in adb('install',apk)
 assert 'versionName=0.9' in shell('dumpsys','package',pkg)
-shell('wm','user-rotation','lock','1')
 start()
-d=wait('Check for updates')
-touch(d['Check for updates'])
-for i in range(5):
-    d=view()
-    if 'Download' in d: break
-    if any('Could not check GitHub' in l for l in d):
-        print('Public check unavailable. Retry after the system network starts.')
+for attempt in range(3):
+    d=wait('Check for updates')
+    touch(d['Check for updates'])
+    for turn in range(12):
+        d=view()
+        if 'Download' in d or 'OK' in d:break
+        time.sleep(.5)
+    if 'OK' in d:
+        print('API response',list(d)[:6])
         touch(d['OK'])
         time.sleep(8)
-        touch(wait('Check for updates')['Check for updates'])
-    else: time.sleep(1)
-assert 'Download' in d and any('v1.0' in l for l in d),list(d)[:20]
-print('PASS: 0.9 found 1.0 on public GitHub')
-touch(d['Download'])
-for i in range(40):
-    d=view()
-    if 'Ready to install' in d or any('Could not download' in l for l in d): break
-    time.sleep(1)
-assert 'Install' in d and 'Ready to install' in d,list(d)[:20]
-print('PASS: direct in-app download, checksum, package and certificate reached Ready to install')
+        continue
+    assert 'Download' in d and any('v1.0' in l for l in d),list(d)[:20]
+    print('PASS: 0.9 found 1.0 on public GitHub')
+    button=d['Download']
+    assert button.get('resource-id')=='android:id/button1',button.attrib
+    print('Ready',button.attrib)
+    print('Foreground',next((l.strip() for l in shell('dumpsys','window').splitlines() if 'mCurrentFocus' in l),''))
+    touch(button)
+    for i in range(16):
+        d=view()
+        print('After Download',list(d)[:7])
+        if 'Install' in d and 'Ready to install' in d:
+            print('PASS: direct in-app download, checksum, package and certificate reached Ready to install')
+            sys.exit(0)
+        if 'Check for updates' in d: break
+        if 'OK' in d:
+            touch(d['OK'])
+            break
+        time.sleep(1)
+    time.sleep(2)
+raise AssertionError('0.9 did not offer installation')

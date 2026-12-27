@@ -72,4 +72,8 @@ jobs:
           adb shell CLASSPATH=/data/local/tmp/check.jar app_process / org.nxnative.android.PublicCheck /data/local/tmp/latest.json
           curl -sS -L -A 'Ocarina-Native-Z' -H 'Accept-Encoding: identity' -D /tmp/response https://api.github.com/repos/Zbes/ocarina-native/releases/latest -o /tmp/anon
           grep -iE '^(HTTP/|x-ratelimit-remaining:|x-ratelimit-reset:)' /tmp/response
-          timeout 250 python3 -u ci/read_public.py /tmp/previous.apk
+          timeout 250 python3 -u ci/read_public.py /tmp/previous.apk || {
+            adb logcat -b crash -d | tail -25
+            adb logcat -d -s ActivityTaskManager AndroidRuntime WindowManager | grep -iE 'ocarinanative|error' | tail -16
+            exit 1
+          }
