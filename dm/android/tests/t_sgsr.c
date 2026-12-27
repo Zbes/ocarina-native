@@ -166,9 +166,11 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
         barrier();
     }
     copy.imageExtent=(VkExtent3D){w,h,1};
-    copy.bufferOffset=n*8;
+    // Leave room for eight bytes per reference pixel before the packed
+    // result. Both offsets stay FP16 texel-aligned for odd pixel counts.
+    copy.bufferOffset=(VkDeviceSize)n*16;
     vkCmdCopyImageToBuffer(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
-    copy.bufferOffset=n*12;
+    copy.bufferOffset=(VkDeviceSize)n*8;
     vkCmdCopyImageToBuffer(cmd,can_blit?blitted.img:temp.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     VkMemoryBarrier done={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
@@ -179,16 +181,16 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     CHECK(vkQueueWaitIdle(queue));
     int changed=0,worst=0,errors=0,distinct=0;
     for(int i=0;i<n;i++) {
-        uint32_t a=data[2*n+i], b=0;
-        if (can_blit) b=data[3*n+i];
+        uint32_t a=data[4*n+i], b=0;
+        if (can_blit) b=data[2*n+i];
         else {
             // Mesa can support typed stores without BLIT_DST. Truncate FP16
             // mantissas to the packed channel widths (same exponent bias).
-            uint16_t half[4]; memcpy(half,data+3*n+2*i,sizeof half);
+            uint16_t half[4]; memcpy(half,data+2*n+2*i,sizeof half);
             for(int k=0;k<3;k++) if(!(half[k]&0x8000u)) b|=(uint32_t)(half[k]>>(k==2?5:4))<<(11*k);
         }
         changed+=a!=b;
-        distinct+=a!=data[2*n];
+        distinct+=a!=data[4*n];
         // On the flat input, (0.25,0.5,1.5)^2 has exact packed representations.
         const int flat[3]={11*64,13*64,16*32+4};
         for(int k=0;k<3;k++) {
