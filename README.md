@@ -22,7 +22,10 @@
 
 **홈 화면에 배경 없이 놓으려면** 홈 화면의 빈 곳을 길게 누른 뒤 **위젯 → Ocarina Android → 1×1**을 선택하세요. 일부 홈 앱은 일반 아이콘에 자체 배경을 추가합니다. 위젯은 그림을 직접 표시하며 탭하면 앱 아이콘과 같이 실행됩니다. 주기적인 백그라운드 갱신은 없습니다.
 
-0.5의 렌더링, 프레임 생성과 설정은 그대로 유지합니다.
+- **프레임 생성 2배**에서 중간 화면을 만들 때 8×8 픽셀이 주변 움직임 정보 네 개를 공유합니다. 해상도와 기존 설정은 유지합니다.
+- **Vulkan**에서 화면을 그릴 대상이 바뀔 때 기록과 제출 대기열이 모두 비어 있으면 일부 명령을 더 일찍 보냅니다.
+- **FXAA 또는 FSR 1 선명화**가 마지막 단계이고 기기가 지원하면 결과를 최종 이미지에 직접 씁니다. GSR 단독 직접 출력은 0.5와 같습니다.
+- **로그 내보내기**에서 100ms를 넘는 지연의 화면 출력 대기와 게임 쪽 작업 시간을 구분해 볼 수 있습니다. 실제 성능 차이는 기기와 장면에 따라 달라집니다.
 
 ## 0.5 변경 사항
 
@@ -90,7 +93,7 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 0.6](https://github.com/Zbes/ocarina-native/releases/download/0.6/ocarina-native-z-0.6.apk). Install over versions 0.1 through 0.3 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 0.6](https://github.com/Zbes/ocarina-native/releases/download/0.6/ocarina-native-z-0.6.apk). Install over versions 0.1 through 0.5 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
 The launcher follows device rotation while the game stays in landscape. Under Controls, **Test rumble** targets only the gamepad for 300 ms. Adjust **GSR sharpness** in either menu. With original AA, compatible GPUs can write directly to the scene output. Check for `SGSR direct=1` in the exported log. Switch it off and restart the game if you see artifacts. The Android build caches Vulkan format capabilities and prioritizes retained graphics pipelines during background preparation. No resolution reduction or sustained 30 FPS is assumed.
 

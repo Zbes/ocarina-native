@@ -1801,7 +1801,12 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Default (Mac)
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }   // Low Power Mode (iOS front_ios.m); off on the Mac
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
 #define LFN 16
-typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned pso, lib, up, rup, hy; } lf_rec;   // hy: draws with a hybrid (pulling) pipeline
+typedef struct {
+    uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned pso, lib, up, rup, hy;
+#ifdef __ANDROID__
+    double work_ms, acquire_ms, pq_ms, gpu_wait_ms, sync_ms;
+#endif
+} lf_rec;   // hy: draws with a hybrid (pulling) pipeline
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern void mtl_hybrid_stats(uint64_t *draws, uint64_t *made, uint64_t *none); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
@@ -2730,7 +2735,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (prev_in) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv);
-        trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", atomic_exchange(&g_sync_ns, 0) / 1e6); trow(f, "@itv", (double)present_itv(o));
+        double sync_ms = atomic_exchange(&g_sync_ns, 0) / 1e6;
+        trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", sync_ms); trow(f, "@itv", (double)present_itv(o));
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
         if (frame_rec()) { void dm_main_yield_stats(uint64_t *n, uint64_t *ns); void dm_guest_cpu_stats(uint64_t *main_ns, uint64_t *others_ns, uint64_t *others_yields);
@@ -2766,7 +2772,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         double up_ms = mtl_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms);
         trow(f, "@upload_gpu_ms", mtl_upload_gpu_ns_take() / 1e6);
         { double c_, m_, fl_, iv_; if (mtl_place_take(&c_, &m_, &fl_, &iv_)) { trow(f, "@rep_cpu", c_); trow(f, "@rep_mhz", m_); trow(f, "@rep_minflt", fl_); trow(f, "@rep_ivcs", iv_); } }   // (DM_VK_PLACE_LOG=2)
-        trow(f, "@gpu_wait_ms", mtl_gpu_wait_ns_take() / 1e6);   // the replay's waits for the GPU to complete work (Android: gfx_vk.c g_gpu_wait_ns; 0 where not measured)
+        double gpu_wait_ms = mtl_gpu_wait_ns_take() / 1e6;
+        trow(f, "@gpu_wait_ms", gpu_wait_ms);   // the replay's waits for the GPU to complete work (Android: gfx_vk.c g_gpu_wait_ns; 0 where not measured)
         { static uint64_t pn, pns, pa, pfr; uint64_t n_, ns_, a_, fr_; mtl_img_stats(&n_, &ns_, &a_, &fr_);
           trow(f, "@img_new", (double)(n_ - pn)); trow(f, "@img_new_ms", (ns_ - pns) / 1e6); trow(f, "@img_alloc_ms", (a_ - pa) / 1e6); trow(f, "@img_free_ms", (fr_ - pfr) / 1e6); pn = n_; pns = ns_; pa = a_; pfr = fr_; }
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
@@ -2776,6 +2783,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             static uint64_t plns, ppns, pup, prup, pub, phy; uint64_t lns, pns, up, rup, ub, hy, hm_, hn_; mtl_create_ns(&lns, &pns); mtl_pkg_stats(&up, &rup); ub = mtl_upload_bytes(); mtl_hybrid_stats(&hy, &hm_, &hn_);
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
             r->make_ms = ((lns - plns) + (pns - ppns)) / 1e6; r->up = (unsigned)(up - pup); r->rup = (unsigned)(rup - prup); r->up_mb = (ub - pub) / 1048576.0; r->up_ms = up_ms;
+#ifdef __ANDROID__
+            r->work_ms = wk; r->acquire_ms = g_acq_wait_ns / 1e6; r->pq_ms = g_pq_wait_ns / 1e6;
+            r->gpu_wait_ms = gpu_wait_ms; r->sync_ms = sync_ms;
+#endif
             r->hy = (unsigned)(hy - phy); plns = lns; ppns = pns; pup = up; prup = rup; pub = ub; phy = hy;
         }
         plib = lib_; ppso = pso_;
@@ -2791,6 +2802,20 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count
           static double ef = 16.7, eg = 8; int lf = r->fr > 20.0 && r->fr > 1.4 * ef, lg = g > 16.7 && g > 1.3 * eg;
           if (r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
+#ifdef __ANDROID__
+          // Pair samples from the same NVN frame using the existing delayed
+          // query. Timings can overlap. A negative GPU sample means unavailable.
+          static double last_hitch_s = -1.0;
+          if (on && f > 8 && r->f == f - 8 && (r->fr > 100.0 || g > 100.0) && r->t_s - last_hitch_s >= 1.0) {
+              last_hitch_s = r->t_s;
+              LOG("[perf] nvn_hitch frame=%llu t_s=%.3f frame_ms=%.2f work_ms=%.2f nvn_ms=%.2f "
+                  "acquire_ms=%.2f pq_ms=%.2f sync_ms=%.2f gpu_wait_ms=%.2f gpu_ms=%.2f "
+                  "pipelines=%u libraries=%u create_ms=%.2f upload_mb=%.2f upload_ms=%.2f",
+                  (unsigned long long)r->f, r->t_s, r->fr, r->work_ms, r->nv,
+                  r->acquire_ms, r->pq_ms, r->sync_ms, r->gpu_wait_ms, g,
+                  r->pso, r->lib, r->make_ms, r->up_mb, r->up_ms);
+          }
+#endif
           if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[512];
               snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; draws with a hybrid pipeline %u",
                        (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->hy);

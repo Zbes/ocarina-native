@@ -3150,6 +3150,7 @@ static int rt_keep(const p_set_rt *a, const p_set_rt *b) {
     }
     g_rt_kept++; return 1;
 }
+#include "gfx_vk_rt_early.inc"
 // A timestamp report that comes before anything else in a submission found no chunk open, and went to the completion thread's clock when the chunk after it completed, not to the
 // GPU's at that point of the commands. Link's Awakening reports one at the start and one at the end of each frame's commands and sizes its dynamic resolution by the difference:
 // the start read when the first chunk (64 draws of its shadow map) had already run, 1-2 ms late, so the game took its frame for that much cheaper than it was, raised its
@@ -3172,7 +3173,8 @@ void mtl_exec(const uint8_t *p) {
         int cpu_op = h.op == OP_UPDATE_UB || h.op == OP_SIGNAL_EVENT || h.op == OP_REPORT_COUNTER || h.op == OP_FENCE_SYNC || h.op == OP_COPY_STRIDE || h.op == OP_CALL
                      || h.op == OP_CLEAR_BUF || h.op == OP_COPY_B2B
                      || h.op == OP_CLEAR_COLOR || h.op == OP_CLEAR_DS || h.op == OP_RESET_COUNTER || h.op == OP_RENDER_COND;   // clears of the bound targets are made in their pass when they can be (clear_color); the others end it themselves (cb())
-        int same_rt = h.op == OP_SET_RT && P.active && rt_keep(&R.rt, (const p_set_rt *)a);   // the same targets again: the pass goes on (rt_keep)
+        int had_rt_pass = h.op == OP_SET_RT && P.active;
+        int same_rt = had_rt_pass && rt_keep(&R.rt, (const p_set_rt *)a);   // the same targets again: the pass goes on (rt_keep)
         if (P.active && h.op != OP_DRAW && h.op != OP_DRAW_IDX && h.op != OP_SCISSOR && h.op != OP_JUMP && h.op != OP_END && !cpu_op && !same_rt && !draw_state_is(h.op)) rp_end();
         switch (h.op) {
             case OP_END: return;
@@ -3210,7 +3212,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_SET_RT:   // new render targets: a chunk with enough work goes to the GPU now, so that it draws while the rest of the submission is recorded
                 // (one command buffer per frame kept the GPU idle until the CPU had recorded everything: Super Mario Bros. Wonder's level took CPU 29 ms + GPU 41 ms
                 // a frame one after the other). A dispatch's storage buffer read by later draws on the GPU is found in the chunks in flight too (fwd_find)
-                if (!same_rt && mid_cut(EARLY_DRAWS)) flush();
+                rt_submit_if_needed(had_rt_pass, same_rt);
                 R.rt = *(const p_set_rt *)a; R.has_rt = 1; break;
             case OP_SCISSOR: R.sc = *(const p_scissor *)a; R.has_sc = 1; break;
             case OP_CLEAR_COLOR: if (!rc_skips()) clear_color((const p_clear_color *)a); break;
@@ -3636,6 +3638,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     ev_stat(); ph_stat(); spare_stat(); ih_stat(); fb_stat(); mp_stat();
     if (wb_revert_on()) rv_stat(frame);
     cg_stat(frame);
+    rt_early_stat(frame);
     gfx_bind_stat(frame);   // the GPU's idle between chunks, the fences' publish delay
     if (DM_GAME_RENDER_COND) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
                                  "(cumulative)", (unsigned long long)g_rc_skipped, (unsigned long long)g_rc_landed, (unsigned long long)g_rc_flying, g_rc_n);

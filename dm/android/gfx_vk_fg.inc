@@ -13,6 +13,12 @@ static const uint32_t fg_warp_code[] =
 static const uint32_t fg_warp8_code[] =
 #include "shaders/fg_warp8.comp.inc"
 ;
+static const uint32_t fg_warp_plain_code[] =
+#include "shaders/fg_warp_plain.comp.inc"
+;
+static const uint32_t fg_warp8_plain_code[] =
+#include "shaders/fg_warp8_plain.comp.inc"
+;
 
 typedef struct {
     VkImage img;
@@ -35,7 +41,7 @@ typedef struct {
     VkSampler sampler;
     PFN_vkDestroySampler destroy_sampler;
     unsigned index;
-    int valid, left, top, flip;
+    int valid, left, top, flip, tiled;
     uint32_t source_w, source_h;
 } fg_gpu;
 static fg_gpu fg;
@@ -141,11 +147,15 @@ static int fg_setup_format(VkFormat fmt, uint32_t w, uint32_t h, int compact) {
     const char *shared = getenv("DM_VK_FG_SHARED");
     int cached = (!shared || strcmp(shared,"0")) && fg_pipeline(fg_flow_code,sizeof fg_flow_code,&fg.flow);
     if (!cached && !fg_pipeline(fg_legacy_code,sizeof fg_legacy_code,&fg.flow)) return 0;
+    const char *tile = getenv("DM_VK_FG_TILE");
+    int tiled = (!tile || strcmp(tile,"0")) && fg_pipeline(
+        compact ? fg_warp8_code : fg_warp_code, compact ? sizeof fg_warp8_code : sizeof fg_warp_code, &fg.warp);
+    if (!tiled && !fg_pipeline(compact ? fg_warp8_plain_code : fg_warp_plain_code,
+        compact ? sizeof fg_warp8_plain_code : sizeof fg_warp_plain_code, &fg.warp)) return 0;
 #ifdef __ANDROID__
-    LOG("[fg] shared_grid=%d",cached);
+    LOG("[fg] shared_grid=%d warp_tile=%d",cached,tiled);
 #endif
-    if (!fg_pipeline(
-        compact ? fg_warp8_code : fg_warp_code, compact ? sizeof fg_warp8_code : sizeof fg_warp_code, &fg.warp)) return 0;
+    fg.tiled = tiled;
     VkDescriptorPoolSize sizes[] = {{texture,4},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2}};
     VkDescriptorPoolCreateInfo dp = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .poolSizeCount=3, .pPoolSizes=sizes, .maxSets=2};
     if (vkCreateDescriptorPool(g_dev,&dp,NULL,&fg.pool) != VK_SUCCESS) return 0;

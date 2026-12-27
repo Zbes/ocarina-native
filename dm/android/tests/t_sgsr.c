@@ -1,4 +1,4 @@
-// Compare the Android SGSR shader's two output routes on synthetic RGB9E5.
+// Compare both Android output routes on synthetic RGB9E5 (SGSR) and FP16 (RCAS and FXAA).
 // The comparison is in the actual destination's unsigned floating-point codes.
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -16,6 +16,12 @@ static const uint32_t classic[] =
 static const uint32_t direct[] =
 #include "direct.inc"
 ;
+enum { SGSR, RCAS, FXAA };
+#ifndef TEST_MODE
+#define TEST_MODE SGSR
+#endif
+static const char *const names[]={"SGSR","RCAS","FXAA"};
+static int can_blit;
 static VkPhysicalDevice phys;
 static VkDevice dev;
 static VkQueue queue;
@@ -75,7 +81,7 @@ static void barrier(void) {
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         0,1,&b,0,NULL,0,NULL);
 }
-static void dispatch(unsigned mode,image src,image dst,uint32_t w,uint32_t h,float sharp) {
+static void dispatch(unsigned mode,image src,image dst,uint32_t w,uint32_t h,float sharp,uint32_t flags) {
     VkDescriptorImageInfo info[2]={{sampler,src.view,VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE,dst.view,VK_IMAGE_LAYOUT_GENERAL}};
     VkWriteDescriptorSet writes[2];
@@ -84,18 +90,30 @@ static void dispatch(unsigned mode,image src,image dst,uint32_t w,uint32_t h,flo
         .descriptorCount=1,.descriptorType=i?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .pImageInfo=&info[i]};
     vkUpdateDescriptorSets(dev,2,writes,0,NULL);
-    struct { uint32_t con[16],w,h; float sharp; uint32_t flags; } pc={.w=w,.h=h,.sharp=sharp,.flags=1};
-    _Static_assert(sizeof pc==80,"SGSR push constant layout");
+    struct { uint32_t con[16],w,h; float sharp; uint32_t flags; } pc={.w=w,.h=h,.sharp=sharp,.flags=flags};
+    _Static_assert(sizeof pc==80,"upscaler push constant layout");
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[mode]);
     vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&sets[mode],0,NULL);
     vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,&pc);
     vkCmdDispatch(cmd,(w+7)/8,(h+7)/8,1);
 }
 
+// Exact FP16 encoding of the synthetic channel values (integer in 0..511) / 256.
+static uint16_t half_channel(unsigned x) {
+    if (!x) return 0;
+    unsigned e=15;
+    while (x<256) { x*=2; e--; }
+    return (uint16_t)((e<<10)|((x-256)<<2));
+}
+
 static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
+    if (TEST_MODE!=SGSR) { iw=w; ih=h; }
+    // Cover the bilinear upscaler's linear input as well as perceptual values.
+    uint32_t flags=(TEST_MODE==FXAA && pattern==2)?3:1;
+    if (TEST_MODE==RCAS) sharp=pattern==2?0.0f:0.25f;
     // Single coherent buffer, non-overlapping upload and readback ranges.
     int n=w*h;
-    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=(VkDeviceSize)n*16,
+    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=(VkDeviceSize)n*20,
         .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkBuffer io;
     CHECK(vkCreateBuffer(dev,&bi,NULL,&io));
@@ -106,7 +124,7 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     void *ptr=NULL;
     CHECK(vkMapMemory(dev,mem,0,VK_WHOLE_SIZE,0,&ptr));
     uint32_t *data=ptr;
-    memset(data,0xff,(size_t)n*16);
+    memset(data,0xff,(size_t)n*20);
     for (int y=0;y<ih;y++) for(int x=0;x<iw;x++) {
         // Exponent 16 means each mantissa unit is 1/256. Include >1 values.
         uint32_t r=64,g=128,b=384;
@@ -115,13 +133,20 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
         } else if(pattern==2) {
             r=x*511/(iw-1); g=y*511/(ih-1); b=(x^y)&31;
         }
-        data[y*iw+x]=r|(g<<9)|(b<<18)|(16u<<27);
+        if (TEST_MODE==SGSR) data[y*iw+x]=r|(g<<9)|(b<<18)|(16u<<27);
+        else {
+            uint16_t rgba[4]={half_channel(r),half_channel(g),half_channel(b),0x3c00};
+            memcpy(data+2*(y*iw+x),rgba,sizeof rgba);
+        }
     }
     CHECK(vkResetCommandBuffer(cmd,0));
     VkCommandBufferBeginInfo start={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(cmd,&start));
     const VkFormat out=VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    image src=make_image(iw,ih,VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,VK_IMAGE_USAGE_SAMPLED_BIT);
+    VkFormat input=TEST_MODE==SGSR?VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:VK_FORMAT_R16G16B16A16_SFLOAT;
+    image src=make_image(iw,ih,input,VK_IMAGE_USAGE_SAMPLED_BIT);
+    image blitted={0};
+    if (can_blit) blitted=make_image(w,h,out,VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     image temp=make_image(w,h,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     image alt=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={iw,ih,1}};
@@ -131,17 +156,20 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     vkCmdClearColorImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
     vkCmdClearColorImage(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
     barrier();
-    dispatch(0,src,temp,w,h,sharp);
-    dispatch(1,src,alt,w,h,sharp);
+    dispatch(0,src,temp,w,h,sharp,flags);
+    dispatch(1,src,alt,w,h,sharp,flags);
     barrier();
-    // Some Mesa devices can store B10G11R11 but cannot blit to it.
-    // Read the FP16 reference itself. These formats share exponent bias;
-    // truncate the 10-bit mantissa to 6/6/5 and allow a single rounding step.
+    if (can_blit) {
+        VkImageBlit region={{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{{0,0,0},{w,h,1}},
+                            {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{{0,0,0},{w,h,1}}};
+        vkCmdBlitImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,blitted.img,VK_IMAGE_LAYOUT_GENERAL,1,&region,VK_FILTER_NEAREST);
+        barrier();
+    }
     copy.imageExtent=(VkExtent3D){w,h,1};
-    copy.bufferOffset=n*4;
-    vkCmdCopyImageToBuffer(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     copy.bufferOffset=n*8;
-    vkCmdCopyImageToBuffer(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    vkCmdCopyImageToBuffer(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    copy.bufferOffset=n*12;
+    vkCmdCopyImageToBuffer(cmd,can_blit?blitted.img:temp.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     VkMemoryBarrier done={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&done,0,NULL,0,NULL);
@@ -151,11 +179,16 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     CHECK(vkQueueWaitIdle(queue));
     int changed=0,worst=0,errors=0,distinct=0;
     for(int i=0;i<n;i++) {
-        uint32_t a=data[n+i], b=0;
-        uint16_t half[4]; memcpy(half,data+2*n+2*i,sizeof half);
-        for(int k=0;k<3;k++) if(!(half[k]&0x8000u)) b|=(uint32_t)(half[k]>>(k==2?5:4))<<(11*k);
+        uint32_t a=data[2*n+i], b=0;
+        if (can_blit) b=data[3*n+i];
+        else {
+            // Mesa can support typed stores without BLIT_DST. Truncate FP16
+            // mantissas to the packed channel widths (same exponent bias).
+            uint16_t half[4]; memcpy(half,data+3*n+2*i,sizeof half);
+            for(int k=0;k<3;k++) if(!(half[k]&0x8000u)) b|=(uint32_t)(half[k]>>(k==2?5:4))<<(11*k);
+        }
         changed+=a!=b;
-        distinct+=a!=data[n];
+        distinct+=a!=data[2*n];
         // On the flat input, (0.25,0.5,1.5)^2 has exact packed representations.
         const int flat[3]={11*64,13*64,16*32+4};
         for(int k=0;k<3;k++) {
@@ -168,8 +201,9 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
             }
         }
     }
-    printf("SGSR %dx%d to %dx%d pattern=%d sharp=%.2f changed=%d/%d max_ulp=%d bad=%d\n",
-        iw,ih,w,h,pattern,sharp,changed,n,worst,errors);
+    printf("%s %dx%d to %dx%d ref=%s pattern=%d flags=%u sharp=%.2f changed=%d/%d max_ulp=%d bad=%d\n",
+        names[TEST_MODE],iw,ih,w,h,can_blit?"blit":"fp16",pattern,flags,sharp,changed,n,worst,errors);
+    if (can_blit) release_image(blitted);
     assert(!errors && (!pattern || distinct>n/2));
     release_image(alt); release_image(temp); release_image(src);
     vkUnmapMemory(dev,mem); vkDestroyBuffer(dev,io,NULL); vkFreeMemory(dev,mem,NULL);
@@ -198,6 +232,11 @@ int main(void) {
     VkFormatProperties fmt;
     vkGetPhysicalDeviceFormatProperties(phys,VK_FORMAT_B10G11R11_UFLOAT_PACK32,&fmt);
     assert(fmt.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    VkFormatProperties tmpfmt;
+    vkGetPhysicalDeviceFormatProperties(phys,VK_FORMAT_R16G16B16A16_SFLOAT,&tmpfmt);
+    can_blit=(props[g_qf].queueFlags&VK_QUEUE_GRAPHICS_BIT) &&
+             (fmt.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
+             (tmpfmt.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT);
     CHECK(vkCreateDevice(phys,&d,NULL,&dev)); vkGetDeviceQueue(dev,g_qf,0,&queue);
     VkCommandPoolCreateInfo p={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=g_qf,.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
     CHECK(vkCreateCommandPool(dev,&p,NULL,&pool));
@@ -246,7 +285,7 @@ int main(void) {
     vkDestroyDescriptorSetLayout(dev,dsl,NULL);
     vkDestroySampler(dev,sampler,NULL);
     vkDestroyDevice(dev,NULL); vkDestroyInstance(inst,NULL);
-    puts("PASS: direct SGSR packed output within 1 ULP, HDR, direction changes, odd sizes");
+    printf("PASS: direct %s packed output within 1 ULP, HDR, direction changes, odd sizes\n",names[TEST_MODE]);
     return 0;
 }
 

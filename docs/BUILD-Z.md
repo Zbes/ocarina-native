@@ -31,6 +31,20 @@ The SGSR test reads both the RGBA16F intermediate and direct R11G11B10 result, a
 
 Real game tests on the Y700 Gen 4 are still pending. Record the graphics driver, refresh rate, scene, render resolution, thermal conditions, source FPS, presentation rate and battery power for both runs. Compare with interpolation off and on without changing another setting. Verify output cadence by capturing a trace. The presentation counter alone cannot prove physical display timing.
 
+### 0.6 Vulkan and stall checks
+
+Run these in addition to the tests below. The two C tests have no device dependencies.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_rt_early.c -o /tmp/t_rt_early && /tmp/t_rt_early
+cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_front_hitch.c -o /tmp/t_front_hitch && /tmp/t_front_hitch
+```
+
+- `run_fg_ab.sh` compares the tiled warp, its plain fallback and the 0.5 shader output byte for byte. With a shallow clone pass a directory containing both original shader sources. Use `DM_VK_FG_TILE=0` to restore per-pixel vector reads.
+- `DM_VK_RT_EARLY=0` disables the extra 32–47 draw opportunity on a target change. Compare deltas of cumulative `rt_early` counters, idle time between chunks and frame times in the same scene.
+- `run_sgsr.sh` includes FXAA and FSR 1 RCAS. Check `final_direct=1` on the active final pass. Use `DM_VK_UP_FINAL_DIRECT=0` to disable just these two direct writes.
+- `front_hitch` reports gaps above 100 ms between source submissions. The previous present and copy, deferred output and current submit contribute to the gap. The remainder includes producer time and pacing. `nvn_hitch` samples the game side eight frames later using the existing GPU query. A negative GPU value means unavailable. Compare timestamps and intervals because the two frame counters have separate origins. Times may overlap. Each report is limited to once a second. No extra GPU wait is added.
+
 ### 0.5 profiling and regression tests
 
 With glslc, spirv-val, a C11 compiler and Mesa Vulkan installed, run from the repository root:
@@ -43,7 +57,7 @@ bash dm/android/tests/run_sgsr.sh
 cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_bind_pair.c -o /tmp/t_bind_pair && /tmp/t_bind_pair
 ```
 
-The A/B test needs the 0.4 commit in the local history or its two reference shaders in a directory supplied as argument. Compare motion vectors and interpolated bytes separately from scaling (one UNORM step tolerance). Software Vulkan checks correctness only.
+The A/B test needs the 0.5 render sources from commit `121a7338` in the local history or its two reference shaders in a directory supplied as argument. Compare motion vectors and interpolated bytes separately from scaling (one UNORM step tolerance). Software Vulkan checks correctness only.
 
 For developer A/B runs set one host environment switch to 0 at a time. `DM_VK_FG_SHARED` restores the original motion search, `DM_VK_BIND_PAIR` restores separate binds, `DM_VK_PROG_MEMO` disables both program caches, `DM_VK_FG_SPLIT` waits for the entire presentation submission, `DM_VK_COMPOSE` restores blit then HUD, `DM_VK_REC_EARLY` restores the recorder threshold, and `DM_VK_ADPF_THREADS` disables fast thread-set expansion. No new dynamic layouts or shader cache reset are required.
 

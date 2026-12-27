@@ -73,10 +73,24 @@ add_custom_command(OUTPUT ${GEN}/shaders/fg_warp8.comp.inc
   COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_UNORM=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp -o ${GEN}/shaders/fg_warp8.comp.inc
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp)
 list(APPEND SHADER_INC ${GEN}/shaders/fg_warp8.comp.inc)
+add_custom_command(OUTPUT ${GEN}/shaders/fg_warp_plain.comp.inc
+  COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_WARP_PLAIN=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp -o ${GEN}/shaders/fg_warp_plain.comp.inc
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp)
+list(APPEND SHADER_INC ${GEN}/shaders/fg_warp_plain.comp.inc)
+add_custom_command(OUTPUT ${GEN}/shaders/fg_warp8_plain.comp.inc
+  COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DFG_WARP_PLAIN=1 -DFG_UNORM=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp -o ${GEN}/shaders/fg_warp8_plain.comp.inc
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_warp.comp)
+list(APPEND SHADER_INC ${GEN}/shaders/fg_warp8_plain.comp.inc)
 add_custom_command(OUTPUT ${GEN}/shaders/up_sgsr_direct.comp.inc
   COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DUP_SGSR_DIRECT=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_sgsr.comp -o ${GEN}/shaders/up_sgsr_direct.comp.inc
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_sgsr.comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
 list(APPEND SHADER_INC ${GEN}/shaders/up_sgsr_direct.comp.inc)
+foreach(s up_rcas up_fxaa)
+  add_custom_command(OUTPUT ${GEN}/shaders/${s}_direct.comp.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -DUP_FINAL_DIRECT=1 -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.comp -o ${GEN}/shaders/${s}_direct.comp.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_common.h)
+  list(APPEND SHADER_INC ${GEN}/shaders/${s}_direct.comp.inc)
+endforeach()
 
 # Host sources: every dm/host/*.c, as the Mac Makefile's wildcard, less the ones Android replaces
 file(GLOB HOST_C ${DM}/host/*.c)

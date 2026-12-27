@@ -20,8 +20,8 @@
 //               DM_VK_UPSCALER_FSR_SHARP, RCAS's sharpness in stops (0 the most; 0.25 as BananaNative runs it), below 0 no RCAS
 //     bilinear  shaders/upscale_square.comp: a bilinear sample (what DM_VK_UPSCALER_SQUARE=1 did before)
 //   Each works on the network's input, square-root encoded colour (close to the gamma-2 space the filters are made for), and its last pass squares it into the linear
-//   colour the network writes (only an E5B9G9R9 input is that encoding: a B10G11R11 one is linear, as BananaNative found). The result goes to an RGBA16F intermediate of the
-//   output's size, which a blit converts into the output (Qualcomm's driver has no storage use of B10G11R11).
+//   colour the network writes (only an E5B9G9R9 input is that encoding: a B10G11R11 one is linear). SGSR alone and final FXAA or RCAS can
+//   store B10G11R11 directly on supporting devices. DM_VK_SGSR_DIRECT=0 and DM_VK_UP_FINAL_DIRECT=0 respectively force RGBA16F and a blit.
 // - Anti-aliasing (DM_ANTIALIAS, the launcher's and the in-game menu's, as the Mac build has it): game (the default: the game's own anti-aliasing, which runs before the network)
 //   or fxaa ("Original + FXAA": the game's own and shaders/up_fxaa.comp after the upscaler step, whoever drew it, before the game draws its HUD on the picture). After a
 //   replacement it is its last pass, on the square-root picture; after the game's network, the network's output is blitted into an intermediate, FXAA reads it through square
@@ -39,6 +39,12 @@ static const uint32_t k_up_sgsr[] =
 static const uint32_t k_up_sgsr_direct[] =
 #include "shaders/up_sgsr_direct.comp.inc"
 ;
+static const uint32_t k_up_rcas_direct[] =
+#include "shaders/up_rcas_direct.comp.inc"
+;
+static const uint32_t k_up_fxaa_direct[] =
+#include "shaders/up_fxaa_direct.comp.inc"
+;
 static const uint32_t k_up_easu[] =
 #include "shaders/up_easu.comp.inc"
 ;
@@ -48,13 +54,13 @@ static const uint32_t k_up_rcas[] =
 static const uint32_t k_up_fxaa[] =
 #include "shaders/up_fxaa.comp.inc"
 ;
-enum { UP_GAME, UP_BICUBIC, UP_SGSR, UP_FSR, UP_BILINEAR, UP_N, UP_RCAS = UP_N, UP_FXAA, UP_SGSR_DIRECT };   // DM_VK_UPSCALER's values in this order; UP_RCAS: FSR's second pass, UP_FXAA: the anti-aliasing pass (pipelines of their own)
+enum { UP_GAME, UP_BICUBIC, UP_SGSR, UP_FSR, UP_BILINEAR, UP_N, UP_RCAS = UP_N, UP_FXAA, UP_SGSR_DIRECT, UP_RCAS_DIRECT, UP_FXAA_DIRECT, UP_PIPE_COUNT };   // DM_VK_UPSCALER's values in this order; UP_RCAS: FSR's second pass, UP_FXAA: the anti-aliasing pass (pipelines of their own)
 static const char *const k_up_name[UP_N] = {"game", "bicubic", "sgsr", "fsr", "bilinear"};
 static const char *const k_up_what[UP_N] = {"the game's network", "bicubic (Catmull-Rom)", "Snapdragon GSR 1", "AMD FSR 1", "a bilinear scale"};
 static VkShaderModule g_upsq_m; static VkDescriptorSetLayout g_upsq_dsl; static VkPipelineLayout g_upsq_pl; static VkPipeline g_upsq_p; static VkSampler g_upsq_smp;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h; } up_img;
 static up_img g_upsq_tmp, g_up_mid;   // the RGBA16F intermediates, kept while the output's size stays: the passes write them in turn, and the last one written is blitted into the output
-static VkPipeline g_up_p[UP_SGSR_DIRECT + 1]; static int g_up_failed[UP_SGSR_DIRECT + 1];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
+static VkPipeline g_up_p[UP_PIPE_COUNT]; static int g_up_failed[UP_PIPE_COUNT];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
 enum { AA_GAME, AA_FXAA, AA_N };   // DM_ANTIALIAS's values in this order
 static const char *const k_aa_name[AA_N] = {"game", "fxaa"};
 static _Atomic int g_aa_mode = -1;
@@ -160,16 +166,27 @@ static VkPipeline up_pipe(int k) {   // UP_BICUBIC, UP_SGSR, UP_FSR (EASU), UP_R
     if (!upsq_init()) return VK_NULL_HANDLE;
     if (k == UP_BILINEAR) return g_upsq_p;
     if (g_up_p[k] || g_up_failed[k]) return g_up_p[k];
-    const uint32_t *code = k == UP_SGSR_DIRECT ? k_up_sgsr_direct : k == UP_BICUBIC ? k_up_bicubic : k == UP_SGSR ? k_up_sgsr : k == UP_FSR ? k_up_easu : k == UP_RCAS ? k_up_rcas : k_up_fxaa;
-    size_t size = k == UP_SGSR_DIRECT ? sizeof k_up_sgsr_direct : k == UP_BICUBIC ? sizeof k_up_bicubic : k == UP_SGSR ? sizeof k_up_sgsr : k == UP_FSR ? sizeof k_up_easu : k == UP_RCAS ? sizeof k_up_rcas : sizeof k_up_fxaa;
-    VkShaderModuleCreateInfo mc = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = code};
+    // Shader pointer and length stay paired for every pipeline variant.
+#define UP_SHADER(id, spv) [id] = {spv, sizeof spv}
+    static const struct { const uint32_t *code; size_t size; } modules[UP_PIPE_COUNT] = {
+        UP_SHADER(UP_BICUBIC, k_up_bicubic), UP_SHADER(UP_SGSR, k_up_sgsr), UP_SHADER(UP_FSR, k_up_easu),
+        UP_SHADER(UP_RCAS, k_up_rcas), UP_SHADER(UP_FXAA, k_up_fxaa), UP_SHADER(UP_SGSR_DIRECT, k_up_sgsr_direct),
+        UP_SHADER(UP_RCAS_DIRECT, k_up_rcas_direct), UP_SHADER(UP_FXAA_DIRECT, k_up_fxaa_direct)
+    };
+#undef UP_SHADER
+    VkShaderModuleCreateInfo mc = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = modules[k].size, .pCode = modules[k].code};
     VkShaderModule m = VK_NULL_HANDLE; int ok = vkCreateShaderModule(g_vk.dev, &mc, NULL, &m) == VK_SUCCESS;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g_upsq_pl,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}};
     ok = ok && vkCreateComputePipelines(g_vk.dev, pcache(), 1, &ci, NULL, &g_up_p[k]) == VK_SUCCESS;
     if (m) vkDestroyShaderModule(g_vk.dev, m, NULL);
-    if (!ok) { g_up_p[k] = VK_NULL_HANDLE; g_up_failed[k] = 1; LOG("[RED] [vk] upscaler %s: its pipeline could not be made: %s", k == UP_SGSR_DIRECT ? "GSR direct" : k == UP_RCAS ? "FSR 1's RCAS pass" : k == UP_FXAA ? "FXAA" : k_up_what[k],
-                                                                     k == UP_SGSR_DIRECT ? "using the intermediate" : k == UP_FXAA ? "no FXAA" : "the game's network runs instead"); }
+    if (!ok) {
+        g_up_p[k] = VK_NULL_HANDLE; g_up_failed[k] = 1;
+        const char *name = k == UP_SGSR_DIRECT ? "GSR direct" : k == UP_RCAS_DIRECT ? "RCAS direct" : k == UP_FXAA_DIRECT ? "FXAA direct" :
+                           k == UP_RCAS ? "FSR 1's RCAS pass" : k == UP_FXAA ? "FXAA" : k_up_what[k];
+        LOG("[RED] [vk] upscaler %s: its pipeline could not be made: %s", name,
+            k >= UP_SGSR_DIRECT ? "using the intermediate" : k == UP_FXAA ? "no FXAA" : "the game's network runs instead");
+    }
     return g_up_p[k];
 }
 // An RGBA16F intermediate at the output's size (usage: storage and what reads it next); the one it replaces goes when the current chunk completes
@@ -237,48 +254,58 @@ static int upsq_run(const vshader *sh) {
     if (d->w == s->w && d->h == s->h) { g_up_post = d; return 0; }
     int m = up_mode(); if (m == UP_GAME && sh->upsq == 1) m = UP_BICUBIC;   // a listed key is replaced whatever is chosen
     if (m == UP_GAME) { g_up_post = d; return 0; }   // the network runs (FXAA after it: upsq_post)
-    // The game consumes B10G11R11. Write that very image when the device
-    // supports typed stores, keeping the intermediate for FXAA and fallback.
-    static int allow_direct = -1, direct_last = -1;
+    // Snapshot the menu once so a toggle cannot change the last pass mid-dispatch.
+    const int fxaa = aa_mode() == AA_FXAA;
+    static int allow_direct = -1, allow_final = -1, direct_last = -1;
     if (allow_direct < 0) {
         const char *opt = getenv("DM_VK_SGSR_DIRECT");
-        allow_direct = (!opt || strcmp(opt, "0")) && g_vk_feat.shaderStorageImageExtendedFormats;
+        allow_direct = !opt || strcmp(opt, "0");
+        opt = getenv("DM_VK_UP_FINAL_DIRECT");
+        allow_final = !opt || strcmp(opt, "0");
     }
-    if (m == UP_SGSR && allow_direct && aa_mode() == AA_GAME && d->layers == 1 &&
-        (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) && s->img != d->img) {
-        VkFormatProperties si, di;
-        dm_format_props(g_vk.pd, s->fmt, &si);
-        dm_format_props(g_vk.pd, d->fmt, &di);
-        if ((si.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-            (di.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-            VkPipeline direct = up_pipe(UP_SGSR_DIRECT);
-            VkImageView dst = direct ? storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt) : VK_NULL_HANDLE;
-            VkCommandBuffer cmd = dst ? cb() : VK_NULL_HANDLE;
-            up_pc pc = {.w = d->w, .h = d->h, .sharp = up_sgsr_sharp(), .flags = 1};
-            if (cmd && up_pass(cmd, direct, siv, dst, &pc)) {
-                cb_barrier(); bf_reset();
-                crumb('c', k_up_name[m], "direct", (d->w+7)/8, (d->h+7)/8);
-                if (direct_last != 1) LOG("[vk] upscaler: SGSR direct=1 input=%ux%u output=%ux%u", s->w,s->h,d->w,d->h);
-                direct_last = 1;
-                g_upsq_n++;
-                return 1;
-            }
+    VkFormatProperties ip, op, tp; dm_format_props(g_vk.pd, s->fmt, &ip); dm_format_props(g_vk.pd, d->fmt, &op);
+    const int can_store = g_vk_feat.shaderStorageImageExtendedFormats && d->layers == 1 &&
+        (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) && s->img != d->img &&
+        (ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+        (op.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    if (m == UP_SGSR && allow_direct && !fxaa && can_store) {
+        VkPipeline direct = up_pipe(UP_SGSR_DIRECT);
+        VkImageView dst = direct ? storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt) : VK_NULL_HANDLE;
+        VkCommandBuffer cmd = dst ? cb() : VK_NULL_HANDLE;
+        up_pc pc = {.w = d->w, .h = d->h, .sharp = up_sgsr_sharp(), .flags = 1};
+        if (cmd && up_pass(cmd, direct, siv, dst, &pc)) {
+            cb_barrier(); bf_reset();
+            crumb('c', k_up_name[m], "direct", (d->w+7)/8, (d->h+7)/8);
+            if (direct_last != 1) LOG("[vk] upscaler: SGSR direct=1 input=%ux%u output=%ux%u", s->w,s->h,d->w,d->h);
+            direct_last = 1;
+            g_upsq_n++;
+            return 1;
         }
     }
     if (m == UP_SGSR && direct_last != 0) {
-        LOG("[vk] upscaler: SGSR direct=0 fxaa=%d", aa_mode() == AA_FXAA);
+        LOG("[vk] upscaler: SGSR direct=0 fxaa=%d", fxaa);
         direct_last = 0;
     }
-    VkFormatProperties ip, op, tp; dm_format_props(g_vk.pd, s->fmt, &ip); dm_format_props(g_vk.pd, d->fmt, &op);
     dm_format_props(g_vk.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &tp);
-    if (!(ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || !(d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-        || (tp.optimalTilingFeatures & (VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
-           != (VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
-        RED_ONCE(129, "upscaler replacement: the GPU cannot filter format %d, blit to format %d or store, sample and blit RGBA16F: the network runs", s->fmt, d->fmt); return 0; }
+    const int can_blit = (op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) && (d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+                         (tp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+    if (!(ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
+        !(tp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !(tp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        RED_ONCE(129, "upscaler replacement: cannot filter format %d or store and sample RGBA16F: the network runs", s->fmt); return 0; }
     float rcas = m == UP_FSR ? up_envf("DM_VK_UPSCALER_FSR_SHARP", 0.25f) : -1;
-    VkPipeline p1 = up_pipe(m), p2 = m == UP_FSR && rcas >= 0 ? up_pipe(UP_RCAS) : VK_NULL_HANDLE, pf = aa_mode() == AA_FXAA ? up_pipe(UP_FXAA) : VK_NULL_HANDLE;
+    VkPipeline p1 = up_pipe(m), p2 = m == UP_FSR && rcas >= 0 ? up_pipe(UP_RCAS) : VK_NULL_HANDLE, pf = fxaa ? up_pipe(UP_FXAA) : VK_NULL_HANDLE;
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!p1 || (m == UP_FSR && rcas >= 0 && !p2) || !up_img_at(&g_upsq_tmp, d->w, d->h, use) || ((p2 || pf) && !up_img_at(&g_up_mid, d->w, d->h, use))) return 0;
+    if (!p1 || (m == UP_FSR && rcas >= 0 && !p2)) return 0;
+    // Only the last pass can target the game image. In a three-pass chain RCAS
+    // still writes FP16 for FXAA. The standalone game-network post pass is unchanged.
+    VkPipeline final_pipe = VK_NULL_HANDLE;
+    VkImageView final_dst = VK_NULL_HANDLE;
+    if (can_store && allow_final && (pf || p2) && (tp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+        final_pipe = up_pipe(pf ? UP_FXAA_DIRECT : UP_RCAS_DIRECT);
+        if (final_pipe) final_dst = storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt);
+    }
+    if (!final_dst && !can_blit) return 0;
+    if (!up_img_at(&g_upsq_tmp, d->w, d->h, use) || ((p2 && pf) && !up_img_at(&g_up_mid, d->w, d->h, use))) return 0;
     VkCommandBuffer c = cb(); if (!c) return 0;
     // The passes in order, each into the other intermediate: the upscaler (FSR: EASU, then RCAS), then FXAA; the last one squares (bilinear's shader squares itself, so FXAA
     // after it reads through square roots)
@@ -297,14 +324,32 @@ static int upsq_run(const vshader *sh) {
     if (pf) { pass[n] = pf; pc[n].w = d->w; pc[n].h = d->h; pc[n].flags = m == UP_BILINEAR ? 2 : 0; n++; }
     pc[n - 1].flags |= 1;
     up_img *img[2] = {&g_upsq_tmp, &g_up_mid};
-    int ok = 1;
-    for (int i = 0; i < n && ok; i++) ok = up_pass(c, pass[i], i ? img[(i - 1) & 1]->iv : siv, img[i & 1]->iv, &pc[i]);
+    int ok = 1, wrote_final = 0;
+    for (int i = 0; i < n && ok; i++) {
+        VkImageView src = i ? img[(i - 1) & 1]->iv : siv;
+        if (i == n - 1 && final_dst && src != final_dst && up_pass(c, final_pipe, src, final_dst, &pc[i])) {
+            wrote_final = 1;
+            break;
+        }
+        // up_pass can only fail before recording. Lazily allocate the second
+        // scratch image for a two-pass fallback, never for a successful direct store.
+        if (i == n - 1 && !can_blit) { ok = 0; break; }
+        if (i == 1 && n == 2 && !up_img_at(&g_up_mid, d->w, d->h, use)) { ok = 0; break; }
+        ok = up_pass(c, pass[i], src, img[i & 1]->iv, &pc[i]);
+    }
     if (!ok) { bf_reset(); return 0; }   // (a pass may have bound its pipeline: the network's dispatch binds its own again)
-    cb_barrier();
-    const up_img *last = img[(n - 1) & 1];
-    VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}};
-    vkCmdBlitImage(c, last->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    if (!wrote_final) {
+        cb_barrier();
+        const up_img *last = img[(n - 1) & 1];
+        VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}};
+        vkCmdBlitImage(c, last->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    }
     cb_barrier(); bf_reset();   // the next draw or dispatch binds its own state again (a compute pipeline and push constants through another layout)
+    static int last_final = -1;
+    int route = (pf ? 4 : p2 ? 2 : 0) + wrote_final;
+    if (route != last_final && (pf || p2))
+        LOG("[vk] upscaler: %s final_direct=%d output=%ux%u", pf ? "FXAA" : "RCAS", wrote_final, d->w, d->h);
+    last_final = route;
     crumb('c', k_up_name[m], pf ? "fxaa" : "", (d->w + 7) / 8, (d->h + 7) / 8);
     static int logged_mode = -1; static uint32_t logged_w;
     if (g_upsq_n++ < 4 || m * 2 + !!pf != logged_mode || s->w != logged_w) {

@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 if (( $# == 0 )); then
     baseline="$tmp/base"
     mkdir "$baseline"
-    ref=1dd3e4195db536f353b84c715c6655e8ba0e37a5
+    ref=121a73380a1ae13a0b4a600be860720ea88c2f33
     for s in fg_flow.comp fg_warp.comp; do
         git show "$ref:dm/android/shaders/$s" > "$baseline/$s"
     done
@@ -40,9 +40,18 @@ for run in baseline current; do
     done
     # Resolve quoted shader includes in the run's private build directory.
     cp "$dst/shaders/fg_flow.comp.inc" "$dst/shaders/fg_legacy.comp.inc"
+    for variant in fg_warp fg_warp8; do
+        flags=(-DFG_WARP_PLAIN=1)
+        if [[ "$variant" == fg_warp8 ]]; then flags+=(-DFG_UNORM=1); fi
+        glslc --target-env=vulkan1.1 -O -mfmt=c "${flags[@]}" "$src/fg_warp.comp" -o "$dst/shaders/${variant}_plain.comp.inc"
+    done
     cp gfx_vk_fg.inc "$dst/"
     cc -std=c11 -O2 -Wall -Wextra -Werror -I"$dst" -I. tests/t_fg_ab.c -lvulkan -o "$dst/ab"
-    "$dst/ab" "$dst/out" 2>&1 | tee "$dst/log"
+    DM_VK_FG_TILE=1 "$dst/ab" "$dst/out" 2>&1 | tee "$dst/log"
+    if [[ "$run" == current ]]; then
+        DM_VK_FG_TILE=0 "$dst/ab" "$dst/plain" 2>&1 | tee -a "$dst/log"
+        cmp "$dst/plain" "$dst/out"
+    fi
     if grep -Eq 'VUID-|Validation Error|SYNC-HAZARD' "$dst/log"; then exit 1; fi
 done
 if ! cmp "$tmp/baseline/out" "$tmp/current/out"; then

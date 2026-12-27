@@ -23,6 +23,11 @@ public final class RunLogTest {
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
                 "[perf] driver=system fps=10.06",
+                "[perf] front_hitch frame=390 prev_frame=389 gap_ms=303.55 kind=mid extra=1 async_timeouts=2 other_ms=2.44",
+                "[perf] nvn_hitch frame=389 t_s=34.501 frame_ms=301.41 pq_ms=243.45 gpu_wait_ms=0.23 gpu_ms=-1.00",
+                "[perf] rt_early frame=300 checks=39 idle=8 extra_cuts=7 (cumulative)",
+                "[vk] upscaler: RCAS final_direct=1 output=1920x1080",
+                "[fg] shared_grid=1 warp_tile=1",
                 "[RED] [fg] fallback=original size=1280x720 format=44 reason=unsupported_or_setup",
                 "vulkan: Adreno (TM) 830, API 1.3.0, driver 0x123, vendor 0x5143 device 0x1",
                 "[vk] start-up list: 32 of 48 entries ready",

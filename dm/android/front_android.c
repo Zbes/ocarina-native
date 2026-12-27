@@ -29,6 +29,7 @@
 #include "game_profile.h"   // DM_GAME_PAD_LAYOUT
 #include "hle_haptics.h"
 #include "app_version.h"
+#include "front_hitch.h"
 
 int main(int argc, char **argv);   // main.c
 void dm_focus_set(int st);
@@ -1213,7 +1214,10 @@ static void fg_apply_request(void) {
     atomic_store(&g_fg_active,request);
     LOG("[fg] enabled=%u mode=motion2x live=1",request&1u);
 }
+static struct front_window hitch;
+
 static void fg_window_down(void) {
+    hitch=(struct front_window){0};
     fg_gpu_down(); fg_reset(); fg_state.bad=0;
     scan=(struct display_samples){0};
 }
@@ -1322,20 +1326,21 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
 static int frame_draw(void) {
     int st = atomic_load(&g_state);
     sc_follow_window();
-    if (!g_sc || (st != ST_GAME && st != ST_DEMO)) { fg_reset(); return 0; }
+    if (!g_sc || (st != ST_GAME && st != ST_DEMO)) { hitch=(struct front_window){0}; fg_reset(); return 0; }
     // History and status submissions use the same command buffer, but no
     // replay texture. Check their fence before taking the publisher's lock.
     // A busy GPU must not keep input, or the next source publication, waiting.
     uint64_t start=mono_ns(), ready=start;
     if (g_async_fence) {
         VkResult wait=vkWaitForFences(g_dev,1,&g_fence,1,1000000ull);
-        if (wait==VK_TIMEOUT) { ps.fence_busy++; return 1; }
+        ready=mono_ns();
+        hitch.async_wait+=ready-start;
+        if (wait==VK_TIMEOUT) { hitch.async_timeout++; ps.fence_busy++; return 1; }
         if (wait!=VK_SUCCESS) {
             g_submit_broken=1;
             vk_bad("vkWaitForFences",wait); vk_driver_lost(wait); return 1;
         }
         g_async_fence=0;
-        ready=mono_ns();
     }
     fg_apply_request();
     vkb_frame fr;
@@ -1357,6 +1362,8 @@ static int frame_draw(void) {
     uint64_t acquire_start=mono_ns();
     uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, extra ? 0 : 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
     uint64_t acquired=mono_ns();
+    hitch.acquire+=acquired-acquire_start;
+    if (r==VK_TIMEOUT || r==VK_NOT_READY) hitch.retry++;
     if (extra && (r==VK_TIMEOUT || r==VK_NOT_READY)) { fg_state.refused=1; ps.retries++; }
     if (!extra && r == VK_TIMEOUT && ++ps.timeout == 1) LOG("[perf] acquire_timeout_ms=100");
     if (r == VK_ERROR_OUT_OF_DATE_KHR) g_sc_stale = 1;
@@ -1426,6 +1433,7 @@ static int frame_draw(void) {
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
     uint64_t submit_start = mono_ns();
     pthread_mutex_lock(&vkb()->qmu);
+    uint64_t locked=mono_ns(), copy_wait=0;
     int split=generated && fg_split;
     VkResult submit=VK_SUCCESS;
     VkCommandBuffer both[2]={fg_prefix,g_cb};
@@ -1468,7 +1476,9 @@ static int frame_draw(void) {
         if (extra) g_async_fence=1;
         else {
             // The source texture belongs to replay until this copy completes.
+            uint64_t copy_start=mono_ns();
             VkResult wait=vkWaitForFences(g_dev,1,split ? &g_copy_fence : &g_fence,1,UINT64_MAX);
+            copy_wait=mono_ns()-copy_start;
             if (split) { ps.split++; g_async_fence=1; }
             if (wait!=VK_SUCCESS) {
                 g_submit_broken=1;
@@ -1477,11 +1487,12 @@ static int frame_draw(void) {
         }
     }
     if (extra) fg_state.real.img=VK_NULL_HANDLE;
-    else {
-        g_shown=fr.n; vkb_frame_unlock();
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
-            present_sample(start, ready, acquire_start, acquired, submit_start, queued, presented, mono_ns(), direct);
-    }
+    else { g_shown=fr.n; vkb_frame_unlock(); }
+    if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && !atomic_load(&g_bg)) {
+        uint64_t end=mono_ns();
+        front_queued(&hitch,fr.n,generated,extra,acquired,submit_start,locked,queued,presented,copy_wait);
+        if (!extra) present_sample(start, ready, acquire_start, acquired, submit_start, queued, presented, end, direct);
+    } else hitch=(struct front_window){0};
     return 1;
 }
 
@@ -1803,6 +1814,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         case APP_CMD_LOST_FOCUS: gamepad_reset(); if (game && !atomic_load(&g_side)) dm_focus_set(2); break;
         // AutoTDP (autotdp.c) gives the device its own clocks back before anything else: the activity's onPause waits for this, at most 1.5 s
         case APP_CMD_PAUSE:
+            hitch=(struct front_window){0};
             dm_autotdp_foreground(0);
             atomic_store(&g_bg, 1);
             if (game) dm_focus_set(3);
@@ -1814,6 +1826,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
             if (game) { void dm_slow_flush(void); dm_slow_flush(); }
             break;
         case APP_CMD_RESUME:
+            hitch=(struct front_window){0};
             status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()};
             fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0);
             dm_autotdp_foreground(1);

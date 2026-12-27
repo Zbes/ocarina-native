@@ -51,6 +51,8 @@ static uint32_t pixel(int scenario,int i,int x,int y) {
 static void compare_inputs(FILE *out,VkFormat format,unsigned w,unsigned h) {
     assert(fg_supported(format,w,h));
     assert(fg_setup(format,w,h));
+    const char *tile=getenv("DM_VK_FG_TILE");
+    assert(fg.tiled==(!tile || strcmp(tile,"0")!=0));
     assert(fg.compact==(format==VK_FORMAT_R8G8B8A8_UNORM));
     fg_image src={0};
     assert(fg_make_image(&src,format,0));
