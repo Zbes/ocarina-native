@@ -54,15 +54,19 @@ fi
 activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN \
     -c android.intent.category.LAUNCHER "$app" | tr -d '\r' | tail -1)
 [[ "$activity" == "$app/"* ]]
+adb shell wm size
+echo "Tap widget at $x $y"
 adb shell input tap "$x" "$y"
 for i in {1..50}; do
     state=$(adb shell dumpsys activity activities)
     if grep -E 'mResumedActivity|topResumedActivity|ResumedActivity:' <<<"$state" | grep -F "$activity"; then
+        adb logcat -b main -d -s OCWidgetBounds:I | tail -8
         echo "PASS widget bound and opened $activity"
         exit 0
     fi
     sleep 0.2
 done
+adb logcat -d -t 800 | grep -Ei 'OCWidget|ActivityTaskManager|RemoteViews|PendingIntent|FATAL EXCEPTION' | tail -40 || true
 echo "Widget did not open $activity" >&2
 adb shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' || true
 exit 1

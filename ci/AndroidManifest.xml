@@ -2,6 +2,6 @@
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
     <queries><package android:name="dev.ocarinanative.zbes" /></queries>
     <application android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
-        <activity android:name=".Host" android:exported="true" />
+        <activity android:resizeableActivity="true" android:name=".Host" android:exported="true" />
     </application>
 </manifest>
