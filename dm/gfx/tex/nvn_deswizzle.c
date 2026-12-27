@@ -10,6 +10,31 @@
 
 int nvn_gob_switch2;   // see nvn_deswizzle.h
 
+// Four successive rows of a Switch 2 GOB in a single column of sixteen bytes.
+// Fixed-size, fixed-offset copies let AArch64 use unaligned vector loads and
+// stores without indexing two tables or multiplying a pitch for each piece.
+// Only full GOB reads use this path. The old loop covers all other machines,
+// and -DDM_TEX_GOB_SCALAR also selects it for comparison.
+#if defined(__aarch64__) && !defined(DM_TEX_GOB_SCALAR)
+static inline void gob_read_four(uint8_t *d, const uint8_t *s, size_t pitch) {
+    memcpy(d,             s,      16);
+    memcpy(d + pitch,     s + 16, 16);
+    memcpy(d + 2 * pitch, s + 32, 16);
+    memcpy(d + 3 * pitch, s + 48, 16);
+}
+static inline void gob_read_switch2(uint8_t *d, const uint8_t *s, size_t pitch) {
+    uint8_t *bottom = d + 4 * pitch;
+    gob_read_four(d,           s,       pitch);
+    gob_read_four(d + 16,      s + 64,  pitch);
+    gob_read_four(bottom,      s + 128, pitch);
+    gob_read_four(bottom + 16, s + 192, pitch);
+    gob_read_four(d + 32,      s + 256, pitch);
+    gob_read_four(d + 48,      s + 320, pitch);
+    gob_read_four(bottom + 32, s + 384, pitch);
+    gob_read_four(bottom + 48, s + 448, pitch);
+}
+#endif
+
 static uint32_t gob_off(uint32_t x, uint32_t y) {
     if (nvn_gob_switch2) return (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4 / 2) * 32 + (y % 2) * 16 + x % 16;
     return (x % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x % 32 / 16) * 32 + (y % 2) * 16 + x % 16;
@@ -81,7 +106,13 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
                 uint8_t *r0 = lin + ((size_t)z * rows + y) * pitch;
                 for (uint32_t c = 0; c < ngx; c++) {
                     uint8_t *s = bl + g + (uint64_t)c * block, *d0 = r0 + (size_t)c * 64;
-                    if (to_linear) for (unsigned k = 0; k < 32; k++) memcpy(d0 + gy[k] * pitch + gx[k], s + k * 16, 16);
+                    if (to_linear) {
+#if defined(__aarch64__) && !defined(DM_TEX_GOB_SCALAR)
+                        gob_read_switch2(d0, s, pitch);
+#else
+                        for (unsigned k = 0; k < 32; k++) memcpy(d0 + gy[k] * pitch + gx[k], s + k * 16, 16);
+#endif
+                    }
                     else for (unsigned k = 0; k < 32; k++) memcpy(s + k * 16, d0 + gy[k] * pitch + gx[k], 16);
                 }
             }

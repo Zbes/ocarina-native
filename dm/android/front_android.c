@@ -1166,12 +1166,14 @@ static int hud_draw(uint32_t idx, VkImageView image, VkSampler sampler, VkRect2D
     return 1;
 }
 #include "fg_clock.h"
+#include "fg_load.h"
 #include "gfx_vk_fg.inc"
 // Number of successful queue presents since process launch, distinct from
 // simulated frames and from the compositor's actual scanouts.
 static _Atomic int64_t g_submissions;
 // JNI owns the selection. The window thread owns all GPU resources.
 static _Atomic unsigned g_fg_request, g_fg_active;
+static int g_fg_adaptive; // opt-in, set once by android_main on the window thread
 static jlong JNICALL n_submissions(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     return (jlong)atomic_load(&g_submissions);
@@ -1189,6 +1191,7 @@ static struct {
     VkFormat failed_fmt;
     uint32_t failed_w, failed_h;
     fg_clock clock;
+    fg_load load;
     fg_slot slot;
     int refused;
     uint64_t half, start, resume_at;
@@ -1198,6 +1201,7 @@ static struct {
 } fg_state;
 static void fg_reset(void) {
     fg_state.real.img=VK_NULL_HANDLE;
+    fg_state.load=(fg_load){0};
     fg_state.clock=(fg_clock){0}; fg.valid=0;
     fg_state.candidate_w=fg_state.candidate_h=0;
     fg_state.start=fg_state.resume_at=0;
@@ -1231,8 +1235,24 @@ static int fg_begin(vkb_frame *fr) {
     uint64_t now=mono_ns();
     if (!fg_state.start) fg_state.start=now;
     fg_state.source++;
+    uint64_t refresh=atomic_load(&g_vs_r);
+    if (g_fg_adaptive) {
+        int dm_fps_fixed(void), dm_fps_unlock_on(void);
+        double vk_hud_gpu_ms(void);
+        fg_load *l=&fg_state.load;
+        int was=l->hold;
+        int eligible=fg_load_eligible(dm_fps_fixed(),refresh) && dm_fps_unlock_on();
+        int hold=fg_load_tick(l,eligible,now,vk_hud_gpu_ms);
+        if (hold!=was) {
+            // fg_begin is only reached after completing any pending original.
+            // Retain the resources, but never interpolate across a hold.
+            fg_state.clock=(fg_clock){0}; fg.valid=0;
+            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f",hold,l->mean_ms,l->gpu_ms);
+        }
+        if (hold) return 0;
+    }
     if (now<fg_state.resume_at) return 0;
-    fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, atomic_load(&g_vs_r));
+    fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, refresh);
     if (!fg_state.half) { fg.valid=0; return 0; }
     if (fr->fmt!=fg.fmt || w!=fg.w || h!=fg.h) {
         // Avoid rebuilding the pipelines for one-off changes in the visible area.
@@ -1261,6 +1281,7 @@ static void fg_submitted(int generated, uint64_t now) {
     if (!fg_state.start || fg_state.bad) return;
     fg_state.present++;
     fg_state.generated+=generated;
+    if (generated && g_fg_adaptive) fg_state.load.pairs++;
     if (now-fg_state.start>=5000000000ull) {
         double dt=(double)(now-fg_state.start)*1e-9;
         LOG("[fg] source_fps=%.2f present_fps=%.2f generated=%u skipped=%u unpaired=%u size=%ux%u",
@@ -1544,7 +1565,7 @@ static void JNICALL n_side(JNIEnv *e, jclass c, jboolean on) {   // the in-game 
 // The menu's upscaler and anti-aliasing (gfx_vk_upsq.inc vk_upscaler, vk_antialias: DM_VK_UPSCALER's and DM_ANTIALIAS's values in order): set >= 0 chooses from the next frame
 // on and writes both choices to the game folder's panel.txt, which the next start reads over launcher.txt and the launcher's settings screen takes in; -1 only reads.
 // Returns the choice in effect
-static const char *const k_upscalers[] = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, *const k_antialias[] = {"game", "fxaa"};
+static const char *const k_upscalers[] = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, *const k_antialias[] = {"game", "fxaa", "fxaa_light"};
 int vk_sgsr_sharp_live(int value), vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void);
 static int abxy_live(int v);   // the controller's face buttons by position (0) or by label (1): DM_PAD_ABXY, below
 static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 0 off, 1 the frame rate, 2 all of it, 3 horizontal), for panel.txt; -1 not chosen there
@@ -1853,7 +1874,9 @@ void android_main(struct android_app *app) {
     unsigned enabled=initial_fg && !strcmp(initial_fg,"1");
     atomic_store(&g_fg_request,enabled);
     atomic_store(&g_fg_active,enabled);
-    LOG("[fg] enabled=%u mode=motion2x",enabled);
+    const char *adaptive_fg=getenv("DM_VK_FG_ADAPTIVE");
+    g_fg_adaptive=adaptive_fg && !strcmp(adaptive_fg,"1");
+    LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);
     {   // and its dumps, before the host opens them: the frame table, and each audio output's PCM (<file>, <file>.<N>)
         kept += keep_prev(getenv("DM_NVN_TSV")); const char *ad = getenv("DM_AUDIO_DUMP");
         if (ad && *ad) { kept += keep_prev(ad); for (int i = 1; i < 8; i++) { char p[1024]; snprintf(p, sizeof p, "%s.%d", ad, i); kept += keep_prev(p); } }

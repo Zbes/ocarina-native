@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
+#include <math.h>
 
 #define CHECK(fn) do { VkResult rc=(fn); if (rc!=VK_SUCCESS) { \
     fprintf(stderr,"%s failed: %d\n",#fn,rc); exit(1); } } while(0)
@@ -16,7 +17,15 @@ static const uint32_t classic[] =
 static const uint32_t direct[] =
 #include "direct.inc"
 ;
+static const uint32_t post[] =
+#include "post.inc"
+;
 enum { SGSR, RCAS, FXAA };
+static int chain,light;
+static float unpack(unsigned code,int bits) {
+    unsigned e=code>>bits, m=code&((1u<<bits)-1);
+    return ldexpf((float)(m+(e ? (1u<<bits) : 0)),(int)(e ? e : 1)-15-bits);
+}
 #ifndef TEST_MODE
 #define TEST_MODE SGSR
 #endif
@@ -27,9 +36,9 @@ static VkDevice dev;
 static VkQueue queue;
 static VkCommandBuffer cmd;
 static VkPipelineLayout layout;
-static VkPipeline pipes[2];
+static VkPipeline pipes[4];
 static VkSampler sampler;
-static VkDescriptorSet sets[2];
+static VkDescriptorSet sets[4];
 
 typedef struct { VkImage img; VkImageView view; VkDeviceMemory mem; } image;
 static VkDeviceMemory allocation(VkMemoryRequirements req,VkMemoryPropertyFlags flags) {
@@ -109,7 +118,7 @@ static uint16_t half_channel(unsigned x) {
 static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     if (TEST_MODE!=SGSR) { iw=w; ih=h; }
     // Cover the bilinear upscaler's linear input as well as perceptual values.
-    uint32_t flags=(TEST_MODE==FXAA && pattern==2)?3:1;
+    uint32_t flags=chain ? 0 : ((TEST_MODE==FXAA && pattern==2)?3u:1u) | (light ? 4u : 0u);
     if (TEST_MODE==RCAS) sharp=pattern==2?0.0f:0.25f;
     // Single coherent buffer, non-overlapping upload and readback ranges.
     int n=w*h;
@@ -147,8 +156,9 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     image src=make_image(iw,ih,input,VK_IMAGE_USAGE_SAMPLED_BIT);
     image blitted={0};
     if (can_blit) blitted=make_image(w,h,out,VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    image temp=make_image(w,h,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    image alt=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    image temp=make_image(w,h,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+    image alt=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+    image ref={0},compact={0};
     VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={iw,ih,1}};
     vkCmdCopyBufferToImage(cmd,io,src.img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     // Any invocation that fails to write leaves an impossible bright sentinel.
@@ -159,7 +169,17 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     dispatch(0,src,temp,w,h,sharp,flags);
     dispatch(1,src,alt,w,h,sharp,flags);
     barrier();
-    if (can_blit) {
+    if (chain) {
+        // Same light FXAA after both intermediates, without a blit or extra square.
+        ref=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        compact=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        vkCmdClearColorImage(cmd,ref.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
+        vkCmdClearColorImage(cmd,compact.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
+        barrier();
+        dispatch(2,temp,ref,w,h,0,5);
+        dispatch(3,alt,compact,w,h,0,5);
+        barrier();
+    } else if (can_blit) {
         VkImageBlit region={{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{{0,0,0},{w,h,1}},
                             {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{{0,0,0},{w,h,1}}};
         vkCmdBlitImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,blitted.img,VK_IMAGE_LAYOUT_GENERAL,1,&region,VK_FILTER_NEAREST);
@@ -169,9 +189,9 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     // Leave room for eight bytes per reference pixel before the packed
     // result. Both offsets stay FP16 texel-aligned for odd pixel counts.
     copy.bufferOffset=(VkDeviceSize)n*16;
-    vkCmdCopyImageToBuffer(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    vkCmdCopyImageToBuffer(cmd,chain?compact.img:alt.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     copy.bufferOffset=(VkDeviceSize)n*8;
-    vkCmdCopyImageToBuffer(cmd,can_blit?blitted.img:temp.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
+    vkCmdCopyImageToBuffer(cmd,chain?ref.img:can_blit?blitted.img:temp.img,VK_IMAGE_LAYOUT_GENERAL,io,1,&copy);
     VkMemoryBarrier done={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&done,0,NULL,0,NULL);
@@ -180,9 +200,10 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     CHECK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));
     CHECK(vkQueueWaitIdle(queue));
     int changed=0,worst=0,errors=0,distinct=0;
+    double err=0,signal=0;
     for(int i=0;i<n;i++) {
         uint32_t a=data[4*n+i], b=0;
-        if (can_blit) b=data[2*n+i];
+        if (chain || can_blit) b=data[2*n+i];
         else {
             // Mesa can support typed stores without BLIT_DST. Truncate FP16
             // mantissas to the packed channel widths (same exponent bias).
@@ -197,7 +218,12 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
             int bits=k==2?5:6, mask=(1<<(bits+5))-1;
             int u=(a>>(11*k))&mask,v=(b>>(11*k))&mask,delta=abs(u-v);
             if(delta>worst) worst=delta;
-            if(delta>1 || (u>>bits)>=18 || (v>>bits)>=18 ||
+            if (chain) {
+                double x=unpack(u,bits),y=unpack(v,bits);
+                err+=fabs(x-y);
+                signal+=y;
+            }
+            if((!chain && delta>1) || (u>>bits)>=18 || (v>>bits)>=18 ||
                (!pattern && (abs(u-flat[k])>1 || abs(v-flat[k])>1))) {
                 if(errors++<4) fprintf(stderr,"Mismatch at (%d,%d), channel %d: %d vs %d\n",i%w,i/w,k,u,v);
             }
@@ -205,6 +231,13 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     }
     printf("%s %dx%d to %dx%d ref=%s pattern=%d flags=%u sharp=%.2f changed=%d/%d max_ulp=%d bad=%d\n",
         names[TEST_MODE],iw,ih,w,h,can_blit?"blit":"fp16",pattern,flags,sharp,changed,n,worst,errors);
+    if (chain) {
+        // FXAA uses thresholds. Quantising the *input* can select another
+        // edge direction, so compare aggregate error as well as flat areas.
+        printf("GSR+light FXAA %dx%d mean abs error %.6f normalized %.4f\n",w,h,err/(3*n),err/(signal+1e-9));
+        assert(err/(signal+1e-9)<0.05);
+        release_image(ref); release_image(compact);
+    }
     if (can_blit) release_image(blitted);
     assert(!errors && (!pattern || distinct>n/2));
     release_image(alt); release_image(temp); release_image(src);
@@ -255,18 +288,18 @@ int main(void) {
     VkPipelineLayoutCreateInfo pl={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount=1,.pSetLayouts=&dsl,.pushConstantRangeCount=1,.pPushConstantRanges=&pr};
     CHECK(vkCreatePipelineLayout(dev,&pl,NULL,&layout));
-    VkDescriptorPoolSize limits[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2}};
+    VkDescriptorPoolSize limits[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,4}};
     VkDescriptorPoolCreateInfo dpi={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets=2,.poolSizeCount=2,.pPoolSizes=limits};
+        .maxSets=4,.poolSizeCount=2,.pPoolSizes=limits};
     VkDescriptorPool dp;
     CHECK(vkCreateDescriptorPool(dev,&dpi,NULL,&dp));
-    VkDescriptorSetLayout ls[]={dsl,dsl};
+    VkDescriptorSetLayout ls[]={dsl,dsl,dsl,dsl};
     VkDescriptorSetAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool=dp,.descriptorSetCount=2,.pSetLayouts=ls};
+        .descriptorPool=dp,.descriptorSetCount=4,.pSetLayouts=ls};
     CHECK(vkAllocateDescriptorSets(dev,&ai,sets));
-    for(int i=0;i<2;i++) {
+    for(int i=0;i<4;i++) {
         VkShaderModuleCreateInfo module={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize=i ? sizeof direct : sizeof classic,.pCode=i ? direct : classic};
+            .codeSize=i>=2 ? sizeof post : i ? sizeof direct : sizeof classic,.pCode=i>=2 ? post : i ? direct : classic};
         VkShaderModule m;
         CHECK(vkCreateShaderModule(dev,&module,NULL,&m));
         VkComputePipelineCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,.layout=layout,
@@ -280,9 +313,18 @@ int main(void) {
     scenario(93,57,139,85,2,2.0f);
     scenario(93,57,139,85,1,2.2f);
     scenario(1280,720,1920,1080,1,2.4f);
+    if (TEST_MODE==FXAA || TEST_MODE==SGSR) {
+        light=TEST_MODE==FXAA;
+        chain=TEST_MODE==SGSR;
+        scenario(128,72,192,108,0,1.6f);
+        scenario(93,57,139,85,2,1.6f);
+        scenario(1280,720,1920,1080,1,1.6f);
+        if (chain) puts("PASS: 64 vs 32 bit GSR intermediate with light FXAA");
+        if (light) puts("PASS: light FXAA via FP16 and direct outputs");
+    }
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyDescriptorPool(dev,dp,NULL);
-    for(int i=0;i<2;i++) vkDestroyPipeline(dev,pipes[i],NULL);
+    for(int i=0;i<4;i++) vkDestroyPipeline(dev,pipes[i],NULL);
     vkDestroyPipelineLayout(dev,layout,NULL);
     vkDestroyDescriptorSetLayout(dev,dsl,NULL);
     vkDestroySampler(dev,sampler,NULL);

@@ -10,6 +10,7 @@ done
 if test -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json; then
     export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 fi
+glslc --target-env=vulkan1.1 -O -DUP_FINAL_DIRECT=1 -mfmt=c shaders/up_fxaa.comp -o "$tmp/post.inc"
 for shader in sgsr rcas fxaa; do
     case "$shader" in
         sgsr) define=UP_SGSR_DIRECT; test_mode=0 ;;
@@ -28,7 +29,7 @@ for shader in sgsr rcas fxaa; do
         echo "$define must select a distinct storage image format" >&2
         exit 1
     fi
-    cc -std=c11 -O2 -Wall -Wextra -Werror -DTEST_MODE="$test_mode" -I"$tmp" tests/t_sgsr.c -lvulkan -o "$tmp/$shader"
+    cc -std=c11 -O2 -Wall -Wextra -Werror -DTEST_MODE="$test_mode" -I"$tmp" tests/t_sgsr.c -lvulkan -lm -o "$tmp/$shader"
     "$tmp/$shader" 2>&1 | tee "$tmp/log"
     if grep -Eq 'VUID-|Validation Error|SYNC-HAZARD' "$tmp/log"; then exit 1; fi
 done

@@ -23,7 +23,7 @@
 //   colour the network writes (only an E5B9G9R9 input is that encoding: a B10G11R11 one is linear). SGSR alone and final FXAA or RCAS can
 //   store B10G11R11 directly on supporting devices. DM_VK_SGSR_DIRECT=0 and DM_VK_UP_FINAL_DIRECT=0 respectively force RGBA16F and a blit.
 // - Anti-aliasing (DM_ANTIALIAS, the launcher's and the in-game menu's, as the Mac build has it): game (the default: the game's own anti-aliasing, which runs before the network)
-//   or fxaa ("Original + FXAA": the game's own and shaders/up_fxaa.comp after the upscaler step, whoever drew it, before the game draws its HUD on the picture). After a
+//   or fxaa_light (65% blend) or fxaa ("Original + FXAA": the game's own and shaders/up_fxaa.comp after the upscaler step, whoever drew it, before the game draws its HUD on the picture). After a
 //   replacement it is its last pass, on the square-root picture; after the game's network, the network's output is blitted into an intermediate, FXAA reads it through square
 //   roots and writes the squares back, and a blit returns it (upsq_post).
 // DM_VK_UPSCALER_SQUARE_CS=0 (env.txt): nothing is matched, every network runs as the game made it, and the in-game menu's choice does nothing
@@ -58,11 +58,12 @@ enum { UP_GAME, UP_BICUBIC, UP_SGSR, UP_FSR, UP_BILINEAR, UP_N, UP_RCAS = UP_N, 
 static const char *const k_up_name[UP_N] = {"game", "bicubic", "sgsr", "fsr", "bilinear"};
 static const char *const k_up_what[UP_N] = {"the game's network", "bicubic (Catmull-Rom)", "Snapdragon GSR 1", "AMD FSR 1", "a bilinear scale"};
 static VkShaderModule g_upsq_m; static VkDescriptorSetLayout g_upsq_dsl; static VkPipelineLayout g_upsq_pl; static VkPipeline g_upsq_p; static VkSampler g_upsq_smp;
-typedef struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h; } up_img;
-static up_img g_upsq_tmp, g_up_mid;   // the RGBA16F intermediates, kept while the output's size stays: the passes write them in turn, and the last one written is blitted into the output
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h; VkFormat format; } up_img;
+static up_img g_upsq_tmp, g_up_mid;   // intermediates keyed by size and format: the passes write them in turn, and the last one written is blitted into the output
 static VkPipeline g_up_p[UP_PIPE_COUNT]; static int g_up_failed[UP_PIPE_COUNT];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
-enum { AA_GAME, AA_FXAA, AA_N };   // DM_ANTIALIAS's values in this order
-static const char *const k_aa_name[AA_N] = {"game", "fxaa"};
+enum { AA_GAME, AA_FXAA, AA_LIGHT, AA_N };   // DM_ANTIALIAS's values in this order
+static const char *const k_aa_name[AA_N] = {"game", "fxaa", "fxaa_light"};
+static const char *const k_aa_log[AA_N] = {"the game's own", "the game's own and FXAA", "the game's own and light FXAA"};
 static _Atomic int g_aa_mode = -1;
 static vtex *g_up_post;   // the output of a network dispatch left to the game's shader (the game's upscaler chosen) whose formats upsq_run checked: upsq_post's FXAA after it
 static uint64_t g_upsq_n;   // dispatches replaced
@@ -92,13 +93,13 @@ static int aa_mode(void) {
     int m = atomic_load(&g_aa_mode); if (m >= 0) return m;
     const char *e = getenv("DM_ANTIALIAS"); m = AA_GAME;
     if (e && *e) { int k = -1; for (int i = 0; i < AA_N; i++) if (!strcmp(e, k_aa_name[i])) k = i;
-        if (k < 0) LOG("[RED] [vk] DM_ANTIALIAS=%s: game or fxaa here (no off yet on Android): the game's own", e); else m = k; }
-    int was = -1; if (atomic_compare_exchange_strong(&g_aa_mode, &was, m)) LOG("[vk] anti-aliasing: %s (DM_ANTIALIAS=%s)", m == AA_FXAA ? "the game's own and FXAA after the upscaler step, before the HUD" : "the game's own", k_aa_name[m]);
+        if (k < 0) LOG("[RED] [vk] DM_ANTIALIAS=%s: expected game, fxaa or fxaa_light: the game's own", e); else m = k; }
+    int was = -1; if (atomic_compare_exchange_strong(&g_aa_mode, &was, m)) LOG("[vk] anti-aliasing: %s (DM_ANTIALIAS=%s)", k_aa_log[m], k_aa_name[m]);
     return atomic_load(&g_aa_mode);
 }
 int vk_antialias(int set) {   // the in-game menu's: as vk_upscaler, for DM_ANTIALIAS
     int was = aa_mode();
-    if (set >= 0 && set < AA_N && set != was) { atomic_store(&g_aa_mode, set); LOG("[vk] anti-aliasing: %s (the in-game menu)", set == AA_FXAA ? "the game's own and FXAA" : "the game's own"); }
+    if (set >= 0 && set < AA_N && set != was) { atomic_store(&g_aa_mode, set); LOG("[vk] anti-aliasing: %s (the in-game menu)", k_aa_log[set]); }
     return aa_mode();
 }
 void vk_upscaler_info(uint32_t v[4]) { for (int i = 0; i < 4; i++) v[i] = atomic_load(&g_up_size[i]); }   // input w, h, output w, h; 0 before the first network dispatch
@@ -189,10 +190,10 @@ static VkPipeline up_pipe(int k) {   // UP_BICUBIC, UP_SGSR, UP_FSR (EASU), UP_R
     }
     return g_up_p[k];
 }
-// An RGBA16F intermediate at the output's size (usage: storage and what reads it next); the one it replaces goes when the current chunk completes
-static int up_img_at(up_img *t, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
-    if (t->img && t->w == w && t->h == h) return 1;
-    VkImageCreateInfo ic = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+// A storage intermediate at the output's size (usage: storage and what reads it next); the one it replaces goes when the current chunk completes
+static int up_img_format(up_img *t, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkFormat format) {
+    if (t->img && t->w == w && t->h == h && t->format == format) return 1;
+    VkImageCreateInfo ic = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | usage,
                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView iv = VK_NULL_HANDLE; VkMemoryRequirements mr;
@@ -200,18 +201,24 @@ static int up_img_at(up_img *t, uint32_t w, uint32_t h, VkImageUsageFlags usage)
     if (ok) { vkGetImageMemoryRequirements(g_vk.dev, img, &mr); uint32_t mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt == UINT32_MAX ? vkb_mem_type(mr.memoryTypeBits, 0) : mt};
         ok = vkAllocateMemory(g_vk.dev, &ma, NULL, &mem) == VK_SUCCESS && vkBindImageMemory(g_vk.dev, img, mem, 0) == VK_SUCCESS; }
-    VkImageViewCreateInfo vc = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+    VkImageViewCreateInfo vc = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     ok = ok && vkCreateImageView(g_vk.dev, &vc, NULL, &iv) == VK_SUCCESS;
     VkCommandBuffer c = ok ? cb() : VK_NULL_HANDLE;
     if (!c) { if (iv) vkDestroyImageView(g_vk.dev, iv, NULL); if (img) vkDestroyImage(g_vk.dev, img, NULL); if (mem) vkFreeMemory(g_vk.dev, mem, NULL);
-        RED_ONCE(127, "upscaler replacement: no %ux%u intermediate: the network runs", w, h); return 0; }
+        if (format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+            RED_ONCE(127, "upscaler replacement: no %ux%u intermediate: the network runs", w, h);
+        }
+        return 0; }
     VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     if (t->img) { dead_add(1, (uint64_t)t->iv); dead_add(3, (uint64_t)t->img); dead_add(4, (uint64_t)t->mem); }
-    t->img = img; t->mem = mem; t->iv = iv; t->w = w; t->h = h;
+    t->img = img; t->mem = mem; t->iv = iv; t->w = w; t->h = h; t->format = format;
     return 1;
+}
+static int up_img_at(up_img *t, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+    return up_img_format(t, w, h, usage, VK_FORMAT_R16G16B16A16_SFLOAT);
 }
 static VkDescriptorSet upsq_set_to(VkImageView src, VkImageView dst) {   // one of the current chunk's own sets, written now (as bcd_set): src sampled, dst stored
     chunk *c = cur(); if (!c) return VK_NULL_HANDLE;
@@ -255,7 +262,7 @@ static int upsq_run(const vshader *sh) {
     int m = up_mode(); if (m == UP_GAME && sh->upsq == 1) m = UP_BICUBIC;   // a listed key is replaced whatever is chosen
     if (m == UP_GAME) { g_up_post = d; return 0; }   // the network runs (FXAA after it: upsq_post)
     // Snapshot the menu once so a toggle cannot change the last pass mid-dispatch.
-    const int fxaa = aa_mode() == AA_FXAA;
+    const int aa = aa_mode(), fxaa = aa != AA_GAME;
     static int allow_direct = -1, allow_final = -1, direct_last = -1;
     if (allow_direct < 0) {
         const char *opt = getenv("DM_VK_SGSR_DIRECT");
@@ -305,7 +312,25 @@ static int upsq_run(const vshader *sh) {
         if (final_pipe) final_dst = storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt);
     }
     if (!final_dst && !can_blit) return 0;
-    if (!up_img_at(&g_upsq_tmp, d->w, d->h, use) || ((p2 && pf) && !up_img_at(&g_up_mid, d->w, d->h, use))) return 0;
+    // Only light FXAA opts into packed input. The direct SGSR shader stores
+    // R11G11B10 without squaring when flags=0. FXAA does the single square.
+    // Never bind an FP16 pipeline to the packed view, even on fallback.
+    int packed = 0;
+    static uint32_t failed_w, failed_h;
+    if (aa == AA_LIGHT && pf && m == UP_SGSR && allow_direct && final_dst &&
+        (op.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+        (op.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+        (d->w != failed_w || d->h != failed_h)) {
+        VkPipeline packed_pass = up_pipe(UP_SGSR_DIRECT);
+        if (packed_pass && up_img_format(&g_upsq_tmp, d->w, d->h, VK_IMAGE_USAGE_SAMPLED_BIT, d->fmt)) {
+            p1 = packed_pass;
+            packed = 1;
+        } else {
+            failed_w = d->w; failed_h = d->h;
+            LOG("[RED] [vk] packed GSR intermediate unavailable, using RGBA16F");
+        }
+    }
+    if ((!packed && !up_img_at(&g_upsq_tmp, d->w, d->h, use)) || ((p2 && pf) && !up_img_at(&g_up_mid, d->w, d->h, use))) return 0;
     VkCommandBuffer c = cb(); if (!c) return 0;
     // The passes in order, each into the other intermediate: the upscaler (FSR: EASU, then RCAS), then FXAA; the last one squares (bilinear's shader squares itself, so FXAA
     // after it reads through square roots)
@@ -321,7 +346,7 @@ static int upsq_run(const vshader *sh) {
     if (m == UP_BILINEAR) { pc[n].con[0] = d->w; pc[n].con[1] = d->h; }   // (upscale_square.comp reads its size from the first 8 bytes, and squares)
     n++;
     if (p2) { pass[n] = p2; pc[n].w = d->w; pc[n].h = d->h; pc[n].sharp = rcas; n++; }
-    if (pf) { pass[n] = pf; pc[n].w = d->w; pc[n].h = d->h; pc[n].flags = m == UP_BILINEAR ? 2 : 0; n++; }
+    if (pf) { pass[n] = pf; pc[n].w = d->w; pc[n].h = d->h; pc[n].flags = (m == UP_BILINEAR ? 2 : 0) | (aa == AA_LIGHT ? 4 : 0); n++; }
     pc[n - 1].flags |= 1;
     up_img *img[2] = {&g_upsq_tmp, &g_up_mid};
     int ok = 1, wrote_final = 0;
@@ -346,9 +371,9 @@ static int upsq_run(const vshader *sh) {
     }
     cb_barrier(); bf_reset();   // the next draw or dispatch binds its own state again (a compute pipeline and push constants through another layout)
     static int last_final = -1;
-    int route = (pf ? 4 : p2 ? 2 : 0) + wrote_final;
+    int route = (pf ? 4 : p2 ? 2 : 0) + wrote_final + (packed << 3) + (aa << 4);
     if (route != last_final && (pf || p2))
-        LOG("[vk] upscaler: %s final_direct=%d output=%ux%u", pf ? "FXAA" : "RCAS", wrote_final, d->w, d->h);
+        LOG("[vk] upscaler: %s final_direct=%d output=%ux%u aa=%s mid_bits=%d", pf ? "FXAA" : "RCAS", wrote_final, d->w, d->h, k_aa_name[aa], packed ? 32 : 64);
     last_final = route;
     crumb('c', k_up_name[m], pf ? "fxaa" : "", (d->w + 7) / 8, (d->h + 7) / 8);
     static int logged_mode = -1; static uint32_t logged_w;
@@ -362,7 +387,9 @@ static int upsq_run(const vshader *sh) {
 // is blitted into an intermediate, the FXAA pass reads that through square roots and writes the squares into the other, and a blit takes it back into the output
 static void upsq_post(const vshader *sh) {
     vtex *d = g_up_post; g_up_post = NULL;
-    if (!d || aa_mode() != AA_FXAA) return;
+    if (!d) return;
+    const int aa = aa_mode();
+    if (aa == AA_GAME) return;
     VkFormatProperties op; dm_format_props(g_vk.pd, d->fmt, &op);
     VkPipeline pf = up_pipe(UP_FXAA);
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -373,7 +400,7 @@ static void upsq_post(const vshader *sh) {
     VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}};
     cb_barrier();
     vkCmdBlitImage(c, d->img, VK_IMAGE_LAYOUT_GENERAL, g_up_mid.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
-    up_pc pc = {.w = d->w, .h = d->h, .flags = 3};   // square roots in, squares out
+    up_pc pc = {.w = d->w, .h = d->h, .flags = 3 | (aa == AA_LIGHT ? 4 : 0)};   // square roots in, squares out
     if (!up_pass(c, pf, g_up_mid.iv, g_upsq_tmp.iv, &pc)) { bf_reset(); return; }
     cb_barrier();
     vkCmdBlitImage(c, g_upsq_tmp.img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);

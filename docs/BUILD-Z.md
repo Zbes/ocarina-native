@@ -2,7 +2,7 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
-The [0.7 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.7/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.7 uses versionCode 7. The APK file naming convention preserves update compatibility with 0.2 through 0.6. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.8 and attach exactly `ocarina-native-z-0.8.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
+The [0.8 build workflow](https://github.com/Zbes/ocarina-native/blob/ci-0.8/.github/workflows/port.yml) and the signed install checks are kept on the release CI branch. See its history for the unsigned build step. Version 0.8 uses versionCode 8. The APK file naming convention preserves update compatibility with 0.2 through 0.7. For future in-app updates, increment the manifest code and name, publish a numeric stable tag such as 0.9 and attach exactly `ocarina-native-z-0.9.apk` with the same package and signing certificate. The launcher reads the GitHub release asset digest and size. It does not send game files or local logs.
 
 The [0.1 build workflow](https://github.com/Zbes/ocarina-native/blob/9aebe7961ced07ca1936f5a23f4b2bfffb32c1a0/.github/workflows/port.yml) pins the NDK, CMake and Android SDK, checks both compute passes on software Vulkan, and builds the Android launcher, game host, loader and driver integration from source. It uses the self-test and on-device preparation tools from [upstream 0.1.1](https://github.com/steinpdh/ocarina-native/releases/tag/v0.1.1), including their notices. SHA-256 for that APK is `f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6`. The profile, tools and host correspond to the same upstream base.
 
@@ -30,6 +30,21 @@ done
 The SGSR test reads both the RGBA16F intermediate and direct R11G11B10 result, allowing one packed step per channel. It does not assume a packed blit is supported. The format cache is valid for one physical device and resets before driver fallback starts rendering. The [menu fixture](https://github.com/Zbes/ocarina-native/tree/ci-menu-vc4/ci) substitutes a test host without any game files. The signed upgrade check uses the published 0.3 APK.
 
 Real game tests on the Y700 Gen 4 are still pending. Record the graphics driver, refresh rate, scene, render resolution, thermal conditions, source FPS, presentation rate and battery power for both runs. Compare with interpolation off and on without changing another setting. Verify output cadence by capturing a trace. The presentation counter alone cannot prove physical display timing.
+
+### 0.8 image and frame time checks
+
+Run the ARM, graphics, and launcher checks below. For texture batches and pipeline handover, also run from the repository root on Linux with Vulkan headers and Clang installed.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie dm/android/tests/t_upload_regions.c -o /tmp/t_upload_regions
+/tmp/t_upload_regions
+CC=clang sh dm/android/tests/run_aprestore.sh
+```
+
+- `DM_ANTIALIAS=fxaa_light` retains 35% of the original filtered scene sample. With Snapdragon GSR, `mid_bits=32` indicates a packed R11G11B10 intermediate. Both direct-storage and linear-filter support are required. `DM_VK_SGSR_DIRECT=0` selects the FP16 route. Compare the two with the same exposure and camera. Packed input rounding can change the decision at a contrast threshold.
+- `DM_VK_FG_ADAPTIVE=1` applies only with motion 2× and a 30 FPS limit at a compatible refresh. Two 16-interval windows with a mean of at least 36 ms, at least four late arrivals, four generated pairs and GPU time of at least 28 ms each suspend interpolation. Two healthy windows or a four-second probe allow a retry. Check `adaptive_hold` and actual source and display rates.
+- `DM_VK_UPLOAD_BATCH=0` forces a single copy region per command. Compare `tex_uploads`, `peak_ms`, `regions` and `copy_calls` for one route. Reads of complete block-linear groups on AArch64 use fixed offsets. Define `DM_TEX_GOB_SCALAR` at compile time for the loop.
+- `DM_VK_ASYNC_RESTORE=0` forces synchronous graphics pipeline recovery. Watch `pipeline_restore_queued`, `restore_sync` and `restore_wait_ms`. Cache hits, first compilations and memory pressure must be compared separately.
 
 ### 0.7 ARM64 and Vulkan checks
 

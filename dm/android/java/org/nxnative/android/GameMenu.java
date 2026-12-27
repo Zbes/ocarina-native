@@ -65,8 +65,8 @@ final class GameMenu {
     // The upscaler that takes the game's 3D scene to its output (gfx_vk_upsq.inc: front_android.c k_upscalers' order; the fifth, bilinear, is env.txt's alone)
     static final String[] UPS_NAME = {"Game's own", "Bicubic", "Snapdragon GSR", "AMD FSR 1"};
     static final String[] UPS_NOTE = {"The Switch 2's upscaler network", "Catmull-Rom, 16 texels", "Qualcomm's SGSR 1", "EASU + RCAS sharpening"};
-    static final String[] AA_NAME = {"Original", "Original + FXAA"};
-    static final String[] AA_NOTE = {"The game's own anti-aliasing", "And FXAA after the upscaler"};
+    static final String[] AA_NAME = {"Original", "Original + FXAA", "Light FXAA"};
+    static final String[] AA_NOTE = {"The game's own anti-aliasing", "And FXAA after the upscaler", "Blend in 65% FXAA before drawing the HUD"};
     static final String[] HUD_NAME = {"Off", "Frame rate", "Full", "Horizontal"};
     static final String[] HUD_NOTE = {"Nothing over the picture", "The frame rate alone, top left", "Frames, GPU, CPU, heat, battery, memory", "One row along the top"};
     // front_android.c n_live's choices (Gamepad.nativeLive)
@@ -204,8 +204,8 @@ final class GameMenu {
         boolean ko = UiLang.ko();
         String[] up = ko ? new String[] {"게임 기본", "바이큐빅", "Snapdragon GSR", "AMD FSR 1"} : UPS_NAME;
         String[] upNotes = ko ? new String[] {"게임에 내장된 확대 방식", "Catmull-Rom 방식 · 16텍셀", "퀄컴 SGSR 1", "EASU 확대와 RCAS 선명화"} : UPS_NOTE;
-        String[] aa = ko ? new String[] {"기본", "기본 + FXAA"} : AA_NAME;
-        String[] aaNotes = ko ? new String[] {"게임 기본 안티앨리어싱", "화면을 확대한 뒤 FXAA를 추가합니다."} : AA_NOTE;
+        String[] aa = ko ? new String[] {"기본", "기본 + FXAA", "약한 FXAA"} : AA_NAME;
+        String[] aaNotes = ko ? new String[] {"게임 기본 안티앨리어싱", "화면을 확대한 뒤 FXAA를 추가합니다.", "HUD를 그리기 전에 FXAA 결과를 65%만 섞습니다."} : AA_NOTE;
         String[] hud = ko ? new String[] {"끄기", "FPS", "전체", "가로형"} : HUD_NAME;
         String[] hudNotes = ko ? new String[] {"성능 정보를 숨깁니다.", "왼쪽 위에 FPS만 표시합니다.", "프레임, GPU, CPU, 온도, 배터리, 메모리", "화면 위쪽 한 줄에 핵심 정보를 표시합니다."} : HUD_NOTE;
         String[] ab = ko ? new String[] {"위치 기준", "표기 기준"} : ABXY_NAME;

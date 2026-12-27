@@ -3761,7 +3761,7 @@ enum { APQ = 256 };
 // second or two for some; 79 at Kakariko's arrival): now they build on the background threads side by side, the present waits a bounded time, and a slow one shows a few
 // frames late (its target's clear colour through the laid-down depth meanwhile, droidplay-core#444's look) instead of stopping the game. Its result is handed over through
 // g_apq_mu, not the replay's lock, which the replay holds while it waits (as gfx_vk_meshemu.inc memu_cpipe_wait does)
-typedef struct { pipe_t res; VkResult pr; int done, need; _Atomic int refs; } apw_t;   // need: a build a frame needs (below); refs: its holders (the pipe_t, each bind record queued)
+typedef struct { pipe_t res; VkResult pr; int done, need, restore; _Atomic int refs; } apw_t;   // need: a build a frame needs (below); refs: its holders (the pipe_t, each bind record queued)
 typedef struct { pipe_key k; pipe_t *pp; vshader *kern; apw_t *w; } apq_t;   // kern: a task / mesh kernel's compute pipeline instead (gfx_vk_meshemu.inc memu_cpipe_bg); w: a waited build's hand-over
 static void memu_cpipe_bg(vshader *s);
 typedef struct { apq_t q[APQ]; unsigned h, t; int on; pthread_cond_t cv; } apq_ring;
@@ -3774,11 +3774,11 @@ static pthread_mutex_t g_apq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond
 // device's list (and from it the seed) lacked them and the next start would not have made them. Not listed by the builder itself under g_bk: the replay holds g_bk while it
 // waits for the recorder, which may wait for a needed build that only a builder makes, so builders blocked on g_bk froze the game (the second Odin 3, at the title). The
 // builder adds the key here under g_apq_mu; the present, which holds g_bk, lists them
-typedef struct { pipe_key k; int n; } apw_rec;
+typedef struct { pipe_key k; int n; pipe_t *restore; } apw_rec;
 static apw_rec *g_awr; static size_t g_awr_n, g_awr_cap;   // under g_apq_mu
-static void apw_rec_add(const pipe_key *k, int n) {   // under g_apq_mu
+static void apw_rec_add(const pipe_key *k, int n, pipe_t *restore) {   // under g_apq_mu
     if (g_awr_n == g_awr_cap) { size_t c = g_awr_cap ? g_awr_cap * 2 : 16; apw_rec *a = realloc(g_awr, c * sizeof *a); if (!a) return; g_awr = a; g_awr_cap = c; }
-    g_awr[g_awr_n].k = *k; g_awr[g_awr_n].n = n; g_awr_n++;
+    g_awr[g_awr_n].k = *k; g_awr[g_awr_n].n = n; g_awr[g_awr_n].restore = restore; g_awr_n++;
 }
 static uint64_t g_apq_queued, g_apq_built, g_apq_failed, g_apq_left, g_apq_redraw;   // under g_bk: pipelines queued, built, failed; draws left out waiting for one; pipelines of depth-equal re-draws built at once
 static void apw_unref(apw_t *w) { if (atomic_fetch_sub(&w->refs, 1) == 1) free(w); }
@@ -3798,7 +3798,7 @@ static void *apipe_thread(void *arg) {
         if (q.w) {   // a waited or needed build: handed over, the replay takes it in (apw_take) with what a build's result brings (the list record, the cache file's turn)
             const char *what = q.w->need ? "a pipeline a frame needs" : "a depth-equal re-draw's pipeline";   // (read before the hand-over, after which the replay may free it)
             pthread_mutex_lock(&g_apq_mu); q.w->res = tmp; q.w->pr = pr; q.w->done = 1; pthread_cond_broadcast(&g_apw_cv);
-            if (pr == VK_SUCCESS) apw_rec_add(&q.k, t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1);   // listed by the next present (apw_rec_drain), not at the take
+            if (pr == VK_SUCCESS) apw_rec_add(&q.k, t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1, q.w->restore ? q.pp : NULL);   // listed by the next present (apw_rec_drain), not at the take
             pthread_mutex_unlock(&g_apq_mu);
             if (pr != VK_SUCCESS) { static int n; if (n++ < 16) LOG("[RED] [vk] pipeline creation failed in the background (%s): VkResult %d (shaders %s %s)", what, pr, q.k.sh[0] ? q.k.sh[0]->key : "-", q.k.sh[1] ? q.k.sh[1]->key : "-"); }
             else if (ms > 250) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 64) LOG("[vk] %s built in the background in %.1f ms (shaders %s %s)", what, ms, q.k.sh[0] ? q.k.sh[0]->key : "-", q.k.sh[1] ? q.k.sh[1]->key : "-"); }
@@ -3849,8 +3849,10 @@ static int apipe_queue_w(const pipe_key *k, pipe_t *pp, vshader *kern, apw_t *w)
     (void)pcache();   // made here, under the lock: pcache makes it on first use, which a build outside the lock must not race
     pthread_mutex_lock(&g_apq_mu);
     apq_ring *r = &g_apr[w != NULL];
-    if (!r->on) { r->on = 1; for (int i = 0; i < apipe_threads(); i++) { pthread_t th; if (!pthread_create(&th, NULL, apipe_thread, (void *)(intptr_t)(w != NULL))) pthread_detach(th); } }
-    int ok = r->h - r->t < APQ; if (ok) { apq_t *q = &r->q[r->h % APQ]; memset(q, 0, sizeof *q); if (kern) q->kern = kern; else { q->k = *k; q->pp = pp; q->w = w; } r->h++; pthread_cond_signal(&r->cv);
+    // Never send work to a ring without a consumer. In particular, the recorder
+    // must be able to wait for [1] while the replay holds g_bk.
+    if (!r->on) { for (int i = 0; i < apipe_threads(); i++) { pthread_t th; if (!pthread_create(&th, NULL, apipe_thread, (void *)(intptr_t)(w != NULL))) { r->on = 1; pthread_detach(th); } } }
+    int ok = r->on && r->h - r->t < APQ; if (ok) { apq_t *q = &r->q[r->h % APQ]; memset(q, 0, sizeof *q); if (kern) q->kern = kern; else { q->k = *k; q->pp = pp; q->w = w; } r->h++; pthread_cond_signal(&r->cv);
         if (w && g_apr[0].on) pthread_cond_signal(&g_apr[0].cv); }   // (an idle thread of [0] takes it too)
     pthread_mutex_unlock(&g_apq_mu);
     if (ok && !kern) g_apq_queued++;
@@ -3864,13 +3866,23 @@ static uint64_t apw_budget(void) { static uint64_t b = 1; if (b == 1) { const ch
 static int apw_take(const pipe_key *k, pipe_t *pp) {
     apw_t *w = pp->apw; pthread_mutex_lock(&g_apq_mu); int done = w->done; pthread_mutex_unlock(&g_apq_mu);
     if (!done) return 0;
-    if (w->pr == VK_SUCCESS) { *pp = w->res; pp->last = atomic_load(&g_presents); g_apq_built++; }   // (listed and counted for the cache file by apw_rec_drain)
+    // A needed pipeline can already have binds in a chunk. Its seq is owned by
+    // the replay, not the worker. Forget the pending bind's pointer before reuse.
+    if (w->need) bf_reset();
+    if (w->pr == VK_SUCCESS) { uint64_t seq = pp->seq; *pp = w->res; pp->seq = seq; pp->last = atomic_load(&g_presents); g_apq_built++; }
     else { memset(pp, 0, sizeof *pp); g_apq_failed++; vk_start_pipe_failed(k->sh[0] ? k->sh[0]->key : NULL, k->sh[1] ? k->sh[1]->key : "-"); }   // (failed: never made again, as at once)
     pp->apw = NULL; apw_unref(w); return 1;
 }
 static void apw_rec_drain(void) {   // the present, under g_bk: the waited and needed builds done since the last one into the device's list (pk_record) and the cache file's count
     pthread_mutex_lock(&g_apq_mu); apw_rec *a = g_awr; size_t n = g_awr_n; g_awr = NULL; g_awr_n = g_awr_cap = 0; pthread_mutex_unlock(&g_apq_mu);
-    for (size_t i = 0; i < n; i++) { pk_record(&a[i].k); pcache_made_n(a[i].n); }
+    for (size_t i = 0; i < n; i++) {
+        pk_record(&a[i].k); pcache_made_n(a[i].n);
+        // An evicted pipeline may be used only once. Adopt it even if there is
+        // no second draw, so it still gets last-session priority and can age.
+        pipe_t *pp = a[i].restore;
+        if (pp && pp->apw && ((apw_t *)pp->apw)->restore && apw_take(&a[i].k, pp) && pp->p && !pp->met)
+            pk_met(&a[i].k, pp);
+    }
     free(a);
 }
 static int apw_wait(const pipe_key *k, pipe_t *pp) {   // under g_bk: waits for it while the present has some of the budget left → as apw_take
@@ -3895,22 +3907,36 @@ static int apw_wait(const pipe_key *k, pipe_t *pp) {   // under g_bk: waits for 
 // rasterizer-discard dispatch builds at once, as before. DM_VK_ASYNC_NEED=0 (env.txt): at once, as before
 static int g_pg_need;   // under g_bk: the caller of pipe_get binds a pipeline still building (bf_pipeline_need)
 static uint64_t g_apn_queued, g_apn_binds; static _Atomic uint64_t g_apn_wait_ns, g_apn_waits;   // needed builds queued, their binds recorded; the recorder's waits for them
+static _Atomic uint64_t g_restore_queued, g_restore_sync, g_restore_waits, g_restore_ns;
+static void restore_stat(void) {   // since the last line
+    uint64_t q = atomic_exchange(&g_restore_queued, 0), sync = atomic_exchange(&g_restore_sync, 0);
+    uint64_t waits = atomic_exchange(&g_restore_waits, 0), ns = atomic_exchange(&g_restore_ns, 0);
+    if (q || sync || waits || ns)
+        LOG("[perf] pipeline_restore_queued=%llu restore_sync=%llu restore_waits=%llu restore_wait_ms=%.3f",
+            (unsigned long long)q, (unsigned long long)sync, (unsigned long long)waits, ns / 1e6);
+}
 static int apn_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_ASYNC_NEED"); v = !(e && *e == '0') && rec_on() && apipe_any();
     if (e && *e == '0') LOG("[vk] DM_VK_ASYNC_NEED=0: pipelines a frame needs are built at once, on the replay thread"); } return v; }
 static VkPipeline apw_rec_wait(void *wv) {   // the recorder, at a needed build's bind: until its builder is done → its pipeline (VK_NULL_HANDLE: the build failed); the record's hold given back
     apw_t *w = wv; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     pthread_mutex_lock(&g_apq_mu); int waited = !w->done; while (!w->done) pthread_cond_wait(&g_apw_cv, &g_apq_mu); VkPipeline p = w->pr == VK_SUCCESS ? w->res.p : VK_NULL_HANDLE; pthread_mutex_unlock(&g_apq_mu);
-    if (waited) { atomic_fetch_add(&g_apn_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); atomic_fetch_add(&g_apn_waits, 1); }
+    if (waited) {
+        uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        atomic_fetch_add(&g_apn_wait_ns, dt); atomic_fetch_add(&g_apn_waits, 1);
+        if (w->restore) { atomic_fetch_add(&g_restore_ns, dt); atomic_fetch_add(&g_restore_waits, 1); }
+    }
     apw_unref(w); return p;
 }
+#include "gfx_vk_aprestore.inc"
 static pipe_t *pipe_get_(const pipe_key *k) {
     pipe_t *pp = nvn_hm_get(&g_pipes, k);
-    if (pp && !pp->p && pp->ev) {   // destroyed unbound (gfx_vk_pheavy.inc): made again now from the driver's cache (2 ms on the Odin 2), not in the background, so no draw is left out
-        uint32_t ns, nva; VkPrimitiveTopology tp; pp->ev = 0; g_ph_back[0]++;
-        if (pipe_make(k, pp, &ns, &nva, &tp) != VK_SUCCESS) { pp->p = VK_NULL_HANDLE; pp->pl = VK_NULL_HANDLE; return NULL; }
-        pk_record(k);   // (a seed's entry the start-up list let go: listed as this device's own from now on)
-        pp->last = atomic_load(&g_presents); return pp; }
-    if (pp && pp->apw) { int need = ((apw_t *)pp->apw)->need; if (apw_take(k, pp)) { if (!need) g_apw_late++; return pp->p ? pp : NULL; }
+    if (pp && !pp->p && pp->ev) return apn_restore(k, pp);
+    if (pp && pp->apw) {
+        apw_t *w = pp->apw; int need = w->need;
+        // Normally a restored key is rebound by a recorder-aware draw. A direct
+        // caller must also get the exact pipeline before using it.
+        if (!g_pg_need && w->restore) { atomic_fetch_add(&w->refs, 1); (void)apw_rec_wait(w); }
+        if (apw_take(k, pp)) { if (!need) g_apw_late++; return pp->p ? pp : NULL; }
         if (need) return g_pg_need ? pp : NULL;   // a needed build still on its thread: its draw binds it through the recorder, which waits for it (a caller that cannot: left out)
         g_apw_left++; return NULL; }   // a waited build still on its thread: left out this time
     if (pp) { if (!pp->p && pp->pl == (VkPipelineLayout)APQ_PENDING) g_apq_left++; return pp->p ? pp : NULL; }
@@ -3921,15 +3947,10 @@ static pipe_t *pipe_get_(const pipe_key *k) {
         if (w) { atomic_store(&w->refs, 1); pipe_prep(k); pp->pl = (VkPipelineLayout)APQ_PENDING; pp->apw = w;
             if (apipe_queue_w(k, pp, NULL, w)) { g_apw_queued++; if (apw_wait(k, pp)) { g_apw_in_time++; return pp->p ? pp : NULL; } g_apw_left++; return NULL; }
             pp->apw = NULL; pp->pl = VK_NULL_HANDLE; free(w); } }   // (the queue full: at once)
-    if (!aok && g_pg_need && apn_on()) {   // needed now: the layout made here, the compile on a builder of [1], and the draw goes on (pipe_t.apw; bf_pipeline_need)
-        apw_t *w = calloc(1, sizeof *w); uint32_t ns, nva; VkPrimitiveTopology tp;
-        if (w && (pipe_prep(k), pipe_make_(k, pp, 1, &ns, &nva, &tp)) == VK_SUCCESS) {
-            w->need = 1; atomic_store(&w->refs, 1); w->res.pl = pp->pl; w->res.alpha = pp->alpha; w->res.lbpc = pp->lbpc; pp->apw = w;
-            if (apipe_queue_w(k, pp, NULL, w)) { g_apn_queued++;
-                if (g_apn_queued <= 48) { char why[400]; apipe_why(k, why, sizeof why); LOG("[vk] a pipeline a frame needs, present %llu (shaders %s %s): %s", (unsigned long long)atomic_load(&g_presents) + 1, k->sh[0] ? k->sh[0]->key : "-", k->sh[1] ? k->sh[1]->key : "-", why); }
-                return pp; }
-            pp->apw = NULL; }   // (the queue full: at once, with the layout made)
-        free(w); }
+    if (!aok && g_pg_need && apn_on() && apn_submit(k, pp, 0)) {
+        if (g_apn_queued <= 48) { char why[400]; apipe_why(k, why, sizeof why); LOG("[vk] a pipeline a frame needs, present %llu (shaders %s %s): %s", (unsigned long long)atomic_load(&g_presents) + 1, k->sh[0] ? k->sh[0]->key : "-", k->sh[1] ? k->sh[1]->key : "-", why); }
+        return pp;
+    }
     uint32_t ns, nva; VkPrimitiveTopology tp; uint64_t at0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); VkResult pr = pipe_make(k, pp, &ns, &nva, &tp);
     if (pr == VK_SUCCESS) { pk_record(k); pcache_made_n(t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1); }   // a long compile asks for the cache file soon (gfx_vk_lmod.inc t_lm_ns)
     { uint64_t ans = clock_gettime_nsec_np(CLOCK_MONOTONIC) - at0; static int nl;   // a long one built at once, on the replay thread: why it was not left to the background

@@ -2139,14 +2139,48 @@ static int vt_storage_up(vtex *v) {
 // texture uploads' CPU time (deswizzle, BC decode); pipelines made and their creation time: the long-frame lines (hle_nvn.c)
 static _Atomic uint64_t g_up_ns, g_pso_made, g_pso_ns;
 static _Atomic uint64_t g_mod_made, g_mod_ns, g_cpso_made, g_cpso_ns;   // shader modules (variants too) and compute pipelines made, and their creation time (gfx_vk_draw.inc): the driver compiles in both
-static int vt_upload_(vtex *v, const tex_t *t, int track);
+#include "upload_regions.h"
+static int upload_batch_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_UPLOAD_BATCH");
+        enabled = !vk_safe() && (!e || strcmp(e, "0"));
+    }
+    return enabled;
+}
+// Successful uploads, sampled alongside g_up_bytes on the replay thread.
+// View includes any waits on guest writes. Setup includes page protection,
+// sparse gather and staging. Copy includes decoding and command recording.
+typedef struct { uint64_t view_end, copy_start; uint32_t regions, calls; } up_timing;
+static struct { uint64_t count, view, setup, copy, peak, regions, calls; } g_up_window;
+static void upload_stat(void) {
+    if (!g_up_window.count) return;
+    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu",
+        (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
+        g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls);
+    memset(&g_up_window, 0, sizeof g_up_window);
+}
+static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
 // track 0: a one-time fill (tex_init_fill), with no write tracking: the pages are not protected and no dirty span is kept
 // DM_VK_UP_FAULTS=1 (diagnostic): each upload over 20 ms logged with the major page faults the uploading thread took in it (flash reads of a file-backed pool's dropped pages,
 // or swap back in), up to 300 lines
 static int up_faults_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UP_FAULTS"); v = e && *e == '1'; } return v; }
 static int vt_upload(vtex *v, const tex_t *t, int track) {
     struct rusage ru0, ru1; int fl = up_faults_on(); if (fl) getrusage(RUSAGE_THREAD, &ru0);
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); int r = vt_upload_(v, t, track); uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_up_ns, dt);
+    up_timing times = {0};
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int r = vt_upload_(v, t, track, &times);
+    uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC), dt = end - t0;
+    atomic_fetch_add(&g_up_ns, dt);
+    if (r) {
+        g_up_window.count++;
+        g_up_window.view += times.view_end - t0;
+        g_up_window.setup += times.copy_start - times.view_end;
+        g_up_window.copy += end - times.copy_start;
+        if (dt > g_up_window.peak) g_up_window.peak = dt;
+        g_up_window.regions += times.regions;
+        g_up_window.calls += times.calls;
+    }
     if (fl && !getrusage(RUSAGE_THREAD, &ru1) && dt >= 20000000) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 300)
         LOG("[vk] upload %ux%u format %#x, %.1f MiB: %.1f ms, %ld major faults", t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, ru1.ru_majflt - ru0.ru_majflt); }
     return r;
@@ -2193,8 +2227,9 @@ static void up_view_(const vtex *v, const tex_t *t) {
     if (seq) { g_vsite[2][1]++; seq_wait(seq); return; }
     g_up_free++;
 }
-static int vt_upload_(vtex *v, const tex_t *t, int track) {
+static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     up_view(v, t);
+    times->view_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     // a sparse pool's texture: its bytes through the page table, after the stamp, the generation and the protection of the pages behind it are taken (a write or a mapping
     // during the copy is then seen as a change)
     const uint8_t *src = t->mem; uint8_t *sp = NULL; v->sparse = (uint8_t)sparse_tex(t);
@@ -2213,14 +2248,22 @@ static int vt_upload_(vtex *v, const tex_t *t, int track) {
     stg_sl s = stg_take(total, v->conv ? v->px : bpb); if (!s.p) { free(sp); return 0; }
     VkCommandBuffer c = cb(); if (!c) { free(sp); return 0; }   // may end an open pass: lin_writeback takes staging too (s stays valid: stg_take)
     uint8_t *tmp = NULL; size_t off = 0;
+    up_regions copies;
+    up_regions_begin(&copies, upload_batch_on());
+    times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
         for (unsigned y = 0; y < v->layers; y++) {
             size_t out = v->conv ? (size_t)w * v->px * h * z : pitch * rows * z;
             if (v->conv) {
-                tmp = realloc(tmp, pitch * rows * z);
-                if (nvn_deswizzle(&t->d, l, y, src, tmp, pitch)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); free(tmp); free(sp); return 0; }
+                // The first mip is the largest. Keep its buffer for all layers and smaller mips.
+                if (!tmp) {
+                    size_t n = pitch * rows * z;
+                    tmp = malloc(n ? n : 1);
+                    if (!tmp) { free(sp); return 0; }
+                }
+                if (nvn_deswizzle(&t->d, l, y, src, tmp, pitch)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
                 for (uint32_t k = 0; k < z; k++) bc_decode(v->conv, tmp + k * pitch * rows, pitch, w, h, s.p + off + (size_t)k * w * v->px * h, (size_t)w * v->px, v->px);
             } else if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) tbr_fill(s.p + off, out, t->mem, t->L.size);   // rows of 16384 texels (vt_create): the buffer's bytes as they lie
             else if (is_linear(t)) {   // linear: block rows at the texture's stride (its layer's bytes over its block rows, as GetStorageSize gives them)
@@ -2231,14 +2274,17 @@ static int vt_upload_(vtex *v, const tex_t *t, int track) {
                     size_t left = t->L.size > (size_t)y * t->L.layer_size ? t->L.size - (size_t)y * t->L.layer_size : 0;
                     for (size_t r = 0; r < rows; r++) { size_t at = r * srow, k = at < left ? (left - at < pitch ? left - at : pitch) : 0;
                         memcpy(s.p + off + r * pitch, src + at, k); memset(s.p + off + r * pitch + k, 0, pitch - k); }
-                } else for (size_t r = 0; r < rows; r++) memcpy(s.p + off + r * pitch, src + r * srow, pitch);
-            } else if (nvn_deswizzle(&t->d, l, y, src, s.p + off, pitch)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); free(tmp); free(sp); return 0; }
+                } else up_copy_rows(s.p + off, src, rows, pitch, srow);
+            } else if (nvn_deswizzle(&t->d, l, y, src, s.p + off, pitch)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
             if (v->rbx) rb16_rows(s.p + off, out, 1, out, v->rbx);   // the guest's order into the image's (rb16.h)
             VkBufferImageCopy r = {.bufferOffset = s.off + off, .imageSubresource = {v->aspect, l, y, 1}, .imageExtent = {w, h, z}};
-            vkCmdCopyBufferToImage(c, s.b, v->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            up_regions_add(&copies, c, s.b, v->img, &r);
+            times->regions++;
             off += out;
         }
     }
+    up_regions_flush(&copies, c, s.b, v->img);
+    times->calls = copies.calls;
     free(tmp); free(sp); cb_barrier();
     if (vk_debug()) LOG("[vk] upload ser=%llu mem=%p size %#llx levels %u layers %u total %zu first bytes %02x %02x %02x %02x", (unsigned long long)v->serial, t->mem, (unsigned long long)t->L.size, v->levels, v->layers, total, s.p[0], s.p[1], s.p[2], s.p[3]);
     g_up_bytes += total;
@@ -3644,6 +3690,8 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     rec_batch_stat(frame);
     idx_copy_stat(frame);
     set_repeat_stat(frame);
+    restore_stat();
+    upload_stat();
     if (DM_GAME_RENDER_COND) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
                                  "(cumulative)", (unsigned long long)g_rc_skipped, (unsigned long long)g_rc_landed, (unsigned long long)g_rc_flying, g_rc_n);
     if (g_rcf_max > 0) LOG("[rc] DM_VK_RC_FLIP: conditions drawn after one on their record was dropped in the same frame %llu, drawn after one was drawn %llu; dropped on an earlier frame's timestamp report still in flight while memory held the CPU's request %llu (cumulative)", (unsigned long long)g_rcf_again, (unsigned long long)g_rcf_twice, (unsigned long long)g_rcf_stale);

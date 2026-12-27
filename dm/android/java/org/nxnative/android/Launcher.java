@@ -550,6 +550,10 @@ public class Launcher extends Activity {
             t("Generates a frame between two game frames. Try a 30 fps limit and a 60 Hz or faster display. May add latency, artifacts and power use. Also available in the side menu.",
               "게임 프레임 사이에 중간 화면을 한 장 생성합니다. 30 FPS 제한과 60Hz 이상을 권장합니다. 입력 지연, 잔상과 전력 소모가 늘 수 있습니다. 사이드 메뉴에서도 바로 바꿀 수 있습니다."));
         s.def = "0"; settings.add(s);
+        s = new Setting("DM_VK_FG_ADAPTIVE", "toggle", "Game", t("Prioritize 30 game FPS", "원본 30 FPS 우선"),
+            t("With 2× and a 30 FPS limit, pause interpolation under sustained GPU load and retry when it eases. Takes effect at game start.",
+              "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 계속 높으면 프레임 생성을 잠시 멈추고 다시 시도합니다. 게임 시작 시 적용됩니다."));
+        s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
             // named Low / Medium (Default) / High (2026-12-16), the sizes in the note
@@ -569,13 +573,13 @@ public class Launcher extends Activity {
                 t("Only applies to Snapdragon GSR. Lower this if edges shimmer.", "Snapdragon GSR에만 적용돼요. 윤곽이 반짝이면 값을 낮춰 보세요."));
             s.values = GSR_SHARP_VALUES; s.labels = gsrLabels(); s.def = "2.0"; settings.add(s);
             s = new Setting("DM_VK_SGSR_DIRECT", "toggle", "Game", t("GSR direct output", "GSR 직접 출력"),
-                t("Skips a copy on supported GPUs with original AA. If you see artifacts, turn off and restart.",
-                  "기본 안티앨리어싱과 지원 GPU에서 화면 복사를 한 번 줄여요. 화면이 깨지면 끄고 다시 시작하세요."));
+                t("Enables direct GSR output with original AA and a smaller intermediate with light FXAA on supported GPUs. Turn off and restart if needed.",
+                  "지원 GPU에서 기본 모드는 화면 복사를 줄이고 약한 FXAA는 더 작은 중간 버퍼를 써요. 이상이 있으면 끄고 다시 시작하세요."));
             s.def = "1"; settings.add(s);
             s = new Setting("DM_ANTIALIAS", "choice", "Game", t("Anti-aliasing", "안티앨리어싱"),
-                UiLang.ko() ? "FXAA를 추가하면 확대 후 HUD를 그리기 전에 가장자리의 계단 현상을 줄입니다." :
-                "Original: the game's own. Original + FXAA: FXAA after the upscaler as well, before the HUD, for smoother edges; also in the in-game menu (Back in the game).");
-            s.values = new String[] {"game", "fxaa"}; s.labels = new String[] {t("Original", "기본"), t("Original + FXAA", "기본 + FXAA")}; s.def = "game"; settings.add(s);   // gfx_vk_upsq.inc aa_mode
+                t("FXAA smooths edges before the HUD is drawn. Light FXAA preserves more detail. Change it in the side menu while playing.",
+                  "화면을 확대한 뒤 HUD를 그리기 전에 계단 현상을 줄입니다. 약한 FXAA는 가는 선을 더 또렷하게 유지합니다. 사이드 메뉴에서도 바꿀 수 있습니다."));
+            s.values = new String[] {"game", "fxaa", "fxaa_light"}; s.labels = new String[] {t("Original", "기본"), t("Original + FXAA", "기본 + FXAA"), t("Light FXAA", "약한 FXAA")}; s.def = "game"; settings.add(s);
         }
         // No Game timing row (DM_AUDIO_PACE, hle_audren.c; env.txt still takes it): it held the music to the game's frames for games whose music-timed scenes ran ahead
         // of a slow picture (Super Mario Bros. Wonder). Ocarina of Time steps its time by the clock (1.001 of real time measured), so it only added silent gaps (not

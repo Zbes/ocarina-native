@@ -23,6 +23,62 @@ static uint32_t vkb_mem_type(uint32_t bits, VkMemoryPropertyFlags flags) {
 #include "gfx_vk_fg.inc"
 #define OK(call) do { VkResult result=(call); if (result!=VK_SUCCESS) { fprintf(stderr,"%s failed (%d)\n",#call,result); abort(); } } while(0)
 
+#include "fg_load.h"
+static unsigned gpu_reads;
+static double fake_gpu;
+static double gpu_sample(void) { gpu_reads++; return fake_gpu; }
+static int run_window(fg_load *l, uint64_t step, double ms, int generated) {
+    fake_gpu=ms;
+    unsigned before=gpu_reads;
+    int held=l->hold;
+    for (unsigned i=0;i<16;i++) {
+        if (generated) l->pairs++;
+        int h=fg_load_tick(l,1,l->last+step,gpu_sample);
+        if (i<15) assert(h==held);
+    }
+    assert(gpu_reads==before+1);
+    return l->hold;
+}
+static void adaptive(void) {
+    assert(fg_load_eligible(30,8333333) && fg_load_eligible(30,16666667));
+    assert(fg_load_eligible(30,11111111) && fg_load_eligible(30,0));
+    assert(!fg_load_eligible(30,20000000) && !fg_load_eligible(30,13333333));
+    assert(!fg_load_eligible(24,8333333) && !fg_load_eligible(0,8333333));
+    fg_load l={0};
+    assert(!fg_load_tick(&l,1,1000000000,gpu_sample));
+    for (int i=0;i<3;i++) assert(!run_window(&l,33333333,31,1)); // on time
+    for (int i=0;i<3;i++) assert(!run_window(&l,39000000,18,1)); // CPU bound
+    for (int i=0;i<3;i++) assert(!run_window(&l,39000000,-1,1)); // no timestamps
+    for (int i=0;i<3;i++) assert(!run_window(&l,39000000,33,0)); // no pairs
+    for (int i=0;i<32;i++) {
+        fake_gpu=33;
+        l.pairs++;
+        assert(!fg_load_tick(&l,1,l.last+(i%16==0 ? 90000000 : 33333333),gpu_sample));
+    }
+    assert(!run_window(&l,38000000,30,1));
+    assert(!run_window(&l,33333333,29,1)); // transient, reset
+    assert(!run_window(&l,38000000,30,1));
+    assert(run_window(&l,38000000,30,1));
+    assert(run_window(&l,33333333,29,0)); // no headroom
+    assert(run_window(&l,33333333,25,0));
+    assert(run_window(&l,37000000,25,0)); // no recovery yet
+    assert(run_window(&l,33333333,25,0));
+    assert(!run_window(&l,33333333,25,0));
+    assert(!run_window(&l,38000000,31,1));
+    assert(run_window(&l,38000000,30,1));
+    fake_gpu=-1;
+    for (unsigned i=1;i<=99;i++) assert(fg_load_tick(&l,1,l.last+40000000,gpu_sample));
+    assert(!fg_load_tick(&l,1,l.last+40000000,gpu_sample)); // bounded probe
+    assert(!run_window(&l,38000000,31,1));
+    assert(run_window(&l,38000000,30,1));
+    assert(!fg_load_tick(&l,1,l.last+200000000,gpu_sample)); // pause
+    assert(!run_window(&l,38000000,31,1));
+    assert(run_window(&l,38000000,30,1));
+    assert(!fg_load_tick(&l,0,l.last+33333333,gpu_sample)); // rate changed
+    assert(!l.last && !l.pairs && !l.hold);
+    puts("PASS: adaptive interpolation load, cooldown, bounded probe, pause and rate changes");
+}
+
 static void timing(void) {
     _Atomic unsigned mode=0;
     assert(fg_select(&mode,-1)==0 && fg_select(&mode,0)==0);
@@ -180,6 +236,7 @@ static void scenario(VkFormat fmt,VkBuffer io,uint32_t *data) {
 }
 int main(void) {
     timing();
+    adaptive();
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VkInstance inst;

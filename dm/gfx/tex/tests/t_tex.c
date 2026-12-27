@@ -101,7 +101,14 @@ static void differential_shapes(void) {
 
 int main(void) {
     printf("D differential copy checks\n");
+    uint64_t seed = rng;
     differential_shapes();
+    // Run the same seeded shapes through the complete Switch 2 GOB path,
+    // including odd pitches, compressed textures, 3D slices and mip tails.
+    rng = seed;
+    nvn_gob_switch2 = 1;
+    differential_shapes();
+    nvn_gob_switch2 = 0;
     printf("L linear render targets without the separate LINEAR flag\n");
     {
         // Persona 5 Royal asks for 16x16 RGBA8, flags 0x44, stride 128: 2 KB,

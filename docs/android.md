@@ -60,7 +60,8 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   size, with thin shadows that change shape as the camera moves; **High** 3072 px, the sharpest. Measured on an Odin 3, Low and Medium cost the same GPU time, and
   High about 0.3 ms more at the castle.
 - **Upscaler** and **Anti-aliasing:** the game's own upscaler network by default, as on the Switch 2; Bicubic, Snapdragon GSR and AMD FSR 1 are faster scales.
-  Original + FXAA smooths edges after the upscaler.
+  Original + FXAA smooths edges after the upscaler. Light FXAA blends in 65% of that result before the HUD. With GSR direct output enabled, supported GPUs use a 32-bit intermediate for Light FXAA.
+  The launcher option Prioritize 30 game FPS can pause 2× frame generation under sustained GPU pressure at the 30 FPS cap. It is off by default and applies at game start.
 - **Performance overlay:** off by default; Frame rate shows the frame rate alone, Full adds a frame-time graph, the GPU's time and clock, the CPU, the temperature,
   the battery and the memory. **Overlay transparency** lets the game show through its background: 0 % (the default) a solid block, 100 % the numbers alone,
   with a dark halo that keeps them readable.

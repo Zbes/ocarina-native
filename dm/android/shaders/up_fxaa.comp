@@ -23,5 +23,8 @@ void main() {
     vec3 a = 0.5 * (lin(st + dir * (1.0 / 3.0 - 0.5), isz) + lin(st + dir * (2.0 / 3.0 - 0.5), isz));
     vec3 b = a * 0.5 + 0.25 * (lin(st + dir * -0.5, isz) + lin(st + dir * 0.5, isz));
     float lb = dot(b, L);
-    up_store(ivec2(up), lb < lo || lb > hi ? a : b);
+    vec3 filtered = lb < lo || lb > hi ? a : b;
+    // Blend in the perceptual domain, before the final square. Non-edge pixels
+    // took the early return above, so their values stay unchanged.
+    up_store(ivec2(up), (pc.flags & 4u) != 0u ? mix(m, filtered, 0.65) : filtered);
 }
