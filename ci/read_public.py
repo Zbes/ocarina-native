@@ -30,7 +30,12 @@ def view():
                 touch(out.get("Close app",out["Wait"]))
                 time.sleep(3)
                 continue
-            if out:return out
+            if out:
+                for title in ('Install','Download','OK','Update available','Ready to install'):
+                    for label,node in list(out.items()):
+                        if label.casefold() == title.casefold():
+                            out[title] = node
+                return out
         time.sleep(0.6)
     raise RuntimeError('Missing launcher layout')
 def wait(*labels):
@@ -54,11 +59,11 @@ shell('wm','user-rotation','lock','1')
 start()
 d=wait('Check for updates')
 touch(d['Check for updates'])
-for i in range(16):
+for i in range(5):
     d=view()
     if 'Download' in d: break
     if any('Could not check GitHub' in l for l in d):
-        print('Public check unavailable. Retry once after the system network starts.')
+        print('Public check unavailable. Retry after the system network starts.')
         touch(d['OK'])
         time.sleep(8)
         touch(wait('Check for updates')['Check for updates'])
