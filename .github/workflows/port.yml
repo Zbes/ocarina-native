@@ -1,0 +1,89 @@
+name: Publish Ocarina Android 1.0
+on:
+  push:
+    branches: [build-1.0]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.0
+          run-id: 52071452500
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo 'dfb417117d27834bbb35593ddba58289b00d58621d88c7141cb178008bda307f  ocarina-native-z-1.0.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.0.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.0.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='10' versionName='1.0'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '55638a4da221cb02390622698761b2b2432d2d14'
+          test "$(gh api "$base/git/ref/heads/release/1.0" --jq .object.sha)" = '55638a4da221cb02390622698761b2b2432d2d14'
+          test "$(gh api "$base/actions/runs/52071452500" --jq .head_sha)" = '60e7c17221f6f3237b90f07dcac64b3a5db32a65'
+          test "$(gh api "$base/actions/runs/52071452500" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/17960663480" --jq .digest)" = 'sha256:f04d85489dde2cb04fda6fb590f8af02d4648c1e3c9189784aa47bc5291ec665'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '0.9'
+          if gh release view 1.0 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.0")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 1.0 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.0/ocarina-native-z-1.0.apk)** · [사용 가이드](https://github.com/Zbes/ocarina-native/blob/1.0/README.md)
+
+          0.9에서 게임을 저장하고 종료한 뒤 런처의 **업데이트 → 다운로드 → 설치**를 이용하세요. 기존 앱을 삭제할 필요가 없습니다. 0.9의 해상도, GSR 선명도, 약한 FXAA, 프레임 생성 설정을 유지합니다.
+
+          ### 1.0 변경 사항
+
+          1. 셰이더가 텍스처·샘플러 표 전체를 요청할 때 각 행을 한 번에 채워 중복 쓰기를 줄였습니다. 필요한 값만 직접 읽는 경로는 유지했습니다.
+          2. 같은 명령 버퍼에 연속으로 들어온 동일한 전역 메모리 동기화만 합칩니다. 이미지 전환과 개별 버퍼 동기화는 유지합니다.
+          3. 대기열에 이미 들어온 작은 Vulkan 명령을 최대 8개씩 처리합니다. 명령을 더 기다리지 않으며 그리기 순서와 호출 횟수는 유지합니다.
+          4. **로그 내보내기**에 원본 프레임 간격의 95·99백분위수와 게임·렌더링 CPU·GPU 시간을 추가했습니다. 기본 프레임 제어 경로에서 약 10초마다 `stage_window`를 기록합니다. `pressure30`은 30 FPS에 필요한 33.33ms를 자주 초과한 구간을 표시하며 표본이 부족하면 `unknown`으로 남습니다.
+
+          ### 검증 범위
+
+          - 호스트와 ARM64 에뮬레이션에서 C2 표 32,768건의 바이트 일치, 혼합 명령 262,144건의 처리 순서와 경계, GPU 표본 누락 및 백분위 계산을 검사했습니다.
+          - 소프트웨어 Vulkan으로 GSR, FXAA, 프레임 생성의 출력값을 0.9와 비교했습니다. Android 14 가상 기기에서 서명한 APK 덮어 설치, 한국어 설정 유지, 로그 저장 화면과 위젯 실행을 확인했습니다.
+          - Y700 4세대 도시 구간의 원본 FPS, 발열과 전력 변화는 실기 측정이 필요합니다. 동일한 전력 모드와 경로에서 먼저 프레임 생성을 끄고 비교해 주세요. 게임 파일은 포함되지 않습니다.
+
+          ### English
+
+          Install over 0.9 or use **Update** in the launcher. Version 1.0 writes full C2 tables in one pass, combines only consecutive identical global memory barriers, groups short recorder operations and exports per-stage frame timing. Graphics settings remain unchanged. Android 14 emulator and ARM64 checks do not establish performance on a physical device. Bring your own game files.
+
+          [Upstream](https://github.com/steinpdh/ocarina-native) · [Build and tests](https://github.com/Zbes/ocarina-native/blob/1.0/docs/BUILD-Z.md) · [Elden Native reference](https://github.com/0xm3trix/elden-native/releases/tag/v0.30)
+          NOTES
+          gh release create 1.0 delivery/ocarina-native-z-1.0.apk --target 55638a4da221cb02390622698761b2b2432d2d14 --title 'Ocarina Android 1.0' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.0" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:dfb417117d27834bbb35593ddba58289b00d58621d88c7141cb178008bda307f" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.0" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:dfb417117d27834bbb35593ddba58289b00d58621d88c7141cb178008bda307f" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.0 --jq .object.sha)" = '55638a4da221cb02390622698761b2b2432d2d14'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.0/ocarina-native-z-1.0.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.0/ocarina-native-z-1.0.apk' -o /tmp/public.apk
+          echo 'dfb417117d27834bbb35593ddba58289b00d58621d88c7141cb178008bda307f  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
