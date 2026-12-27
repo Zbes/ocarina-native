@@ -45,5 +45,22 @@ for run in baseline current; do
     "$dst/ab" "$dst/out" 2>&1 | tee "$dst/log"
     if grep -Eq 'VUID-|Validation Error|SYNC-HAZARD' "$dst/log"; then exit 1; fi
 done
-cmp "$tmp/baseline/out" "$tmp/current/out"
+if ! cmp "$tmp/baseline/out" "$tmp/current/out"; then
+    python3 - "$tmp/baseline/out" "$tmp/current/out" <<'PY'
+import struct,sys
+a,b=map(lambda p:open(p,'rb').read(),sys.argv[1:])
+pos=0
+for w,h,px in [(149,99,4),(320,192,4),(149,99,8),(320,192,8),(1280,720,4)]:
+    count=((w+15)//16)*((h+15)//16)
+    for scene in range(6):
+        end=pos+count*16
+        diff=[(i,x,y) for i,(x,y) in enumerate(zip(struct.iter_unpack('<4f',a[pos:end]),struct.iter_unpack('<4f',b[pos:end]))) if x!=y]
+        pos=end
+        end+=w*h*px
+        n=sum(x!=y for x,y in zip(a[pos:end],b[pos:end]))
+        if diff or n: print(w,h,px,scene,'vectors',len(diff),'midpoint bytes',n,'first',diff[:1])
+        pos=end
+PY
+    exit 1
+fi
 echo "PASS: identical motion vectors and midpoint images"

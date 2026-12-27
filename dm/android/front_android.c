@@ -385,8 +385,13 @@ static int vk_init(void) {   // the NVN replay's device (gfx_vk.c vkb): the wind
     VkFenceCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}; VKC(vkCreateFence(g_dev, &fc, NULL, &g_fence));
     // Keep the one-submit path on allocation failure or explicit opt-out.
     const char *split=getenv("DM_VK_FG_SPLIT");
-    if ((!split || strcmp(split,"0")) && vkAllocateCommandBuffers(g_dev,&ca,&fg_prefix)==VK_SUCCESS &&
-        vkCreateFence(g_dev,&fc,NULL,&g_copy_fence)!=VK_SUCCESS) fg_prefix=VK_NULL_HANDLE;
+    VkFence copy_fence;
+    if ((!split || strcmp(split,"0")) && vkCreateFence(g_dev,&fc,NULL,&copy_fence)==VK_SUCCESS) {
+        VkCommandBuffer prefix;
+        if (vkAllocateCommandBuffers(g_dev,&ca,&prefix)==VK_SUCCESS) {
+            fg_prefix=prefix; g_copy_fence=copy_fence;
+        } else vkDestroyFence(g_dev,copy_fence,NULL);
+    }
     VkSemaphoreCreateInfo sc = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VKC(vkCreateSemaphore(g_dev, &sc, NULL, &g_acq));
     return 1;
 }
@@ -1423,12 +1428,19 @@ static int frame_draw(void) {
     pthread_mutex_lock(&vkb()->qmu);
     int split=generated && fg_split;
     VkResult submit=VK_SUCCESS;
+    VkCommandBuffer both[2]={fg_prefix,g_cb};
     int copy_pending=0;
     if (split) {
         VkSubmitInfo prefix={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&fg_prefix};
         submit=vkResetFences(g_dev,1,&g_copy_fence);
         if (submit==VK_SUCCESS) submit=vkQueueSubmit(g_q,1,&prefix,g_copy_fence);
         copy_pending=submit==VK_SUCCESS;
+        if (!copy_pending && submit!=VK_ERROR_DEVICE_LOST) {
+            // Nothing queued yet. Retry both command buffers in one submit
+            // and keep the source locked until the full fence signals.
+            si.commandBufferCount=2; si.pCommandBuffers=both;
+            split=0; fg_prefix=VK_NULL_HANDLE; submit=VK_SUCCESS;
+        }
     }
     if (submit==VK_SUCCESS) submit=vkQueueSubmit(g_q,1,&si,g_fence);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = vkb()->has_display_timing ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_done[idx], .swapchainCount = 1,

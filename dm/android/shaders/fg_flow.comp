@@ -8,9 +8,8 @@ layout(binding=1) uniform sampler2D currentFrame;
 layout(std430,binding=2) writeonly buffer Flow { vec4 motion[]; };
 shared float error[64];
 shared vec2 shift[64];
-#ifdef FG_LEGACY
 shared float baseline;
-#else
+#ifndef FG_LEGACY
 // d runs from -6 to 6 with step 2. The +/-4 taps overlap on an
 // 11x11 lattice. Cache each coordinate just once per image, including
 // the five stationary taps, and keep the original score summation order.
@@ -32,13 +31,18 @@ float cachedScore(int delta, vec2 d) {
 }
 #endif
 
-float score(vec2 p, vec2 d, vec2 stepSize) {
+float score(vec2 p, vec2 d, vec2 stepSize, bool seed) {
     const vec2 tap[5] = vec2[](vec2(0), vec2(-4,-4), vec2(4,-4), vec2(-4,4), vec2(4,4));
     float sum = 0.0;
     for (int i=0; i<5; ++i) {
         vec2 a = (p + tap[i] - d) * stepSize;
         vec2 b = (p + tap[i] + d) * stepSize;
-        vec3 diff = abs(textureLod(previousFrame,a,0).rgb - textureLod(currentFrame,b,0).rgb);
+        vec4 prev = textureLod(previousFrame,a,0);
+        vec4 curr = textureLod(currentFrame,b,0);
+#ifndef FG_LEGACY
+        if (seed) { oldTap[tapIndex[i]]=prev; newTap[tapIndex[i]]=curr; }
+#endif
+        vec3 diff = abs(prev.rgb - curr.rgb);
         sum += dot(diff,vec3(0.25,0.55,0.20));
     }
     return sum * 0.2 + dot(d,d) * 0.00012;
@@ -58,15 +62,16 @@ void main() {
     vec2 stepSize = 1.0 / vec2(textureSize(currentFrame,0));
     vec2 d = 2.0 * (vec2(id%7u,id/7u) - 3.0);
 #ifdef FG_LEGACY
-    float cost = id<49u ? score(p,d,stepSize) : 2.0;
+    float cost = id<49u ? score(p,d,stepSize,false) : 2.0;
     if (id==24u) baseline=cost;
     shift[id] = d;
     error[id] = cost;
     barrier();
 #else
-    if (id<5u) cachePair(tapIndex[id],p,stepSize);
+    // Preserve the score's float rounding at the shared-memory boundary:
+    // confidence depends on the difference of two stored float32 values.
+    if (id==24u) baseline=score(p,d,stepSize,true);
     barrier();
-    float baseline = cachedScore(0,vec2(0));
 #endif
     // All costs are nonnegative. When the baseline cannot yield any
     // confidence, skip both reductions for the whole workgroup.
@@ -88,7 +93,7 @@ void main() {
     barrier();
     d = center + vec2(id%3u,id/3u) - 1.0;
     shift[id] = d;
-    error[id] = id<9u ? score(p,d,stepSize) : 2.0;
+    error[id] = id<9u ? score(p,d,stepSize,false) : 2.0;
     barrier();
     // Only nine candidates. Lanes 9..15 have sentinel costs.
     best(id,8u);
