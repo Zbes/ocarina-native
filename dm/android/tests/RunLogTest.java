@@ -23,6 +23,9 @@ public final class RunLogTest {
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
                 "[perf] driver=system fps=10.06",
+                "[perf] bind_frames=300 bind_pairs=140 bind_other_draws=160 c2_full_fills=17",
+                "[perf] rec_group_frames=300 barriers=900 barriers_folded=4 small_groups=256 read_updates_saved=983",
+                "[perf] stage_window frames=300 source_fps=30.00 frame_p95_ms=33.38 frame_p99_ms=41.62 hold_p50_ms=33.38 game_p95_ms=12.25 host_cpu_p95_ms=13.75 gpu_p95_ms=35.38 game_n=300 host_n=300 gpu_n=292 game_over30=0 host_over30=0 gpu_over30=19 pressure30=gpu over37_5ms=5 hitches250=0 gpu_mhz=988 thermal_max=1",
                 "[perf] front_hitch frame=390 prev_frame=389 gap_ms=303.55 kind=mid extra=1 async_timeouts=2 other_ms=2.44",
                 "[perf] nvn_hitch frame=389 t_s=34.501 frame_ms=301.41 pq_ms=243.45 gpu_wait_ms=0.23 gpu_ms=-1.00",
                 "[perf] android_game_mode=2 thermal_status=1 power_save=0",

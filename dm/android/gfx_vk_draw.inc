@@ -4204,17 +4204,12 @@ static void bank_c0(int nst, uint8_t *b, uint32_t base_inst) {
     // point sprite had size 0 (Super Mario Odyssey's fog splats on the Mac; Ocarina of Time draws five point-mesh programs)
     if (nst != 5) { const float max_point = 2047.0f; memcpy(b + DMSH_C0_POINT_SIZE, &max_point, 4); }
 }
-// c2's layout, as nvn_mtl.m's C2_* and c2_handle: a 32-bit handle word every 8 bytes, the row's upper word 0; combined slots 0..40 from 0x20 (32..40 share the
-// image table: a bound image is what lies there; nvn_mtl.m tex_slot_h stops at 39, the image table's 8 slots), separate textures from 0x168, separate samplers from 0x568;
-// 0 below 0x20 and from 0x968 to the bank's end
-enum { C2_ROW = 8, C2_TEX = 0x20, C2_TEX_SLOTS = 41, C2_SEPTEX = 0x168, C2_SAMP = 0x568, C2_SEP_SLOTS = 128, C2_SIZE = 0xA00 };
-_Static_assert(C2_TEX + C2_ROW * C2_TEX_SLOTS == C2_SEPTEX && C2_SEPTEX + C2_ROW * C2_SEP_SLOTS == C2_SAMP && C2_SAMP + C2_ROW * C2_SEP_SLOTS <= C2_SIZE, "c2 tables");
+#include "c2_rows.h"
 _Static_assert(NTEX >= 128 + C2_SEP_SLOTS && sizeof D.img[0] / sizeof D.img[0][0] > C2_TEX_SLOTS - 1 - 32 && sizeof D.samp[0] / sizeof D.samp[0][0] >= C2_SEP_SLOTS, "c2 sources");
+static _Atomic unsigned long long g_c2_full_fills;
 static void bank_c2(int nst, uint8_t *b) {
-    memset(b, 0, C2_SIZE);
-    for (int r = 0; r < C2_TEX_SLOTS; r++) { uint32_t h = (uint32_t)(r >= 32 && D.img[nst][r - 32] ? D.img[nst][r - 32] : D.tex[nst][r]); memcpy(b + C2_TEX + C2_ROW * r, &h, 4); }
-    for (int r = 0; r < C2_SEP_SLOTS; r++) { uint32_t h = (uint32_t)D.tex[nst][128 + r]; memcpy(b + C2_SEPTEX + C2_ROW * r, &h, 4); }
-    for (int r = 0; r < C2_SEP_SLOTS; r++) { uint32_t h = (uint32_t)D.samp[nst][r]; memcpy(b + C2_SAMP + C2_ROW * r, &h, 4); }
+    c2_write_bank(b, D.tex[nst], D.img[nst], D.samp[nst]);
+    atomic_fetch_add_explicit(&g_c2_full_fills, 1, memory_order_relaxed);
 }
 // The word bank_c2 writes at byte (a multiple of 4: every caller reads (w0 + 2e) × 4 or w1 × 4), read straight from the bound state: D's handles change only by state ops,
 // which mtl_exec replays between draws, never while a draw's stages are set up. Building the whole bank for each lookup was stage_textures' and stage_set's for every stage of
@@ -5628,7 +5623,8 @@ static void gfx_bind_stat(unsigned long long frame) {
     if (frame <= last) return;
     unsigned long long pairs = atomic_exchange_explicit(&g_bind_draw_count[1], 0, memory_order_relaxed);
     unsigned long long other = atomic_exchange_explicit(&g_bind_draw_count[0], 0, memory_order_relaxed);
-    LOG("[perf] bind_frames=%llu bind_pairs=%llu bind_other_draws=%llu", frame - last, pairs, other);
+    unsigned long long fills = atomic_exchange_explicit(&g_c2_full_fills, 0, memory_order_relaxed);
+    LOG("[perf] bind_frames=%llu bind_pairs=%llu bind_other_draws=%llu c2_full_fills=%llu", frame - last, pairs, other, fills);
     last = frame;
 }
 static uint64_t g_draws, g_draws_dropped;

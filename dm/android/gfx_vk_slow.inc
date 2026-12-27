@@ -15,16 +15,18 @@
 // the start-up list builds pipelines). A name is taken at the load's first long frame (SW_LOAD_MS or more) within SW_PEND_NS
 // of its file, and the frames between (the loading screen) count for no place; a name with no such frame after it is dropped (a menu that read a stage's file).
 // Frames shown SW_GAP_MS or longer (a load, the game held in the background) count for nothing. The frame step's own pacer (a 30 or 60 fps cap without the unlocked
-// frame rate) has no such hook: its frames are not counted. Cost: a few adds a frame, the GPU clock and the thermal state read every SW_SAMPLE frames, a line written
-// at most every SW_WIN_MS. When the app goes to the background (dm_slow_flush) what is open is written at once: a player who leaves the app may close it there, and the
+// frame rate) has no such hook: its frames are not counted. Cost: a few adds a frame, the GPU clock and the thermal state read every SW_SAMPLE frames, one timing summary
+// at each full window or partial window of at least two seconds and twenty frames. When the app goes to the background (dm_slow_flush) what is open is written at once: a player who leaves the app may close it there, and the
 // first player journal (2026-12-07) lost its last two and a half minutes so.
 #include <stdarg.h>
-#define SW_BINS 1000                    // 0.25 ms bins, the last one 250 ms or more
+#include "stage_window.h"
+double mtl_gpu_ms(uint64_t f);
+_Static_assert(SW_FRAME_BINS == 4000, "frame bins must cover [0,1000) ms");
+static sw_cursor g_sw_cursor;
+static uint32_t g_sw_frame[SW_FRAME_BINS];
 #define SW_WIN_MS 10000.0
-#define SW_SLOW_MS 37.5                 // a frame on screen longer than this: below 30 fps (4.5 refreshes of 120 Hz: 5 is 24 fps; at 60 Hz 3 refreshes, 20 fps)
 #define SW_SLOW_SHARE 0.10
 #define SW_SLOW_FPS 28.5
-#define SW_LOAD_MS 250.0
 #define SW_GAP_MS 1000.0
 #define SW_SAMPLE 30
 #define SW_STRETCH_MS 60000.0           // a stretch that lasts is written each minute on screen
@@ -33,8 +35,6 @@
 #define SW_PEND_NS 20000000000ull
 #define SW_PROF_AGAIN_NS 600000000000ull
 #define SW_PROF_GAP_NS 60000000000ull
-typedef struct { uint32_t n, below, hitch; double ms; uint32_t h[4][SW_BINS];   // h: the game's thread, the replay, the GPU, the pacer's hold
-                 double clk; uint32_t nclk, clk_min; int therm; } sw_acc;
 static sw_acc g_sw_win, g_sw_str, g_sw_vis;   // the game's thread's (dm_frame_costs)
 static int g_sw_on = -1, g_sw_open, g_sw_clk_fd = -2, g_sw_npl, g_sw_placed;
 static char g_sw_place[64] = "(no place yet)", g_sw_pend[64];
@@ -64,23 +64,7 @@ static void sw_journal(const char *fmt, ...) {
                 fprintf(jf, "%s %s %s\n", ts, dm_build_commit(), line); fflush(jf); }
       pthread_mutex_unlock(&mu); }
 }
-static void sw_add(sw_acc *a, double shown, const double st[4]) {
-    a->n++; a->ms += shown; if (shown > SW_SLOW_MS) a->below++; if (shown >= SW_LOAD_MS) a->hitch++;
-    for (int k = 0; k < 4; k++) { int b = st[k] > 0 ? (int)(st[k] * 4) : 0; a->h[k][b < SW_BINS ? b : SW_BINS - 1]++; }
-}
-static void sw_merge(sw_acc *d, const sw_acc *s) {
-    d->n += s->n; d->below += s->below; d->hitch += s->hitch; d->ms += s->ms; d->clk += s->clk; d->nclk += s->nclk;
-    if (s->nclk && (!d->clk_min || s->clk_min < d->clk_min)) d->clk_min = s->clk_min;
-    if (s->therm > d->therm) d->therm = s->therm;
-    for (int k = 0; k < 4; k++) for (int b = 0; b < SW_BINS; b++) d->h[k][b] += s->h[k][b];
-}
-static double sw_pct(const sw_acc *a, int k, double q) {   // the stage's q-th quantile in ms (the bin's middle)
-    if (!a->n) return 0;
-    uint32_t want = (uint32_t)ceil(a->n * q), c = 0; if (!want) want = 1;
-    for (int b = 0; b < SW_BINS; b++) { c += a->h[k][b]; if (c >= want) return (b + 0.5) / 4; }
-    return SW_BINS / 4.0;
-}
-static const char *const g_sw_stage[3] = {"the game's thread", "the replay", "the GPU"};
+static const char *const g_sw_stage[3] = {"the game's thread", "the host CPU (max of replay and recorder)", "the GPU"};
 static int sw_held(const sw_acc *a, double p[3]) {   // the stage with the largest 90th percentile; p: the three
     int m = 0; for (int k = 0; k < 3; k++) { p[k] = sw_pct(a, k, 0.9); if (p[k] > p[m]) m = k; }
     return m;
@@ -91,15 +75,15 @@ static void sw_stretch_write(uint64_t now, int lasting) {
     if (g_sw_str_load >= 0) snprintf(ld, sizeof ld, ", from %.0f s after a load", g_sw_str_load / 1e9);
     // the stage with the largest 90th percentile; the pacer's hold beside it (frames held longer than every stage's busy time: the stages ran one after another, or the hold
     // had not come down yet)
-    sw_journal("%s: %.0f s below 30 fps%s%s: %.1f fps, %.0f %% of %u frames below 30 fps, %u of 250 ms or more; the pacer's hold median %.1f ms; largest stage %s (90th percentile %.1f ms: GPU %.1f, replay %.1f, game %.1f; GPU median %.1f); GPU clock %.0f MHz (lowest %u), thermal state %d",
-               g_sw_place, a->ms / 1e3, lasting ? " so far" : "", ld, a->n * 1000.0 / a->ms, 100.0 * a->below / a->n, a->n, a->hitch, sw_pct(a, 3, 0.5), g_sw_stage[m], p[m], p[2], p[1], p[0],
+    sw_journal("%s: %.0f s below 30 fps%s%s: %.1f fps, %.0f %% of %u frames below 30 fps, %u of 250 ms or more; the pacer's hold median %.1f ms; largest stage %s (90th percentile %.1f ms: GPU %.1f, host CPU %.1f, game %.1f; GPU median %.1f); GPU clock %.0f MHz (lowest %u), thermal state %d",
+               g_sw_place, a->ms / 1e3, lasting ? " so far" : "", ld, a->n * 1000.0 / a->ms, 100.0 * a->below / a->n, a->n, a->hitch, sw_pct(a, 3, 0.5), sw_covered(a) ? g_sw_stage[m] : "unknown", sw_covered(a) ? p[m] : -1.0, p[2], p[1], p[0],
                sw_pct(a, 2, 0.5), a->nclk ? a->clk / a->nclk : 0.0, a->clk_min, a->therm);
     g_sw_nstr++;
 }
 static void sw_visit_write(uint64_t now, int lasting) {
     sw_acc *a = &g_sw_vis; if (a->ms < 20000) return;   // a visit of under 20 s (a room crossed) gets no line
     double p[3]; sw_held(a, p);
-    sw_journal("%s: %s%.1f min played: %.1f fps, %.1f %% of frames below 30 fps, %u of 250 ms or more, %u slow stretches; the pacer's hold median %.1f ms; 90th percentiles GPU %.1f ms, replay %.1f, game %.1f; GPU clock %.0f MHz, thermal state up to %d",
+    sw_journal("%s: %s%.1f min played: %.1f fps, %.1f %% of frames below 30 fps, %u of 250 ms or more, %u slow stretches; the pacer's hold median %.1f ms; 90th percentiles GPU %.1f ms, host CPU %.1f, game %.1f; GPU clock %.0f MHz, thermal state up to %d",
                g_sw_place, lasting ? "so far " : "", a->ms / 6e4, a->n * 1000.0 / a->ms, 100.0 * a->below / a->n, a->hitch, g_sw_nstr, sw_pct(a, 3, 0.5), p[2], p[1], p[0], a->nclk ? a->clk / a->nclk : 0.0, a->therm);
 }
 static void sw_profile(uint64_t now) {   // a slow window: a profiled frame for the place, if it has none from the last SW_PROF_AGAIN_NS and none came in the last SW_PROF_GAP_NS
@@ -116,6 +100,10 @@ static void sw_window_end(uint64_t now) {
     if (w->n >= 20 && w->ms >= 2000) {
         double fps = w->n * 1000.0 / w->ms; int slow = (double)w->below / w->n >= SW_SLOW_SHARE || fps < SW_SLOW_FPS;
         if (!g_sw_placed) slow = 0;   // the title and its menus, where the start-up list builds pipelines: a visit line only
+        // Export through RunLog's [perf] allowlist, without place or file names.
+        char line[640];
+        sw_summary(w, g_sw_frame, line, sizeof line);
+        LOG("[perf] %s", line);
         sw_merge(&g_sw_vis, w);
         if (slow) {
             if (!g_sw_open) { g_sw_open = 1; memset(&g_sw_str, 0, sizeof g_sw_str); g_sw_str_t0 = now - (uint64_t)(w->ms * 1e6);
@@ -125,12 +113,14 @@ static void sw_window_end(uint64_t now) {
         } else if (g_sw_open) { sw_stretch_write(now, 0); g_sw_open = 0; }
         if (g_sw_vis.ms - g_sw_vis_rep >= SW_VISIT_MS) { sw_visit_write(now, 1); g_sw_vis_rep = g_sw_vis.ms; }
     }
+    memset(g_sw_frame, 0, sizeof g_sw_frame);
     memset(w, 0, sizeof *w);
 }
 static void sw_leave(uint64_t now) {   // the game left the place (a new one was taken): what is open of it is written
     sw_window_end(now);
     if (g_sw_open) { sw_stretch_write(now, 0); g_sw_open = 0; }
     sw_visit_write(now, 0);
+    g_sw_cursor.active = 0;
     memset(&g_sw_vis, 0, sizeof g_sw_vis); g_sw_nstr = 0; g_sw_vis_rep = 0;
 }
 static void sw_frame(double shown_ms, double hold_ms, double game_ms, double replay_ms, double gpu_ms);
@@ -153,6 +143,7 @@ void dm_slow_flush(void) {
         if (g_sw_open) { sw_stretch_write(now, 0); g_sw_open = 0; }
         if (g_sw_vis.ms - g_sw_vis_rep >= 20000) { sw_visit_write(now, 1); g_sw_vis_rep = g_sw_vis.ms; }
     }
+    g_sw_cursor.active = 0;
     g_sw_flushing = 0; pthread_mutex_unlock(&g_sw_mu);
 }
 static void sw_frame(double shown_ms, double hold_ms, double game_ms, double replay_ms, double gpu_ms) {
@@ -161,12 +152,17 @@ static void sw_frame(double shown_ms, double hold_ms, double game_ms, double rep
     if (s != g_sw_pseq_seen) { g_sw_pseq_seen = s; pthread_mutex_lock(&g_sw_pmu); memcpy(g_sw_pend, g_sw_pnew, sizeof g_sw_pend); pthread_mutex_unlock(&g_sw_pmu);
                                if (strcmp(g_sw_pend, g_sw_place)) { if (!g_sw_pend_at) sw_window_end(now); g_sw_pend_at = now; } else g_sw_pend_at = 0; }   // (the loading screen's frames count for neither)
     if (g_sw_pend_at) {
+        g_sw_cursor.active = 0;
         if (shown_ms >= SW_LOAD_MS) { sw_leave(now); memcpy(g_sw_place, g_sw_pend, sizeof g_sw_place); g_sw_pend_at = 0; g_sw_load_at = now; g_sw_placed = 1; return; }
         if (now - g_sw_pend_at > SW_PEND_NS) { static int nlog; if (nlog++ < 8) LOG("[slow] %s's file was opened, but no load followed in %.0f s: still %s", g_sw_pend, SW_PEND_NS / 1e9, g_sw_place); g_sw_pend_at = 0; }
         else return;
     }
-    if (shown_ms >= SW_GAP_MS) { sw_window_end(now); g_sw_load_at = now; return; }   // a load, or the game held in the background: the window so far is judged alone
+    if (shown_ms >= SW_GAP_MS) { g_sw_cursor.active = 0; sw_window_end(now); g_sw_load_at = now; return; }   // a load, or the game held in the background: the window so far is judged alone
+    if (!(shown_ms > 0.0) || shown_ms >= SW_FRAME_BINS / 4.0) return;
+    uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    gpu_ms = sw_sample_due(&g_sw_cursor, frame) ? mtl_gpu_ms(frame - SW_GPU_LAG) : -1.0;
     double st[4] = {game_ms, replay_ms, gpu_ms, hold_ms};
+    g_sw_frame[(unsigned)(shown_ms * 4)]++;   // 0 < shown_ms < SW_GAP_MS
     sw_add(&g_sw_win, shown_ms, st);
     if (g_sw_fr++ % SW_SAMPLE == 0) {   // the GPU's clock and the thermal state
         if (g_sw_clk_fd == -2) g_sw_clk_fd = open("/sys/class/kgsl/kgsl-3d0/clock_mhz", O_RDONLY | O_CLOEXEC);

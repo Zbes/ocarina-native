@@ -39,7 +39,9 @@ jobs:
       - name: Python modules the packing script imports
         run: python -m pip install lz4 capstone fonttools zbic
       - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends spirv-tools > /dev/null && spirv-opt --version
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends spirv-tools libvulkan-dev > /dev/null && spirv-opt --version
+      - name: Check Vulkan command grouping, C2 buffers and stage timings
+        run: bash dm/android/tests/run_render_checks.sh
       - name: NDK and CMake
         run: |
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"

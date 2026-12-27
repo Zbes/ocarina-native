@@ -11,6 +11,9 @@ public final class UpdateReleaseTest {
         } catch (IOException expected) {}
     }
     public static void main(String[] args) throws Exception {
+        assert UpdateRelease.newer("1.0", "0.9");
+        assert !UpdateRelease.newer("0.9", "1.0");
+        assert !UpdateRelease.newer("1.0", "1.0.0");
         assert UpdateRelease.newer("0.10", "0.9");
         assert UpdateRelease.newer("1.0.1", "1.0");
         assert !UpdateRelease.newer("0.2", "0.2.0");
@@ -18,6 +21,7 @@ public final class UpdateReleaseTest {
         String link = "https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk";
         String digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         assert new UpdateRelease("0.3", link, digest, 100).bytes == 100;
+        assert new UpdateRelease("1.0", link.replace("0.3", "1.0"), digest, 100).bytes == 100;
         reject("0.3", link, digest, 0);
         reject("0.3", link, digest, Long.MAX_VALUE);
         reject("0.3", link, "sha256:bad", 1);

@@ -19,9 +19,7 @@
 // DM_VK_RECORDER=1 (env.txt, or a game's android_defaults.txt): on. Off by default (the calls are made on the replay thread, as before) until more games and devices have run it
 #include <sched.h>
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
-enum { R_BEGINQ = 1, R_BEGINRP, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP,
-       R_BARRIER, R_PUSH, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB, R_SETVI, R_BINDPW, R_SETEV, R_RESETEV, R_WAITEV, R_DISPBASE };
-#include "rec_batch.h"
+#include "rec_group.h"
 static uint8_t *g_rq;
 static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
 static _Atomic int g_rq_csleep, g_rq_pwait;   // the recorder waits for records / the replay waits for room or for the ring to empty
@@ -91,7 +89,7 @@ static uint8_t *rq_take(uint32_t fn, VkCommandBuffer cb, size_t n) {
     uint64_t w = atomic_load(&g_rq_w); size_t at = (size_t)(w % RQ_SIZE);
     if (at + n > RQ_SIZE) {   // the rest of the ring is a wrap record (at least 16 bytes: records are multiples of 16)
         rq_wait_until(w + (RQ_SIZE - at) + n > RQ_SIZE ? w + (RQ_SIZE - at) + n - RQ_SIZE : 0);
-        rq_hdr *h = (rq_hdr *)(void *)(g_rq + at); h->fn = R_WRAP; h->n = (uint32_t)(RQ_SIZE - at); w += RQ_SIZE - at; atomic_store(&g_rq_w, w); at = 0; }
+        rq_hdr *h = (rq_hdr *)(void *)(g_rq + at); h->fn = R_WRAP; h->cb = VK_NULL_HANDLE; h->n = (uint32_t)(RQ_SIZE - at); w += RQ_SIZE - at; atomic_store(&g_rq_w, w); at = 0; }
     rq_wait_until(w + n > RQ_SIZE ? w + n - RQ_SIZE : 0);
     rq_hdr *h = (rq_hdr *)(void *)(g_rq + at); h->fn = fn; h->n = (uint32_t)n; h->cb = cb;
     return g_rq + at;
@@ -262,7 +260,6 @@ static void rec_vkCmdEndRenderPass(VkCommandBuffer cb) {
     if (!rec_on()) { vkCmdEndRenderPass(cb); return; }
     uint8_t *r = rq_take(R_ENDRP, cb, sizeof(rq_hdr)); rq_push(r);
 }
-typedef struct { VkPipelineStageFlags ss, ds; VkDependencyFlags df; uint32_t nm, nb, ni; } a_barrier;
 static void rec_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkDependencyFlags df, uint32_t nm, const VkMemoryBarrier *m,
                                      uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
     int chained = 0; for (uint32_t k = 0; k < nm; k++) chained |= m[k].pNext != NULL; for (uint32_t k = 0; k < nb; k++) chained |= b[k].pNext != NULL; for (uint32_t k = 0; k < ni; k++) chained |= im[k].pNext != NULL;
@@ -389,6 +386,8 @@ typedef struct { uint64_t calls, saved, groups; } rq_batch_stats;
 static rq_batch_stats g_rq_batch;
 static _Atomic uint64_t g_rq_calls, g_rq_saved, g_rq_groups;
 static int g_rq_combine;   // initialized by vk-record
+static rq_group_stats g_rq_group;
+static _Atomic uint64_t g_rq_barriers, g_rq_folded, g_rq_short_groups, g_rq_extra;
 static void rec_batch_stat(unsigned long long frame) {
     static unsigned long long last;
     static rq_batch_stats prev;
@@ -399,6 +398,15 @@ static void rec_batch_stat(unsigned long long frame) {
     LOG("[perf] rec_batch_frames=%llu desc_calls=%llu desc_saved=%llu desc_groups=%llu",
         frame - last, (unsigned long long)(now.calls - prev.calls),
         (unsigned long long)(now.saved - prev.saved), (unsigned long long)(now.groups - prev.groups));
+    static rq_group_stats old;
+    rq_group_stats cur = {atomic_load_explicit(&g_rq_barriers, memory_order_relaxed),
+                          atomic_load_explicit(&g_rq_folded, memory_order_relaxed),
+                          atomic_load_explicit(&g_rq_short_groups, memory_order_relaxed),
+                          atomic_load_explicit(&g_rq_extra, memory_order_relaxed)};
+    LOG("[perf] rec_group_frames=%llu barriers=%llu barriers_folded=%llu small_groups=%llu read_updates_saved=%llu",
+        frame - last, (unsigned long long)(cur.barriers - old.barriers), (unsigned long long)(cur.folded - old.folded),
+        (unsigned long long)(cur.groups - old.groups), (unsigned long long)(cur.extra - old.extra));
+    old = cur;
     last = frame;
     prev = now;
 }
@@ -480,6 +488,10 @@ static uint32_t rq_make(const uint8_t *rec, uint32_t published) {
                          atomic_store_explicit(&g_rq_calls, g_rq_batch.calls, memory_order_relaxed);
                          atomic_store_explicit(&g_rq_saved, g_rq_batch.saved, memory_order_relaxed);
                          atomic_store_explicit(&g_rq_groups, g_rq_batch.groups, memory_order_relaxed);
+                         atomic_store_explicit(&g_rq_barriers, g_rq_group.barriers, memory_order_relaxed);
+                         atomic_store_explicit(&g_rq_folded, g_rq_group.folded, memory_order_relaxed);
+                         atomic_store_explicit(&g_rq_short_groups, g_rq_group.groups, memory_order_relaxed);
+                         atomic_store_explicit(&g_rq_extra, g_rq_group.extra, memory_order_relaxed);
                          // a command buffer that did not end is not submitted: its fence goes alone, so the chunk still completes (its work dropped) and no wait hangs on it
                          if (a->t_push) { uint64_t d = clock_gettime_nsec_np(CLOCK_MONOTONIC) - a->t_push; g_rqs_h[rq_bin(d)]++; g_rqs_ns += d; }   // (DM_VK_REC_TIME)
                          if (a->ts) { a->ts[4] = g_rq_t_wake; a->ts[2] = tl_now(); }
@@ -536,6 +548,14 @@ static void *rq_thread(void *arg) {
     const char *opt = getenv("DM_VK_REC_BATCH");
     g_rq_combine = !opt || strcmp(opt, "0") != 0;
     LOG("[perf] DM_VK_REC_BATCH=%d", g_rq_combine);
+    // The timing mode retains its original per-call samples. DM_VK_SAFE
+    // and the two independent opt-outs keep the single-record path.
+    const char *fold_opt = getenv("DM_VK_REC_FOLD"), *small_opt = getenv("DM_VK_REC_SMALL");
+    const char *timing = getenv("DM_VK_REC_TIME");
+    const int group = !getenv("DM_VK_SAFE") && !(timing && *timing == '1');
+    const int fold = group && (!fold_opt || strcmp(fold_opt, "0"));
+    const int small = group && (!small_opt || strcmp(small_opt, "0"));
+    LOG("[perf] DM_VK_REC_FOLD=%d DM_VK_REC_SMALL=%d", fold, small);
     { void dm_android_host_thread_cpus(const char *who); dm_android_host_thread_cpus("vk-record"); }   // its CPUs (plat_android.c: DM_HOST_CPUS, below the fastest cluster by default)
     void nvn_stage_thread(void); nvn_stage_thread();   // its CPU time a frame is a cost term of the unlocked pacer (hle_nvn.c ul_tick)
     for (;;) {
@@ -552,6 +572,8 @@ static void *rq_thread(void *arg) {
         uint32_t used, published = (uint32_t)(w - r);
         if (rec_time_on()) { uint32_t fn = ((const rq_hdr *)(const void *)rec)->fn; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); used = rq_make(rec, published); uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
             if (fn >= RQ_NT) fn = 0; g_rqt_ns[fn] += dt; g_rqt_n[fn]++; if (dt > g_rqt_max[fn]) g_rqt_max[fn] = dt; }
+        else if (fold || small)
+            used = rq_group(rec, published, RQ_SIZE - (uint32_t)(rec - g_rq), fold, small, &g_rq_group);
         else used = rq_make(rec, published);
         // Every unpacked descriptor array still aliases the ring until the driver returns.
         atomic_store(&g_rq_r, r + used);

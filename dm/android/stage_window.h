@@ -1,0 +1,109 @@
+// CPU and GPU are pipelined. Compare distributions, never add them. The pacer
+// gives us a game-thread estimate (wall time less waits), and the larger of
+// the replay and recorder CPU times. GPU busy time comes from completed frames.
+#pragma once
+#include <stdint.h>
+#include <math.h>
+#include <stdio.h>
+
+#define SW_BINS 1000   // 0.25 ms bins, last reports 250 for 249.75 ms and above
+#define SW_SLOW_MS 37.5
+#define SW_LOAD_MS 250.0
+#define SW_GPU_LAG 8
+
+typedef struct {
+    uint32_t n, below, hitch;
+    double ms;
+    uint32_t h[4][SW_BINS], valid[4], over30[3]; // game, host, GPU, hold
+    double clk;
+    uint32_t nclk, clk_min;
+    int therm;
+} sw_acc;
+
+// The newest available timestamp used by the pacer may repeat for several
+// ticks. Sample a distinct frame eight frames back, like the NVN timing log.
+// No wait or late retry. Reset at scene changes and pauses.
+typedef struct { uint64_t start, last; int active; } sw_cursor;
+static int sw_sample_due(sw_cursor *c, uint64_t frame) {
+    if (!c->active || frame < c->last) {
+        *c = (sw_cursor){frame, frame, 1};
+        return 0;
+    }
+    if (frame == c->last) return 0;
+    c->last = frame;
+    return frame - c->start >= SW_GPU_LAG;
+}
+
+static void sw_add(sw_acc *a, double shown, const double st[4]) {
+    a->n++; a->ms += shown;
+    a->below += shown > SW_SLOW_MS;
+    a->hitch += shown >= SW_LOAD_MS;
+    for (int k = 0; k < 4; k++) {
+        double ms = st[k];
+        // Zero GPU time also covers timestamp collection being unavailable.
+        if (!(ms > 0.0) || !isfinite(ms)) continue;
+        int b = ms >= SW_BINS / 4.0 ? SW_BINS - 1 : (int)(ms * 4);
+        a->h[k][b]++;
+        a->valid[k]++;
+        if (k < 3 && ms > 1000.0 / 30.0) a->over30[k]++;
+    }
+}
+
+static void sw_merge(sw_acc *d, const sw_acc *s) {
+    d->n += s->n; d->below += s->below; d->hitch += s->hitch; d->ms += s->ms; d->clk += s->clk; d->nclk += s->nclk;
+    if (s->nclk && (!d->clk_min || s->clk_min < d->clk_min)) d->clk_min = s->clk_min;
+    if (s->therm > d->therm) d->therm = s->therm;
+    for (int k = 0; k < 4; k++) {
+        d->valid[k] += s->valid[k];
+        if (k < 3) d->over30[k] += s->over30[k];
+        for (int b = 0; b < SW_BINS; b++) d->h[k][b] += s->h[k][b];
+    }
+}
+
+static double sw_quantile(const uint32_t *bins, int len, uint32_t n, double q) {
+    if (!n) return -1;
+    uint32_t want = (uint32_t)ceil(n * q), c = 0;
+    if (!want) want = 1;
+    for (int b = 0; b < len - 1; b++) {
+        c += bins[b];
+        if (c >= want) return (b + 0.5) / 4;
+    }
+    return len / 4.0;
+}
+
+static double sw_pct(const sw_acc *a, int k, double q) {
+    return sw_quantile(a->h[k], SW_BINS, a->valid[k], q);
+}
+
+// The 30 fps reference stays fixed even when the player chooses another
+// cap. A stage is flagged if >5% of its samples exceed the 33.33 ms budget.
+// Unknown data never becomes a CPU diagnosis. This is a lead, not causation.
+static int sw_covered(const sw_acc *a) {
+    if (!a->n) return 0;
+    for (int k = 0; k < 3; k++)
+        if (10ull * a->valid[k] < 9ull * a->n) return 0;
+    return 1;
+}
+static const char *sw_pressure30(const sw_acc *a) {
+    static const char *const names[] = {"game", "host", "gpu"};
+    if (!sw_covered(a)) return "unknown";
+    int stage = -1;
+    for (int k = 0; k < 3; k++) if (20ull * a->over30[k] > a->valid[k]) {
+        if (stage >= 0) return "multiple";
+        stage = k;
+    }
+    return stage < 0 ? "none" : names[stage];
+}
+
+enum { SW_FRAME_BINS = 4000 }; // frame interval up to the 1 second gap cutoff
+static void sw_summary(const sw_acc *w, const uint32_t frame[SW_FRAME_BINS], char *line, size_t size) {
+    snprintf(line, size,
+             "stage_window frames=%u source_fps=%.2f frame_p95_ms=%.2f frame_p99_ms=%.2f hold_p50_ms=%.2f "
+             "game_p95_ms=%.2f host_cpu_p95_ms=%.2f gpu_p95_ms=%.2f game_n=%u host_n=%u gpu_n=%u "
+             "game_over30=%u host_over30=%u gpu_over30=%u pressure30=%s over37_5ms=%u hitches250=%u gpu_mhz=%.0f thermal_max=%d",
+             w->n, w->ms > 0 ? w->n * 1000.0 / w->ms : 0.0,
+             sw_quantile(frame, SW_FRAME_BINS, w->n, 0.95), sw_quantile(frame, SW_FRAME_BINS, w->n, 0.99),
+             sw_pct(w, 3, 0.5), sw_pct(w, 0, 0.95), sw_pct(w, 1, 0.95), sw_pct(w, 2, 0.95),
+             w->valid[0], w->valid[1], w->valid[2], w->over30[0], w->over30[1], w->over30[2], sw_pressure30(w),
+             w->below, w->hitch, w->nclk ? w->clk / w->nclk : -1.0, w->therm);
+}
