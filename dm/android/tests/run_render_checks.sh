@@ -10,7 +10,7 @@ if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     ln -s /usr/include/vk_video "$tmp/include/vk_video"
 fi
 flags=(-std=c11 -O2 -Wall -Wextra -Werror)
-for t in c2_rows rec_group stage_window pc_journal pw_recent draw_layout temporal_probe; do
+for t in c2_rows rec_group stage_window submit_stats pc_journal pw_recent pw_load draw_layout temporal_probe; do
     src="dm/android/tests/t_$t.c"
     cc "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie "$src" -lm -o "$tmp/$t"
     "$tmp/$t"
@@ -19,3 +19,13 @@ for t in c2_rows rec_group stage_window pc_journal pw_recent draw_layout tempora
         qemu-aarch64 "$tmp/arm-$t"
     fi
 done
+
+# Synthetic commands only. Verify that the queue coalesces plain records
+# without skipping object snapshots or crossing synchronization boundaries.
+capture=(-std=gnu11 -O2 -Idm/gfx/nvn/include dm/gfx/tests/t_capture.c dm/gfx/nvn/nvn_capture.c)
+cc "${capture[@]}" -o "$tmp/capture"
+"$tmp/capture"
+if [[ ${CHECK_ARM64:-0} == 1 ]]; then
+    aarch64-linux-gnu-gcc -static "${capture[@]}" -o "$tmp/arm-capture"
+    qemu-aarch64 "$tmp/arm-capture"
+fi

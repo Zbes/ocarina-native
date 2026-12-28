@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.06 performance and log checks
+
+Version 1.06 uses versionCode 12 with the same application ID and signing identity as 1.05. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh`, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`. Tests use synthetic records and textures. The command test compares the snapshot field walk with the eligible records and checks control boundaries. The upload test compares serial output with striped output, including helper startup failure.
+
+Compare two launches on the same device, driver, refresh rate, game settings and power mode. Repeat the same crowded route after startup. Record the initial load and resumed gameplay separately. Export the filtered log. No hardware speedup or frame rate is assumed.
+
+- `submit_frames` reports command submission across callers. Lock wait covers entry into the shared submission lock. Copy wall and CPU times cover flattening and snapshots while holding the lock. Peak values are per call. These counters can overlap game and replay activity.
+- In `tex_slow`, helper join and command recording are included in copy time. Check layer count and helper bytes before comparing upload paths. A small texture may still stall on a memory read or a busy recorder.
+- During cache refresh, observe `prewarm_pressure` with `compute_yields` and `graphics_yields`. A worker may yield repeatedly on one entry. A successful `checkpoint=1` includes checks with no cache growth. A value of -1 means that a checkpoint was unnecessary.
+- Compare `stage_window` and source FPS separately from generated presents. The game estimate uses elapsed time less host and pacing waits. It can still include stalls on other game threads. The reported stages overlap.
+
 The [1.05 build and tests](https://github.com/Zbes/ocarina-native/blob/93eb33db008fd774668074173d4246bb43fdc0dc/.github/workflows/port.yml) compile versionCode 11. The [signed upgrade test](https://github.com/Zbes/ocarina-native/blob/851090e39676417285e0c316929eb0f8e11ec899/.github/workflows/port.yml) installs over the published 1.0 APK. Preserve the exact tag `1.05` and asset name `ocarina-native-z-1.05.apk`. The updater in 1.05 treats this release as 1.0.5 for ordering, so 1.1 remains a valid future update. Use a higher version code and the same certificate.
 
 ### 1.05 performance and log checks

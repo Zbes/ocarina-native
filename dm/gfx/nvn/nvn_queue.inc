@@ -116,17 +116,30 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
     n->wait_kind=s->fenced; n->wait_fence=s->fence;
     if(s->fenced==3) { n->receipt=(nq_receipt *)(uintptr_t)s->fence; n->receipt->refs++; }
 }
+#if DM_ANDROID
+#include "nvn_submit_stats.h"
+#endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
 static nq_cost nq_cost_begin(void) {
-    nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),.sys=thr_sys_ns()};
-    thr_counts(&c.instr,&c.cycles); return c;
+    nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)};
+#if !DM_ANDROID
+    // Android's thread_selfcounts is a stub. Its thread_info reports zero
+    // system time, after reading the very CPU clock we just sampled.
+    c.sys=thr_sys_ns();
+    thr_counts(&c.instr,&c.cycles);
+#endif
+    return c;
 }
-static void nq_cost_end(nq_cost c) {
-    uint64_t dw=now_ns()-c.wall, dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu, ins, cyc; thr_counts(&ins,&cyc);
+static nq_cost nq_cost_end(nq_cost c) {
+    uint64_t dw=now_ns()-c.wall, dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu;
     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
     atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
+#if !DM_ANDROID
+    uint64_t ins, cyc; thr_counts(&ins,&cyc);
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
+#endif
+    return (nq_cost){.wall=dw,.cpu=dc};
 }
 // Ocarina Native: how long the replay waited for queued work before its next continuation, and for what (bit 0: no queue had any, the game's next submission;
 // bit 1: a queue's next node waited on an event or sync), for the Android backend's frame timeline (gfx_vk.c tl_chunk), which takes and clears them
@@ -196,7 +209,10 @@ static void *nq_worker(void *unused) {
             nq_cost_end(cost); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
         }
         if(n->kind==NQ_PRESENT) mtl_present_pace();   // DroidPlay Core: a pacing sleep, out of g_sub_mu (nvn_obj.h)
-        pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; } if(fence) { q->physical=fence; if(n->event) nq_event_issued(n->event,fence,n->mode,n->value); } if(n->receipt) nq_put(n->receipt); free(n->bytes); free(n); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; } if(fence) { q->physical=fence; if(n->event) nq_event_issued(n->event,fence,n->mode,n->value); } if(n->receipt) nq_put(n->receipt); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        // The worker detached n before replay. No queue user can reach it now.
+        // A large command allocation can require an unmap, outside nq_mu.
+        free(n->bytes); free(n);
     }
     return NULL;
 }
@@ -219,6 +235,8 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
             else { memcpy(&n->sync_source,a,8); if(h.op==OP_FENCE_SYNC) n->receipt=nq_new(); }
         } else {
             nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) n=nq_append(j,NQ_COMMANDS);
+            size_t run=cap_queue_run(p,h);
+            if(run) { nq_bytes(n,p,run); p+=run; continue; }
             size_t offset=n->length; nq_bytes(n,p,h.size);
             if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
             if(h.op==OP_SIGNAL_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); nq_end(j); nq_append(j,NQ_FENCE)->receipt=nq_new(); }
@@ -231,16 +249,33 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count();
     // No scheduler lock while copying descriptors or resolving shader libraries.
-    { uint64_t w0=now_ns(); dm_host_mutex_lock(&g_sub_mu); t_host_wait+=now_ns()-w0; }   // held while the replay replays: the caller's host wait (ul_tick)
+    uint64_t w0=now_ns(); dm_host_mutex_lock(&g_sub_mu);
+    uint64_t wait=now_ns()-w0; t_host_wait+=wait;   // held while the replay replays: the caller's host wait (ul_tick)
     void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i],0); nq_end(j);
-    nq_cost_end(cost); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+    cost=nq_cost_end(cost);
+#if DM_ANDROID
+    static nq_submit_stats totals;
+    nq_submit_stats sample;
+    uint64_t frame=j->frame;
+    int report=nq_submit_sample(&totals,frame,wait,cost.wall,cost.cpu,&sample);
+#endif
+    objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
     pthread_mutex_lock(&nq_mu);
     for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
         if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
         node->sync_source=NULL;
     }
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
+#if DM_ANDROID
+    if (report) {
+        uint64_t n=frame-sample.first;
+        LOG("[perf] submit_frames=%llu submit_calls=%llu lock_ms_per_frame=%.3f copy_ms_per_frame=%.3f "
+            "copy_cpu_ms_per_frame=%.3f lock_peak_ms=%.3f copy_peak_ms=%.3f",
+            (unsigned long long)n, (unsigned long long)sample.calls, sample.wait_ns/1e6/n,
+            sample.wall_ns/1e6/n, sample.cpu_ns/1e6/n, sample.wait_peak_ns/1e6, sample.wall_peak_ns/1e6);
+    }
+#endif
 }
 // The window retains this logical receipt until it reacquires or finalizes that image.
 // Only replay turns it into a physical display ticket; present never waits on the guest thread.

@@ -59,6 +59,39 @@ static void compare(nvn_texdesc d, size_t pad, int enabled, int expect_job) {
     if (expect_job >= 0) assert((stats.jobs != 0) == (expect_job && !fail_start));
 }
 
+// Tiled storage is layer-major. Staging is mip-major. Compare every
+// destination layer against the serial decoder, including odd ASTC tails.
+static void compare_layers(nvn_texdesc d, unsigned level) {
+    nvn_texlayout storage;
+    nvn_tex_layout(&d, &storage);
+    nvn_row_layout r;
+    assert(!nvn_prepare_rows(&d, level, 0, &r));
+    size_t pitch = r.row_bytes, per = pitch * r.rows, size = per * storage.layers;
+    uint8_t *src = malloc(storage.size), *ref = malloc(per), *got = malloc(size + 64);
+    assert(src && ref && got);
+    uint32_t x = 7;
+    for (size_t i = 0; i < storage.size; i++) {
+        x = x * 1664525u + 1013904223u;
+        src[i] = x >> 24;
+    }
+    memset(got, 0xcd, size + 64);
+    up_strip_stats stats = {0};
+    assert(!up_strip_layers(&d, level, storage.layers, src, got + 31, pitch, per, 0, &stats));
+    assert(!up_strip_layers(&d, level, storage.layers, src, got + 31, pitch, per - 1, 1, &stats));
+    assert(!up_strip_layers(&d, level, storage.layers - 1, src, got + 31, pitch, per, 1, &stats));
+    assert(!stats.jobs);
+    assert(up_strip_layers(&d, level, storage.layers, src, got + 31, pitch, per, 1, &stats) == 1);
+    assert(stats.jobs == (fail_start ? 0u : 1u));
+    assert(stats.bytes == (fail_start ? 0 : size) && stats.helper_bytes <= size);
+    for (unsigned y = 0; y < storage.layers; y++) {
+        assert(!nvn_deswizzle(&d, level, y, src, ref, pitch));
+        assert(!memcmp(ref, got + 31 + y * per, per));
+    }
+    for (size_t i = 0; i < 31; i++) assert(got[i] == 0xcd);
+    for (size_t i = 31 + size; i < size + 64; i++) assert(got[i] == 0xcd);
+    free(src); free(ref); free(got);
+}
+
 static void *contend(void *unused) {
     (void)unused;
     for (int i = 0; i < 4; i++)
@@ -85,9 +118,14 @@ int main(int argc, char **argv) {
     nvn_texdesc astc = {1, 0x7d, 0, 0, 1531, 1027, 1, 4, 0};
     astc.flags = 0x20;
     compare(astc, 7, 1, 1);
+    // 56.47 MiB in all. A single level-zero layer is only 467,856 bytes.
+    compare_layers((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 0);
+    compare_layers((nvn_texdesc){9, 0x80, 0, 0, 1365, 1365, 12, 5, 0}, 1);
+    compare_layers((nvn_texdesc){8, 0x25, 0, 0, 256, 256, 1, 3, 0}, 0);
+    compare_layers((nvn_texdesc){4, 0x7d, 0x20, 0, 1323, 993, 4, 3, 0}, 0);
     pthread_t threads[4];
     for (unsigned i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, contend, NULL));
     for (unsigned i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
-    puts(fail_start ? "PASS: upload serial fallback" : "PASS: upload stripes, guards and concurrent callers");
+    puts(fail_start ? "PASS: upload serial fallback" : "PASS: upload stripes, array and cube mips, guards and concurrent callers");
     return 0;
 }

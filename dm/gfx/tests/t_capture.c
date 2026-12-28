@@ -76,7 +76,70 @@ static void walk(seg *s, uint8_t *bytes, const cap_ops *ops, const uint8_t *orig
         CHECK(cap_rec_fields(h.op, bytes + o + 8, h.size, ops, NULL), "every op of the synthetic segments is walked"); o += h.size; }
 }
 
+// Submission's address visitor never edits a payload. An object callback
+// would require an individual walk, so make the reference fail on any object.
+static int queue_addr(void *ctx, uint64_t *f, uint64_t len, int write) {
+    (void)ctx; (void)f; (void)len; (void)write; return 1;
+}
+static int queue_obj(void *ctx, int kind, uint64_t *f, uint8_t *p, uint32_t n) {
+    (void)ctx; (void)kind; (void)f; (void)p; (void)n; return 0;
+}
+static void check_queue_runs(void) {
+    const cap_ops ops = {queue_addr, queue_obj};
+    for (uint32_t op = 0; op <= OP_COUNT_; op++) {
+        for (uint32_t size = 0; size <= 320; size++) {
+            op_hdr h = {op, size};
+            if (!cap_queue_plain(h)) continue;
+            CHECK(size >= 8 && !(size & 7), "batch accepts aligned, nonempty records only");
+            uint64_t data[40], ref[40];
+            memset(data, 0x35, sizeof data);
+            memcpy(ref, data, sizeof data);
+            CHECK(cap_rec_fields(op, (uint8_t *)data, size, &ops, NULL), "batch agrees with snapshot validation");
+            CHECK(!memcmp(data, ref, sizeof data), "an address-only visit leaves every byte unchanged");
+        }
+    }
+    const uint32_t stops[] = {OP_END, OP_JUMP, OP_CALL, OP_WAIT_EVENT, OP_WAIT_SYNC, OP_FENCE_SYNC, OP_SIGNAL_EVENT,
+                              OP_BIND_PROGRAM, OP_SET_RT, OP_COPY_B2T, OP_COPY_T2B, OP_COPY_T2T, OP_CLEAR_TEX, OP_DLSS,
+                              OP_BIND_VBUF, OP_MULTI_DRAW, OP_COUNT_};
+    seg s = {{0}, 0};
+    emit(&s, OP_BIND_UBO_SMALL, sizeof(p_bind_ubo_small));
+    emit(&s, OP_BIND_TEX1, offsetof(p_bind_tex1, tbase));
+    emit(&s, OP_DRAW_IDX, offsetof(p_draw_idx, ind));
+    emit(&s, OP_BARRIER, 8);
+    op_hdr first; memcpy(&first, s.p, 8);
+    for (size_t i = 0; i < sizeof stops / sizeof stops[0]; i++) {
+        op_hdr stop = {stops[i], 320};
+        memcpy(s.p + s.n, &stop, 8);
+        CHECK(cap_queue_run(s.p, first) == s.n, "stop before a control, snapshot or validation record");
+    }
+    op_hdr bad = {OP_BIND_SSBO, 24};
+    memcpy(s.p + s.n, &bad, 8);
+    CHECK(cap_queue_run(s.p, first) == s.n, "short buffer bind returns to the checked walk");
+    CHECK(!cap_queue_run(s.p + s.n, bad), "first record requires individual validation");
+
+    // The last header is exactly at the end of this segment. Exercise the
+    // lookahead limit with a record size that does not divide it.
+    uint8_t src[900 * 24 + 8], dst[sizeof src];
+    for (size_t i = 0; i < 900; i++) {
+        memcpy(src + i * 24, &first, 8);
+        memset(src + i * 24 + 8, (int)(i & 255), 16);
+    }
+    op_hdr end = {OP_END, 8};
+    memcpy(src + 900 * 24, &end, 8);
+    size_t off = 0, copies = 0;
+    while (off < 900 * 24) {
+        op_hdr h; memcpy(&h, src + off, 8);
+        size_t take = cap_queue_run(src + off, h);
+        CHECK(take && !(take % 24) && take <= 16384 && off + take <= 900 * 24, "bounded whole-record copy");
+        if (!take || off + take > 900 * 24) return;
+        memcpy(dst + off, src + off, take);
+        off += take; copies++;
+    }
+    CHECK(copies == 2 && !memcmp(src, dst, off), "900 bindings copied exactly in two runs");
+}
+
 int main(void) {
+    check_queue_runs();
     pool_a = calloc(1, 65536); pool_b = calloc(1, 16384);
     for (int i = 0; i < 65536; i += 64) pool_a[i] = (uint8_t)i;
     game_pool = (pool_t){MAGIC('P', 'O', 'O', 'L'), 0x8, pool_a, 65536, NULL, 0};

@@ -1,8 +1,8 @@
-# Ocarina Android · 1.05
+# Ocarina Android · 1.06
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.05/ocarina-native-z-1.05.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.05) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.06/ocarina-native-z-1.06.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.06) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.0에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.05에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.06 변경 사항
+
+- **게임 명령 처리**. 연속된 그리기와 상태 변경 명령을 최대 16 KiB씩 복사합니다. 객체의 상태를 보관하거나 동기화해야 하는 지점은 따로 처리합니다. 안드로이드에서 값이 항상 0인 성능 카운터를 반복 조회하던 부분도 줄였습니다.
+- **텍스처 전송**. 한 장씩 처리하던 배열과 큐브 텍스처 중 같은 크기의 레이어를 연속으로 읽을 수 있는 경우, 같은 밉 레벨의 총 크기가 512 KiB 이상이면 기존 보조 스레드와 작업을 나눕니다. 보조 스레드를 쓸 수 없을 때는 순차 처리합니다.
+- **셰이더 준비**. 캐시 갱신 도중 프레임이 계속 늦어지면 계산과 그래픽 파이프라인을 준비하는 추가 작업자들이 잠시 양보합니다. 기기에서 직접 사용한 목록을 먼저 처리하고, 첫 두 작업자는 계속 진행합니다. 상황에 따라 전체 준비 시간은 길어질 수 있습니다.
+- **로그**. `submit_frames`에서 명령을 복사하는 시간과 잠금 대기를 구분합니다. `tex_slow`에 레이어 수와 보조 작업 대기 시간을 추가했고 `prewarm_complete`에 준비 결과가 남습니다.
+
+해상도, GSR 1, 안티앨리어싱, 그림자와 프레임 생성 설정은 유지합니다. 첫 실행에는 캐시 갱신이 진행될 수 있습니다. 게임을 한 번 더 실행해 같은 장소와 전력 모드에서 비교하세요. Y700 실기에서 30 FPS 유지 여부는 아직 확인하지 못했습니다.
 
 ## 1.05 변경 사항
 
@@ -152,7 +161,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.05](https://github.com/Zbes/ocarina-native/releases/download/1.05/ocarina-native-z-1.05.apk). Install over versions 0.1 through 1.0 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.06](https://github.com/Zbes/ocarina-native/releases/download/1.06/ocarina-native-z-1.06.apk). Install over versions 0.1 through 1.05 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+1.06 batches adjacent NVN commands and shares eligible array and cube texture uploads with the existing worker. During a cache refresh, the extra workers can now yield during graphics preparation too. Your graphics settings and shader translation version stay unchanged. Compare matched scenes after a restart, especially in crowded areas. On-device gains have not been measured yet.
 
 1.05 retries failed cache writes, checkpoints small changes, prioritizes pipelines reused across two sessions and avoids repeated vertex and texture work. Export logs can send filtered text to Google Drive or update a single linked document on demand. The temporal probe counts potential inputs. Motion and jitter are unverified, so GSR2 NEXT remains disabled. Resolution and graphics preferences are unchanged.
 

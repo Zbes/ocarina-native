@@ -2152,14 +2152,17 @@ static int upload_batch_on(void) {
 // View includes any waits on guest writes. Setup includes page protection,
 // sparse gather and staging. Copy includes decoding and command recording.
 #include "upload_stripes.h"
-typedef struct { uint64_t view_end, copy_start; uint32_t regions, calls; up_strip_stats strips; } up_timing;
-static struct { uint64_t count, view, setup, copy, peak, regions, calls; up_strip_stats strips; } g_up_window;
+// join_ms (helper completion) and record_ms (copy and barrier API calls)
+// are included in copy_record_ms. Neither measures GPU execution time.
+typedef struct { uint64_t view_end, copy_start, record; uint32_t regions, calls; up_strip_stats strips; } up_timing;
+static struct { uint64_t count, view, setup, copy, record, peak, regions, calls; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
-    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f",
+    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
-        (unsigned long long)g_up_window.strips.jobs, g_up_window.strips.bytes / 1048576.0, g_up_window.strips.helper_bytes / 1048576.0);
+        (unsigned long long)g_up_window.strips.jobs, g_up_window.strips.bytes / 1048576.0, g_up_window.strips.helper_bytes / 1048576.0,
+        g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6);
     memset(&g_up_window, 0, sizeof g_up_window);
 }
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
@@ -2194,14 +2197,17 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.jobs += times.strips.jobs;
         g_up_window.strips.bytes += times.strips.bytes;
         g_up_window.strips.helper_bytes += times.strips.helper_bytes;
+        g_up_window.strips.wait_ns += times.strips.wait_ns;
+        g_up_window.record += times.record;
         if (dt >= 8000000) {
             static unsigned logged;
             if (logged < 80) {
                 logged++;
-                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f",
+                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
-                    times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0);
+                    times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
+                    v->layers, v->levels, times.strips.wait_ns / 1e6, times.record / 1e6);
             }
         }
     }
@@ -2278,8 +2284,12 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+        size_t out = v->conv ? (size_t)w * v->px * h * z : pitch * rows * z;
+        // Decode contiguous array/cube layers together. Conversion reuses
+        // one temporary surface, so it keeps its layer-at-a-time ordering.
+        int batch = v->layers > 1 && !v->conv && !is_linear(t)
+            ? up_strip_layers(&t->d, l, v->layers, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips) : 0;
         for (unsigned y = 0; y < v->layers; y++) {
-            size_t out = v->conv ? (size_t)w * v->px * h * z : pitch * rows * z;
             if (v->conv) {
                 // The first mip is the largest. Keep its buffer for all layers and smaller mips.
                 if (!tmp) {
@@ -2299,17 +2309,25 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
                     for (size_t r = 0; r < rows; r++) { size_t at = r * srow, k = at < left ? (left - at < pitch ? left - at : pitch) : 0;
                         memcpy(s.p + off + r * pitch, src + at, k); memset(s.p + off + r * pitch + k, 0, pitch - k); }
                 } else up_copy_rows(s.p + off, src, rows, pitch, srow);
-            } else if (up_strip_decode(&t->d, l, y, src, s.p + off, pitch, pitch * rows * z, upload_parallel_on(), &times->strips)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
+            } else if (batch < 0 || (!batch && up_strip_decode(&t->d, l, y, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips))) {
+                RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target);
+                up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0;
+            }
             if (v->rbx) rb16_rows(s.p + off, out, 1, out, v->rbx);   // the guest's order into the image's (rb16.h)
             VkBufferImageCopy r = {.bufferOffset = s.off + off, .imageSubresource = {v->aspect, l, y, 1}, .imageExtent = {w, h, z}};
+            uint64_t start = copies.used + 1 == copies.limit ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
             up_regions_add(&copies, c, s.b, v->img, &r);
+            if (start) times->record += clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
             times->regions++;
             off += out;
         }
     }
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     up_regions_flush(&copies, c, s.b, v->img);
     times->calls = copies.calls;
-    free(tmp); free(sp); cb_barrier();
+    cb_barrier();
+    times->record += clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
+    free(tmp); free(sp);
     if (vk_debug()) LOG("[vk] upload ser=%llu mem=%p size %#llx levels %u layers %u total %zu first bytes %02x %02x %02x %02x", (unsigned long long)v->serial, t->mem, (unsigned long long)t->L.size, v->levels, v->layers, total, s.p[0], s.p[1], s.p[2], s.p[3]);
     g_up_bytes += total;
     if (track) { v->span = v->sparse ? NULL : nvn_dirty_span(t->mem, t->L.size); v->seen = v->stamp; }

@@ -35,9 +35,13 @@ static inline int pw_pressure(pw_load_window *s, uint64_t now, uint64_t period) 
     return (int)s->limited;
 }
 
-// pw_order puts the local compute and retained graphics prefix before
-// compute seeds from an existing cache. Other graphics follow the seeds.
-static inline int pw_yield_seed(int worker, size_t ticket, size_t compute,
-                                size_t local, size_t early, uint64_t now, uint64_t until) {
-    return worker >= 2 && early && now < until && ticket >= local + early && ticket < compute + early;
+// Check the list index returned by pw_order, not the reservation ticket.
+// Both local prefixes run at full speed, including local graphics past
+// the resident cap. At least the first two workers always make progress.
+static inline int pw_yield_seed(int worker, size_t index, size_t compute, size_t local_compute,
+                                size_t graphics, size_t local_graphics, uint64_t now, uint64_t until) {
+    if (worker < 2 || now >= until) return 0;
+    if (index < compute) return index >= local_compute;
+    size_t g = index - compute;
+    return g >= local_graphics && g < graphics;
 }

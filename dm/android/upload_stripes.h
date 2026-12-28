@@ -4,6 +4,7 @@
 #pragma once
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
 #include "../gfx/tex/nvn_deswizzle.h"
 
 typedef struct {
@@ -11,13 +12,19 @@ typedef struct {
     const void *src;
     void *dst;
     size_t pitch;
-    uint32_t step, count;
+    size_t src_stride, dst_stride;
+    uint32_t step, count, per_layer;
     _Atomic uint32_t next;
     uint64_t helper_bytes;
     int helper_error;
 } up_stripes;
 
-typedef struct { uint64_t jobs, bytes, helper_bytes; } up_strip_stats;
+typedef struct { uint64_t jobs, bytes, helper_bytes, wait_ns; } up_strip_stats;
+static uint64_t up_strip_clock(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+}
 static pthread_mutex_t up_strip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t up_strip_work = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t up_strip_done = PTHREAD_COND_INITIALIZER;
@@ -31,9 +38,12 @@ static int up_strip_take(up_stripes *j, int helper) {
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
         if (ticket >= j->count) return 0;
-        uint32_t first = ticket * j->step;
+        uint32_t layer = j->src_stride ? ticket / j->per_layer : 0;
+        uint32_t first = (ticket - layer * j->per_layer) * j->step;
         uint32_t limit = rows - first > j->step ? first + j->step : rows;
-        if (nvn_deswizzle_rows(&j->layout, j->src, j->dst, j->pitch, first, limit)) return -1;
+        const uint8_t *src = (const uint8_t *)j->src + layer * j->src_stride;
+        uint8_t *dst = (uint8_t *)j->dst + layer * j->dst_stride;
+        if (nvn_deswizzle_rows(&j->layout, src, dst, j->pitch, first, limit)) return -1;
         if (helper) j->helper_bytes += (uint64_t)(limit - first) * j->layout.row_bytes;
     }
 }
@@ -75,6 +85,39 @@ static int up_strip_offer(up_stripes *j) {
     return offer;
 }
 
+static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats) {
+    uint32_t rows = job->layout.rows, width = job->layout.row_bytes;
+    // Aim for 128 KiB, rounding up to a whole GOB row. Tail columns and the
+    // final partial GOB row use exactly the same copy code as serial decoding.
+    job->step = 8 * (1 + (128 * 1024 - 1) / 8 / width);
+    job->per_layer = 1 + (rows - 1) / job->step;
+    // Leave enough space for both participants' final, out-of-range ticket.
+    if (job->per_layer > (UINT32_MAX - 2u) / layers) return -1;
+    job->count = job->per_layer * layers;
+    atomic_init(&job->next, 0);
+    if (!up_strip_offer(job)) {
+        for (uint32_t y = 0; y < layers; y++) {
+            const uint8_t *src = (const uint8_t *)job->src + y * job->src_stride;
+            uint8_t *dst = (uint8_t *)job->dst + y * job->dst_stride;
+            if (nvn_deswizzle_rows(&job->layout, src, dst, job->pitch, 0, rows)) return -1;
+        }
+        return 0;
+    }
+    int error = up_strip_take(job, 0);
+    uint64_t join_start = up_strip_clock();
+    pthread_mutex_lock(&up_strip_mu);
+    up_strip_pending = NULL;   // cancel an unclaimed offer without waiting for a wakeup
+    while (up_strip_running) pthread_cond_wait(&up_strip_done, &up_strip_mu);
+    up_strip_busy = 0;
+    pthread_mutex_unlock(&up_strip_mu);
+    stats->wait_ns += up_strip_clock() - join_start;
+    stats->jobs++;
+    stats->bytes += (uint64_t)width * rows * layers;
+    stats->helper_bytes += job->helper_bytes;
+    return error || job->helper_error ? -1 : 0;
+}
+
+
 static int up_strip_decode(const nvn_texdesc *d, unsigned l, unsigned layer, const void *src,
                            void *dst, size_t pitch, size_t size, int enabled, up_strip_stats *stats) {
     if (!enabled || !nvn_gob_switch2 || size < 512 * 1024 || d->target == 2)
@@ -85,20 +128,24 @@ static int up_strip_decode(const nvn_texdesc *d, unsigned l, unsigned layer, con
     uint32_t rows = j.layout.rows, width = j.layout.row_bytes;
     if (width < 64 || rows < 16 || (uint64_t)width * rows < 512 * 1024)
         return nvn_deswizzle_rows(&j.layout, src, dst, pitch, 0, rows);
-    // Aim for 128 KiB, rounding up to a whole GOB row. Tail columns and the
-    // final partial GOB row use exactly the same copy code as serial decoding.
-    j.step = 8 * (1 + (128 * 1024 - 1) / 8 / width);
-    j.count = 1 + (rows - 1) / j.step;
-    atomic_init(&j.next, 0);
-    if (!up_strip_offer(&j)) return nvn_deswizzle_rows(&j.layout, src, dst, pitch, 0, rows);
-    int error = up_strip_take(&j, 0);
-    pthread_mutex_lock(&up_strip_mu);
-    up_strip_pending = NULL;   // cancel an unclaimed offer without waiting for a wakeup
-    while (up_strip_running) pthread_cond_wait(&up_strip_done, &up_strip_mu);
-    up_strip_busy = 0;
-    pthread_mutex_unlock(&up_strip_mu);
-    stats->jobs++;
-    stats->bytes += (uint64_t)width * rows;
-    stats->helper_bytes += j.helper_bytes;
-    return error || j.helper_error ? -1 : 0;
+    return up_strip_run(&j, 1, stats);
+}
+
+// The input advances by an entire tiled mip chain per layer, the output
+// by one tightly packed level. A single offer covers all faces at this mip.
+// Return 0 to use the per-layer path, 1 for a completed batch, -1 on error.
+static int up_strip_layers(const nvn_texdesc *d, unsigned l, uint32_t layers, const void *src,
+                           void *dst, size_t pitch, size_t size, int enabled, up_strip_stats *stats) {
+    if (!enabled || !nvn_gob_switch2 || layers < 2 || !size || size > SIZE_MAX / layers ||
+        size * layers < 512 * 1024 || (d->target != 4 && d->target != 8 && d->target != 9))
+        return 0;
+    nvn_texlayout t;
+    nvn_tex_layout(d, &t);
+    if (layers != t.layers || !t.layer_size || t.layer_size > SIZE_MAX / layers) return 0;
+    up_stripes j = {.src = src, .dst = dst, .pitch = pitch,
+                    .src_stride = (size_t)t.layer_size, .dst_stride = size};
+    if (nvn_prepare_rows(d, l, 0, &j.layout) || j.layout.slices != 1 || j.layout.rows < 8 ||
+        j.layout.row_bytes < 64 || j.layout.row_bytes != pitch ||
+        size / pitch != j.layout.rows || size % pitch) return 0;
+    return up_strip_run(&j, layers, stats) ? -1 : 1;
 }

@@ -3333,7 +3333,7 @@ static int pw_hot(void) {
 }
 #include "pw_order.h"
 #include "pw_load.h"
-static _Atomic uint64_t g_pw_yield_until, g_pw_yields;
+static _Atomic uint64_t g_pw_yield_until, g_pw_yields[2];   // compute, graphics
 static _Atomic int g_pw_watch;
 
 // No work on a first compile. During a refresh, let workers 0 and 1
@@ -3376,13 +3376,18 @@ static void *pw_worker(void *arg) {
         // what the others leave. A worker that took one first and then waited held it until memory freed up: on the Portal in play (MemAvailable about 2.6 GB, under
         // worker 3's 3.5) the list's last entry waited for good, the overlay's PREP row stayed at 13603 of 13604, and the seeds' markers were never written
         if (w) for (uint64_t m; !pw_taken() && (m = ph_avail_mib()) && m < 2048 + 512ull * (uint64_t)w; ) usleep(200000);
-        if (w >= 2 && g_pw.early_graphics) {
+        if (w >= 2) {
             uint64_t until = atomic_load_explicit(&g_pw_yield_until, memory_order_relaxed);
-            if (until && pw_yield_seed(w, atomic_load(&g_pw.next), g_pw.ccnt, g_ck_own,
-                                     g_pw.early_graphics, clock_gettime_nsec_np(CLOCK_MONOTONIC), until)) {
-                atomic_fetch_add_explicit(&g_pw_yields, 1, memory_order_relaxed);
-                usleep(8000);
-                continue;
+            if (until) {
+                // Peek before reserving. The first two workers can still consume the whole list.
+                size_t peek = atomic_load_explicit(&g_pw.next, memory_order_relaxed);
+                size_t index = pw_order(peek, g_pw.ccnt, g_ck_own, g_pw.early_graphics);
+                if (pw_yield_seed(w, index, g_pw.ccnt, g_ck_own, g_pw.cnt, g_pk_own,
+                                  clock_gettime_nsec_np(CLOCK_MONOTONIC), until)) {
+                    atomic_fetch_add_explicit(&g_pw_yields[index >= g_pw.ccnt], 1, memory_order_relaxed);
+                    usleep(8000);
+                    continue;
+                }
             }
         }
         size_t ticket = atomic_fetch_add(&g_pw.next, 1);
@@ -3396,16 +3401,24 @@ static void *pw_worker(void *arg) {
     }
     if (atomic_fetch_sub(&g_pw.left, 1) != 1) return NULL;   // the last worker out reports
     atomic_store(&g_pw_watch, 0);
-    LOG("[perf] prewarm_yields=%llu worker_delay_us=8000", (unsigned long long)atomic_load(&g_pw_yields));
+    unsigned long long cs_waits = atomic_load(&g_pw_yields[0]), gfx_waits = atomic_load(&g_pw_yields[1]);
+    LOG("[perf] prewarm_yields=%llu worker_delay_us=8000 compute_yields=%llu graphics_yields=%llu",
+        cs_waits + gfx_waits, cs_waits, gfx_waits);
     atomic_store(&g_pw_state, 2);
     // One final snapshot for local and seed builds together. A marker
     // acknowledges a seed only after this snapshot succeeded.
     int seed_cs = g_pw.ccnt > g_ck_own, seed_g = g_pw.cnt > g_pk_own;
     int built = atomic_load(&g_pw.made) || atomic_load(&g_pw.cmade) || atomic_load(&g_pw.kern);
-    if ((seed_cs || seed_g || built) && pcache_save_min(0)) {
+    int checkpoint = (seed_cs || seed_g || built) ? pcache_save_min(0) : -1;
+    if (checkpoint > 0) {
         if (seed_cs) cs_seed_done(1);
         if (seed_g) cs_seed_done_g(1);
     }
+    // The export filter removes the detailed Vulkan line containing a slash.
+    // Checkpoint -1 means there was nothing to save, 1 includes a no-growth check.
+    LOG("[perf] prewarm_complete=1 graphics_made=%d compute_made=%d graphics_failed=%d compute_failed=%d checkpoint=%d elapsed_ms=%.1f",
+        atomic_load(&g_pw.made), atomic_load(&g_pw.cmade), atomic_load(&g_pw.bad), atomic_load(&g_pw.cbad),
+        checkpoint, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - g_pw.t0) / 1e6);
     LOG("[vk] pipelines made again from the list: %d made, %d there already, %d failed, %d left out (a shader in the wrong slot) and %d (task / mesh pipelines, for a driver with "
         "mesh shaders: %d of their shaders' compute forms built here), of the first %zu of %d records, %d of them the seed's (%d repeats and %d skipped dropped: an earlier start ended in their compile); compute: %d made, "
         "%d there already or left out, %d failed, of %zu; %d entries left out as failed at an earlier start (lfail1); in %.1f s",
@@ -3567,11 +3580,14 @@ static void *pw_go(int nw) {   // the list made on nw workers: this thread is th
     if (nw < 1) nw = 1;
     g_pw.t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);   // (a plan made before the game may wait for its 30th present)
     const char *adaptive = getenv("DM_VK_PW_LOAD");
-    int watch = nw > 2 && !g_pw_compile && g_pw.early_graphics && (!adaptive || strcmp(adaptive, "0"));
+    size_t cached_cs = g_pw_compile ? 0 : g_pw.ccnt - g_ck_own;
+    size_t cached_gfx = g_pw_compile ? 0 : g_pw.cnt - g_pk_own;
+    int watch = nw > 2 && (cached_cs || cached_gfx) && (!adaptive || strcmp(adaptive, "0"));
+    atomic_store(&g_pw_yields[0], 0);
+    atomic_store(&g_pw_yields[1], 0);
     atomic_store(&g_pw_yield_until, 0);
     atomic_store(&g_pw_watch, watch);
-    LOG("[perf] prewarm_adaptive=%d workers=%d cached_compute=%zu", watch, nw,
-        g_pw.early_graphics ? g_pw.ccnt - g_ck_own : (size_t)0);
+    LOG("[perf] prewarm_adaptive=%d workers=%d cached_compute=%zu cached_graphics=%zu", watch, nw, cached_cs, cached_gfx);
     atomic_store(&g_pw.next, 0); atomic_store(&g_pw.left, nw); atomic_store(&g_pw_state, 1);
     LOG("[vk] start-up list: %zu compute and %zu graphics pipelines to make on %d worker%s (DM_VK_PREWARM_THREADS)", g_pw.ccnt, g_pw.cnt, nw, nw == 1 ? "" : "s");
     if (g_pw.early_graphics) LOG("[vk] start-up list: %zu local compute and %zu retained graphics before %zu cached compute seeds",
