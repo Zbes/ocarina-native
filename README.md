@@ -1,8 +1,8 @@
-# Ocarina Android · 1.0
+# Ocarina Android · 1.05
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.0/ocarina-native-z-1.0.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.0) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.05/ocarina-native-z-1.05.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.05) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~0.9에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.0에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,16 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.05 변경 사항
+
+1. **캐시 저장과 복구**. 플레이 중 새로 만든 그래픽·계산 파이프라인을 기기에 기록합니다. 쓰기 실패 시 제한된 수의 항목을 보관해 재시도하고, 끝이 잘린 목록은 다음 기록 전에 복구합니다. 작은 변경도 플레이 중 약 2분 뒤 백그라운드에서 확인해 커진 드라이버 캐시 파일을 갱신합니다. 앱 종료나 저장 공간 부족으로 일부 기록이 빠질 수 있습니다.
+2. **시작 준비 순서**. 최근 두 번의 플레이에서 공통으로 사용한 그래픽 파이프라인부터 준비합니다. 유효한 항목이 64개 미만인 기록과 불완전한 기록은 순위를 정할 때 제외합니다.
+3. **성능 로그**. 약 300프레임마다 `draw_window`에 그리기 횟수와 대기, 파이프라인 생성 시간을 기록합니다. 병렬로 처리한 생성 시간의 합은 한 프레임에서 기다린 시간과 다를 수 있습니다.
+4. **도시 구간의 반복 작업**. 셰이더의 텍스처 개수를 미리 계산하고, 조회할 대상이 없는 경우 잠금을 생략합니다. 정점 입력과 셰이더가 그대로인 연속 그리기에서 같은 계산을 줄입니다.
+5. **GSR2 NEXT 입력 확인**. `temporal_probe`는 3D 장면과 크기가 맞는 깊이 및 2채널 버퍼 사용 횟수를 기록합니다. 화면을 복사하지 않습니다. 모션 벡터와 지터는 아직 확인되지 않아 GSR2 NEXT 선택 항목은 없습니다.
+
+1.0의 해상도, GSR 선명도, 약한 FXAA, 프레임 생성 설정을 유지합니다. Y700 4세대 밸런스 모드의 720p·30 FPS는 목표치입니다. 비교할 때는 같은 길을 같은 설정으로 이동하고, 첫 비교는 프레임 생성을 끈 상태에서 진행하세요.
 
 ## 1.0 변경 사항
 
@@ -122,7 +132,11 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 ## 로그와 확인 범위
 
-런처 상단 또는 게임의 사이드 메뉴에서 **로그 내보내기**를 누르고 저장 위치를 선택하세요. 현재와 직전 게임 로그의 일부를 필터링해 저장합니다. 전체 시스템 로그나 세이브 파일은 첨부하지 않습니다. 공유 전에 내용을 확인하세요.
+런처 상단과 게임 사이드 메뉴에서 **로그 내보내기**를 선택하세요. 현재와 직전 실행에서 필터링한 성능·오류 기록과 앱 버전, Android SDK 버전, 기기 모델을 TXT로 내보냅니다. 게임 파일과 세이브, 전체 시스템 로그는 포함하지 않습니다.
+
+- **Google Drive로 공유**를 누르면 Drive 앱에서 계정과 폴더를 골라 저장할 수 있습니다. Drive가 없으면 Android 파일 저장 화면이 열립니다.
+- **갱신할 로그 파일 연결…**을 선택해 Drive에 `Ocarina-Android-latest.txt`를 한 번 저장하세요. 해당 위치가 권한 유지를 지원하면 다음부터 **연결한 로그 파일 갱신**을 누를 때만 같은 파일을 덮어씁니다. 별도 기록을 남기려면 **텍스트 파일로 저장…**을 이용하세요. **파일 연결 해제**는 저장한 파일을 삭제하지 않습니다.
+- 기록이 없으면 기존 파일을 덮어쓰지 않습니다. 자동 전송은 없으며, 동기화 완료 여부는 Drive 앱에서 확인하세요.
 
 - `[perf] stage_window`는 기본 프레임 제어 경로에서 약 10초마다 기록합니다. `frame_p95_ms`와 `frame_p99_ms`는 원본 프레임 간격의 95·99백분위수입니다. `game_p95_ms`는 대기를 뺀 게임 스레드 추정치, `host_cpu_p95_ms`는 프레임마다 재생·기록 스레드 중 긴 CPU 시간의 95백분위수, `gpu_p95_ms`는 완료된 GPU 작업 표본의 95백분위수입니다. 세 구간은 겹치므로 더하지 마세요.
 - `pressure30`은 설정한 상한과 관계없이 33.33ms를 넘긴 표본이 5%보다 많은 구간을 표시합니다. `game`, `host`, `gpu`, `multiple`, `none` 중 하나이며, 한 구간이라도 유효 표본이 90% 미만이면 `unknown`입니다. `-1`은 결측값입니다. 병목을 찾기 위한 참고값입니다.
@@ -138,7 +152,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.0](https://github.com/Zbes/ocarina-native/releases/download/1.0/ocarina-native-z-1.0.apk). Install over versions 0.1 through 0.9 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.05](https://github.com/Zbes/ocarina-native/releases/download/1.05/ocarina-native-z-1.05.apk). Install over versions 0.1 through 1.0 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+1.05 retries failed cache writes, checkpoints small changes, prioritizes pipelines reused across two sessions and avoids repeated vertex and texture work. Export logs can send filtered text to Google Drive or update a single linked document on demand. The temporal probe counts potential inputs. Motion and jitter are unverified, so GSR2 NEXT remains disabled. Resolution and graphics preferences are unchanged.
 
 1.0 fills C2 texture tables in a single pass when a full table is needed. It folds adjacent identical global memory barriers and groups up to eight available short commands on the recorder. The exported log includes CPU and GPU timing distributions and a 30 FPS budget indicator. Device gains remain unmeasured. Resolution, sharpening, Light FXAA and interpolation settings stay unchanged.
 
