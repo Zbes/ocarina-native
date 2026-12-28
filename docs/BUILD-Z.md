@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.13 NVN replay, GPU scheduling and long sessions
+
+Version 1.13 uses versionCode 19 and the 1.12 signing identity. Run the 1.12 checks, update over 1.12, and verify the new fields through log export. Use the same save, route, driver, resolution and frame generation mode for comparisons. Compare per-frame timing and actual display gaps separately. Keep cold and warm runs separate.
+
+- `DM_NVN_INLINE_COMMANDS=0` restores heap storage for small command packets. Packets up to 128 bytes including the terminator may reuse the unused present payload. Larger packets spill to the heap. `replay_phases` reports packet counts and per-frame elapsed milliseconds. Entry includes acquiring the worker lock and preparing the host. Begin, poll, execute and commit split command time, including time off CPU. `replay_peak` records the longest present interval in each 300-frame window and a rate-limited detail for intervals or queue ages of 100 ms or longer. The enqueue frame tag may differ from the caller frame. Do not add overlapping metrics.
+- `DM_VK_RT_GAP=0` restores the previous target-change policy. Two GPU gaps of 0.25 to under 4 ms between adjacent timed chunks in one frame allow at most two additional submissions per frame through the next three frames. The recorder must have no pending submissions. The cut needs 24 draws with an empty GPU queue or 32 with one chunk outstanding. No live pass is split. The existing safe-mode and queue limits still apply. Compare cumulative `rt_gap` deltas with the in-frame GPU gaps, command count and frame time.
+- `DM_NVN_EVENT_WAKE=0` restores the previous wake policy. Check `mapped_wake` alongside `mapped_multi`. Watch callback latency, polling timeouts and mapped waits. The fallback polling checks for raw stores remain active.
+- `DM_VK_TEX_RESAMPLE=0` restores the old fault detection limit. In auto mode, after 80 slow uploads, sample up to eight uploads per present at 192 KiB or larger. The last two slots require 1 MiB. Only a slow sample with a major fault renews the advice window. `tex_fault_watch` counts probes, slow samples, faulting samples and windows reopened from idle. These counters can stay zero on short runs.
+
 ### 1.12 texture scheduling, multi-queue waits and hitch diagnostics
 
 Version 1.12 uses versionCode 18 and the 1.11 signing identity. Repeat the 1.11 checks and install over 1.11 without clearing data. Compare the same route and driver at the same internal resolution, first with interpolation off. Keep cold and warm runs separate. Each switch below reverts only the indicated change.

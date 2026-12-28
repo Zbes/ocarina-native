@@ -1584,7 +1584,10 @@ static void cg_stat(unsigned long long frame) {
         (unsigned long long)(g_cp_h[4] + g_cp_h[5] - cp0[4] - cp0[5]), (unsigned long long)(g_cp_h[5] - cp0[5]), (unsigned long long)(g_cp_n - cpn0));
     (void)nin; f0 = frame; memcpy(in0, g_cg_in, sizeof in0); memcpy(cp0, g_cp_h, sizeof cp0); inns0 = g_cg_in_ns; outns0 = g_cg_out_ns; nout0 = g_cg_nout; cpns0 = g_cp_ns; cpn0 = g_cp_n;
 }
+#include "rt_gap.h"
 static void *chunk_thread(void *arg) {
+    rt_gap_sample gap_sample = {0};
+    int last_tagged = 0;
     (void)arg; pthread_setname_np(pthread_self(), "vk-done");
     uint64_t last = 0, last_gf = 0;   // the GPU time the previous chunk ended (g_fgpu: each chunk counts its span after it)
     void dm_android_hint_thread(int32_t tid); dm_android_hint_thread(gettid());   // in the performance hint session (plat_android.c): the replay waits for its write-backs
@@ -1604,6 +1607,7 @@ static void *chunk_thread(void *arg) {
                 { atomic_fetch_add(&g_gpu_ns, (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod)); atomic_fetch_add(&g_gpu_chunks, 1); c->t_end = t[1];
                   if (last && t[0] > last && t[0] - last < (uint64_t)(1e9 / g_vk.props.limits.timestampPeriod)) {   // (cg_stat: gaps under a second)
                       uint64_t gap = (uint64_t)((double)(t[0] - last) * g_vk.props.limits.timestampPeriod);
+                      if (last_tagged && c->gtag && c->gf == last_gf) rt_gap_note(&gap_sample, c->gf, gap);
                       if (c->gtag && c->gf != last_gf) { g_cg_out_ns += gap; g_cg_nout++; } else { g_cg_in_ns += gap; g_cg_in[cg_bin(gap)]++; } }
                   if (c->gtag) last_gf = c->gf;
                   uint64_t s = t[1] > last && t[0] < last ? last : t[0];   // from the previous chunk's end when it started before it; an end at or before that one (the counter started again) counts the whole span
@@ -1629,6 +1633,7 @@ static void *chunk_thread(void *arg) {
         { unsigned di = (unsigned)(c->seq & (DGEN_N - 1)); atomic_store(&g_dgen_seq[di], 0); atomic_store(&g_dgen[di], nvn_dirty_now()); atomic_store(&g_dgen_seq[di], c->seq); }   // (cpw_copy)
         atomic_fetch_add_explicit(&g_q_done, 1, memory_order_relaxed);   // (dm_sprof_tag)
         g_seq_done = c->seq; atomic_store(&g_seq_done_a, c->seq);   // (g_seq_done_a, g_seq_sub_a: read without g_cmu in the fault handler, DM_VK_SB_INPLACE_CHECK sbw_hook)
+        last_tagged = c->gtag && tg[1] > tg[0];
         if (c->gtag) { fgpu_done(c->gf, busy); c->gtag = 0; }
         if (c->hold > c->seq) c->held = 1; else { c->busy = 0; c->hold = 0; }
         for (int i = 0; i < g_nchunk; i++) if (g_ch[i].held && g_ch[i].hold <= g_seq_done) { g_ch[i].held = 0; g_ch[i].hold = 0; g_ch[i].busy = 0; }
@@ -2163,6 +2168,9 @@ typedef struct {
 } up_timing;
 static unsigned up_slow_logged;
 static up_hint_budget g_hint_budget;
+static int g_watch_enabled;
+static up_watch_budget g_watch_budget;
+static up_watch_stats g_watch_stats;
 static unsigned g_hint_faults, g_hint_attempts, g_hint_queued;
 static uint64_t g_hint_bytes;
 static _Atomic unsigned g_hint_ok, g_hint_error;
@@ -2200,6 +2208,9 @@ static void upload_stat(void) {
     LOG("[perf] tex_ahead init_attempts=%u init_queued=%u init_kib=%u init_duplicates=%u replay_matches=%u",
         atomic_exchange(&g_ahead_attempts, 0), atomic_exchange(&g_ahead_queued, 0),
         atomic_exchange(&g_ahead_kib, 0), atomic_exchange(&g_ahead_recent, 0), g_ahead_matched);
+    LOG("[perf] tex_fault_watch late_probes=%u late_slow=%u late_faults=%u late_rearms=%u",
+        g_watch_stats.probes, g_watch_stats.slow, g_watch_stats.faults, g_watch_stats.rearms);
+    g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
     g_hint_faults = g_hint_attempts = g_hint_queued = 0;
     g_hint_bytes = 0;
@@ -2266,29 +2277,31 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.record += times.record;
         g_up_window.small_chains += times.small_chain;
         if (dt >= 8000000) {
-            if (up_slow_logged < 80) {
-                up_slow_logged++;
-                // Replay only. CPU and faults cover copy_record_ms, including
-                // joins, recording and cleanup. Faults may be on either mapping.
-                struct rusage after;
-                const struct rusage *before = &times.before_copy;
-                double cpu = -1, offcpu = -1;
-                long minor = -1, major = -1, vol = -1, invol = -1;
-                if (times.sampled && !getrusage(RUSAGE_THREAD, &after)) {
+            // Replay only. CPU and faults cover copy_record_ms, including
+            // joins, recording and cleanup. Faults may be on either mapping.
+            int detail = up_slow_logged < UP_SLOW_LOG_LIMIT;
+            struct rusage after;
+            const struct rusage *before = &times.before_copy;
+            double cpu = -1, offcpu = -1;
+            long minor = -1, major = -1, vol = -1, invol = -1;
+            if (times.sampled && !getrusage(RUSAGE_THREAD, &after)) {
+                major = after.ru_majflt - before->ru_majflt;
+                uint64_t now = atomic_load_explicit(&g_presents, memory_order_relaxed);
+                if (up_watch_slow(&g_hint_budget, detail ? NULL : &g_watch_stats, now, major)) {
+                    g_hint_faults++;
+                    if (g_ahead_enabled) atomic_store(&g_ahead_until, now + 240);
+                }
+                if (detail) {
                     cpu = (up_cpu_us(&after) - up_cpu_us(before)) / 1e3;
                     offcpu = (end - times.copy_start) / 1e6 - cpu;
                     if (offcpu < 0) offcpu = 0;
                     minor = after.ru_minflt - before->ru_minflt;
-                    major = after.ru_majflt - before->ru_majflt;
-                    if (major > 0) {
-                        g_hint_faults++;
-                        uint64_t now = atomic_load(&g_presents);
-                        up_hint_fault(&g_hint_budget, now);
-                        if (g_ahead_enabled) atomic_store(&g_ahead_until, now + 240);
-                    }
                     vol = after.ru_nvcsw - before->ru_nvcsw;
                     invol = after.ru_nivcsw - before->ru_nivcsw;
                 }
+            }
+            if (detail) {
+                up_slow_logged++;
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
                     " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
@@ -2322,6 +2335,8 @@ static void tex_willneed(const tex_t *t) {
         mode = e && *e == '1' ? 1 : (!e || !strcmp(e, "auto")) && upload_parallel_on() ? 2 : 0;
         const char *ahead = getenv("DM_VK_TEX_AHEAD");
         g_ahead_enabled = mode == 2 && (!ahead || strcmp(ahead, "0"));
+        const char *watch = getenv("DM_VK_TEX_RESAMPLE");
+        g_watch_enabled = mode == 2 && (!watch || strcmp(watch, "0"));
         if (mode == 1) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload");
     }
     if (!mode || !t->mem || !t->L.size) return;
@@ -2404,9 +2419,15 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     uint8_t *tmp = NULL; size_t off = 0;
     up_regions copies;
     up_regions_begin(&copies, upload_batch_on());
-    // One baseline only while slow lines are enabled. Keep the helper
-    // policy intact, unlike the explicit single-thread fault diagnostic.
-    times->sampled = up_slow_logged < 80 && !getrusage(RUSAGE_THREAD, &times->before_copy);
+    // One baseline shared by diagnostics and read-ahead. After the log
+    // limit, skip small or ineligible uploads before reading the present
+    // counter. No new I/O or worker on replay.
+    int detail = up_slow_logged < UP_SLOW_LOG_LIMIT;
+    int probe = detail || (g_watch_enabled && t->L.size >= UP_WATCH_MIN && !v->sparse &&
+        t->mem && t->pool && !is_linear(t) && t->d.target != NVN_TEXTURE_TARGET_BUFFER &&
+        up_watch_permit(&g_watch_budget, atomic_load_explicit(&g_presents, memory_order_relaxed), t->L.size));
+    times->sampled = probe && !getrusage(RUSAGE_THREAD, &times->before_copy);
+    if (!detail && times->sampled) g_watch_stats.probes++;
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     int array_batch = 0;
     if ((v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&

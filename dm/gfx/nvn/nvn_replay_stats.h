@@ -8,12 +8,33 @@
 // only once; simultaneous causes go into mixed, never any single category.
 enum { NQ_WAIT_MAPPED = 1, NQ_WAIT_GPU_EVENT = 2, NQ_WAIT_RECEIPT = 4 };
 
+// CPU-side elapsed times on the sole replay worker. Enter (mutex, pool,
+// prepare, gfx_enter) precedes the existing command/present measurement.
+// The four command slices partition command time including descheduling.
 typedef struct {
+    uint64_t enter, begin, poll, execute, commit, packets, in_node;
+} nq_phase_cost;
+
+static inline void nq_command_split(nq_phase_cost *p, uint64_t begin, uint64_t poll,
+                                     uint64_t execute, uint64_t commit, uint64_t wall, int in_node) {
+    ++p->packets;
+    if (in_node) ++p->in_node;
+    if (poll < begin || execute < poll || commit < execute || commit - begin > wall) return;
+    p->begin += poll - begin;
+    p->poll += execute - poll;
+    p->execute += commit - execute;
+    p->commit += wall - (commit - begin);
+}
+
+typedef struct {
+    nq_phase_cost phases;
+    uint64_t queued_frame;
     uint64_t commands, commands_cpu, present, present_cpu, pace, pace_cpu;
     uint64_t empty, blocked;
     uint64_t mapped, gpu_event, receipt, mixed, poll_timeouts;
     uint64_t mapped_api, mapped_gpu, mapped_ordered, mapped_scan, mapped_scan_timeout;
     uint64_t mapped_fast, mapped_relaxed;
+    uint64_t progress_wakes, extra_wakes, filtered_signals, merged_signals, lookup_skips;
     uint64_t turns_saved, mapped_api_ns, mapped_gpu_ns, mapped_ordered_ns, mapped_scan_ns;
     uint64_t wake_ns, wake_count;
     uint64_t multi_ns, multi_parks, multi_heads, multi_timeouts, multi_relaxed;
@@ -66,6 +87,32 @@ static inline void nq_multi_park(nq_replay_frame *f, unsigned heads, uint64_t st
         if (submit) ++f->multi_submits;
         f->multi_wake_ns += end - published;
     }
+}
+
+// One condition variable, one replay worker. A signalled worker cannot
+// begin its next wait until it reacquires nq_mu and clears this state.
+// Filter unrelated notifications only for trained mapped-only multi waits.
+// A GPU progress notification can expose a plain write, so it always
+// requests a scan unless another wake is already in flight.
+enum { NQ_WAKE_READY = 1, NQ_WAKE_PROGRESS, NQ_WAKE_OTHER };
+typedef struct { unsigned trained, first, filtered, merged; } nq_wake_state;
+static inline int nq_wake_note(nq_wake_state *s, unsigned kind) {
+    if (s->trained && kind == NQ_WAKE_OTHER) {
+        ++s->filtered;
+        return 0;
+    }
+    if (s->trained && s->first) {
+        ++s->merged;
+        return 0;
+    }
+    if (!s->first) s->first = kind;
+    return 1;
+}
+static inline void nq_wake_stats(nq_replay_frame *f, const nq_wake_state *s) {
+    f->progress_wakes += s->first == NQ_WAKE_PROGRESS;
+    f->extra_wakes += s->first == NQ_WAKE_OTHER;
+    f->filtered_signals += s->filtered;
+    f->merged_signals += s->merged;
 }
 
 // A guest can mix explicit notifications and plain stores, even on one
@@ -140,7 +187,16 @@ static inline void nq_replay_park(nq_replay_frame *f, unsigned reasons, uint64_t
     if (timeout) ++f->poll_timeouts;
 }
 
+// A present's enqueue-side frame tag can differ from the command tags
+// before it, particularly when multiple queues are active.
 typedef struct {
+    uint64_t queued_frame, interval, age, cmd_cpu, present, pace, empty, blocked;
+    nq_phase_cost phases;
+} nq_replay_peak;
+
+typedef struct {
+    nq_replay_peak peak;
+    uint64_t oldest_frame;
     nq_replay_frame sum;
     uint64_t elapsed, queue_age, queue_peak;
     unsigned samples, missed;
@@ -149,6 +205,8 @@ typedef struct {
 typedef struct {
     nq_replay_frame frame;
     nq_replay_window window;
+    nq_replay_peak stall;
+    uint64_t next_stall;
     uint64_t end, epoch;
 } nq_replay_stats;
 
@@ -161,6 +219,7 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
                                     uint64_t queued, uint64_t started, nq_replay_window *out) {
     nq_replay_frame *f = &s->frame;
     nq_replay_window *w = &s->window;
+    s->stall.interval = 0;
     // A pause can affect both an in-flight interval and older queued presents.
     if (!s->end || s->epoch != epoch || now <= s->end || !queued || queued > started ||
         started > now || f->commands > now - s->end || f->present > now - s->end ||
@@ -170,7 +229,30 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         ++w->samples;
         w->elapsed += now - s->end;
         w->queue_age += started - queued;
-        if (started - queued > w->queue_peak) w->queue_peak = started - queued;
+        uint64_t age = started - queued, interval = now - s->end;
+        if (age > w->queue_peak) {
+            w->queue_peak = age;
+            w->oldest_frame = f->queued_frame;
+        }
+        // Report an early sample even if play ends before the window
+        // closes. Keep the longest interval regardless of the rate limit.
+        int slow = (age >= 100000000 || interval >= 100000000) && now >= s->next_stall;
+        if (slow || interval > w->peak.interval) {
+            nq_replay_peak sample = { f->queued_frame, interval, age, f->commands_cpu, f->present,
+                                      f->pace, f->empty, f->blocked, f->phases };
+            if (interval > w->peak.interval) w->peak = sample;
+            if (slow) {
+                s->stall = sample;
+                s->next_stall = now + 250000000;
+            }
+        }
+        w->sum.phases.enter += f->phases.enter;
+        w->sum.phases.begin += f->phases.begin;
+        w->sum.phases.poll += f->phases.poll;
+        w->sum.phases.execute += f->phases.execute;
+        w->sum.phases.commit += f->phases.commit;
+        w->sum.phases.packets += f->phases.packets;
+        w->sum.phases.in_node += f->phases.in_node;
         w->sum.commands += f->commands;
         w->sum.commands_cpu += f->commands_cpu;
         w->sum.present += f->present;
@@ -189,6 +271,11 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.mapped_ordered += f->mapped_ordered;
         w->sum.mapped_scan += f->mapped_scan;
         w->sum.mapped_scan_timeout += f->mapped_scan_timeout;
+        w->sum.progress_wakes += f->progress_wakes;
+        w->sum.extra_wakes += f->extra_wakes;
+        w->sum.filtered_signals += f->filtered_signals;
+        w->sum.merged_signals += f->merged_signals;
+        w->sum.lookup_skips += f->lookup_skips;
         w->sum.mapped_fast += f->mapped_fast;
         w->sum.mapped_relaxed += f->mapped_relaxed;
         w->sum.turns_saved += f->turns_saved;

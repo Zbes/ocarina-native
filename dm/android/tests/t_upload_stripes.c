@@ -307,6 +307,42 @@ static void stalled_advice(int fd, uint64_t off, size_t n) {
     pthread_mutex_unlock(&hint_mu);
 }
 
+static void test_fault_watch(void) {
+    up_watch_budget sample = {0};
+    up_watch_stats late = {0};
+    up_hint_budget hints = {0};
+    for (unsigned i = 0; i < UP_SLOW_LOG_LIMIT; i++)
+        assert(!up_watch_slow(&hints, NULL, i, 0));
+    assert(!hints.until && !late.slow);
+    // A burst of medium uploads cannot exhaust the large-upload reserve.
+    assert(!up_watch_permit(&sample, 100, UP_WATCH_MIN - 1));
+    for (unsigned i = 0; i < UP_WATCH_MAX - UP_WATCH_RESERVED; ++i)
+        assert(up_watch_permit(&sample, 100, UP_WATCH_MIN));
+    assert(!up_watch_permit(&sample, 100, UP_WATCH_LARGE - 1));
+    for (unsigned i = 0; i < UP_WATCH_RESERVED; ++i)
+        assert(up_watch_permit(&sample, 100, UP_WATCH_LARGE));
+    assert(!up_watch_permit(&sample, 100, UINT64_MAX));
+    assert(up_watch_permit(&sample, 101, UP_WATCH_MIN));
+    assert(!up_watch_slow(&hints, &late, 101, 0));
+    assert(!up_hint_permit(&hints, 101));
+    assert(up_watch_slow(&hints, &late, 102, 31));
+    for (unsigned i = 0; i < UP_HINT_PER_FRAME; ++i) assert(up_hint_permit(&hints, 102));
+    assert(up_watch_slow(&hints, &late, 102, 1));
+    assert(!up_hint_permit(&hints, 102));
+    assert(up_watch_slow(&hints, &late, 104, 2));
+    assert(up_hint_permit(&hints, 223) && !up_hint_permit(&hints, 224));
+    assert(!up_watch_slow(&hints, &late, 224, -1));
+    assert(!up_hint_permit(&hints, 224));
+    assert(up_watch_slow(&hints, &late, 224, 1));
+    assert(up_hint_permit(&hints, 224));
+    assert(late.slow == 6 && late.faults == 4 && late.rearms == 2);
+    assert(!up_hint_permit(&hints, 108000));
+    assert(up_watch_permit(&sample, 108000, UP_WATCH_LARGE));
+    assert(up_watch_slow(&hints, &late, 108000, 1));
+    assert(late.rearms == 3 && up_hint_permit(&hints, 108000));
+    puts("PASS: bounded post-log fault sampling, large-upload reserve and late read-ahead reactivation");
+}
+
 static void test_hints(nvn_texdesc rgba) {
     fb_piece p = {.lo = 0x10000, .hi = 0x110000, .off = 0};
     up_file_hint hint = {.fd = 41, .issue = stalled_advice};
@@ -420,6 +456,7 @@ int main(int argc, char **argv) {
     up_burst_started = 0;  // only the failed launch is reset for this test
     pthread_mutex_unlock(&up_strip_mu);
     fail_burst = 0;
+    test_fault_watch();
     test_hints(rgba);
     compare_array((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);
     puts("PASS: 576/1024 medium chains and 1365x1365x90 wide arrays with serial fallback");

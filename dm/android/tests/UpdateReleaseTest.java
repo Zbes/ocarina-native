@@ -40,6 +40,9 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.newer("1.11", "1.12");
         assert !UpdateRelease.newer("1.12", "1.12");
         assert UpdateRelease.newer("1.13", "1.12");
+        assert !UpdateRelease.newer("1.12", "1.13");
+        assert !UpdateRelease.newer("1.13", "1.13");
+        assert UpdateRelease.newer("1.14", "1.13");
         assert UpdateRelease.newer("1.0", "0.9");
         assert !UpdateRelease.newer("0.9", "1.0");
         assert !UpdateRelease.newer("1.0", "1.0.0");
@@ -51,6 +54,7 @@ public final class UpdateReleaseTest {
         String digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         assert new UpdateRelease("1.11", link.replace("0.3", "1.11"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.12", link.replace("0.3", "1.12"), digest, 100).bytes == 100;
+        assert new UpdateRelease("1.13", link.replace("0.3", "1.13"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.05", link.replace("0.3", "1.05"), digest, 100).bytes == 100;
         assert new UpdateRelease("0.3", link, digest, 100).bytes == 100;
         assert new UpdateRelease("1.0", link.replace("0.3", "1.0"), digest, 100).bytes == 100;

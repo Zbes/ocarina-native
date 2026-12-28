@@ -14,17 +14,38 @@ __attribute__((weak)) void mtl_queue_waited(void) {}
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
 // An unresolved wait parks its queue, never the submitting CPU or another queue.
 typedef struct nq_receipt { unsigned refs, published; uint64_t fence, present; } nq_receipt;
+enum { NQ_COMMANDS, NQ_EVENT, NQ_SYNC, NQ_FENCE, NQ_PRESENT };
 typedef struct nq_node {
     struct nq_node *next;
     uint8_t *bytes; size_t length, capacity;
     unsigned kind, mode, closed, waiting; volatile uint32_t *event; uint32_t value;
     uint64_t wait_fence, event_predecessor; unsigned wait_kind; const sync_t *sync_source; nq_receipt *receipt;
-    tex_t texture; double period; int crop[4];
+#if DM_ANDROID
+    // A continuation holds command bytes OR a present texture. Preserve
+    // malloc alignment for payloads and never move this node after capture.
+    union { tex_t texture; _Alignas(16) uint8_t inline_bytes[128]; };
+#else
+    tex_t texture;
+#endif
+    double period; int crop[4];
 #if DM_ANDROID
     union { uint64_t queued_ns; uintptr_t mapped_word; };  // NQ_PRESENT or NQ_EVENT
     union { uint64_t queued_epoch; uint64_t mapped_wait_ns; };
 #endif
 } nq_node;
+#if DM_ANDROID
+static int nq_inline_commands;  // immutable after pthread_once
+static inline int nq_in_node(const nq_node *n) {
+    return n->kind == NQ_COMMANDS && n->bytes == n->inline_bytes;
+}
+#endif
+static void nq_node_free(nq_node *n) {
+#if DM_ANDROID
+    if (!nq_in_node(n))
+#endif
+        free(n->bytes);
+    free(n);
+}
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame; uint64_t seq; struct nq_job *live_prev, *live_next;
 #if DM_ANDROID
@@ -69,6 +90,7 @@ typedef struct nq_queue {
     nq_job *first, *last; nq_receipt *tail;
 #if DM_ANDROID
     nq_multi_history mapped_history;
+    uint64_t checked_issue;  // absence of a pending writer for this mapped head
 #endif
 } nq_queue;
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -87,6 +109,12 @@ static uint64_t nq_single_published;
 static unsigned nq_park_reasons;
 static int nq_multi_parked, nq_multi_submit;
 static uint64_t nq_multi_published;
+static nq_wake_state nq_wake;
+static void nq_ready_signal(int progress) {
+    unsigned source = progress ? NQ_WAKE_PROGRESS : nq_multi_published ? NQ_WAKE_READY : NQ_WAKE_OTHER;
+    if (!nq_multi_parked || nq_wake_note(&nq_wake, source))
+        pthread_cond_signal(&nq_ready_cv);
+}
 // First matching publication or newly runnable queue, under nq_mu. An
 // append behind a blocked head cannot make that queue runnable by itself.
 static void nq_multi_notify(int submit) {
@@ -115,13 +143,31 @@ typedef struct nq_event_write { struct nq_event_write *next; volatile uint32_t *
 static nq_event_write *nq_event_writes;
 static uint64_t nq_event_pending(volatile uint32_t *word) { for(nq_event_write *w=nq_event_writes;w;w=w->next) if(w->word==word) return w->fence; return 0; }
 static nq_event_write *nq_event_write_of(volatile uint32_t *word) { nq_event_write *w=nq_event_writes; while(w && w->word!=word) w=w->next; return w; }
+#if DM_ANDROID
+// Only nq_event_issued can add a pending write or replace its value.
+// A prior miss for the same still-blocked head remains a miss until
+// then. Completion only removes entries. Never cache a writer pointer,
+// and always reload the actual mapped word on an ordinary scan.
+static uint64_t nq_issue;
+static nq_event_write *nq_wait_writer(const nq_queue *q, const nq_node *n, int enabled, nq_replay_frame *f) {
+    if (!nq_event_writes) return NULL;
+    if (enabled && n->waiting && n->mapped_word == (uintptr_t)n->event &&
+        q->checked_issue == nq_issue && nq_issue != UINT64_MAX) {
+        ++f->lookup_skips;
+        return NULL;
+    }
+    return nq_event_write_of(n->event);
+}
+#endif
 static void nq_event_issued(volatile uint32_t *word,uint64_t fence,unsigned mode,uint32_t value) {
+#if DM_ANDROID
+    if (nq_issue != UINT64_MAX) ++nq_issue;
+#endif
     nq_event_write *w=nq_event_write_of(word);
     if(!w) { w=calloc(1,sizeof *w); if(!w) die("event ordering allocation failed"); w->word=word; w->next=nq_event_writes; nq_event_writes=w; }
     w->fence=fence; w->value=value; w->exact=mode==0;
 }
 
-enum { NQ_COMMANDS, NQ_EVENT, NQ_SYNC, NQ_FENCE, NQ_PRESENT };
 static nq_receipt *nq_new(void) { nq_receipt *r=calloc(1,sizeof *r); if(!r) die("queue receipt allocation failed"); r->refs=1; return r; }
 static void nq_put(nq_receipt *r) { if(r && !--r->refs) free(r); }
 static void nq_set_sync(sync_t *s,nq_receipt *r) { if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence); r->refs++; s->fence=(uintptr_t)r; s->fenced=3; }
@@ -144,8 +190,10 @@ void nvn_queue_gpu_progress(void) {
     // explicit event callback ran. Preserve it for every mapped sleeper.
 #if DM_ANDROID
     if (!nq_handoff || (nq_park_reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT)))
+        nq_ready_signal(1);
+#else
+    pthread_cond_signal(&nq_ready_cv);
 #endif
-        pthread_cond_signal(&nq_ready_cv);
     pthread_mutex_unlock(&nq_mu);
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
@@ -167,8 +215,10 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
     }
 #if DM_ANDROID
     if (!nq_handoff || (nq_park_reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT)))
+        nq_ready_signal(0);
+#else
+    pthread_cond_signal(&nq_ready_cv);
 #endif
-        pthread_cond_signal(&nq_ready_cv);
     pthread_mutex_unlock(&nq_mu);
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
@@ -180,9 +230,26 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 #if DM_ANDROID
 #include "nvn_submit_stats.h"
 
+static void nq_replay_detail(const char *kind, const nq_replay_peak *d) {
+    const nq_phase_cost *p = &d->phases;
+    LOG("[perf] replay_peak queued_frame=%llu kind=%s interval_ms=%.3f age_ms=%.3f "
+        "packets=%llu cmd_cpu_ms=%.3f enter_ms=%.3f begin_ms=%.3f poll_ms=%.3f exec_ms=%.3f "
+        "commit_ms=%.3f present_ms=%.3f pace_ms=%.3f empty_ms=%.3f blocked_ms=%.3f",
+        (unsigned long long)d->queued_frame, kind, d->interval*1e-6, d->age*1e-6,
+        (unsigned long long)p->packets, d->cmd_cpu*1e-6, p->enter*1e-6, p->begin*1e-6,
+        p->poll*1e-6, p->execute*1e-6, p->commit*1e-6, d->present*1e-6,
+        d->pace*1e-6, d->empty*1e-6, d->blocked*1e-6);
+}
 static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
     const nq_replay_frame *s = &w->sum;
     double ms = w->samples ? 1e-6 / w->samples : 0;
+    const nq_phase_cost *p = &s->phases;
+    LOG("[perf] replay_phases frame=%llu packets=%llu inline_packets=%llu enter_ms=%.3f begin_ms=%.3f "
+        "poll_ms=%.3f exec_ms=%.3f commit_ms=%.3f oldest_frame=%llu oldest_ms=%.3f",
+        (unsigned long long)frame, (unsigned long long)p->packets, (unsigned long long)p->in_node,
+        p->enter*ms, p->begin*ms, p->poll*ms, p->execute*ms, p->commit*ms,
+        (unsigned long long)w->oldest_frame, w->queue_peak*1e-6);
+    if (w->peak.interval) nq_replay_detail("window", &w->peak);
     LOG("[perf] replay_window frame=%llu samples=%u missed=%u interval_ms=%.3f "
         "cmd_cpu_ms=%.3f cmd_offcpu_ms=%.3f present_cpu_ms=%.3f present_offcpu_ms=%.3f "
         "pace_ms=%.3f pace_cpu_ms=%.3f empty_ms=%.3f blocked_ms=%.3f queue_age_ms=%.3f queue_peak_ms=%.3f "
@@ -193,6 +260,11 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         s->pace*ms, s->pace_cpu*ms, s->empty*ms, s->blocked*ms,
         w->queue_age*ms, w->queue_peak*1e-6, s->mapped*ms, s->gpu_event*ms,
         s->receipt*ms, s->mixed*ms, (unsigned long long)s->poll_timeouts);
+    LOG("[perf] mapped_wake frame=%llu progress_wakes=%llu extra_wakes=%llu "
+        "filtered_signals=%llu merged_signals=%llu lookup_skips=%llu",
+        (unsigned long long)frame, (unsigned long long)s->progress_wakes, (unsigned long long)s->extra_wakes,
+        (unsigned long long)s->filtered_signals, (unsigned long long)s->merged_signals,
+        (unsigned long long)s->lookup_skips);
     LOG("[perf] mapped_events frame=%llu mapped_api=%llu mapped_gpu=%llu mapped_ordered=%llu "
         "mapped_scan=%llu mapped_scan_timeout=%llu mapped_fast=%llu mapped_relaxed=%llu",
         (unsigned long long)frame, (unsigned long long)s->mapped_api,
@@ -250,6 +322,8 @@ static void *nq_worker(void *unused) {
     int tune_poll = !(poll_setting && *poll_setting == '0');
     const char *multi_setting = getenv("DM_NVN_MULTI_WAIT");
     int tune_multi = tune_poll && !(multi_setting && *multi_setting == '0') && !getenv("DM_VK_SAFE");
+    const char *wake_setting = getenv("DM_NVN_EVENT_WAKE");
+    int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
 #endif
     for(;;) {
 #if DM_ANDROID
@@ -284,7 +358,11 @@ static void *nq_worker(void *unused) {
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
                     pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
+#if DM_ANDROID
+                    nq_event_write *queued=nq_wait_writer(q,n,tune_wake,&replay.frame);
+#else
                     nq_event_write *queued=nq_event_write_of(n->event);
+#endif
                     uint64_t predecessor=queued ? queued->fence : 0;
                     if(!n->waiting) n->event_predecessor=predecessor;
                     // The queued GPU write satisfies the wait: the GPU runs this continuation after it (nq_event_write). Ocarina of Time waits on about 25 events a frame; each wait
@@ -296,6 +374,7 @@ static void *nq_worker(void *unused) {
                     }
                     if(!nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value)) {
 #if DM_ANDROID
+                        if(tune_wake) q->checked_issue=queued ? UINT64_MAX : nq_issue;
                         n->mapped_word=(uintptr_t)n->event;
                         mapped_head=n;
                         ++mapped_count;
@@ -326,8 +405,10 @@ static void *nq_worker(void *unused) {
             if(tune_poll && reasons==NQ_WAIT_MAPPED && mapped_count==1)
                 tick.tv_nsec=nq_word_poll_ns(&history,&replay.frame,mapped_head->mapped_word,parked-mapped_since);
             nq_multi_parked=reasons==NQ_WAIT_MAPPED && mapped_count>1;
-            if(nq_multi_parked)
+            if(nq_multi_parked) {
+                nq_wake=(nq_wake_state){.trained=tune_wake && all_ready};
                 tick.tv_nsec=nq_multi_poll_ns(&replay.frame,all_ready,parked-mapped_since);
+            }
             nq_park_reasons=reasons;
             nq_single_park=(reasons==NQ_WAIT_MAPPED && mapped_count==1) ? mapped_head : NULL;
             nq_single_published=0;
@@ -340,6 +421,7 @@ static void *nq_worker(void *unused) {
             uint64_t resumed=now_ns();
             nq_replay_park(&replay.frame,reasons,resumed-parked,rc==ETIMEDOUT);
             if(nq_multi_parked) {
+                nq_wake_stats(&replay.frame,&nq_wake);
                 nq_multi_park(&replay.frame,mapped_count,parked,resumed,rc==ETIMEDOUT,
                               nq_multi_published,nq_multi_submit);
                 nq_multi_parked=0;
@@ -381,32 +463,51 @@ static void *nq_worker(void *unused) {
         pthread_mutex_unlock(&nq_mu);
         uint64_t fence=0, present=0;
 #if DM_ANDROID
-        uint64_t present_start = n->kind == NQ_PRESENT ? now_ns() : 0;
+        uint64_t node_start = (n->kind == NQ_COMMANDS || n->kind == NQ_PRESENT) ? now_ns() : 0;
 #endif
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
             dm_host_work++; mtl_prepare(); dm_host_work--;
             gfx_enter(); nq_cost cost=nq_cost_begin();
+#if DM_ANDROID
+            if (cost.wall >= node_start) replay.frame.phases.enter += cost.wall - node_start;
+#endif
             if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if(n->kind==NQ_COMMANDS) {
                 if(q->waited) { q->waited=0; mtl_queue_waited(); }
                 uint64_t handle=(uintptr_t)n->bytes;
-                mtl_sub_begin(); ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
-                mtl_exec_rest(NULL,0); mtl_exec(n->bytes); fence=mtl_sub_commit();
+                mtl_sub_begin();
+#if DM_ANDROID
+                uint64_t poll = now_ns();
+#endif
+                ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
+#if DM_ANDROID
+                uint64_t execute = now_ns();
+#endif
+                mtl_exec_rest(NULL,0); mtl_exec(n->bytes);
+#if DM_ANDROID
+                uint64_t commit = now_ns();
+#endif
+                fence=mtl_sub_commit();
+                nq_cost done=nq_cost_end(cost);
+#if DM_ANDROID
+                nq_command_split(&replay.frame.phases, cost.wall, poll, execute, commit, done.wall,
+                                 nq_in_node(n));
+                replay.frame.commands += done.wall;
+                replay.frame.commands_cpu += done.cpu;
+#else
+                (void)done;
+#endif
             } else {
                 present=mtl_present(&n->texture,n->period,n->crop); mtl_tex_unpin(n->texture.serial);
-            }
-            cost=nq_cost_end(cost);
+                cost=nq_cost_end(cost);
 #if DM_ANDROID
-            if (n->kind == NQ_PRESENT) {
                 replay.frame.present = cost.wall;
                 replay.frame.present_cpu = cost.cpu;
-            } else {
-                replay.frame.commands += cost.wall;
-                replay.frame.commands_cpu += cost.cpu;
-            }
+                replay.frame.queued_frame = j->frame;
 #endif
+            }
             gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
         }
         if (n->kind == NQ_PRESENT) {
@@ -420,7 +521,7 @@ static void *nq_worker(void *unused) {
             replay.frame.pace_cpu = cpu - pace.cpu;
             uint64_t epoch = atomic_load_explicit(&g_caller_epoch, memory_order_relaxed);
             report_ready = nq_replay_finish(&replay, epoch, end, n->queued_epoch == epoch ? n->queued_ns : 0,
-                                            present_start, &report);
+                                            node_start, &report);
 #endif
         }
         if(n->kind==NQ_PRESENT || fence) {
@@ -431,8 +532,12 @@ static void *nq_worker(void *unused) {
         }
         // The worker detached n before replay. No queue user can reach it now.
         // A large command allocation can require an unmap, outside nq_mu.
-        free(n->bytes); free(n);
+        nq_node_free(n);
 #if DM_ANDROID
+        if (replay.stall.interval) {
+            nq_replay_detail("stall", &replay.stall);
+            replay.stall.interval = 0;
+        }
         if (report_ready) nq_replay_log(frame, &report);
 #endif
     }
@@ -440,6 +545,8 @@ static void *nq_worker(void *unused) {
 }
 static void nq_start(void) {
 #if DM_ANDROID
+    const char *small=getenv("DM_NVN_INLINE_COMMANDS");
+    nq_inline_commands=!(small && *small=='0') && !getenv("DM_VK_SAFE");
     const char *e=getenv("DM_NVN_EVENT_HANDOFF");
     pthread_mutex_lock(&nq_mu);
     nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
@@ -450,7 +557,36 @@ static void nq_start(void) {
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed"); n->kind=kind; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
 // DroidPlay Core: a continuation's commands grow by doubling. Grown to the next page, a submission was copied again at every page it grew by, and on Android each copy
 // went to a new mapping (scudo's realloc of a large block maps, copies and unmaps): 46% of Pokémon Brilliant Diamond's render thread on a Retroid Pocket 5
-static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { size_t c=n->capacity?n->capacity:4096; while(c<n->length+length) c*=2; n->capacity=c; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; }
+static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
+    if (length > SIZE_MAX - n->length) die("queue commands length overflow");
+    size_t need = n->length + length;
+#if DM_ANDROID
+    if (!n->capacity && nq_inline_commands && need <= sizeof n->inline_bytes) {
+        n->bytes = n->inline_bytes;
+        n->capacity = sizeof n->inline_bytes;
+    }
+#endif
+    if (need > n->capacity) {
+        size_t c = n->capacity > 4096 ? n->capacity : 4096;
+        while (c < need) {
+            if (c > SIZE_MAX / 2) die("queue commands capacity overflow");
+            c *= 2;
+        }
+        uint8_t *p;
+#if DM_ANDROID
+        if (nq_in_node(n)) {
+            p = malloc(c);
+            if (p) memcpy(p, n->bytes, n->length);
+        } else
+#endif
+            p = realloc(n->bytes, c);
+        if (!p) die("queue commands allocation failed");
+        n->bytes = p;
+        n->capacity = c;
+    }
+    memcpy(n->bytes + n->length, bytes, length);
+    n->length = need;
+}
 static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->last->closed) { op_hdr end={OP_END,8}; nq_bytes(j->last,&end,8); j->last->closed=1; } }
 static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
     if(depth>64) die("NVN command call nesting exceeds64");
@@ -490,7 +626,11 @@ static void nq_enqueue(nq_queue *q,nq_job *j) {
 #endif
     }
     q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++;
+#if DM_ANDROID
+    nq_ready_signal(0);
+#else
     pthread_cond_signal(&nq_ready_cv);
+#endif
 }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue job allocation failed"); j->receipt=nq_new();

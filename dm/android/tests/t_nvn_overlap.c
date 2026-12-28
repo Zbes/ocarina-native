@@ -129,6 +129,39 @@ void mtl_exec(const uint8_t *handle) {
     assert(r->ct.mask == (int)seen);
 }
 
+// Run after nq_start, with the same capture policy as the worker. Check
+// literal byte preservation through inline spill and normal heap growth.
+static void test_command_storage(void) {
+    const char *setting = getenv("DM_NVN_INLINE_COMMANDS");
+    int enabled = !(setting && *setting == '0') && !getenv("DM_VK_SAFE");
+    assert(enabled == nq_inline_commands);
+    uint8_t data[8320];
+    for (size_t i = 0; i < sizeof data; ++i) data[i] = (uint8_t)(i*57 + (i>>7));
+    for (unsigned start = 120; start <= 136; start += 8) {
+        nq_job j = {0};
+        nq_node *n = nq_append(&j, NQ_COMMANDS);
+        nq_bytes(n, data, start);
+        assert(nq_in_node(n) == (enabled && start <= 128));
+        assert(!((uintptr_t)n->bytes & 15));
+        nq_end(&j);
+        nq_end(&j);
+        assert(n->closed && n->length == start + 8 && n->capacity >= n->length);
+        assert(nq_in_node(n) == (enabled && start == 120));
+        assert(!memcmp(n->bytes, data, start));
+        op_hdr end;
+        memcpy(&end, n->bytes+start, sizeof end);
+        assert(end.op == OP_END && end.size == 8);
+        nq_node_free(n);
+    }
+    nq_job j = {0};
+    nq_node *n = nq_append(&j, NQ_COMMANDS);
+    for (size_t i = 0; i < sizeof data; i += 64) nq_bytes(n, data+i, 64);
+    assert(!nq_in_node(n) && n->length == sizeof data && n->capacity >= n->length);
+    assert(!memcmp(n->bytes, data, sizeof data));
+    nq_node_free(n);
+    puts("PASS: inline command alignment, exact fit, terminator spill and heap growth");
+}
+
 static void wait_for_park(_Atomic unsigned *counter, unsigned before) {
     while (atomic_load(counter) == before) nanosleep(&(struct timespec){0, 100000}, NULL);
     // The clock adapter increments the counter under nq_mu. Synchronize
@@ -280,6 +313,57 @@ static void test_handoff(queue_t *reader) {
     puts("PASS: NVN cross-queue signal turn retains explicit and dependent physical fences");
 }
 
+static void test_wake_policy(void) {
+    nq_wake_state trained = {.trained=1}, base = {0};
+    assert(!nq_wake_note(&trained, NQ_WAKE_OTHER));
+    assert(!trained.first && trained.filtered == 1);
+    assert(nq_wake_note(&trained, NQ_WAKE_PROGRESS));
+    assert(!nq_wake_note(&trained, NQ_WAKE_READY));
+    assert(!nq_wake_note(&trained, NQ_WAKE_PROGRESS));
+    assert(trained.first == NQ_WAKE_PROGRESS && trained.merged == 2);
+    assert(nq_wake_note(&base, NQ_WAKE_OTHER));
+    assert(nq_wake_note(&base, NQ_WAKE_PROGRESS));
+    assert(nq_wake_note(&base, NQ_WAKE_READY));
+    assert(!base.filtered && !base.merged && base.first == NQ_WAKE_OTHER);
+    nq_replay_stats stats = {.end=100};
+    nq_replay_window out;
+    for (unsigned i=0; i<300; ++i) {
+        nq_wake_stats(&stats.frame, &trained);
+        nq_wake_stats(&stats.frame, &base);
+        stats.frame.lookup_skips = 4;
+        uint64_t last = stats.end;
+        assert(nq_replay_finish(&stats,0,last+100,last+1,last+2,&out)==(i==299));
+    }
+    assert(out.sum.filtered_signals==300 && out.sum.merged_signals==600);
+    assert(out.sum.progress_wakes==300 && out.sum.extra_wakes==300 && out.sum.lookup_skips==1200);
+    assert(!stats.frame.merged_signals && !stats.window.sum.progress_wakes);
+
+    // A miss is reusable while the set of issued writes can only shrink.
+    // Adding a writer for that very word must invalidate it immediately.
+    volatile uint32_t target=0, other=0;
+    nq_queue q={0};
+    nq_node n={.kind=NQ_EVENT, .waiting=1, .event=&target, .mapped_word=(uintptr_t)&target};
+    nq_replay_frame frame={0};
+    pthread_mutex_lock(&nq_mu);
+    nq_event_issued(&other, submitted, 0, 7);
+    assert(!nq_event_write_of(&target));
+    q.checked_issue=nq_issue;
+    assert(!nq_wait_writer(&q,&n,1,&frame) && frame.lookup_skips==1);
+    assert(!nq_wait_writer(&q,&n,0,&frame) && frame.lookup_skips==1);
+    n.waiting=0;
+    assert(!nq_wait_writer(&q,&n,1,&frame) && frame.lookup_skips==1);
+    n.waiting=1;
+    nq_event_issued(&target, submitted, 1, 7);
+    nq_event_write *w=nq_wait_writer(&q,&n,1,&frame);
+    assert(w && !w->exact && w->value==7 && frame.lookup_skips==1);
+    nq_event_issued(&target, submitted, 0, 42);
+    w=nq_wait_writer(&q,&n,1,&frame);
+    assert(w && w->exact && w->value==42 && frame.lookup_skips==1);
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_gpu_progress();
+    puts("PASS: mapped wake filtering, progress coalescing and pending writer invalidation");
+}
+
 static void test_multi_waits(void) {
     queue_t readers[2] = {{.serial=80}, {.serial=81}};
     sync_t done[2] = {0};
@@ -309,6 +393,18 @@ static void test_multi_waits(void) {
         wait_for_park(&first_tick, 1);
         int trained = round == NQ_MULTI_CONFIRM;
         assert(first_tick == (enabled && trained ? 500000u : 250000u));
+        const char *wake = getenv("DM_NVN_EVENT_WAKE");
+        int filter = enabled && trained && nq_handoff && !(wake && *wake=='0');
+        pthread_mutex_lock(&nq_mu);
+        assert(nq_multi_parked && !nq_multi_published && nq_wake.trained==(unsigned)filter);
+        if (filter) {
+            // An append behind this blocked head must not wake replay.
+            // Still release it by a raw store below without a callback.
+            assert(!nq_wake.first);
+            nq_ready_signal(0);
+            assert(!nq_wake.first && nq_wake.filtered==1);
+        }
+        pthread_mutex_unlock(&nq_mu);
         assert(!nvn_sync_wait(&done[0], 0) && !nvn_sync_wait(&done[1], 0));
 
         // A raw store must make progress without a signal even after both
@@ -352,6 +448,7 @@ int main(void) {
             assert(pthread_mutex_trylock(&g_sub_mu) == EBUSY);
         }
     }
+    test_command_storage();
     assert(submit_calls == JOBS && pins == JOBS && !releases && !submitted);
     sync_t fence = {0};
     nvn_queue_fence(&q, &fence);
@@ -372,6 +469,7 @@ int main(void) {
     test_queue_waits(&q);
     test_handoff(&q);
     test_multi_waits();
+    test_wake_policy();
     nvn_queue_forget(&q);
     puts("PASS: Android NVN capture during stalled replay, ordered snapshots, pins and fences");
 }

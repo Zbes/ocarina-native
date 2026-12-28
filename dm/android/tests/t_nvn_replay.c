@@ -52,7 +52,48 @@ static void check_multi_history(void) {
     assert(f.multi_relaxed == 2);
 }
 
+static void check_command_phases(void) {
+    nq_replay_stats s = {.end=1000000000, .epoch=5};
+    nq_replay_window report;
+    nq_phase_cost invalid = {0};
+    nq_command_split(&invalid, 100, 90, 130, 200, 200, 0);
+    nq_command_split(&invalid, 100, 120, 130, 200, 99, 0);
+    assert(invalid.packets == 2 && !invalid.commit && !invalid.begin);
+    for (unsigned i = 0; i < 300; ++i) {
+        // Longest interval is distinct from the oldest queued present.
+        uint64_t interval = i == 25 ? 699000000 : 33000000;
+        uint64_t age = i == 20 ? 810000000 : 22000000;
+        uint64_t now = s.end + interval, start = now - 3000;
+        s.frame.queued_frame = i + 4000;
+        s.frame.phases.enter = 50;
+        s.frame.commands = 900;
+        s.frame.commands_cpu = 500;
+        nq_command_split(&s.frame.phases, 100, 120, 150, 500, 450, 1);
+        nq_command_split(&s.frame.phases, 800, 820, 850, 1200, 450, 0);
+        int ready = nq_replay_finish(&s, 5, now, start-age, start, &report);
+        assert(ready == (i == 299));
+        assert(!!s.stall.interval == (i == 20 || i == 25));
+        assert(!s.frame.phases.enter && !s.frame.phases.packets);
+    }
+    assert(report.oldest_frame == 4020 && report.queue_peak == 810000000);
+    assert(report.peak.queued_frame == 4025 && report.peak.interval == 699000000);
+    assert(report.peak.age == 22000000 && report.peak.cmd_cpu == 500);
+    assert(report.peak.phases.execute == 700 && report.peak.phases.in_node == 1);
+    const nq_phase_cost *p = &report.sum.phases;
+    assert(p->packets == 600 && p->in_node == 300 && p->enter == 300*50);
+    assert(p->begin == 300*40 && p->poll == 300*60 && p->execute == 300*700);
+    assert(p->commit == 300*100);
+    assert(p->begin + p->poll + p->execute + p->commit == report.sum.commands);
+    assert(!s.window.peak.interval && !s.window.sum.phases.in_node);
+    // Do not retain a long sample straddling a pause.
+    s.frame.phases.execute = 93000000;
+    assert(!nq_replay_finish(&s, 6, s.end + 999000000, s.end + 100, s.end + 200, &report));
+    assert(!s.stall.interval && !s.window.peak.interval && !s.frame.phases.execute);
+    puts("PASS: command phase accounting, queue peak identity, immediate stalls and pause exclusion");
+}
+
 int main(void) {
+    check_command_phases();
     check_word_history();
     check_multi_history();
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 0) == 250000);

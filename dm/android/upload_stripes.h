@@ -168,6 +168,36 @@ static inline int up_hint_permit(up_hint_budget *b, uint64_t frame) {
     return 1;
 }
 
+// Keep observing large copies after the verbose slow-upload log is full.
+// Replay owns both budgets. Probing never consumes a file advice ticket.
+enum { UP_SLOW_LOG_LIMIT = 80, UP_WATCH_MIN = 192u << 10,
+       UP_WATCH_LARGE = 1u << 20, UP_WATCH_MAX = 8, UP_WATCH_RESERVED = 2 };
+typedef struct { uint64_t frame; unsigned attempts; } up_watch_budget;
+typedef struct { unsigned probes, slow, faults, rearms; } up_watch_stats;
+
+static inline int up_watch_permit(up_watch_budget *b, uint64_t frame, uint64_t bytes) {
+    if (bytes < UP_WATCH_MIN) return 0;
+    if (b->frame != frame) { b->frame = frame; b->attempts = 0; }
+    unsigned limit = bytes >= UP_WATCH_LARGE ? UP_WATCH_MAX : UP_WATCH_MAX - UP_WATCH_RESERVED;
+    if (b->attempts >= limit) return 0;
+    b->attempts++;
+    return 1;
+}
+
+// Only completed slow samples reach this point. A faulting upload counts
+// once regardless of the number of page faults. Refreshing a live window
+// is distinct from opening an expired one, and preserves the per-frame cap.
+static inline int up_watch_slow(up_hint_budget *b, up_watch_stats *late, uint64_t frame, long major) {
+    if (late) late->slow++;
+    if (major <= 0) return 0;
+    if (late) {
+        late->faults++;
+        if (frame >= b->until) late->rearms++;
+    }
+    up_hint_fault(b, frame);
+    return 1;
+}
+
 static up_file_hint up_hint_pending;
 static int up_hint_active;
 

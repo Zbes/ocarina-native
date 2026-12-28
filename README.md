@@ -1,8 +1,8 @@
-# Ocarina Android · 1.12
+# Ocarina Android · 1.13
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.12) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.13/ocarina-native-z-1.13.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.13) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.11에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.12에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.13 변경 사항
+
+- 짧은 NVN 명령을 담을 때 기존 메모리를 재사용합니다. 긴 프레임은 명령 처리 단계별 시간과 화면 출력 대기 시간을 나눠 기록합니다.
+- 한 프레임 안에서 GPU가 작업을 여러 번 기다리면, 렌더링 대상이 바뀌는 시점에 다음 작업을 조금 일찍 보냅니다. 프레임당 추가 제출은 최대 두 번입니다.
+- 여러 큐가 이벤트를 기다릴 때 상태가 바뀌지 않은 큐를 깨우는 횟수와 같은 정보를 반복 조회하는 횟수를 줄입니다.
+- 느린 텍스처 업로드의 상세 기록이 80건에 도달해도 큰 텍스처의 읽기 지연을 계속 확인합니다. 장시간 플레이 중에도 필요할 때 미리 읽기를 다시 요청할 수 있습니다.
+
+해상도, 업스케일러, FXAA와 프레임 생성 설정은 유지합니다. Y700 4세대에서의 성능 변화와 30 FPS 유지 여부는 실기 확인이 필요합니다.
 
 ## 1.12 변경 사항
 
@@ -215,7 +224,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.12](https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk). Install over versions 0.1 through 1.11 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.13](https://github.com/Zbes/ocarina-native/releases/download/1.13/ocarina-native-z-1.13.apk). Install over versions 0.1 through 1.12 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+In 1.13, short NVN command packets reuse existing storage. Slow replay intervals include phase timings and presentation queue age. Repeated GPU gaps can trigger up to two extra submissions per frame at render target changes. Event waits filter redundant notifications and repeated lookups. Large textures remain eligible for read-ahead checks after the detailed log limit. Graphics settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 
 In 1.12, eligible large array uploads and single-texture mip chains share CPU work. After slow uploads with major faults, the app can request file read-ahead at texture initialization. Multi-queue waits poll less often after consistent notifications. Logs capture consecutive hitches and the largest suppressed delay. Graphics settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 
