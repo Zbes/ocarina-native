@@ -103,10 +103,13 @@ static void pcx_list_done(void) {   // the start-up list is done and saved: a sh
 // The build. The lists are read again whole (the start-up list leaves out the seeds' compiled pipelines, and frees its records); each worker takes the next entry, compute
 // first, as the start-up list does, and builds it into its shard's copy (t_pcx: pcache_shard gives the copy, lm_pipeline_lean), letting it go at once
 static struct { const char *c; size_t cn; const uint8_t *g; size_t gn; _Atomic size_t next; _Atomic int built, found, none, other, bad; uint64_t t0; size_t tot; } g_px;
-static void px_read_g(FILE *f, nvn_hmap *seen, uint8_t **all, size_t *n, size_t *cap) {   // a list's graphics records not seen yet (normalized as pw_read does; skipped ones left out)
-    uint8_t r[PK_REC]; pk_head h;
+static void px_read_g(FILE *f, nvn_hmap *seen, uint8_t **all, size_t *n, size_t *cap, int seed) {
+    uint8_t r[PK_REC];
     while (fread(r, PK_REC, 1, f) == 1) {
-        memcpy(&h, r, sizeof h); if (h.magic != PK_MAGIC || h.size != PK_TAIL) break;
+        if (!pk_header_valid(r)) {
+            if (seed) break;
+            continue;   // aligned local records following a bad header are still useful
+        }
         pk_vin_norm(r);
         if (pk_skipped(r) || nvn_hm_get(seen, r)) continue;
         nvn_hm_put(seen, r, (void *)1);
@@ -114,10 +117,10 @@ static void px_read_g(FILE *f, nvn_hmap *seen, uint8_t **all, size_t *n, size_t 
         memcpy(*all + (*n)++ * PK_REC, r, PK_REC);
     }
 }
-static void px_read_c(FILE *f, nvn_hmap *seen, char **all, size_t *n, size_t *cap) {   // a list's compute keys not seen yet
+static void px_read_c(FILE *f, nvn_hmap *seen, char **all, size_t *n, size_t *cap, int seed) {
     char line[64];
     while (fgets(line, sizeof line, f)) {
-        if (strcspn(line, "\r\n") != 16) continue;
+        if (!pc_compute_line(line, seed)) continue;
         line[16] = 0; if (nvn_hm_get(seen, line)) continue; nvn_hm_put(seen, line, (void *)1);
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 256; *all = realloc(*all, *cap * 17); }
         memcpy(*all + (*n)++ * 17, line, 17);
@@ -202,10 +205,10 @@ static void *px_thread(void *arg) {
     int nw = 1; { const char *e = getenv("DM_VK_PC_COMPACT_THREADS"); if (e && *e) nw = atoi(e); } if (nw < 1) nw = 1; if (nw > 8) nw = 8;
     nvn_hmap gs = {.klen = PK_REC}, cs = {.klen = 16}; uint8_t *g = NULL; char *c = NULL; size_t gn = 0, gcap = 0, cn = 0, ccap = 0; FILE *f;
     const char *sd = getenv("DM_VK_PREWARM_SEED"), *csd = getenv("DM_VK_PREWARM_CS_SEED");
-    if ((f = ck_open("r"))) { px_read_c(f, &cs, &c, &cn, &ccap); fclose(f); }
-    if (csd && *csd && (f = fopen(csd, "r"))) { px_read_c(f, &cs, &c, &cn, &ccap); fclose(f); }
-    if ((f = pk_open("rb"))) { px_read_g(f, &gs, &g, &gn, &gcap); fclose(f); }
-    if (sd && *sd && (f = fopen(sd, "rb"))) { px_read_g(f, &gs, &g, &gn, &gcap); fclose(f); }
+    if ((f = ck_open("r"))) { px_read_c(f, &cs, &c, &cn, &ccap, 0); fclose(f); }
+    if (csd && *csd && (f = fopen(csd, "r"))) { px_read_c(f, &cs, &c, &cn, &ccap, 1); fclose(f); }
+    if ((f = pk_open("rb"))) { px_read_g(f, &gs, &g, &gn, &gcap, 0); fclose(f); }
+    if (sd && *sd && (f = fopen(sd, "rb"))) { px_read_g(f, &gs, &g, &gn, &gcap, 1); fclose(f); }
     char which[64] = ""; size_t wl = 0, was = 0, now = 0;
     for (int i = 0; i < g_pc_n; i++) if (g_pcx[i]) { wl += (size_t)snprintf(which + wl, sizeof which - wl, "%s%d", wl ? ", " : "", i); was += g_pcs_saved[i]; }
     g_px.t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); g_px.tot = 0;
@@ -220,8 +223,8 @@ static void *px_thread(void *arg) {
         int made0 = atomic_load(&g_px.built) + atomic_load(&g_px.found), miss0 = atomic_load(&g_px.none) + atomic_load(&g_px.bad);
         px_run(c, cn, g, gn, nw);
         size_t c0 = cn, g0 = gn;
-        if ((f = ck_open("r"))) { px_read_c(f, &cs, &c, &cn, &ccap); fclose(f); }
-        if ((f = pk_open("rb"))) { px_read_g(f, &gs, &g, &gn, &gcap); fclose(f); }
+        if ((f = ck_open("r"))) { px_read_c(f, &cs, &c, &cn, &ccap, 0); fclose(f); }
+        if ((f = pk_open("rb"))) { px_read_g(f, &gs, &g, &gn, &gcap, 0); fclose(f); }
         if (cn > c0 || gn > g0) { g_px.tot += cn - c0 + gn - g0; LOG("[vk] pipeline cache: lean copy of shard %d: %zu compute and %zu graphics pipelines play listed meanwhile", s, cn - c0, gn - g0);
                                   px_run(c + c0 * 17, cn - c0, g + g0 * PK_REC, gn - g0, nw); }
         atomic_store(&g_px_shard, -1);

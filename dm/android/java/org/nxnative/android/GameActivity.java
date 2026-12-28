@@ -1,22 +1,12 @@
 package org.nxnative.android;
 
-import android.app.Activity;
 import android.app.NativeActivity;
-import android.content.Context;
 import android.content.Intent;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.View;
-import android.widget.Toast;
-import java.io.BufferedWriter;
-import java.io.File;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.io.OutputStreamWriter;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 // The game's activity: android.app.NativeActivity (the manifest's android.app.lib_name loads nxloader) that also takes the
@@ -148,64 +138,5 @@ public class GameActivity extends NativeActivity {
         int f = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
               | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
         getWindow().getDecorView().setSystemUiVisibility(f);
-    }
-}
-
-// Shared by the launcher and game. The player owns the destination via Android's
-// document picker. No general storage permission or external sharing service.
-final class GameLogs {
-    static final int SAVE = 0x4752;
-
-    static void export(Activity activity) {
-        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date());
-        Intent choose = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("text/plain").putExtra(Intent.EXTRA_TITLE, "Ocarina-Android-" + stamp + ".txt");
-        try {
-            activity.startActivityForResult(choose, SAVE);
-        } catch (RuntimeException e) {
-            Toast.makeText(activity, UiLang.t("Could not open the file picker.", "파일 선택기를 열 수 없습니다."), Toast.LENGTH_LONG).show();
-        }
-    }
-
-    static boolean result(Activity activity, int request, int result, Intent data) {
-        if (request != SAVE) return false;
-        if (result != Activity.RESULT_OK) return true;
-        final Uri uri = data != null ? data.getData() : null;
-        final Context app = activity.getApplicationContext();
-        if (uri == null || !"content".equals(uri.getScheme())) {
-            Toast.makeText(app, UiLang.t("Choose a document location.", "저장할 위치를 선택하세요."), Toast.LENGTH_LONG).show();
-            return true;
-        }
-        final Handler ui = new Handler(Looper.getMainLooper());
-        new Thread(new Runnable() {
-            public void run() {
-                boolean written = false;
-                try {
-                    File dir = app.getExternalFilesDir(null);
-                    if (dir == null) dir = app.getFilesDir();
-                    String version = app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionName;
-                    OutputStream stream = app.getContentResolver().openOutputStream(uri, "wt");
-                    if (stream == null) throw new IOException("No output stream");
-                    try (BufferedWriter out = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
-                        out.write("Ocarina Android " + version + "\n");
-                        out.write("Android SDK " + android.os.Build.VERSION.SDK_INT + " | " + android.os.Build.MODEL + "\n");
-                        out.write("Filtered diagnostics for the current and previous game sessions.\n");
-                        out.write("source_fps counts game frames. A negative GPU time means no reading.\n");
-                        out.write("present_fps counts accepted Vulkan presents, including generated frames. It does not measure scanout.\n");
-                        out.write("upscaler_id 0 game, 1 bicubic, 2 SGSR, 3 FSR1, 4 bilinear. npu_setting reports the switch only.\n");
-                RunLog.write(dir, out);
-                    }
-                    written = true;
-                } catch (Exception e) {
-                    android.util.Log.w(Launcher.TAG, "[RED] Could not write game diagnostics: " + e.getClass().getSimpleName());
-                }
-                final String message = written ? UiLang.t("Diagnostics saved.", "진단 로그를 저장했습니다.")
-                        : UiLang.t("Could not save diagnostics.", "진단 로그를 저장할 수 없습니다.");
-                ui.post(new Runnable() { public void run() {
-                    Toast.makeText(app, message, Toast.LENGTH_LONG).show();
-                } });
-            }
-        }, "game-log-export").start();
-        return true;
     }
 }

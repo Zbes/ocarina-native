@@ -157,6 +157,8 @@ jobs:
           grep -F "package: name='dev.ocarinanative.zbes' versionCode='11' versionName='1.05'" /tmp/id
           grep -F "application-label:'Ocarina Android'" /tmp/id
           "$bt/aapt" dump xmltree out/port.bin AndroidManifest.xml > /tmp/xml
+          grep -F 'dev.ocarinanative.zbes.diagnostics' /tmp/xml
+          grep -F 'org.nxnative.android.LogShareProvider' /tmp/xml
           grep -F 'dev.ocarinanative.zbes.update' /tmp/xml
           grep -F 'android.permission.REQUEST_INSTALL_PACKAGES' /tmp/xml
           grep -F "org.nxnative.android.OcarinaWidget" /tmp/xml
@@ -176,7 +178,7 @@ jobs:
               host = apk.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
               for opt in ('DM_VK_DRAW_LAYOUT','draw_window','prewarm_history','pipeline_save','temporal_probe','DM_VK_REC_SMALL','DM_VK_REC_FOLD','stage_window','pressure30=','c2_full_fills','read_updates_saved','DM_VK_UPLOAD_PARALLEL','DM_VK_UP_DEP','DM_VK_UP_TILES','DM_VK_FG_ADAPTIVE','fxaa_light','DM_VK_ASYNC_RESTORE','DM_VK_UPLOAD_BATCH','DM_VK_IDX_NEON','DM_VK_SET_REPEAT','DM_VK_REC_BATCH','DM_VK_PW_LOAD'):
                   assert opt.encode() in host, opt
-              for key in ('약한 FXAA','fxaa_light','원본 30 FPS 우선','DM_VK_FG_ADAPTIVE','android_game_mode=', 'thermal_status=', '진동 테스트','GSR 선명도','nativeFrameGeneration','가로형','게임을 종료할까요?','DM_VK_FG','quick_play','게임 파일 선택','런처','로그 내보내기','업데이트 확인','https://api.github.com/repos/Zbes/ocarina-native/releases/latest'):
+              for key in ('Google Drive로 공유','갱신할 로그 파일 연결','연결한 로그 파일 갱신','com.google.android.apps.docs','약한 FXAA','fxaa_light','원본 30 FPS 우선','DM_VK_FG_ADAPTIVE','android_game_mode=', 'thermal_status=', '진동 테스트','GSR 선명도','nativeFrameGeneration','가로형','게임을 종료할까요?','DM_VK_FG','quick_play','게임 파일 선택','런처','로그 내보내기','업데이트 확인','https://api.github.com/repos/Zbes/ocarina-native/releases/latest'):
                   assert key.encode() in apk.read('classes.dex'),key
           print('PASS: byte-exact supplied icon, native interpolation, launcher options and preparation tools')
           PY

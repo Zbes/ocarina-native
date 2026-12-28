@@ -85,6 +85,7 @@ def main():
         pkg = package()   # the app's package (a test build's own: NXNATIVE_ANDROID_PACKAGE); its classes keep their names
         manifest = manifest.replace('package="org.nxnative.android"', f'package="{pkg}"').replace('android:taskAffinity="org.nxnative.android.game"', f'android:taskAffinity="{pkg}.game"')
         manifest = manifest.replace('android:authorities="org.nxnative.android.update"', f'android:authorities="{pkg}.update"')
+        manifest = manifest.replace('android:authorities="org.nxnative.android.diagnostics"', f'android:authorities="{pkg}.diagnostics"')
         # the label always: the application element's is replaced whole, and an app with none shows its package name
         attrs, res = f' android:label={quoteattr(a.label or app_label(pkg))}', []
         if a.icon:

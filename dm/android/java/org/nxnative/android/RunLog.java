@@ -54,18 +54,17 @@ final class RunLog {
         return HASH.matcher(line).replaceAll("<id>");
     }
 
-    static void write(File dir, Writer out) throws IOException {
+    static int write(File dir, Writer out) throws IOException {
         File root = dir.getCanonicalFile();
-        section(root, "log.txt", out);
-        section(root, "log.prev.txt", out);
+        return section(root, "log.txt", out) + section(root, "log.prev.txt", out);
     }
 
-    private static void section(File dir, String name, Writer out) throws IOException {
+    private static int section(File dir, String name, Writer out) throws IOException {
         out.write("\n--- " + name + " ---\n");
         File file = new File(dir, name);
         if (!file.isFile() || !file.getCanonicalFile().equals(file)) {
             out.write("Unavailable\n");
-            return;
+            return 0;
         }
         try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
             long size = input.length();  // Snapshot the length even if gameplay continues.
@@ -83,6 +82,7 @@ final class RunLog {
                         : "No complete matching diagnostics in sampled windows (source bytes: "
                         + size + "). Raw lines omitted.\n");
             }
+            return count;
         }
     }
 
