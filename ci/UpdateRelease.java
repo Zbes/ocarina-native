@@ -1,0 +1,61 @@
+package org.nxnative.android;
+
+import java.io.IOException;
+import java.net.URL;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** One stable, numeric tag and its single matching APK from this fork. */
+final class UpdateRelease {
+    static final String ID = "dev.ocarinanative.zbes";
+    static final String PROJECT = "Zbes/ocarina-native";
+    static final String LATEST = "https://api.github.com/repos/" + PROJECT + "/releases/latest";
+    final String version, url, sha;
+    final long bytes;
+
+    private static int[] numbers(String version) throws IOException {
+        if (version == null || !version.matches("[0-9]{1,8}(\\.[0-9]{1,8}){1,2}"))
+            throw new IOException("Unsupported release version");
+        String[] parts = version.split("\\.");
+        int[] n = new int[3];
+        for (int i = 0; i < parts.length; ++i) n[i] = Integer.parseInt(parts[i]);
+        return n;
+    }
+
+    static boolean newer(String candidate, String installed) throws IOException {
+        int[] a = numbers(candidate), b = numbers(installed);
+        for (int i = 0; i < a.length; ++i) if (a[i] != b[i]) return a[i] > b[i];
+        return false;
+    }
+
+    static boolean allowed(URL u) {
+        String h = u.getHost();
+        return "https".equals(u.getProtocol()) && (u.getPort() == -1 || u.getPort() == 443)
+            && u.getUserInfo() == null && ("github.com".equals(h) || "api.github.com".equals(h)
+            || "release-assets.githubusercontent.com".equals(h) || "objects.githubusercontent.com".equals(h));
+    }
+
+    static UpdateRelease parse(String json, String installed) throws IOException, JSONException {
+        JSONObject release = new JSONObject(json);
+        if (release.getBoolean("draft") || release.getBoolean("prerelease")) throw new IOException("Unpublished");
+        String version = release.getString("tag_name");
+        if (!newer(version, installed)) return null;
+        String name = "ocarina-native-z-" + version + ".apk";
+        JSONArray assets = release.getJSONArray("assets");
+        for (int i = 0; i < assets.length(); ++i) {
+            JSONObject a = assets.getJSONObject(i);
+            if (name.equals(a.getString("name")) && "uploaded".equals(a.getString("state")))
+                return new UpdateRelease(version, a.getString("browser_download_url"), a.getString("digest"), a.getLong("size"));
+        }
+        throw new IOException("Missing APK");
+    }
+
+    UpdateRelease(String tag, String link, String digest, long size) throws IOException {
+        numbers(tag);
+        String expected = "https://github.com/" + PROJECT + "/releases/download/" + tag + "/ocarina-native-z-" + tag + ".apk";
+        if (!expected.equals(link) || !digest.matches("sha256:[0-9a-f]{64}") || size < 1 || size > 256L * 1024 * 1024)
+            throw new IOException("Invalid release");
+        version = tag; url = link; sha = digest.substring(7); bytes = size;
+    }
+}
