@@ -1,0 +1,85 @@
+name: Publish Ocarina Android 1.12
+on:
+  push:
+    branches: [build-1.12]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.12
+          run-id: 52309392238
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo 'a10bc09e0ceecc2e075c1adfa1de811249036784c3be257d4730ecf5fd7d5c83  ocarina-native-z-1.12.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.12.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.12.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='18' versionName='1.12'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = 'baeb7bcdfb44043a6f627e167434ba5405f71925'
+          test "$(gh api "$base/git/ref/heads/release/1.12" --jq .object.sha)" = 'baeb7bcdfb44043a6f627e167434ba5405f71925'
+          test "$(gh api "$base/actions/runs/52310404547" --jq .head_sha)" = 'baeb7bcdfb44043a6f627e167434ba5405f71925'
+          test "$(gh api "$base/actions/runs/52310404547" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/52309392238" --jq .head_sha)" = 'ad3da86cdd1cc4c488182b02495f9baf25e0d4c0'
+          test "$(gh api "$base/actions/runs/52309392238" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18057235635" --jq .digest)" = 'sha256:c7f9980c52d659cf68d5a6b2cb2e01a8620aab171a27655a0b433d531ad9c300'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.11'
+          if gh release view 1.12 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.12")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 1.12 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk)** · [사용 가이드](https://github.com/Zbes/ocarina-native/blob/1.12/README.md)
+
+          게임을 저장하고 종료한 뒤 런처의 **업데이트**를 누르거나 기존 앱 위에 APK를 설치하세요. 기존 앱을 삭제하면 저장 데이터가 사라질 수 있습니다.
+
+          ### 변경 사항
+
+          - 큰 텍스처 배열과 단일 텍스처의 작은 밉맵을 조건에 따라 보조 스레드와 나눠 처리합니다.
+          - 텍스처를 읽다가 저장장치 접근으로 지연이 발생하면, 이후 일부 텍스처는 초기화 시점부터 앞부분을 미리 읽도록 요청합니다. 같은 범위의 중복 요청을 줄였습니다.
+          - 여러 NVN 큐가 동시에 대기할 때, 각 큐에서 완료 알림이 꾸준히 확인된 경우에만 반복 확인 간격을 늘립니다.
+          - 연속으로 멈췄을 때 첫 지연 뒤에 오는 250ms 이상, 500ms 이상 지연을 추가로 기록합니다. 기록 횟수 제한으로 생략된 구간은 가장 긴 지연과 프레임 번호를 남깁니다.
+
+          해상도, 업스케일러, FXAA와 프레임 생성 설정은 유지합니다. Y700 4세대에서의 실제 성능 변화는 아직 측정하지 않았습니다. 게임 데이터는 포함하지 않습니다.
+
+          ### English
+
+          Install over the existing app to keep your data. In 1.12, eligible large array uploads and single-texture mip chains share CPU work. After slow uploads with major faults, the app can request file read-ahead at texture initialization. Multi-queue waits poll less often after consistent notifications. Logs capture consecutive hitches and the largest suppressed delay. Graphics settings are unchanged. Performance on the Y700 Gen 4 still needs device testing. Game data is not included.
+          NOTES
+          gh release create 1.12 delivery/ocarina-native-z-1.12.apk --target baeb7bcdfb44043a6f627e167434ba5405f71925 --title 'Ocarina Android 1.12' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.12" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:a10bc09e0ceecc2e075c1adfa1de811249036784c3be257d4730ecf5fd7d5c83" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.12" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:a10bc09e0ceecc2e075c1adfa1de811249036784c3be257d4730ecf5fd7d5c83" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.12 --jq .object.sha)" = 'baeb7bcdfb44043a6f627e167434ba5405f71925'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk' -o /tmp/public.apk
+          echo 'a10bc09e0ceecc2e075c1adfa1de811249036784c3be257d4730ecf5fd7d5c83  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
