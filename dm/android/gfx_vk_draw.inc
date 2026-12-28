@@ -188,48 +188,83 @@ static pthread_mutex_t g_pc_mu = PTHREAD_MUTEX_INITIALIZER;
 // A shard's lean copy (gfx_vk_pcx.inc) is written only once it grew by a quarter or PCX_GROW_MIN, whichever is more, and at a pause: it is carried on at the next start, and
 // written every 3 % from nothing to a shard's 250 MB it would put about 8 GB on flash
 enum { PC_GROW_PCT = 3, PC_GROW_MIN = 8 << 20, PCX_GROW_MIN = 32 << 20 };
-static size_t pc_write(VkPipelineCache c, const char *path, size_t *saved, size_t grow) {   // under g_pc_mu: c's data into path once it grew past *saved + grow → the bytes written (0: none)
-    size_t n = 0, done = 0; void *data = NULL;
-    if (vkGetPipelineCacheData(g_vk.dev, c, &n, NULL) == VK_SUCCESS && n > *saved + grow && (data = malloc(n)) && vkGetPipelineCacheData(g_vk.dev, c, &n, data) == VK_SUCCESS) {
-        char tmp[700]; snprintf(tmp, sizeof tmp, "%s.new", path); FILE *f = fopen(tmp, "wb");
-        if (f) { int ok = fwrite(data, 1, n, f) == n; ok = !fclose(f) && ok; if (ok && !rename(tmp, path)) { *saved = n; done = n; } else remove(tmp); }
+#include "pc_journal.h"
+// A driver may grow the snapshot between its size query and its copy. Never
+// replace a complete file with VK_INCOMPLETE. Retry that race once.
+static size_t pc_snapshot(VkPipelineCache c, const char *path, size_t *saved, size_t grow, int *failed) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t n = 0;
+        if (vkGetPipelineCacheData(g_vk.dev, c, &n, NULL) != VK_SUCCESS || !n) break;
+        if (n <= *saved || n - *saved <= grow) return 0;
+        void *data = malloc(n);
+        if (!data) break;
+        VkResult result = vkGetPipelineCacheData(g_vk.dev, c, &n, data);
+        int ok = result == VK_SUCCESS && n > *saved && pc_replace(path, data, n);
+        free(data);
+        if (ok) { *saved = n; return n; }
+        if (result != VK_INCOMPLETE) break;
     }
-    free(data); return done;
+    *failed = 1;
+    return 0;
 }
-static void pcache_save_min(int paced) {   // each shard's file written when the cache grew past what it was at the last write (paced: plus its share of the growth above)
-    if (!g_pc_path[0] || !atomic_load_explicit(&g_pc_tried, memory_order_acquire)) return;
+static size_t pc_write(VkPipelineCache c, const char *path, size_t *saved, size_t grow) {
+    int failed = 0;
+    return pc_snapshot(c, path, saved, grow, &failed);   // lean copy promotion checks the returned byte count
+}
+static atomic_int g_pc_retry;
+// mode 0 saves all growth on pause, 1 uses size thresholds, 2 also saves
+// small changes to active shards without repeatedly copying the lean rebuild.
+static int pcache_save_min(int mode) {   // 0 on any snapshot failure, including out of space
+    if (!atomic_load_explicit(&g_pc_tried, memory_order_acquire) || !g_pc_path[0]) return 0;
+    int failed = 0, paced = mode == 1;
     pthread_mutex_lock(&g_pc_mu);
     for (int i = 0; i < g_pc_n; i++) {
         char p[660]; size_t n;
         if (g_pcs[i]) {
             size_t grow = 0; if (paced) { grow = g_pcs_saved[i] / 100 * PC_GROW_PCT; if (grow < (size_t)PC_GROW_MIN / (size_t)g_pc_n) grow = (size_t)PC_GROW_MIN / (size_t)g_pc_n; }
-            pc_file(i, p, sizeof p); if ((n = pc_write(g_pcs[i], p, &g_pcs_saved[i], grow))) LOG("[vk] pipeline cache: shard %d of %d, %zu bytes written", i, g_pc_n, n); }
+            pc_file(i, p, sizeof p); if ((n = pc_snapshot(g_pcs[i], p, &g_pcs_saved[i], grow, &failed))) LOG("[vk] pipeline cache: shard %d of %d, %zu bytes written", i, g_pc_n, n); }
         if (g_pcx[i]) {
-            size_t grow = 0; if (paced) { grow = g_pcx_saved[i] / 4; if (grow < (size_t)PCX_GROW_MIN) grow = (size_t)PCX_GROW_MIN; }
-            pc_file_x(i, p, sizeof p); if ((n = pc_write(g_pcx[i], p, &g_pcx_saved[i], grow))) LOG("[vk] pipeline cache: shard %d's lean copy, %zu bytes written (carried on at the next start)", i, n); }
+            size_t grow = 0; if (mode) { grow = g_pcx_saved[i] / 4; if (grow < (size_t)PCX_GROW_MIN) grow = (size_t)PCX_GROW_MIN; }
+            pc_file_x(i, p, sizeof p); if ((n = pc_snapshot(g_pcx[i], p, &g_pcx_saved[i], grow, &failed))) LOG("[vk] pipeline cache: shard %d's lean copy, %zu bytes written (carried on at the next start)", i, n); }
     }
     pthread_mutex_unlock(&g_pc_mu);
+    if (failed) {
+        atomic_store(&g_pc_retry, 1);
+        LOG("[perf] pipeline_save failed=1 retry=1");
+    }
+    return !failed;
 }
-void vkb_pipeline_cache_save(void) { pcache_save_min(0); }   // the app paused or stopped, the start-up list done: whatever it grew by
-// It is also written during play, after every PC_EVERY pipelines the game makes and at most every PC_GAP_NS, on a thread of its own (copying it out takes a while). Written only
-// when the app paused, a session stopped by force (swiped away, updated, the benchmark's stop) lost what it compiled, and the next start made its whole list again without the
-// driver's binaries: a Super Smash Bros. Ultimate battle's 700 to 1,100 pipelines, about 13 ms each on a OnePlus Pad 3, competing with play
-enum { PC_EVERY = 64 };
-#define PC_GAP_NS (30ull * 1000000000ull)
-static atomic_int g_pc_new, g_pc_busy; static uint64_t g_pc_last;
+void vkb_pipeline_cache_save(void) { (void)pcache_save_min(0); }
+static atomic_int g_pc_busy;
+static pc_schedule g_pc_schedule;
 static void *pcache_save_thread(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "vk-pcache"); setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
-    pcache_save_min(1); atomic_store(&g_pc_busy, 0); return NULL;
+    pthread_setname_np(pthread_self(), "vk-pcache");
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    int paced = (intptr_t)arg == 1;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int ok = pcache_save_min(paced ? 1 : 2);
+    LOG("[perf] pipeline_save paced=%d ok=%d ms=%.1f", paced, ok, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6);
+    atomic_store(&g_pc_busy, 0);
+    return NULL;
 }
-// n: what the pipeline counts as. A compile that took long counts as PC_EVERY, so it alone asks for the file (gfx_vk_meshemu.inc: a task / mesh kernel's compute pipeline
-// takes 2 to 9 s on a Galaxy Z Flip 7, and a scene's 30 to 40 of them were made again at every start that was stopped before 64 more pipelines); 0: a present, which
-// writes what a request inside the gap left waiting
-static void pcache_made_n(int n) {   // under g_bk
-    if (atomic_fetch_add(&g_pc_new, n) + n < PC_EVERY) return;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC); if (g_pc_last && now - g_pc_last < PC_GAP_NS) return;
-    int idle = 0; if (!atomic_compare_exchange_strong(&g_pc_busy, &idle, 1)) return;
-    g_pc_last = now; atomic_store(&g_pc_new, 0);
-    pthread_t th; if (pthread_create(&th, NULL, pcache_save_thread, NULL)) atomic_store(&g_pc_busy, 0); else pthread_detach(th);
+// Under g_bk. Large/slow compiles retain the 30 s paced check. A small
+// update gets a low-priority growth check after two minutes even if no more
+// pipelines appear. The opaque driver cache is written only for grown shards.
+static void pcache_made_n(int n) {
+    if (atomic_load_explicit(&g_pc_retry, memory_order_relaxed) && atomic_exchange(&g_pc_retry, 0)) n = PC_EVERY;
+    if (!n && !g_pc_schedule.since) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (n) pc_note(&g_pc_schedule, (unsigned)n, now);
+    int kind = pc_due(&g_pc_schedule, now);
+    if (!kind || atomic_exchange(&g_pc_busy, 1)) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, pcache_save_thread, (void *)(intptr_t)kind)) {
+        pc_issued(&g_pc_schedule, 0, now);   // back off but keep the work
+        atomic_store(&g_pc_busy, 0);
+    } else {
+        pc_issued(&g_pc_schedule, kind, now);
+        pthread_detach(th);
+    }
 }
 
 // ---------------- Shaders ----------------
@@ -239,6 +274,7 @@ typedef struct { int binding, slot, cb_slot, cb_off, flags; uint32_t ofw, ofk; }
 // layout holds no more descriptors than are written
 enum { TEX_ARR_MAX = 1024 };
 typedef struct { int binding, type, cbuf_slot, handle, array, separate, flags; VkFormat fmt; int samp_slot; uint8_t f1d; } rb_tex;   // fmt: an image's declared format (0: Unknown); cbuf_slot / samp_slot: the banks of the texture and sampler handles (rb_tex_read); f1d: res.json's fetch1d names its slot (tex_rows_slot)
+#include "draw_layout.h"
 enum { SH_VS, SH_PS, SH_GS, SH_TS, SH_CS, SH_MS, SH_TK };   // SH_TS tessellation; SH_MS / SH_TK NVN2's mesh and task shaders (gfx_vk_mesh.inc)
 // constant buffers a shader may bind: up to 18 of banks 0 to 17, plus NVN2's push constants (c24, DMSH_PUSH_BANK) and the uniform slots' size table (c25,
 // DMSH_CBSIZE_BANK), which the translator adds to every shader that reads a uniform slot: a binding past the cap would be dropped without a word
@@ -251,6 +287,7 @@ typedef struct {
     uint8_t nost;   // its mod and modz have no memory writes (spv_nostore.h): its rasterized draws have the fragment form make them first (vsw_pre)
     uint32_t tf_stride[4]; VkDescriptorSetLayout dsl_tf;
     int ncb, nsb, ntx, nim; rb_cbuf cb[CB_MAX]; rb_sbuf sb[16]; rb_tex tx[64], im[16];
+    draw_layout slots;   // immutable after pool extraction and array capping
     VkDescriptorSetLayout dsl;
     char vin[16];   // vertex inputs' types: 'f' float, 'u' uint, 's' int (res.json "vin")
     int vid;   // a vertex shader reading gl_VertexIndex: its draws keep their vertex numbers (bind_vbufs lo 0)
@@ -1324,6 +1361,7 @@ static vshader *sh_make(vshader *s) {   // sh_get: s new in the map, under g_shm
         for (int i = 0; i < s->ntx; i++) if (s->tx[i].array > TEX_ARR_MAX) s->tx[i].array = TEX_ARR_MAX;
         for (int i = 0; i < s->nim; i++) if (s->im[i].array > TEX_ARR_MAX) s->im[i].array = TEX_ARR_MAX;
     }
+    s->slots = draw_layout_make(s->tx, s->ntx, s->im, s->nim);
     // the set's layout: support buffer, constant buffers, storage buffers, textures, images
     VkDescriptorSetLayoutBinding b[1 + CB_MAX + 16 + 64 + 16 + 5]; uint32_t nb = 0;
     VkShaderStageFlags dst = (VkShaderStageFlags)s->vkstage | (s->modvsf ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);   // a vertex shader's fragment form reads the same set (vsf_modules)
@@ -2559,8 +2597,38 @@ static void lin_writeback(int i) {   // attachment i of the pass that ends
         if (P.snap[i] && P.snap_dst[i] == dst && P.snap_n[i] == pitch * rows) { *(lsnap_on() ? &w->snap : &w->dsnap) = P.snap[i]; w->snap_cap = P.snap_cap[i]; P.snap[i] = NULL; P.snap_cap[i] = 0; } }
     static int nlog; if (nlog++ < 4) LOG("[vk] linear render target s%llu %ux%u (format %#x) written back to guest memory after its pass", (unsigned long long)v->serial, v->w, v->h, v->desc.format);
 }
+// Look for possible temporal inputs in one present out of 300, before NDSR.
+// Under g_bk. No image reads, transitions, shader changes or retained resources.
+#include "temporal_probe.h"
+static oc_tp_probe g_temporal_probe;
+static int temporal_rg(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: return 1;
+    default: return 0;
+    }
+}
+static int temporal_candidate(const vtex *v, unsigned level) {
+    return v && v->img && !v->conv && v->type == VK_IMAGE_TYPE_2D && v->samples == VK_SAMPLE_COUNT_1_BIT &&
+        (v->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && oc_tp_matches(&g_temporal_probe, v->w, v->h, level);
+}
+static void temporal_attachments(void) {
+    if (P.layers != 1 || P.key.samples != 1 || P.w != g_temporal_probe.w || P.h != g_temporal_probe.h) return;
+    unsigned depth = 0, rg = 0, slots = 0;
+    if (P.key.depth && temporal_candidate(P.dv, P.dlv) && (P.dv->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+        depth = (unsigned)P.key.depth;
+    for (uint32_t i = 0; i < P.key.ncolor && i < 8; ++i) {
+        VkFormat f = P.key.color[i];
+        if (!temporal_rg(f) || !temporal_candidate(P.cv[i], P.clv[i])) continue;
+        if (!rg) rg = (unsigned)f;
+        slots |= 1u << i;
+    }
+    oc_tp_pass(&g_temporal_probe, depth, rg, slots);
+}
 static void rp_end(void) {
     if (!P.active) return;
+    if (g_temporal_probe.target == atomic_load_explicit(&g_presents, memory_order_relaxed) + 1) temporal_attachments();
     occl_end(); vkCmdEndRenderPass(C->cb); prof_pass_end(); P.active = 0; lsc_copy(1); if (dump_on()) dump_pass_end(); if (rdump_on()) rdump_pass_end();   // the profile's end timestamp after the pass: on a tiler the tiles' stores are part of it (a timestamp inside a pass is written per tile, and only the last tile's draws came before it)
     for (int i = 0; i < 8; i++) if (g_bcrt_pend[i].sh) {
         if (g_bcrt_pend[i].base->conv) bcd_decode(g_bcrt_pend[i].base, g_bcrt_pend[i].sh, g_bcrt_pend[i].lv, g_bcrt_pend[i].ly);   // decoded on the GPU into the image the game samples
@@ -2988,7 +3056,7 @@ static void pk_rec(const pipe_key *k, uint8_t *r) {   // a list record: head, z,
 }
 static FILE *pk_open(const char *mode) {   // <DM_PIPELINE_CACHE>.keys4 (earlier lists, .keys2 and .keys3, are removed: their keys are not made any more)
     const char *c = getenv("DM_PIPELINE_CACHE"); if (!c) return NULL; char p[700];
-    static int old; if (!old++) for (int v = 2; v <= 3; v++) { snprintf(p, sizeof p, "%s.keys%d", c, v); remove(p); }
+    for (int v = 2; v <= 3; v++) { snprintf(p, sizeof p, "%s.keys%d", c, v); remove(p); }
     snprintf(p, sizeof p, "%s.keys4", c); return fopen(p, mode); }
 // The guard against an entry whose compile never finishes (pk_guard.h): the marker <cache>.making4, which only the prewarm thread writes, and the skip list <cache>.skip4,
 // read once (pk_guard, before the first pipeline of the session) and read-only after
@@ -3080,15 +3148,19 @@ static void pk_guard_init(void) {
 }
 static void pk_guard(void) { pthread_once(&g_pkg_once, pk_guard_init); }
 static int pk_skipped(const uint8_t *r) { return g_pk_skip.n && nvn_hm_get(&g_pk_skip, r); }
+static pc_backlog g_pk_pending, g_ck_pending;
+static uint8_t g_pk_deferred[PC_RETRY_CAP][PK_REC];
+static char g_ck_deferred[PC_RETRY_CAP][17];
 static void pk_record(const pipe_key *k) {   // under g_bk
     if (k->tf) return;
     uint8_t r[PK_REC]; pk_rec(k, r);
-    if (pk_skipped(r)) return;   // not listed again when play makes it
+    if (pk_skipped(r)) return;
     if (!g_pk_listed.klen) g_pk_listed.klen = PK_REC;
     if (nvn_hm_get(&g_pk_listed, r)) return;
-    nvn_hm_put(&g_pk_listed, r, (void *)1);
-    if (!g_pk_out) { static int tried; if (tried++) return; g_pk_out = pk_open("ab"); if (!g_pk_out) return; }
-    fwrite(r, PK_REC, 1, g_pk_out); fflush(g_pk_out);
+    if (!g_pk_pending.count && pc_append(&g_pk_out, pk_open, r, PK_REC))
+        nvn_hm_put(&g_pk_listed, r, (void *)1);
+    else if (getenv("DM_PIPELINE_CACHE") && pc_defer(&g_pk_pending, g_pk_deferred, r, PK_REC) == 1 && g_pk_pending.count == 1)
+        LOG("[perf] pipeline_list graphics_deferred=1");
 }
 // The pipelines a session draws, each once, as the list's records: <DM_PIPELINE_CACHE>.met4.new while it runs. The next start keeps them made first (prewarm_thread): a
 // session goes on where the last one was saved, and the list's first PREWARM_MAX in its own order are what the device met first (the title, the first areas). Ocarina of
@@ -3326,9 +3398,10 @@ static void *pw_worker(void *arg) {
     atomic_store(&g_pw_watch, 0);
     LOG("[perf] prewarm_yields=%llu worker_delay_us=8000", (unsigned long long)atomic_load(&g_pw_yields));
     atomic_store(&g_pw_state, 2);
-    if (g_pw.ccnt > g_ck_own || g_pw.cnt > g_pk_own) vkb_pipeline_cache_save();   // the seeds' compiles in the cache file first, then their markers (one that failed would fail again)
-    if (g_pw.ccnt > g_ck_own) cs_seed_done(1);
-    if (g_pw.cnt > g_pk_own) cs_seed_done_g(1);
+    if ((g_pw.ccnt > g_ck_own || g_pw.cnt > g_pk_own) && pcache_save_min(0)) {
+        if (g_pw.ccnt > g_ck_own) cs_seed_done(1);
+        if (g_pw.cnt > g_pk_own) cs_seed_done_g(1);
+    }
     LOG("[vk] pipelines made again from the list: %d made, %d there already, %d failed, %d left out (a shader in the wrong slot) and %d (task / mesh pipelines, for a driver with "
         "mesh shaders: %d of their shaders' compute forms built here), of the first %zu of %d records, %d of them the seed's (%d repeats and %d skipped dropped: an earlier start ended in their compile); compute: %d made, "
         "%d there already or left out, %d failed, of %zu; %d entries left out as failed at an earlier start (lfail1); in %.1f s",
@@ -3352,11 +3425,24 @@ static void pk_vin_norm(uint8_t *r) {   // the vertex input is set per draw: a r
     size_t t = sizeof(pk_head) + 4 + sizeof(rp_key) - pk_tail_off();
     memset(r + t + offsetof(pipe_key, attr), 0, sizeof(((pipe_key *)0)->attr)); memset(r + t + offsetof(pipe_key, stream), 0, sizeof(((pipe_key *)0)->stream));
 }
+#include "pw_recent.h"
+static int pk_recent_norm(uint8_t *r) {
+    pk_head h;
+    memcpy(&h, r, sizeof h);
+    if (h.magic != PK_MAGIC || h.size != PK_TAIL) return 0;
+    pk_vin_norm(r);
+    return 1;
+}
 // seed: the profile's list (DM_VK_PREWARM_SEED), whose records go to g_pk_seed, so that play still appends one it meets to this device's own list (pk_record)
 static void pw_read(FILE *f, uint8_t **all, size_t *cnt, size_t *cap, int *n, int *rep, int *skip, int seed) {
     uint8_t r[PK_REC]; pk_head h;
     while (fread(r, PK_REC, 1, f) == 1) {
-        memcpy(&h, r, sizeof h); if (h.magic != PK_MAGIC || h.size != PK_TAIL) break;
+        memcpy(&h, r, sizeof h);
+        if (h.magic != PK_MAGIC || h.size != PK_TAIL) {
+            if (seed) break;   // never change the format or identity of a supplied seed
+            (*skip)++;
+            continue;          // keep valid, aligned records after a bad header
+        }
         (*n)++;
         if (seed) seed_id_add(0, r, PK_REC);
         pk_vin_norm(r);
@@ -3388,33 +3474,48 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
     uint8_t *all = NULL; size_t cnt = 0, cap = 0;
     pthread_mutex_lock(&g_bk); if (!g_pk_listed.klen) g_pk_listed.klen = PK_REC; if (!g_pk_seed.klen) g_pk_seed.klen = PK_REC; pthread_mutex_unlock(&g_bk);
     FILE *f = pk_open("rb");
-    if (f) { pw_read(f, &all, &cnt, &cap, &n, &rep, &skip, 0); fclose(f); }
-    if (rep || skip) {   // written again without the repeats and the skipped (records this session appended meanwhile are in g_pk_listed and the new file)
-        pthread_mutex_lock(&g_bk);
-        if (g_pk_out) { fclose(g_pk_out); g_pk_out = NULL; }
-        FILE *o = pk_open("wb"); if (o) { fwrite(all, PK_REC, cnt, o); fclose(o); }
-        g_pk_out = pk_open("ab");
-        pthread_mutex_unlock(&g_bk);
-    }
-    size_t own = cnt, mlast = 0, mfirst = 0;
-    {   // the pipelines the last session drew (pk_met) first in the own list, so that the first PREWARM_MAX kept made are those (a stable partition). The last session is
-        // the newest file of at least 64 records: one that ended sooner (a crash at the title, a quick look) leaves the one before
-        nvn_hmap prev = {.klen = PK_REC}; uint8_t r[PK_REC]; pk_head h; static int one = 1;
-        for (int t = 0; t < 2 && prev.n < 64; t++) {
-            if (prev.n) { free(prev.keys); free(prev.vals); memset(&prev, 0, sizeof prev); prev.klen = PK_REC; }
-            FILE *m = pk_met_open(t ? "met4" : "met4.new", "rb"); if (!m) continue;
-            while (fread(r, PK_REC, 1, m) == 1) { memcpy(&h, r, sizeof h); if (h.magic != PK_MAGIC || h.size != PK_TAIL) break; pk_vin_norm(r); if (!nvn_hm_get(&prev, r)) nvn_hm_put(&prev, r, &one); }
-            fclose(m);
-            if (!t && prev.n >= 64) { const char *c = getenv("DM_PIPELINE_CACHE"); char a[700], b[700]; snprintf(a, sizeof a, "%s.met4.new", c); snprintf(b, sizeof b, "%s.met4", c); rename(a, b); }
+    if (f) {
+        pw_read(f, &all, &cnt, &cap, &n, &rep, &skip, 0);
+        int clean = !ferror(f);
+        fclose(f);
+        if (clean && (rep || skip)) {
+            // An append from a draw racing this scan may not be in 'all'.
+            // Defer compaction in that case instead of losing the new records.
+            pthread_mutex_lock(&g_bk);
+            const char *c = getenv("DM_PIPELINE_CACHE");
+            if (c && !g_pk_out && g_pk_listed.n == cnt && cnt) {
+                char path[700]; snprintf(path, sizeof path, "%s.keys4", c);
+                int ok = pc_replace(path, all, cnt * PK_REC);
+                LOG("[perf] pipeline_list compact=%d kept=%zu repeats=%d skipped=%d", ok, cnt, rep, skip);
+            }
+            pthread_mutex_unlock(&g_bk);
         }
-        mlast = prev.n;
-        uint8_t *o = prev.n && own ? malloc(own * PK_REC) : NULL;
-        if (o) { size_t a = 0;
-            for (int pass = 0; pass < 2; pass++) for (size_t i = 0; i < own; i++) { int in = nvn_hm_get(&prev, all + i * PK_REC) != NULL; if (in != !pass) continue; memcpy(o + a++ * PK_REC, all + i * PK_REC, PK_REC); if (!pass) mfirst++; }
-            memcpy(all, o, own * PK_REC); free(o); }
-        free(prev.keys); free(prev.vals);
-        pthread_mutex_lock(&g_bk); g_pk_met_out = pk_met_open("met4.new", "wb"); pthread_mutex_unlock(&g_bk);
-        if (mlast) LOG("[vk] start-up list: %zu of the %zu pipelines the last session drew are in it, first among those kept made (%s.met4)", mfirst, mlast, getenv("DM_PIPELINE_CACHE"));
+    }
+    size_t own = cnt;
+    {   // Rank local keys only. Seeds, keep limits and worker dispatch follow as before.
+        const char *c = getenv("DM_PIPELINE_CACHE");
+        char a[700], b[700];
+        if (c && *c && strlen(c) <= sizeof a - sizeof ".met4.new") {
+            FILE *latest = pk_met_open("met4.new", "rb"), *prior = pk_met_open("met4", "rb");
+            pw_history h = pw_recent_rank(all, own, PK_REC, latest, prior, pk_recent_norm);
+            if (prior) fclose(prior);
+            if (latest) fclose(latest);
+            int record = 1;
+            if (h.latest) {
+                snprintf(a, sizeof a, "%s.met4.new", c);
+                snprintf(b, sizeof b, "%s.met4", c);
+                if (rename(a, b)) {
+                    LOG("[RED] [vk] start-up list: cannot rotate draw history, retaining the last session");
+                    record = 0;   // do not truncate the file we could not move
+                }
+            }
+            if (record) {
+                pthread_mutex_lock(&g_bk);
+                g_pk_met_out = pk_met_open("met4.new", "wb");
+                pthread_mutex_unlock(&g_bk);
+            }
+            LOG("[perf] prewarm_history local=%zu latest=%zu prior=%zu repeated=%zu", own, h.latest, h.prior, h.repeated);
+        }
     }
     const char *sd = getenv("DM_VK_PREWARM_SEED");
     if (sd && *sd && (f = fopen(sd, "rb"))) { int sn = 0, srep = 0, sskip = 0; pw_read(f, &all, &cnt, &cap, &sn, &srep, &sskip, 1); fclose(f);
@@ -4764,6 +4865,17 @@ typedef struct { int tid; treg_t r; vtex *v; uint8_t rows, lin; int8_t slot; } t
 typedef struct { const vshader *s; uint64_t gen, tok, bl; int n, cap; tc_ent *e; } tc_stage;   // gen, tok: g_vt_gen and nvn_dirty_now() when stage_textures began; bl: the slots the shader must filter itself (gfx_vk_bilin.inc)
 static tc_stage g_tc[5];   // by stage slot (tc_slot); s NULL: nothing kept
 static uint64_t g_tc_hit, g_tc_again, g_sc_hit, g_sc_made;   // elements stage_set took from stage_textures / resolved again; samplers found per ID / made or looked up
+// Only replay accesses these counters, under g_bk. DM_VK_DRAW_LAYOUT=0
+// or DM_VK_SAFE keeps the old registry walks and vertex-input path for A/B.
+static uint64_t g_layout_skips, g_vin_reused;
+static int draw_layout_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_DRAW_LAYOUT");
+        enabled = !vk_safe() && !(e && *e == '0');
+    }
+    return enabled;
+}
 static int tc_slot(int stage) { return stage == SH_VS || stage == SH_MS ? 0 : stage == SH_PS ? 1 : stage == SH_GS || stage == SH_TK ? 2 : stage == SH_CS ? 4 : 3; }   // a mesh draw has no vertex or geometry shader
 static void tc_clear(void) { for (int i = 0; i < 5; i++) g_tc[i].s = NULL; }
 #include "gfx_vk_bilin.inc"   // bilinear filtering made by the fragment shader for formats the GPU can't filter linearly (bl_entry, ps_bl_mod)
@@ -4777,9 +4889,15 @@ static void stage_textures(vshader *s) {
     int nst = nvn_stage_of(s->stage);
     if (tex_once()) {   // the entries copied under one lock, then made current outside it (an upload may wait for the GPU); kept for stage_set (tex_once)
         tc_stage *c = &g_tc[tc_slot(s->stage)]; c->s = NULL; c->n = 0;
-        uint64_t gen = g_vt_gen, tok = nvn_dirty_now(); int nel = 0;
-        for (int pass = 0; pass < 2; pass++) for (int i = 0; i < (pass ? s->nim : s->ntx); i++) { const rb_tex *t = pass ? &s->im[i] : &s->tx[i];
-            if ((t->type & 0xff) != 2) nel += t->array > 1 ? (t->array > TEX_ARR_MAX ? TEX_ARR_MAX : t->array) : 1; }
+        uint64_t gen = g_vt_gen, tok = nvn_dirty_now();
+        int nel = s->slots.images;
+        if (draw_layout_on() && !nel && !c2_check()) {
+            // No non-buffer element could read the registry. Publish an empty
+            // stage, including a cleared filtering mask, exactly as below.
+            c->bl = 0; c->gen = gen; c->tok = tok; c->s = s;
+            g_layout_skips++;
+            return;
+        }
         if (nel > c->cap) { int nc = nel > 16 ? nel : 16; tc_ent *ne = realloc(c->e, (size_t)nc * sizeof *ne); if (!ne) goto each; c->e = ne; c->cap = nc; }
         uint8_t c2buf[C2_SIZE]; const uint8_t *c2p = c2_bank(nst, c2buf); int n = 0;
         pthread_mutex_lock(&g_reg_mu);
@@ -5142,8 +5260,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             else if (!ar_alloc(sz, &b, &to)) return 0;
             bi[nbi] = (VkDescriptorBufferInfo){b, to, sz}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, SPV_TGS_BINDING, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nbi++], NULL}; }
     }
-    size_t nel = 0; for (int i = 0; i < s->ntx; i++) nel += s->tx[i].array > 1 ? (size_t)(s->tx[i].array > TEX_ARR_MAX ? TEX_ARR_MAX : s->tx[i].array) : 1;
-    for (int i = 0; i < s->nim; i++) nel += s->im[i].array > 1 ? (size_t)(s->im[i].array > TEX_ARR_MAX ? TEX_ARR_MAX : s->im[i].array) : 1;
+    size_t nel = (size_t)s->slots.all;
     // the texture and image descriptors' infos in a scratch kept from call to call, grown to nel + 1 here, before any pointer into it is in wr[], and never in the middle: a malloc
     // and a free of each per stage cost Breath of the Wild 1.6 ms a frame on the Odin 2 (30,000 calls, mostly scudo's lock atomics). One scratch serves because stage_set is
     // the replay's alone: its callers (vk_draw, tf_capture, vk_dispatch) run only in mtl_exec, between mtl_sub_begin and mtl_sub_commit under g_bk, nothing it calls reaches
@@ -5156,7 +5273,10 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
            ii = g_ii; bvs = g_bvs; }   // (no early return past here but ds_moved's below, which frees them)
     const tc_stage *tc = NULL; int ci = 0;   // the elements stage_textures resolved (tex_once), taken once
     if (tex_once()) { tc_stage *c = &g_tc[tc_slot(s->stage)]; if (c->s == s) tc = c; c->s = NULL; }
-    pthread_mutex_lock(&g_reg_mu);
+    // Dynamic handles and samplers are still read under the lock on every
+    // non-empty stage. Both loops are empty on the unlocked path.
+    int lock_slots = s->ntx || s->nim || !draw_layout_on();
+    if (lock_slots) pthread_mutex_lock(&g_reg_mu); else g_layout_skips++;
     for (int i = 0; i < s->ntx; i++) {
         const rb_tex *t = &s->tx[i]; int cnt = t->array > 1 ? (t->array > TEX_ARR_MAX ? TEX_ARR_MAX : t->array) : 1;
         if (t->array > TEX_ARR_MAX) RED_ONCE(92, "texture array of %d elements: the first %d are bound", t->array, TEX_ARR_MAX);
@@ -5230,6 +5350,12 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             if (v) { v->gpu_w = 1; v->last_w = atomic_load(&g_presents); ws_note(v, &ri->t); }   // an image slot: the shader may store to it (gfx_vk_evict.inc; ws_note)
             if (v && s->upsq && !g_upsq_dst) g_upsq_dst = v;   // a listed upscaler's output (gfx_vk_upsq.inc)
             if (v) { iv = storage_view(v, ri->has_v ? &ri->v : NULL, vt, t->fmt); if (!iv) g_bind_bad = 1; }
+            // Binding a storage image alone does not establish that the shader wrote it.
+            if (iv && s->stage == SH_CS && v->last_w + 1 == g_temporal_probe.target && vt == VK_IMAGE_VIEW_TYPE_2D) {
+                VkFormat fmt = t->fmt ? t->fmt : v->fmt;
+                unsigned level = ri->has_v && ri->v.set_levels ? ri->v.base_level : 0;
+                if (temporal_rg(fmt) && temporal_candidate(v, level)) oc_tp_storage(&g_temporal_probe, (unsigned)fmt);
+            }
             if (iv && v->fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && s->stage == SH_CS) { if (t->binding < 64) g_e5_need |= 1ull << t->binding; else g_bind_bad = 1; }   // its pipeline packs RGB9E5 there (cpipe_e5)
             if (!iv) iv = dummy_storage(vt, t->fmt);
             if (bcs) bc_addf(" | image b%d[%d] type %#x tid %d: %s s%llu %ux%ux%u, %u layers, vk format %d, usage %#x", t->binding, e, t->type, tid, v ? "" : ri ? "registered, no image (a stand-in)," : "unregistered (a stand-in),",
@@ -5240,7 +5366,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         if (tbuf) { wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &bvs[nbv]}; nbv += cnt; }
         else { wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[nii], NULL, NULL}; nii += cnt; }
     }
-    pthread_mutex_unlock(&g_reg_mu);
+    if (lock_slots) pthread_mutex_unlock(&g_reg_mu);
     // a vt_get above synced and closed the draw's chunk (ds_moved): the sets of its earlier stages came from that chunk, whose completion may have handed them out again or
     // reset its pools (past g_ds_cap: the sets freed), so nothing is taken or written; the caller takes every stage's again from the chunk recorded now. Nothing past here
     // closes a chunk (ds_get only takes cur(), the chunk dseq names)
@@ -5400,6 +5526,15 @@ static void bf_vbuf(VkCommandBuffer c, uint32_t i, VkBuffer b, VkDeviceSize o) {
 static uint64_t g_vi_set, g_vi_same;   // vkCmdSetVertexInputEXT calls made / left out
 static void vin_set(VkCommandBuffer c, const vshader *vs) {
     if (!g_vin_dyn) return;
+    // BF_VI is cleared on a new pipeline, pass or command buffer. The
+    // shader and tracked generation cover vertex formats, strides and
+    // divisors. Never elide vertex buffer resolution or the actual draw.
+    static draw_vin_stamp stamp;
+    int shadow = bf_cb(c);
+    if (draw_vin_repeated(&stamp, vs, g_pso_gen, shadow && (g_bf.ok & BF_VI),
+                          draw_layout_on() && pso_memo_on())) {
+        g_vi_same++; g_vin_reused++; return;
+    }
     VkVertexInputBindingDescription2EXT b[32]; VkVertexInputAttributeDescription2EXT a[16]; uint32_t nb = 0, na = 0, used = 0, inrate = 0;
     uint32_t vin = vs ? vs->io_in : 0;
     for (int i = 0; i < 16; i++) {
@@ -5429,7 +5564,7 @@ static void vin_set(VkCommandBuffer c, const vshader *vs) {
         b[nb++] = (VkVertexInputBindingDescription2EXT){VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, NULL, (uint32_t)s, D.stream[s].stride,
             dv ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX, dv > 1 && g_divisor ? dv : 1}; }
     (void)inrate;
-    if (bf_cb(c) && (g_bf.ok & BF_VI) && g_bf.vnb == nb && g_bf.vna == na && !memcmp(g_bf.vib, b, nb * sizeof *b) && !memcmp(g_bf.via, a, na * sizeof *a)) { g_vi_same++; return; }
+    if (shadow && (g_bf.ok & BF_VI) && g_bf.vnb == nb && g_bf.vna == na && !memcmp(g_bf.vib, b, nb * sizeof *b) && !memcmp(g_bf.via, a, na * sizeof *a)) { g_vi_same++; return; }
     rec_set_vin(c, nb, b, na, a); g_vi_set++;
     g_bf.vnb = nb; g_bf.vna = na; memcpy(g_bf.vib, b, nb * sizeof *b); memcpy(g_bf.via, a, na * sizeof *a); g_bf.ok |= BF_VI;
 }
@@ -5759,7 +5894,9 @@ static void draw_view(vshader *const sh[4], const p_draw_idx *di, int vtx) {   /
         if (a.fmt && fwd_early()) { if (seen >> a.stream & 1) continue; seen |= 1u << a.stream; }   // each stream once (stream_fwd)
         if (a.fmt && !stream_fwd(sh[0], a.stream, &fb, &fo)) { uintptr_t sl, sh_; stream_rng(a.stream, &sl, &sh_); RNG(sl, sh_ - sl); } } }
     K = 'i'; if (di && di->ibuf) RNG(di->ibuf, (uint64_t)(di->count > 0 ? di->count : 0) * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4) + 4);
+    int need_buffer_slots = !draw_layout_on();
     for (int k = 0; k < 4; k++) { const vshader *s = sh[k]; if (!s) continue; int nst = nvn_stage_of(s->stage); KS = (signed char)k;
+        need_buffer_slots |= draw_buffer_lookup(s->slots, s->tbrows);
         if (!tbuf_range_on()) { for (int i = 0; i < s->ntx; i++) if ((s->tx[i].type & 0xff) == 2) { g_vs = 5; cpu_view(); return; }
                                 for (int i = 0; i < s->nim; i++) if ((s->im[i].type & 0xff) == 2) { g_vs = 6; cpu_view(); return; } }
         ubf_memo_t *um = &g_ubf[k]; um->s = s; um->seq = C ? C->seq : 0; um->nwb = g_fwd_nwb; memset(um->r, -1, sizeof um->r);
@@ -5785,7 +5922,11 @@ static void draw_view(vshader *const sh[4], const p_draw_idx *di, int vtx) {   /
             const p_bind_buf *g = &D.ubo[nst][sb->cb_slot - 3]; uint64_t ad; uint32_t sz;
             if (g->addr && off + 12 <= g->size) { memcpy(&ad, (const void *)(uintptr_t)(g->addr + off), 8); memcpy(&sz, (const void *)(uintptr_t)(g->addr + off + 8), 4); int sw = sb_w(s, sb); if (!(sw && ofw_ok(sb, cs, ad, sz))) FWD(sb_fwd, ad, sz, sw); } } }
     // buffer textures (t) and images (m): their handles may sit in the game's uniform buffers too (landed above), and their memory is the registry entry each names
-    if (tbuf_range_on()) { pthread_mutex_lock(&g_reg_mu);
+    // Skip the entire walk only if no stage has any buffer texture or
+    // image, including the 2D slots known at runtime to read buffer rows.
+    int check_buffers = tbuf_range_on();
+    if (check_buffers && !need_buffer_slots) g_layout_skips++;
+    if (check_buffers && need_buffer_slots) { pthread_mutex_lock(&g_reg_mu);
         for (int k = 0; k < 4; k++) { const vshader *s = sh[k]; if (!s) continue; int nst = nvn_stage_of(s->stage); KS = (signed char)k;
             for (int pass = 0; pass < 2; pass++) for (int i = 0; i < (pass ? s->nim : s->ntx); i++) { const rb_tex *t = pass ? &s->im[i] : &s->tx[i];
                 // a buffer texture read as rows (tex_rows_slot) is uploaded from guest memory when its pages change (gfx_vk.c vt_get_): a write to it still pending lands
@@ -6216,14 +6357,35 @@ static nvn_hmap g_ck_seed = {.klen = 16};   // the seed's keys, apart, so that p
 static FILE *ck_open(const char *mode) { const char *c = getenv("DM_PIPELINE_CACHE"); if (!c) return NULL; char p[700]; snprintf(p, sizeof p, "%s.ckeys1", c); return fopen(p, mode); }
 static void ck_record(const char *key) {   // under g_bk: a compute pipeline play made, listed once
     if (nvn_hm_get(&g_ck_listed, key)) return;
-    nvn_hm_put(&g_ck_listed, key, (void *)1);
-    if (!g_ck_out) { static int tried; if (tried++) return; g_ck_out = ck_open("a"); if (!g_ck_out) return; }
-    fprintf(g_ck_out, "%.16s\n", key); fflush(g_ck_out);
+    char r[17]; memcpy(r, key, 16); r[16] = '\n';
+    if (!g_ck_pending.count && pc_append(&g_ck_out, ck_open, r, sizeof r))
+        nvn_hm_put(&g_ck_listed, key, (void *)1);
+    else if (getenv("DM_PIPELINE_CACHE") && pc_defer(&g_ck_pending, g_ck_deferred, r, sizeof r) == 1 && g_ck_pending.count == 1)
+        LOG("[perf] pipeline_list compute_deferred=1");
+}
+// At most one record per journal per present after an outage. A retry that
+// races the loader may already have a complete record in the on-disk list.
+static void pc_retry_lists(void) {
+    if (pc_retry_due(&g_pk_pending)) {
+        const uint8_t *r = g_pk_deferred[g_pk_pending.head];
+        int ok = nvn_hm_get(&g_pk_listed, r) != NULL;
+        if (!ok && (ok = pc_append(&g_pk_out, pk_open, r, PK_REC))) nvn_hm_put(&g_pk_listed, r, (void *)1);
+        pc_retried(&g_pk_pending, ok);
+        if (!g_pk_pending.count) LOG("[perf] pipeline_list graphics_restored=1 dropped=%u", g_pk_pending.dropped);
+    }
+    if (pc_retry_due(&g_ck_pending)) {
+        const char *r = g_ck_deferred[g_ck_pending.head];
+        int ok = nvn_hm_get(&g_ck_listed, r) != NULL;
+        if (!ok && (ok = pc_append(&g_ck_out, ck_open, r, 17))) nvn_hm_put(&g_ck_listed, r, (void *)1);
+        pc_retried(&g_ck_pending, ok);
+        if (!g_ck_pending.count) LOG("[perf] pipeline_list compute_restored=1 dropped=%u", g_ck_pending.dropped);
+    }
 }
 static int ck_read(FILE *f, char **keys, size_t *n, size_t *cap, int seed) {   // a list's keys not listed yet, appended to *keys (17 bytes each); → the keys it held
     char line[64]; int got = 0;
     while (fgets(line, sizeof line, f)) {
-        if (strcspn(line, "\r\n") != 16) continue;
+        if (strcspn(line, "\r\n") != 16 || (!seed && line[16] != '\n')) continue;
+        if (strspn(line, "0123456789abcdefABCDEF") != 16) continue;
         line[16] = 0; got++;
         if (seed) seed_id_add(1, line, 16);
         pthread_mutex_lock(&g_bk);
@@ -6248,10 +6410,18 @@ static size_t ck_load(char **keys) {   // this device's list, then the seed's ke
 }
 static cpipe_t *cpipe_get(vshader *s) {
     cpipe_t *cp = nvn_hm_get(&g_cpipes, &s);
-    if (cp && !cp->p && cp->ev) { cp->ev = 0; g_ph_back[1]++; cp = cpipe_make(s, cp, &s->mod); if (cp) cp->last = atomic_load(&g_presents); return cp; }   // destroyed unbound: made again (gfx_vk_pheavy.inc)
+    if (cp && !cp->p && cp->ev) {
+        cp->ev = 0; g_ph_back[1]++; cp = cpipe_make(s, cp, &s->mod);
+        if (cp) { cp->last = atomic_load(&g_presents); pcache_made_n(t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1); }
+        return cp;
+    }
     if (cp) return cp->p ? cp : NULL;
     cp = calloc(1, sizeof *cp); nvn_hm_put(&g_cpipes, &s, cp);
-    cpipe_t *r = cpipe_make(s, cp, &s->mod); if (r && !s->memu) ck_record(s->key);   // listed for the next start's prewarm
+    cpipe_t *r = cpipe_make(s, cp, &s->mod);
+    if (r) {
+        if (!s->memu) ck_record(s->key);
+        pcache_made_n(t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1);
+    }
     return r;
 }
 // The compute pipeline whose storage images at the bindings of mask are E5B9G9R9 textures bound through R32_UINT views (stage_set's g_e5_need): its module packs RGB9E5 there
@@ -6265,7 +6435,9 @@ static cpipe_t *cpipe_e5(vshader *s, uint64_t mask) {
     lmod *m = lm_new_e(p, 0, 0, mask, s->bmap, NULL);
     cpipe_t *cp = calloc(1, sizeof *cp); if (!cp) return NULL;
     s->cpe5[slot] = cp; s->e5[slot] = mask; if (!m) return NULL;   // kept with no pipeline: not tried again
-    return cpipe_make(s, cp, &m);
+    cpipe_t *r = cpipe_make(s, cp, &m);
+    if (r) pcache_made_n(t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1);
+    return r;
 }
 static cpipe_t *cpipe_make(vshader *s, cpipe_t *cp, lmod **mod) {
     const char *pbk[4] = {s->key, NULL, NULL, NULL};

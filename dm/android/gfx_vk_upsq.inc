@@ -289,6 +289,13 @@ static int upsq_run(const vshader *sh) {
     if (s->fmt != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 || d->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32) {   // not the NDSR networks' square-root input
         if (sh->upsq == 1) RED_ONCE(128, "upscaler replacement: input format %d and output format %d are not the pair it decodes (E5B9G9R9 square-root colour in, B10G11R11 out): the network runs", s->fmt, d->fmt);
         return 0; }
+    uint64_t probe_frame = atomic_load_explicit(&g_presents, memory_order_relaxed) + 1;
+    oc_tp_stats probe;
+    if (oc_tp_finish(&g_temporal_probe, probe_frame, s->w, s->h, &probe))
+        LOG("[perf] temporal_probe frame=%llu scene=%ux%u output=%ux%u passes=%u depth_passes=%u first_depth_vk=%u "
+            "rg_passes=%u first_rg_vk=%u rg_slot_mask=%u paired_passes=%u cs_rg_binds=%u first_cs_vk=%u motion=unknown jitter=unknown",
+            (unsigned long long)probe_frame, s->w, s->h, d->w, d->h, probe.passes, probe.depth, probe.first_depth_fmt,
+            probe.rg, probe.first_rg_fmt, probe.rg_slots, probe.paired, probe.cs_rg, probe.first_cs_fmt);
     atomic_store(&g_up_size[0], s->w); atomic_store(&g_up_size[1], s->h); atomic_store(&g_up_size[2], d->w); atomic_store(&g_up_size[3], d->h);
     static uint32_t said_sw, said_sh; if (said_sw != s->w || said_sh != s->h) { said_sw = s->w; said_sh = s->h;   // (each new scene size: which network takes it, whatever runs)
         LOG("[vk] upscaler network %s (%s): s%llu %ux%u (vk%d) to s%llu %ux%u (vk%d)", sh->key, sh->upsq == 1 ? "listed" : "by its interface",

@@ -3556,12 +3556,37 @@ static uint64_t hint_gpu_end(uint64_t tk, uint64_t from, uint64_t paced) {
     memmove(g_hpf, g_hpf + i, (size_t)(g_hpf_n - i) * sizeof *g_hpf); g_hpf_n -= i;
     return w;
 }
+// A draw-heavy window next to stage_window's CPU/GPU distributions.
+// Sample the replay's own totals under g_bk at present, never time a draw
+// individually. Pipeline creation time includes parallel workers, so is
+// aggregate driver time, not a stall duration or part of frame time to add.
+static void draw_window(uint64_t present) {
+    static uint64_t prev, peak, start, draws0, passes0, skips0, vin0, waits0, builds0, ns0;
+    uint64_t draws = g_draws - prev;
+    prev = g_draws;
+    if (draws > peak) peak = draws;
+    if (present - start < 300) return;
+    uint64_t waits = g_view_cur + g_view_fly;
+    uint64_t builds = atomic_load(&g_pso_made) + atomic_load(&g_cpso_made);
+    uint64_t ns = atomic_load(&g_pso_ns) + atomic_load(&g_cpso_ns);
+    LOG("[perf] draw_window present=%llu frames=%llu draws_avg=%.1f draws_peak=%llu passes_avg=%.1f "
+        "registry_locks_avoided=%llu vertex_layout_reused=%llu pending_waits=%llu pipeline_count=%llu pipeline_total_ms=%.2f",
+        (unsigned long long)present, (unsigned long long)(present - start),
+        (double)(g_draws - draws0) / (present - start), (unsigned long long)peak,
+        (double)(g_passes - passes0) / (present - start),
+        (unsigned long long)(g_layout_skips - skips0), (unsigned long long)(g_vin_reused - vin0),
+        (unsigned long long)(waits - waits0), (unsigned long long)(builds - builds0), (double)(ns - ns0) / 1e6);
+    peak = 0; start = present; draws0 = g_draws; passes0 = g_passes; skips0 = g_layout_skips;
+    vin0 = g_vin_reused; waits0 = waits; builds0 = builds; ns0 = ns;
+}
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     bk_lock_fg();
     { unsigned k = g_tl_np++ & 15; g_tl_pres[k].pres = tl_now(); g_tl_pres[k].pace0 = g_tl_pres[k].pace1 = 0; g_tl_pres[k].seq = g_seq; }   // (the timeline)
     apw_rec_drain();   // waited and needed pipelines built in the background since the last present: into the device's list (gfx_vk_draw.inc)
+    pc_retry_lists();
     pcache_made_n(0);   // the driver's cache file, when a request for it came inside the gap after the last write (gfx_vk_draw.inc)
     vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
+    draw_window(atomic_load(&g_presents) + 1);
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass

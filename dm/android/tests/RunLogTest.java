@@ -22,6 +22,11 @@ public final class RunLogTest {
         String prefix = "[  34.567] [dm] ";
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
+                "[perf] pipeline_save paced=0 ok=1 ms=25.7",
+                "[perf] pipeline_list graphics_restored=1 dropped=0",
+                "[perf] prewarm_history local=200 latest=100 prior=110 repeated=77",
+                "[perf] temporal_probe frame=100 scene=1280x720 output=1920x1080 passes=81 depth_passes=34 first_depth_vk=126 rg_passes=1 first_rg_vk=83 rg_slot_mask=4 paired_passes=1 cs_rg_binds=0 first_cs_vk=0 motion=unknown jitter=unknown",
+                "[perf] draw_window present=300 frames=300 draws_avg=987.4 draws_peak=2012 passes_avg=211.3 registry_locks_avoided=12345 vertex_layout_reused=1024 pending_waits=100 pipeline_count=64 pipeline_total_ms=87.20",
                 "[perf] driver=system fps=10.06",
                 "[perf] bind_frames=300 bind_pairs=140 bind_other_draws=160 c2_full_fills=17",
                 "[perf] rec_group_frames=300 barriers=900 barriers_folded=4 small_groups=256 read_updates_saved=983",
