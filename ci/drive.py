@@ -68,10 +68,30 @@ if 'package:'+drive in shell('pm','list','packages',drive).splitlines():
     assert any('android.intent.action.SEND' in line and drive in line and 'text/plain' in line for line in launch.splitlines()),[s[:190] for s in launch.splitlines() if 'android.intent.action.SEND' in s][-3:]
     assert 'FATAL EXCEPTION' not in adb('logcat','-d','-b','crash')
     print('PASS: Drive accepted the text/plain ACTION_SEND intent on the empty AVD')
+    # Leave the share/account task before disabling Drive. While it is
+    # closing, am start -W can return the resolver instead of the app.
+    shell('input','keyevent','KEYCODE_HOME')
+    time.sleep(2)
     shell('am','force-stop',drive)
-    shell('pm','disable-user','--user','0',drive)
     shell('am','force-stop',pkg)
-    start()
+    shell('pm','disable-user','--user','0',drive)
+    assert 'package:'+drive in shell('pm','list','packages','-d',drive).splitlines()
+    shell('input','keyevent','KEYCODE_HOME')
+    time.sleep(2)
+    for attempt in range(3):
+        start()
+        active=[l for l in shell('dumpsys','window').splitlines() if 'mCurrentFocus=' in l]
+        print('Fallback test focus',active)
+        assert 'FATAL EXCEPTION' not in adb('logcat','-d','-b','crash')
+        if any(component in l for l in active): break
+        if attempt==2: raise AssertionError('Launcher did not resume')
+        time.sleep(2)
+    wait('Choose game file','Export logs')
 click()
-assert 'documentsui' in shell('dumpsys','window').lower(),list(view())[:16]
+for _ in range(8):
+    focused=[l for l in shell('dumpsys','window').splitlines() if 'mCurrentFocus=' in l]
+    if any('documentsui' in l.lower() for l in focused):break
+    time.sleep(.5)
+else: raise AssertionError(focused)
+assert 'FATAL EXCEPTION' not in adb('logcat','-d','-b','crash')
 print('PASS: No Drive handler, local file picker opened')
