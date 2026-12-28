@@ -55,14 +55,18 @@ static void nvn_ft_poll(void) {}
 static void gfx_enter(void) {}
 static void gfx_leave(void) {}
 static void mtl_prepare(void) {}
-static void mtl_queue_activate(uint64_t serial) { assert(serial == 77); }
+static void mtl_queue_activate(uint64_t serial) { assert(serial == 77 || serial == 79); }
 static void mtl_set_queue_origin_lower_left(int origin) { (void)origin; }
 static void mtl_sub_begin(void) {}
 static _Atomic uint64_t submitted;
 static uint64_t mtl_sub_commit(void) { return ++submitted; }
 static uint64_t mtl_last_fence(void) { return submitted; }
-static uint64_t mtl_completed_fence(void) { return submitted; }
-static int mtl_wait(uint64_t f, uint64_t timeout) { (void)timeout; return f <= submitted; }
+static _Atomic uint64_t hold_fence;
+static uint64_t mtl_completed_fence(void) {
+    uint64_t cap = hold_fence;
+    return cap ? cap - 1 : submitted;
+}
+static int mtl_wait(uint64_t f, uint64_t timeout) { (void)timeout; return f <= mtl_completed_fence(); }
 #include "../../gfx/nvn/nvn_queue.inc"
 
 void *objc_autoreleasePoolPush(void) { return NULL; }
@@ -106,6 +110,14 @@ void mtl_exec(const uint8_t *handle) {
         pthread_cond_signal(&changed);
         while (!proceed) pthread_cond_wait(&changed, &gate);
         pthread_mutex_unlock(&gate);
+    }
+    op_hdr h;
+    memcpy(&h, handle, sizeof h);
+    if (h.op == OP_SIGNAL_EVENT) {
+        assert(h.size == 24);
+        memcpy(&h, handle + 24, sizeof h);
+        assert(h.op == OP_END);
+        return;
     }
     const records *r = (const records *)handle;
     ++seen;
@@ -207,6 +219,65 @@ static void test_queue_waits(queue_t *q) {
     nvn_sync_release(&done);
 }
 
+// Another queue must still be able to resolve a wait by issuing an exact
+// write. Its explicit fence and the waiter's tail retain the same physical
+// dependency even before the backend makes the write visible.
+static void test_handoff(queue_t *reader) {
+    queue_t writer = {.serial=79};
+    _Atomic uint32_t word = 0;
+    sync_t explicit_fence = {0}, tail = {0};
+    struct {
+        op_hdr header;
+        uintptr_t event;
+        uint32_t mode, value;
+        op_hdr end;
+    } wait = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word, 0, 42, {OP_END, 8}};
+    struct {
+        op_hdr header;
+        uintptr_t event;
+        uint32_t mode, value;
+        op_hdr fence;
+        uintptr_t sync;
+        op_hdr end;
+    } signal = {{OP_SIGNAL_EVENT, 24}, (uintptr_t)&word, 0, 42,
+                {OP_FENCE_SYNC, 16}, (uintptr_t)&explicit_fence, {OP_END, 8}};
+    uint64_t read = (uintptr_t)&wait, write = (uintptr_t)&signal;
+    uint64_t next = submitted + 1;
+    hold_fence = next;
+    unsigned start = short_parks;
+    nvn_queue_submit(reader, 1, &read);
+    nvn_queue_fence(reader, &tail);
+    wait_for_park(&short_parks, start);
+    nvn_queue_test_hold(1);
+    nvn_queue_submit(&writer, 1, &write);
+    pthread_mutex_lock(&nq_mu);
+    nq_job *j = nq_get(&writer)->first;
+    assert(j->first->kind == NQ_COMMANDS);
+    nq_node *f = j->first->next;
+    if (!nq_handoff) {
+        assert(f->kind == NQ_FENCE && f->receipt->refs == 1);
+        f = f->next;
+    }
+    assert(f == j->last && f->kind == NQ_FENCE && f->receipt->refs == 2);
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_test_hold(0);
+    uint64_t a = 0, b = 0;
+    pthread_mutex_lock(&nq_mu);
+    while (!nq_sync_encoded(&explicit_fence, &a) || !nq_sync_encoded(&tail, &b))
+        pthread_cond_wait(&nq_cv, &nq_mu);
+    pthread_mutex_unlock(&nq_mu);
+    assert(a == next && b == next && submitted == next && word == 0);
+    assert(!nvn_sync_wait(&explicit_fence, 0) && !nvn_sync_wait(&tail, 0));
+    nvn_event_publish_gpu((volatile uint32_t *)&word, 0, 42, next);
+    hold_fence = 0;
+    nvn_queue_gpu_progress();
+    assert(word == 42 && nvn_sync_wait(&tail, 0) && nvn_sync_wait(&explicit_fence, 0));
+    nvn_sync_release(&tail);
+    nvn_sync_release(&explicit_fence);
+    nvn_queue_forget(&writer);
+    puts("PASS: NVN cross-queue signal turn retains explicit and dependent physical fences");
+}
+
 int main(void) {
     alarm(20);   // a lock regression must fail rather than hang the runner
     queue_t q = {.serial = 77};
@@ -249,6 +320,7 @@ int main(void) {
     nvn_sync_release(&fence);
     assert(seen == JOBS && submitted == JOBS && !pins && releases == JOBS);
     test_queue_waits(&q);
+    test_handoff(&q);
     nvn_queue_forget(&q);
     puts("PASS: Android NVN capture during stalled replay, ordered snapshots, pins and fences");
 }

@@ -1,8 +1,8 @@
-# Ocarina Android · 1.10
+# Ocarina Android · 1.11
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.10/ocarina-native-z-1.10.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.10) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.11/ocarina-native-z-1.11.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.11) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.09에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.10에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.11 변경 사항
+
+- NVN 이벤트 처리에서 외부 대기가 없는 임시 펜스의 할당과 불필요한 알림을 줄였습니다. 여러 큐 사이의 실행 순서와 게임이 요청한 동기화는 유지합니다.
+- 레이어가 많은 2D 텍스처는 한 레이어의 여러 해상도 단계를 함께 복사합니다. 조건에 맞는 큰 배열에만 보조 스레드를 하나 더 사용합니다.
+- ARM64에서 자주 쓰는 Vulkan 디스크립터 갱신 명령의 복사 비용을 줄였습니다.
+- 내보내는 로그에 이벤트 대기 시간, 텍스처 작업 분담량, 명령 복사 경로 사용량을 추가했습니다.
+
+해상도, 업스케일링, FXAA, 프레임 생성과 기존 설정은 유지됩니다. Y700 4세대에서의 프레임 변화는 아직 측정하지 않았습니다.
 
 ## 1.10 변경 사항
 
@@ -197,7 +206,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.10](https://github.com/Zbes/ocarina-native/releases/download/1.10/ocarina-native-z-1.10.apk). Install over versions 0.1 through 1.09 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.11](https://github.com/Zbes/ocarina-native/releases/download/1.11/ocarina-native-z-1.11.apk). Install over versions 0.1 through 1.10 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+In 1.11 NVN signals avoid private fence allocations while retaining queue order. Eligible large 2D texture arrays share CPU work across layers and process the mip chain together. ARM64 uses a shorter packing path for common Vulkan descriptor writes. Diagnostic logs report wait times and work distribution. Graphics and frame generation settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 
 In 1.10 the replay worker adapts its wait interval to how mapped events complete. Slow uploads with major faults can trigger limited background file read-ahead. A lightly queued GPU can prompt an earlier Vulkan recorder wake. Adaptive frame generation remembers recent unsuccessful trials under similar load. Resolution, filtering and saved preferences are unchanged. Frame rates depend on the device and scene.
 

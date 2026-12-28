@@ -10,7 +10,7 @@ if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     ln -s /usr/include/vk_video "$tmp/include/vk_video"
 fi
 flags=(-pthread -std=c11 -O2 -Wall -Wextra -Werror)
-for t in c2_rows rec_group rec_feed fg_retry stage_window submit_stats nvn_caller nvn_replay fg_present fg_fence_wait draw_dynamic pc_journal pw_recent pw_load draw_layout temporal_probe; do
+for t in c2_rows rec_group rec_feed rec_pack fg_retry stage_window submit_stats nvn_caller nvn_replay fg_present fg_fence_wait draw_dynamic pc_journal pw_recent pw_load draw_layout temporal_probe; do
     src="dm/android/tests/t_$t.c"
     cc "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie "$src" -lm -o "$tmp/$t"
     "$tmp/$t"
@@ -35,7 +35,9 @@ fi
 overlap=(-std=gnu11 -O2 -pthread -Idm/gfx/nvn/include dm/android/tests/t_nvn_overlap.c dm/gfx/nvn/nvn_capture.c)
 cc "${overlap[@]}" -o "$tmp/overlap"
 timeout 30 "$tmp/overlap"
+DM_NVN_EVENT_HANDOFF=0 timeout 30 "$tmp/overlap"
 if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     aarch64-linux-gnu-gcc -static "${overlap[@]}" -o "$tmp/arm-overlap"
     timeout 60 qemu-aarch64 "$tmp/arm-overlap"
+    DM_NVN_EVENT_HANDOFF=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
 fi

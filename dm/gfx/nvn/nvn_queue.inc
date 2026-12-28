@@ -22,11 +22,15 @@ typedef struct nq_node {
     tex_t texture; double period; int crop[4];
 #if DM_ANDROID
     union { uint64_t queued_ns; uintptr_t mapped_word; };  // NQ_PRESENT or NQ_EVENT
-    uint64_t queued_epoch;
+    union { uint64_t queued_epoch; uint64_t mapped_wait_ns; };
 #endif
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
-typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame; uint64_t seq; struct nq_job *live_prev, *live_next; } nq_job;
+typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame; uint64_t seq; struct nq_job *live_prev, *live_next;
+#if DM_ANDROID
+    int signal_turn;
+#endif
+} nq_job;
 // DroidPlay Core: every job from its creation to its end, in creation order, so the first-touch list (hle_nvn.c ft_del) knows when no job made before a texture's Finalize can
 // still name it. Queues are replayed round-robin and a parked one waits, so a job made later can end first: the oldest live job says it, not the one replaying. A job is
 // listed before its commands are flattened, where it copies the texture objects they name. nq_live_mu is a leaf lock: nothing else is taken while it is held
@@ -72,6 +76,24 @@ static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;   // client receipts
 static pthread_cond_t nq_ready_cv = PTHREAD_COND_INITIALIZER;   // single worker
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
+#if DM_ANDROID
+// Set once before publishing the worker. Callback state is under nq_mu.
+static int nq_handoff;
+static nq_node *nq_single_park;
+static uint64_t nq_single_published;
+static unsigned nq_park_reasons;
+#endif
+// Move a consumed turn to the back, including a post-signal bookkeeping turn.
+static void nq_rotate(nq_queue *q) {
+    if (!q->next) return;
+    nq_queue **link=&nq_queues;
+    while (*link!=q) link=&(*link)->next;
+    *link=q->next;
+    nq_queue *tail=nq_queues;
+    while (tail->next) tail=tail->next;
+    tail->next=q;
+    q->next=NULL;
+}
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
 // The last GPU write of each event word not yet landed: its submission's fence, and for a WRITE signal the value it leaves (exact). A wait the queued value satisfies needs no
 // completion: its continuation is encoded after the writer's on the one ordered Metal queue, as the next submission of one NVN queue is, and memory the writer's completion lands
@@ -105,7 +127,13 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
 void nvn_queue_gpu_progress(void) {
     pthread_mutex_lock(&nq_mu); uint64_t done=mtl_completed_fence(); nq_event_write **p=&nq_event_writes;
     while(*p) { nq_event_write *w=*p; if(w->fence<=done) { *p=w->next; free(w); } else p=&w->next; }
-    pthread_cond_signal(&nq_ready_cv); pthread_mutex_unlock(&nq_mu);
+    // A plain mapped write can still need a progress wake even if no
+    // explicit event callback ran. Preserve it for every mapped sleeper.
+#if DM_ANDROID
+    if (!nq_handoff || (nq_park_reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT)))
+#endif
+        pthread_cond_signal(&nq_ready_cv);
+    pthread_mutex_unlock(&nq_mu);
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
@@ -115,9 +143,19 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
     // Latch waits already reached: a subsequent signal must not erase a release.
     for(nq_queue *q=nq_queues;q;q=q->next) if(q->first && q->first->first) {
         nq_node *n=q->first->first;
-        if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
+        if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) {
+            n->event=NULL;
+            n->wait_fence=gpu_fence;
+#if DM_ANDROID
+            if (n == nq_single_park) nq_single_published=now_ns();
+#endif
+        }
     }
-    pthread_cond_signal(&nq_ready_cv); pthread_mutex_unlock(&nq_mu);
+#if DM_ANDROID
+    if (!nq_handoff || (nq_park_reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT)))
+#endif
+        pthread_cond_signal(&nq_ready_cv);
+    pthread_mutex_unlock(&nq_mu);
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
@@ -147,6 +185,11 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)s->mapped_gpu, (unsigned long long)s->mapped_ordered,
         (unsigned long long)s->mapped_scan, (unsigned long long)s->mapped_scan_timeout,
         (unsigned long long)s->mapped_fast, (unsigned long long)s->mapped_relaxed);
+    LOG("[perf] event_handoff frame=%llu signal_turns_saved=%llu api_park_ms=%.3f gpu_park_ms=%.3f "
+        "ordered_park_ms=%.3f scan_park_ms=%.3f wake_count=%llu wake_us=%.1f",
+        (unsigned long long)frame, (unsigned long long)s->turns_saved,
+        s->mapped_api_ns*ms, s->mapped_gpu_ns*ms, s->mapped_ordered_ns*ms, s->mapped_scan_ns*ms,
+        (unsigned long long)s->wake_count, s->wake_count ? s->wake_ns*1e-3/s->wake_count : 0.0);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -202,7 +245,19 @@ static void *nq_worker(void *unused) {
             unsigned mapped_count=0;
 #endif
             for(q=nq_queues;q;q=q->next) {
-                j=q->first; if(!j) continue; n=j->first;
+                j=q->first; if(!j) continue;
+#if DM_ANDROID
+                // This turn used to publish a receipt held only by an
+                // internal NQ_FENCE. Keep round-robin position, including
+                // at the end of a job. No client can observe that receipt.
+                if(j->signal_turn) {
+                    j->signal_turn=0;
+                    nq_rotate(q);
+                    ++replay.frame.turns_saved;
+                    goto scan_again;
+                }
+#endif
+                n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
                     pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
@@ -247,12 +302,27 @@ static void *nq_worker(void *unused) {
             if(tune_poll && reasons==NQ_WAIT_MAPPED && mapped_count==1)
                 tick.tv_nsec=nq_word_poll_ns(&history,&replay.frame,mapped_head->mapped_word,parked-mapped_since);
 #endif
+#if DM_ANDROID
+            nq_park_reasons=reasons;
+            nq_single_park=(reasons==NQ_WAIT_MAPPED && mapped_count==1) ? mapped_head : NULL;
+            nq_single_published=0;
+#endif
             int rc;
             if(reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT))
                 rc=pthread_cond_timedwait_relative_np(&nq_ready_cv,&nq_mu,&tick);
             else rc=pthread_cond_wait(&nq_ready_cv,&nq_mu);
 #if DM_ANDROID
-            nq_replay_park(&replay.frame,reasons,now_ns()-parked,rc==ETIMEDOUT);
+            uint64_t resumed=now_ns();
+            nq_replay_park(&replay.frame,reasons,resumed-parked,rc==ETIMEDOUT);
+            if(nq_single_park) {
+                nq_single_park->mapped_wait_ns+=resumed-parked;
+                if(nq_single_published && resumed>=nq_single_published) {
+                    replay.frame.wake_ns+=resumed-nq_single_published;
+                    ++replay.frame.wake_count;
+                }
+            }
+            nq_single_park=NULL;
+            nq_park_reasons=0;
             // The only consumer is this worker. No head can be retired
             // while the worker sleeps. Attribute only unambiguous timeouts.
             expired_head = rc==ETIMEDOUT && mapped_count==1 ? mapped_head : NULL;
@@ -262,12 +332,15 @@ static void *nq_worker(void *unused) {
         }
         if(idle0) nq_idle_ns+=now_ns()-idle0;   // (Ocarina Native: the timeline above)
 #if DM_ANDROID
-        if(n->kind==NQ_EVENT && n->mapped_word)
+        if(n->kind==NQ_EVENT && n->mapped_word) {
             nq_mapped_release(&history,&replay.frame,n->mapped_word,!n->event,n->wait_fence,n==expired_head);
+            nq_wait_cost(&replay.frame,!n->event,n->wait_fence,n->mapped_wait_ns);
+        }
+        if(nq_handoff && n->kind==NQ_COMMANDS && n->event) j->signal_turn=1;
 #endif
         j->first=n->next; if(!j->first) j->last=NULL;
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
-        if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
+        nq_rotate(q);
         if(n->kind==NQ_SYNC || n->kind==NQ_EVENT) { uint64_t f=n->receipt?n->receipt->fence:n->wait_fence; if(f>q->physical) q->physical=f; q->waited=1; }
         if(n->kind==NQ_FENCE) nq_publish(n->receipt,q->physical);
         // Only sync/fence nodes own a receipt. Its last use is above, so
@@ -333,7 +406,15 @@ static void *nq_worker(void *unused) {
     }
     return NULL;
 }
-static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+static void nq_start(void) {
+#if DM_ANDROID
+    const char *e=getenv("DM_NVN_EVENT_HANDOFF");
+    pthread_mutex_lock(&nq_mu);
+    nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
+    pthread_mutex_unlock(&nq_mu);
+#endif
+    pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t);
+}
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed"); n->kind=kind; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
 // DroidPlay Core: a continuation's commands grow by doubling. Grown to the next page, a submission was copied again at every page it grew by, and on Android each copy
 // went to a new mapping (scudo's realloc of a large block maps, copies and unmaps): 46% of Pokémon Brilliant Diamond's render thread on a Retroid Pocket 5
@@ -356,7 +437,14 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
             if(run) { nq_bytes(n,p,run); p+=run; continue; }
             size_t offset=n->length; nq_bytes(n,p,h.size);
             if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
-            if(h.op==OP_SIGNAL_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); nq_end(j); nq_append(j,NQ_FENCE)->receipt=nq_new(); }
+            if(h.op==OP_SIGNAL_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); nq_end(j);
+                // Retain the actual commit, queued write and dependency.
+                // Only the private turn between continuations is implicit.
+#if DM_ANDROID
+                if(!nq_handoff || !n->event)
+#endif
+                    nq_append(j,NQ_FENCE)->receipt=nq_new();
+            }
         }
         p+=h.size;
     }

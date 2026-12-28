@@ -10,9 +10,9 @@
 #define BCDEC_BC4BC5_PRECISE
 #include "../../third_party/bcdec/bcdec.h"
 
-static int fail_start;
+static int fail_start, fail_burst;
 static int start_thread(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
-    if (fail_start) return EAGAIN;
+    if (fail_start || (arg && fail_burst)) return EAGAIN;
     return pthread_create(thread, attr, fn, arg);
 }
 #define pthread_create start_thread
@@ -94,6 +94,53 @@ static void compare_layers(nvn_texdesc d, unsigned level, int parallel) {
     }
     for (size_t i = 0; i < 31; i++) assert(got[i] == 0xcd);
     for (size_t i = 31 + size; i < size + 64; i++) assert(got[i] == 0xcd);
+    free(src); free(ref); free(got);
+}
+
+// Every output byte must agree with the mip-major serial path, including
+// the tiny compressed tails and a final group shorter than one ticket.
+static void compare_array(nvn_texdesc d, int exclusive) {
+    nvn_texlayout t;
+    nvn_tex_layout(&d, &t);
+    size_t n = 0;
+    nvn_row_layout rows[UP_MIP_LIMIT];
+    for (unsigned l = 0; l < d.levels; l++) {
+        assert(!nvn_prepare_rows(&d, l, 0, &rows[l]));
+        n += (size_t)rows[l].rows * rows[l].row_bytes * t.layers;
+    }
+    uint8_t *src = malloc(t.size), *ref = malloc(n + 64), *got = malloc(n + 64);
+    assert(src && ref && got);
+    uint32_t seed = 11;
+    for (size_t i = 0; i < t.size; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        src[i] = seed >> 24;
+    }
+    memset(ref, 0xcd, n + 64);
+    memset(got, 0xcd, n + 64);
+    up_strip_stats stats = {0};
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 0, &stats));
+    assert(!up_strip_array(&d, t.layers - 1, src, t.size, got + 31, n, 1, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size - 1, got + 31, n, 1, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n - 1, 1, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n + 1, 1, &stats));
+    assert(!stats.jobs && !stats.array_jobs && !memcmp(ref, got, n + 64));
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) memset(src, 0x39, t.size);
+        size_t off = 0;
+        for (unsigned l = 0; l < d.levels; l++) {
+            for (unsigned y = 0; y < t.layers; y++) {
+                assert(!nvn_deswizzle(&d, l, y, src, ref + 31 + off, rows[l].row_bytes));
+                off += (size_t)rows[l].row_bytes * rows[l].rows;
+            }
+        }
+        assert(off == n);
+        assert(up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, &stats) == 1);
+        assert(!memcmp(ref, got, n + 64));
+    }
+    assert(stats.array_jobs == 2 && stats.array_bytes == 2 * n);
+    assert(stats.burst_bytes <= stats.helper_bytes && stats.helper_bytes <= stats.bytes);
+    if (exclusive) assert(stats.jobs == (fail_start ? 0u : 2u));
+    if (fail_start || fail_burst) assert(!stats.burst_bytes);
     free(src); free(ref); free(got);
 }
 
@@ -289,6 +336,7 @@ static void test_hints(nvn_texdesc rgba) {
     pthread_mutex_unlock(&hint_mu);
     assert(!up_hint_offer(hint));
     compare(rgba, 0, 1, 1);
+    compare_array((nvn_texdesc){4, 0x4b, 0, 0, 128, 128, 200, 8, 0}, 1);
     pthread_mutex_lock(&hint_mu);
     leave_hint = 1;
     pthread_cond_signal(&hint_cv);
@@ -302,6 +350,7 @@ static void *contend(void *unused) {
     (void)unused;
     for (int i = 0; i < 4; i++)
         compare((nvn_texdesc){1, 0x25, 0, 0, 512, 512, 1, 1, 0}, i, 1, -1);
+    compare_array((nvn_texdesc){4, 0x48, 0, 0, 129, 123, 101, 8, 0}, 0);
     return NULL;
 }
 
@@ -323,7 +372,20 @@ int main(int argc, char **argv) {
     assert(!up_strip_started);
     compare(rgba, 0, 1, 1);
     assert(up_strip_started == (fail_start ? -1 : 1));
+    assert(!up_burst_started);
+    // Simulate extra worker creation failure before any array helper runs.
+    fail_burst = 1;
+    compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 200, 8, 0}, 1);
+    pthread_mutex_lock(&up_strip_mu);
+    assert(up_burst_started == (fail_start ? 0 : -1));
+    up_burst_started = 0;  // only the failed launch is reset for this test
+    pthread_mutex_unlock(&up_strip_mu);
+    fail_burst = 0;
     test_hints(rgba);
+    compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 378, 8, 0}, 1);
+    compare_array((nvn_texdesc){4, 0x4b, 0, 0, 128, 128, 200, 8, 0}, 1);
+    assert(up_burst_started == (fail_start ? 0 : 1));
+    puts("PASS: array chains, guarded mip order, refreshed sources and worker failure");
     compare((nvn_texdesc){4, 0x01, 0, 0, 1025, 513, 2, 4, 0}, 3, 1, 1);
     compare((nvn_texdesc){1, 0x19, 0, 0, 671, 385, 1, 3, 0}, 11, 1, 1);
     compare((nvn_texdesc){1, 0x42, 0, 0, 1443, 859, 1, 3, 0}, 5, 1, 1);

@@ -1,4 +1,5 @@
-// One process-lifetime helper for large block-linear uploads. Only the CPU copy
+// One helper for large block-linear uploads and one optional helper for
+// bursts of many small array layers. Only the CPU copy
 // and block decompression are shared. Replay owns all buffers, guest synchronization and
 // the Vulkan commands on either side of the copy.
 #pragma once
@@ -15,6 +16,12 @@ typedef struct {
     uint32_t width, height;
     int conv, px;
 } up_bc;
+enum { UP_MIP_LIMIT = 16, UP_SERIAL_BYTES = 512 * 1024 };
+typedef struct {
+    nvn_row_layout rows[UP_MIP_LIMIT];
+    size_t offset[UP_MIP_LIMIT], stride[UP_MIP_LIMIT];
+    uint32_t levels, layers;
+} up_array_plan;
 
 typedef struct {
     nvn_row_layout layout;
@@ -24,18 +31,21 @@ typedef struct {
     size_t src_stride, dst_stride;
     uint32_t step, count, per_layer;
     up_bc bc;
+    const up_array_plan *array;
     _Atomic uint32_t next;
-    uint64_t helper_bytes;
+    uint64_t helper_bytes, burst_bytes;
     int helper_error;
 } up_stripes;
 
-typedef struct { uint64_t jobs, bytes, helper_bytes, wait_ns, bc_jobs, layout_hits; } up_strip_stats;
+typedef struct {
+    uint64_t jobs, bytes, helper_bytes, wait_ns, bc_jobs, layout_hits;
+    uint64_t array_jobs, array_bytes, burst_bytes;
+} up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
 // deswizzle used to walk the full mip chain several times for every level.
 // Keep only geometry, never the source pointer, texture bytes or page state.
 // Reuse requires a full descriptor match, including sparse and packaged layout.
-enum { UP_MIP_LIMIT = 16, UP_SERIAL_BYTES = 512 * 1024 };
 typedef struct {
     nvn_texdesc key;
     nvn_row_layout rows[UP_MIP_LIMIT];
@@ -109,8 +119,11 @@ static uint64_t up_strip_clock(void) {
 }
 static pthread_mutex_t up_strip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t up_strip_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t up_burst_work = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t up_strip_done = PTHREAD_COND_INITIALIZER;
 static up_stripes *up_strip_pending;
+static up_stripes *up_burst_pending;
+static int up_burst_started;
 static int up_strip_busy, up_strip_running, up_strip_started;
 
 // Replay sends an offset in the pool file, never a pointer to a texture
@@ -187,9 +200,33 @@ static int up_strip_copy(up_stripes *j, uint32_t layer, uint32_t first, uint32_t
     return 0;
 }
 
+// Source layers contain complete mip chains. Walk each layer once while
+// its pages are hot. Staging stays mip-major, exactly as for the level loop.
+// Claim a bounded contiguous group so simultaneous faults can land in
+// different read-ahead windows. No worker owns a fixed share of the image.
+static int up_array_take(up_stripes *j, uint64_t *copied) {
+    const up_array_plan *p = j->array;
+    for (;;) {
+        uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (ticket >= j->count) return 0;
+        uint32_t first = ticket * j->step;
+        uint32_t end = p->layers - first > j->step ? first + j->step : p->layers;
+        for (uint32_t y = first; y < end; y++) {
+            const uint8_t *src = (const uint8_t *)j->src + y * j->src_stride;
+            for (uint32_t l = 0; l < p->levels; l++) {
+                const nvn_row_layout *r = &p->rows[l];
+                uint8_t *dst = (uint8_t *)j->dst + p->offset[l] + y * p->stride[l];
+                if (nvn_deswizzle_rows(r, src, dst, r->row_bytes, 0, r->rows)) return -1;
+                if (copied) *copied += p->stride[l];
+            }
+        }
+    }
+}
+
 // The mutex publishes the descriptor and synchronizes completion. Tickets only
 // allocate disjoint ranges. A late helper never owns a reserved half of the mip.
-static int up_strip_take(up_stripes *j, int helper) {
+static int up_strip_take(up_stripes *j, uint64_t *copied) {
+    if (j->array) return up_array_take(j, copied);
     uint32_t rows = j->layout.rows;
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
@@ -198,19 +235,21 @@ static int up_strip_take(up_stripes *j, int helper) {
         uint32_t first = (ticket - layer * j->per_layer) * j->step;
         uint32_t limit = rows - first > j->step ? first + j->step : rows;
         if (up_strip_copy(j, layer, first, limit)) return -1;
-        if (helper) j->helper_bytes += (uint64_t)(limit - first) * j->layout.row_bytes;
+        if (copied) *copied += (uint64_t)(limit - first) * j->layout.row_bytes;
     }
 }
 
-static void *up_strip_thread(void *unused) {
-    (void)unused;
+static void *up_strip_thread(void *arg) {
+    int burst = arg != NULL;
+    up_stripes **pending = burst ? &up_burst_pending : &up_strip_pending;
+    pthread_cond_t *work = burst ? &up_burst_work : &up_strip_work;
 #ifdef __ANDROID__
-    pthread_setname_np(pthread_self(), "vk-tex");
+    pthread_setname_np(pthread_self(), burst ? "vk-tex-array" : "vk-tex");
 #endif
     pthread_mutex_lock(&up_strip_mu);
     for (;;) {
-        while (!up_strip_pending && !up_hint_pending.issue) pthread_cond_wait(&up_strip_work, &up_strip_mu);
-        if (!up_strip_pending) {
+        while (!*pending && (burst || !up_hint_pending.issue)) pthread_cond_wait(work, &up_strip_mu);
+        if (!*pending) {
             up_file_hint h = up_hint_pending;
             up_hint_pending.issue = NULL;
             up_hint_active = 1;
@@ -220,14 +259,17 @@ static void *up_strip_thread(void *unused) {
             up_hint_active = 0;
             continue;
         }
-        up_stripes *j = up_strip_pending;
-        up_strip_pending = NULL;
-        up_strip_running = 1;
+        up_stripes *j = *pending;
+        *pending = NULL;
+        up_strip_running++;
         pthread_mutex_unlock(&up_strip_mu);
-        j->helper_error = up_strip_take(j, 1);
+        uint64_t copied = 0;
+        int result = up_strip_take(j, &copied);
         pthread_mutex_lock(&up_strip_mu);
-        up_strip_running = 0;
-        pthread_cond_signal(&up_strip_done);
+        j->helper_error |= result;
+        j->helper_bytes += copied;
+        if (burst) j->burst_bytes += copied;
+        if (!--up_strip_running) pthread_cond_signal(&up_strip_done);
     }
     return NULL;
 }
@@ -244,9 +286,76 @@ static int up_strip_offer(up_stripes *j) {
         up_strip_busy = 1;
         up_strip_pending = j;
         pthread_cond_signal(&up_strip_work);
+        if (j->array) {
+            if (!up_burst_started) {
+                pthread_t thread;
+                if (pthread_create(&thread, NULL, up_strip_thread, &up_burst_started)) up_burst_started = -1;
+                else { pthread_detach(thread); up_burst_started = 1; }
+            }
+            if (up_burst_started > 0) {
+                up_burst_pending = j;
+                pthread_cond_signal(&up_burst_work);
+            }
+        }
     }
     pthread_mutex_unlock(&up_strip_mu);
     return offer;
+}
+
+static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *stats) {
+    atomic_init(&job->next, 0);
+    if (!up_strip_offer(job)) return up_strip_take(job, NULL);
+    int error = up_strip_take(job, NULL);
+    uint64_t join_start = up_strip_clock();
+    pthread_mutex_lock(&up_strip_mu);
+    // Cancel both unclaimed offers before waiting for owners. A helper
+    // delayed by file advice can never claim this stack descriptor later.
+    up_strip_pending = up_burst_pending = NULL;
+    while (up_strip_running) pthread_cond_wait(&up_strip_done, &up_strip_mu);
+    up_strip_busy = 0;
+    pthread_mutex_unlock(&up_strip_mu);
+    stats->wait_ns += up_strip_clock() - join_start;
+    stats->jobs++;
+    stats->bc_jobs += job->bc.decode != NULL;
+    stats->bytes += bytes;
+    stats->helper_bytes += job->helper_bytes;
+    stats->burst_bytes += job->burst_bytes;
+    return error || job->helper_error ? -1 : 0;
+}
+
+// A compact array formerly made one complete walk per mip, including
+// serial sweeps of the tails. Validate every stride and destination before
+// publishing work. Unsupported layouts retain the existing per-mip path.
+static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
+                          void *dst, size_t total, int enabled, up_strip_stats *stats) {
+    if (!enabled || !nvn_gob_switch2 || d->target != 4 || layers < 64 ||
+        layers > 2048 || d->levels < 2 || d->levels > UP_MIP_LIMIT || total < 1024 * 1024)
+        return 0;
+    nvn_texlayout t;
+    nvn_tex_layout(d, &t);
+    if (t.layers != layers || !t.layer_size || t.layer_size > (128u << 10) ||
+        t.layer_size * layers != storage || t.size != storage) return 0;
+    up_array_plan p = {.levels=d->levels, .layers=layers};
+    size_t offset = 0;
+    for (unsigned l = 0; l < p.levels; l++) {
+        nvn_row_layout *r = &p.rows[l];
+        if (nvn_prepare_rows(d, l, 0, r) || r->slices != 1 || !r->row_bytes || !r->rows ||
+            r->base >= t.layer_size) return 0;
+        uint64_t stride = (uint64_t)r->row_bytes * r->rows;
+        if (stride > (total - offset) / layers) return 0;
+        p.offset[l] = offset;
+        p.stride[l] = (size_t)stride;
+        offset += p.stride[l] * layers;
+    }
+    if (offset != total) return 0;
+    up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)t.layer_size, .array=&p};
+    job.step = (uint32_t)((128u << 10) / t.layer_size);
+    job.count = 1 + (layers - 1) / job.step;
+    if (job.count < 8) return 0;
+    if (up_strip_dispatch(&job, total, stats)) return -1;
+    stats->array_jobs++;
+    stats->array_bytes += total;
+    return 1;
 }
 
 static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats) {
@@ -261,25 +370,7 @@ static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats)
     // Leave enough space for both participants' final, out-of-range ticket.
     if (job->per_layer > (UINT32_MAX - 2u) / layers) return -1;
     job->count = job->per_layer * layers;
-    atomic_init(&job->next, 0);
-    if (!up_strip_offer(job)) {
-        for (uint32_t y = 0; y < layers; y++)
-            if (up_strip_copy(job, y, 0, rows)) return -1;
-        return 0;
-    }
-    int error = up_strip_take(job, 0);
-    uint64_t join_start = up_strip_clock();
-    pthread_mutex_lock(&up_strip_mu);
-    up_strip_pending = NULL;   // cancel an unclaimed offer without waiting for a wakeup
-    while (up_strip_running) pthread_cond_wait(&up_strip_done, &up_strip_mu);
-    up_strip_busy = 0;
-    pthread_mutex_unlock(&up_strip_mu);
-    stats->wait_ns += up_strip_clock() - join_start;
-    stats->jobs++;
-    stats->bc_jobs += job->bc.decode != NULL;
-    stats->bytes += (uint64_t)width * rows * layers;
-    stats->helper_bytes += job->helper_bytes;
-    return error || job->helper_error ? -1 : 0;
+    return up_strip_dispatch(job, (uint64_t)width * rows * layers, stats);
 }
 
 

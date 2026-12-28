@@ -2181,6 +2181,9 @@ static void upload_stat(void) {
         g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6,
         (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits,
         (unsigned long long)g_up_window.small_chains);
+    LOG("[perf] tex_array jobs=%llu mib=%.2f second_mib=%.2f",
+        (unsigned long long)g_up_window.strips.array_jobs,
+        g_up_window.strips.array_bytes / 1048576.0, g_up_window.strips.burst_bytes / 1048576.0);
     // A successful advice call only means the kernel accepted the request.
     // A completion can land in the following reporting window.
     unsigned hinted = atomic_exchange(&g_hint_ok, 0);
@@ -2205,6 +2208,14 @@ static int upload_parallel_on(void) {
     }
     return enabled;
 }
+static int upload_array_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_UPLOAD_ARRAY");
+        enabled = upload_parallel_on() && (!e || strcmp(e, "0")) && sysconf(_SC_NPROCESSORS_ONLN) >= 6;
+    }
+    return enabled;
+}
 static int vt_upload(vtex *v, const tex_t *t, int track) {
     struct rusage ru0, ru1; int fl = up_faults_on() && !getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
@@ -2223,6 +2234,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.jobs += times.strips.jobs;
         g_up_window.strips.bytes += times.strips.bytes;
         g_up_window.strips.helper_bytes += times.strips.helper_bytes;
+        g_up_window.strips.array_jobs += times.strips.array_jobs;
+        g_up_window.strips.array_bytes += times.strips.array_bytes;
+        g_up_window.strips.burst_bytes += times.strips.burst_bytes;
         g_up_window.strips.wait_ns += times.strips.wait_ns;
         g_up_window.strips.bc_jobs += times.strips.bc_jobs;
         g_up_window.strips.layout_hits += times.strips.layout_hits;
@@ -2251,7 +2265,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     invol = after.ru_nivcsw - before->ru_nivcsw;
                 }
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
-                    " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld",
+                    " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
@@ -2259,7 +2273,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     v->conv, (unsigned long long)times.strips.bc_jobs,
                     times.staging / 1e6, times.pooled, times.small_chain,
                     (times.copy_end - times.copy_start - times.record - times.strips.wait_ns) / 1e6,
-                    (end - times.copy_end) / 1e6, cpu, offcpu, minor, major, vol, invol);
+                    (end - times.copy_end) / 1e6, cpu, offcpu, minor, major, vol, invol,
+                    (unsigned long long)times.strips.array_jobs, (unsigned long long)(times.strips.burst_bytes >> 10));
             }
         }
     }
@@ -2364,6 +2379,10 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     // policy intact, unlike the explicit single-thread fault diagnostic.
     times->sampled = up_slow_logged < 80 && !getrusage(RUSAGE_THREAD, &times->before_copy);
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int array_batch = 0;
+    if (v->layers >= 64 && !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
+        v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels)
+        array_batch = up_strip_array(&t->d, v->layers, src, t->L.size, s.p, total, upload_array_on(), &times->strips);
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         const nvn_row_layout *mip = times->small_chain ? &mips[l] : NULL;
@@ -2372,8 +2391,9 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         size_t out = v->conv ? (size_t)w * v->px * h * z : pitch * rows * z;
         // Decode contiguous array/cube layers together. Conversion reuses
         // one temporary surface, so it keeps its layer-at-a-time ordering.
-        int batch = v->layers > 1 && !v->conv && !is_linear(t)
-            ? up_strip_layers(&t->d, l, v->layers, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips) : 0;
+        int batch = array_batch;
+        if (!batch && v->layers > 1 && !v->conv && !is_linear(t))
+            batch = up_strip_layers(&t->d, l, v->layers, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips);
         for (unsigned y = 0; y < v->layers; y++) {
             if (v->conv) {
                 // The first mip is the largest. Keep its buffer for all layers and smaller mips.

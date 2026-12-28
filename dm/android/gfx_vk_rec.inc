@@ -22,12 +22,13 @@ enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 byte
 #include "rec_group.h"
 static uint8_t *g_rq;
 #include "rec_feed.h"
+#include "rec_pack.h"
 // Isolate the two writers and the sleep flags. Keep writes by the
 // consumer off the cache line that publishes new records.
 _Alignas(128) static _Atomic uint64_t g_rq_w;
 _Alignas(128) static _Atomic uint64_t g_rq_r;
 _Alignas(128) static rq_feed_cursor g_rq_feed;   // single producer only
-static int g_rq_feed_on;
+static int g_rq_feed_on, g_rq_pack_on;
 static _Atomic uint64_t g_rq_feed_signals, g_rq_lags, g_rq_lag_ns, g_rq_lag_slow;
 _Alignas(128) static _Atomic int g_rq_csleep, g_rq_pwait;   // the recorder waits for records / the replay waits for room or for the ring to empty
 static pthread_mutex_t g_rq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rq_cdata = PTHREAD_COND_INITIALIZER, g_rq_cspace = PTHREAD_COND_INITIALIZER;
@@ -47,6 +48,8 @@ static int rec_on(void) {
                  else { const char *early = getenv("DM_VK_REC_EARLY"); g_rq_early_on = !(early && !strcmp(early, "0"));
                         const char *feed = getenv("DM_VK_REC_FEED"), *timing = getenv("DM_VK_REC_TIME");
                         g_rq_feed_on = !getenv("DM_VK_SAFE") && (!feed || strcmp(feed,"0")) && !(timing && *timing == '1');
+                        const char *pack = getenv("DM_VK_REC_PACK");
+                        g_rq_pack_on = !getenv("DM_VK_SAFE") && (!pack || strcmp(pack, "0")) && !(timing && *timing == '1');
                         LOG("[perf] DM_VK_REC_FEED=%d", g_rq_feed_on);
                         pthread_detach(t); LOG("[vk] DM_VK_RECORDER=1: the vkCmd* calls are made on a recorder thread, DM_VK_REC_EARLY=%d", g_rq_early_on); } } }
     return v;
@@ -405,6 +408,7 @@ static VkResult rec_vkEndCommandBuffer(VkCommandBuffer cb) {   // the command bu
 //   - Writes this cannot pack (a pNext chain, copies between sets, more than a block holds) are made directly after a drain.
 // DM_VK_REC_DESC=0 (env.txt): the writes stay on the replay thread, as before
 static int rec_desc(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_REC_DESC"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_REC_DESC=0: descriptor sets are written on the replay thread"); } return v; }
+static uint64_t g_rq_packed, g_rq_packed_writes, g_rq_pack_other;   // single producer under g_bk
 static uint64_t g_rq_desc, g_rq_desc_direct;   // descriptor set writes queued / made directly after a drain
 // vk-record is the sole writer. Publish cumulative counters once per
 // submission, so interval logging never adds an atomic to each draw.
@@ -424,6 +428,10 @@ static void rec_batch_stat(unsigned long long frame) {
     LOG("[perf] rec_batch_frames=%llu desc_calls=%llu desc_saved=%llu desc_groups=%llu",
         frame - last, (unsigned long long)(now.calls - prev.calls),
         (unsigned long long)(now.saved - prev.saved), (unsigned long long)(now.groups - prev.groups));
+    LOG("[perf] rec_pack_frames=%llu enabled=%d packed_calls=%llu packed_writes=%llu pack_other=%llu",
+        frame - last, g_rq_pack_on, (unsigned long long)g_rq_packed,
+        (unsigned long long)g_rq_packed_writes, (unsigned long long)g_rq_pack_other);
+    g_rq_packed = g_rq_packed_writes = g_rq_pack_other = 0;
     static rq_group_stats old;
     rq_group_stats cur = {atomic_load_explicit(&g_rq_barriers, memory_order_relaxed),
                           atomic_load_explicit(&g_rq_folded, memory_order_relaxed),
@@ -439,6 +447,21 @@ static void rec_batch_stat(unsigned long long frame) {
 static void rec_vkUpdateDescriptorSets(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
     if (!nw && !nc) return;
     if (!rec_on() || !rec_desc()) { vkUpdateDescriptorSets(dev, nw, w, nc, c); return; }
+    if (g_rq_pack_on && !nc) {
+        uint64_t cursor = atomic_load(&g_rq_w);
+        // Reuse the acquired lower bound. A stale bound just takes the
+        // ordinary reservation below, which refreshes it if necessary.
+        uint64_t retired = g_rq_feed_on ? g_rq_feed.released : atomic_load_explicit(&g_rq_r, memory_order_acquire);
+        uint8_t *record = rq_try_pack(g_rq, RQ_SIZE, cursor, retired, R_UPDDS, nw, w);
+        if (record) {
+            rq_push(record);
+            ++g_rq_desc;
+            ++g_rq_packed;
+            g_rq_packed_writes += nw;
+            return;
+        }
+    }
+    ++g_rq_pack_other;
     size_t b = nc ? 0 : rd_size(nw, w);
     if (!b) { rec_drain(); g_rq_desc_direct++; vkUpdateDescriptorSets(dev, nw, w, nc, c); return; }
     uint8_t *r = rq_take(R_UPDDS, VK_NULL_HANDLE, sizeof(rq_hdr) + sizeof(a_updds) + b);

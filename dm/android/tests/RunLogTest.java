@@ -24,6 +24,9 @@ public final class RunLogTest {
         for (String diagnostic : new String[] {
                 "[perf] caller_window frame=300 samples=299 missed=1 calls=1794 wall_ms=33.302 thread_cpu_ms=19.3 api_wall_ms=6.1 api_cpu_ms=2.1 outside_wall_ms=27.202 outside_cpu_ms=17.2 submit_ms=4.1 acquire_ms=1.2 sync_finish_ms=0.8 lock_ms=0.4 copy_ms=0.9 copy_cpu_ms=0.8 outside_offcpu_ms=10.002 api_offcpu_ms=4.0",
                 "[perf] replay_window frame=300 samples=299 missed=1 interval_ms=33.330 cmd_cpu_ms=21.800 cmd_offcpu_ms=0.800 present_cpu_ms=0.350 present_offcpu_ms=0.310 pace_ms=6.000 pace_cpu_ms=0.020 empty_ms=3.210 blocked_ms=0.010 queue_age_ms=17.000 queue_peak_ms=23.010 mapped_ms=0.003 gpu_event_ms=0.002 receipt_ms=0.004 mixed_ms=0.001 poll_timeouts=1",
+                "[perf] event_handoff frame=300 signal_turns_saved=1800 api_park_ms=2.010 gpu_park_ms=0.020 ordered_park_ms=3.310 scan_park_ms=0.001 wake_count=175 wake_us=37.4",
+                "[perf] tex_array jobs=2 mib=8.34 second_mib=2.72",
+                "[perf] rec_pack_frames=300 enabled=1 packed_calls=432007 packed_writes=642043 pack_other=62",
                 "[perf] mapped_events frame=300 mapped_api=8 mapped_gpu=1 mapped_ordered=2 mapped_scan=12 mapped_scan_timeout=4 mapped_fast=5 mapped_relaxed=3",
                 "[perf] tex_prefetch slow_faults=3 attempts=130 queued=28 kib=3012 accepted=27 errors=0",
                 "[perf] rec_feed_frames=300 feed_wakes=84 submit_samples=10801 submit_lag_us=58.3 submit_lag_ge500=51",

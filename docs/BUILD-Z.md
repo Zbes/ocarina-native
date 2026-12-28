@@ -2,6 +2,16 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.11 event handoff, array uploads and ARM64 command packing
+
+Version 1.11 uses versionCode 17 and the 1.10 signing identity. Run the 1.10 checks including `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh`, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`.
+
+- `DM_NVN_EVENT_HANDOFF=0` restores the private post-signal receipt and the old progress notifications. Android normally retains the queue turn without allocating the internal fence or broadcasting its publication. Real fences, commits, dependencies and wakeups for mapped and GPU event waits remain. The overlap test runs both ways. In `event_handoff`, `signal_turns_saved` counts implicit bookkeeping turns. The four park fields cover unambiguous single mapped waits per frame, attributed when retired. Wake latency in microseconds is a subset of that sleep. Mixed waits and unresolved waits need separate interpretation.
+- `DM_VK_UPLOAD_ARRAY=0` restores per-mip scheduling. With parallel uploads on and at least six CPUs online, eligible 2D arrays with 64 or more layers and at least 1 MiB of output use one plan for all mips. The caller and up to two helpers take disjoint layer groups. The second helper starts on demand. Unsupported layouts, conversions and sparse sources use the existing path. Compare `tex_array` jobs and `second_mib` with slow upload times, major faults and join time. This does not prevent storage stalls.
+- `DM_VK_REC_PACK=0` restores two-pass descriptor packing. The producer validates and writes into contiguous unused space before publishing. ARM64 copies common 24-byte headers and payloads with NEON. Wraps, insufficient space and unsupported writes follow the previous path. `rec_pack_frames` reports packed calls and writes, with other calls counted separately. The test compares published bytes, wrap boundaries and caller reuse against the existing format.
+
+For a device comparison, repeat the same crowded route on the same power profile with the system driver, fixed 720p input, 1080p GSR 1 and FXAA, 30 FPS cap and the same interpolation setting. Compare original FPS, display gaps over 50 ms, draw counts, and the corresponding diagnostic windows. Change one switch per run and repeat after warm-up. The host tests and emulator upgrade do not establish a device frame-rate gain.
+
 ### 1.10 replay timing, file read-ahead, recorder scheduling and adaptive FG
 
 Version 1.10 uses versionCode 16 and the 1.09 signing identity. Run the 1.09 checks including `bash dm/android/tests/run_render_checks.sh`, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`. Compare the same route on the same device after warm-up, holding the cap, display mode, resolution, upscaler, AA and power profile constant. Check original frame intervals, late generated frames, stalls and battery use separately. Host tests do not measure handheld performance.

@@ -54,6 +54,13 @@ int main(void) {
         nq_replay_park(&s.frame, NQ_WAIT_GPU_EVENT, 8, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT, 6, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT | NQ_WAIT_MAPPED, 4, 0);
+        nq_wait_cost(&s.frame, 1, 0, 8);
+        nq_wait_cost(&s.frame, 1, 1, 2);
+        nq_wait_cost(&s.frame, 0, 4, 6);
+        nq_wait_cost(&s.frame, 0, 0, 1);
+        s.frame.wake_ns = 5;
+        s.frame.wake_count = 1;
+        s.frame.turns_saved = 6;
         s.frame.mapped_api = 2;
         s.frame.mapped_gpu = 3;
         s.frame.mapped_ordered = 4;
@@ -72,6 +79,10 @@ int main(void) {
     assert(report.sum.mapped == 296 * 17 && report.sum.gpu_event == 296 * 8);
     assert(report.sum.receipt == 296 * 6 && report.sum.mixed == 296 * 4);
     assert(report.sum.poll_timeouts == 296);
+    assert(report.sum.mapped_api_ns == 296 * 8 && report.sum.mapped_gpu_ns == 296 * 2);
+    assert(report.sum.mapped_ordered_ns == 296 * 6 && report.sum.mapped_scan_ns == 296);
+    assert(report.sum.turns_saved == 296 * 6 && report.sum.wake_ns == 296 * 5);
+    assert(report.sum.wake_count == 296);
     assert(report.sum.mapped_api == 296 * 2 && report.sum.mapped_gpu == 296 * 3);
     assert(report.sum.mapped_ordered == 296 * 4 && report.sum.mapped_scan == 296 * 5);
     assert(report.sum.mapped_scan_timeout == 296 * 2);

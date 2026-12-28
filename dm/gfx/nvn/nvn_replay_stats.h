@@ -14,6 +14,8 @@ typedef struct {
     uint64_t mapped, gpu_event, receipt, mixed, poll_timeouts;
     uint64_t mapped_api, mapped_gpu, mapped_ordered, mapped_scan, mapped_scan_timeout;
     uint64_t mapped_fast, mapped_relaxed;
+    uint64_t turns_saved, mapped_api_ns, mapped_gpu_ns, mapped_ordered_ns, mapped_scan_ns;
+    uint64_t wake_ns, wake_count;
 } nq_replay_frame;
 
 // Unsignalled stores can release a mapped word. Give short waits two
@@ -32,6 +34,17 @@ typedef struct { nq_word_hint slots[32]; } nq_poll_history;
 
 static inline nq_word_hint *nq_word_slot(nq_poll_history *history, uintptr_t key) {
     return &history->slots[((key >> 2) ^ (key >> 8) ^ (key >> 14)) & 31];
+}
+
+// Attribute only sleeps with one unambiguous mapped head. A queue may
+// stay blocked while other queues do work, which is not sleep time. A
+// wait spanning windows contributes its sleeps in its retirement window.
+static inline void nq_wait_cost(nq_replay_frame *f, int latched, uint64_t fence, uint64_t ns) {
+    if (latched) {
+        if (fence) f->mapped_gpu_ns += ns;
+        else f->mapped_api_ns += ns;
+    } else if (fence) f->mapped_ordered_ns += ns;
+    else f->mapped_scan_ns += ns;
 }
 
 // Called once at retirement if the node ever saw an unmet mapped word.
@@ -136,6 +149,13 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.mapped_scan_timeout += f->mapped_scan_timeout;
         w->sum.mapped_fast += f->mapped_fast;
         w->sum.mapped_relaxed += f->mapped_relaxed;
+        w->sum.turns_saved += f->turns_saved;
+        w->sum.mapped_api_ns += f->mapped_api_ns;
+        w->sum.mapped_gpu_ns += f->mapped_gpu_ns;
+        w->sum.mapped_ordered_ns += f->mapped_ordered_ns;
+        w->sum.mapped_scan_ns += f->mapped_scan_ns;
+        w->sum.wake_ns += f->wake_ns;
+        w->sum.wake_count += f->wake_count;
     }
     s->end = now;
     s->epoch = epoch;
