@@ -1,8 +1,8 @@
-# Ocarina Android · 1.13
+# Ocarina Android · 1.14
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.13/ocarina-native-z-1.13.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.13) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.14/ocarina-native-z-1.14.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.14) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.12에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.13에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.14 변경 사항
+
+- 같은 그리기 설정이 연속해서 들어오면 현재 상태와 비교해 중복 적용을 줄입니다. 느린 프레임에서는 그리기, 복사, 계산, 준비에 걸린 시간을 구분해 기록합니다.
+- Vulkan 이미지에 필요한 메모리 조건과 전용 할당 여부를 가능한 경우 한 번에 확인합니다. 크기가 정확히 맞는 빈 공간을 찾으면 검색을 마칩니다.
+- 텍스처를 전송할 때 같은 작업이 쓰는 버퍼의 남은 공간을 다시 활용합니다. 새 버퍼 할당이 느렸다면 기존 용량 한도 안에서 유휴 블록 하나를 한 주기 더 유지합니다.
+- **원본 30 FPS 우선**을 켰을 때 GPU에 여유가 있으면 프레임 생성을 계속합니다. 잠시 중단했을 때 원본 프레임 개선 폭이 작고 부하가 안정되면 더 빨리 재개합니다.
+
+기존 해상도, 업스케일러, 계단 현상 완화 설정은 유지합니다. Y700 4세대에서 끊김이 얼마나 줄어드는지는 실기 확인이 필요합니다.
 
 ## 1.13 변경 사항
 
@@ -224,7 +233,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.13](https://github.com/Zbes/ocarina-native/releases/download/1.13/ocarina-native-z-1.13.apk). Install over versions 0.1 through 1.12 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.14](https://github.com/Zbes/ocarina-native/releases/download/1.14/ocarina-native-z-1.14.apk). Install over versions 0.1 through 1.13 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+In 1.14, the renderer skips identical state updates and reports time spent in each replay phase. Vulkan image allocation combines compatible queries and ends the search on an exact fit. Texture uploads use space left in the same recording chunk and can keep one idle block for an extra trim cycle after a costly allocation. With adaptive 30 FPS priority enabled, interpolation can continue when the GPU has time to spare and resume sooner after a small improvement in source cadence. Resolution, upscaling and anti-aliasing settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 
 In 1.13, short NVN command packets reuse existing storage. Slow replay intervals include phase timings and presentation queue age. Repeated GPU gaps can trigger up to two extra submissions per frame at render target changes. Event waits filter redundant notifications and repeated lookups. Large textures remain eligible for read-ahead checks after the detailed log limit. Graphics settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 

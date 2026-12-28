@@ -19,17 +19,29 @@ static int spare_on(void) { static int v = -1; if (v < 0) { const char *e = gete
 static uint64_t spare_cap(void) { static uint64_t c; if (!c) { const char *e = getenv("DM_VK_IMAGE_SPARE_MB"); long m = e ? atol(e) : 256; c = (uint64_t)(m > 0 ? m : 256) << 20; } return c; }
 // An image's memory: a range of a heap block (gfx_vk_iheap.inc), else a spare that fits, else vkAllocateMemory (timed). The memory, the offset to bind the image at, its
 // size and type, and its block (NULL: memory of its own) through the pointers; VK_NULL_HANDLE when none could be had
-static VkDeviceMemory img_mem(VkImage img, const VkMemoryRequirements *mr, uint64_t *size, uint32_t *type, uint64_t *off, ih_blk **blk) {
+static VkDeviceMemory img_mem(VkImage img, int dedicated, const VkMemoryRequirements *mr, uint64_t *size, uint32_t *type, uint64_t *off, ih_blk **blk) {
     *off = 0; *blk = NULL;
-    { VkDeviceMemory m; if (ih_alloc(img, mr, &m, off, type, blk)) { *size = mr->size; return m; } }
+    { VkDeviceMemory m; if (ih_alloc(img, dedicated, mr, &m, off, type, blk)) { *size = mr->size; return m; } }
     if (spare_on() && mr->size >= SPARE_MIN) {
         pthread_mutex_lock(&g_spare_mu);
-        uint64_t sz[64]; uint32_t ty[64]; uint32_t n = 0; int pick = -1;
-        for (uint32_t base = 0; base < g_spare_n; base += n) {   // in blocks of 64 (no array on the stack grows with the list), the smallest fit of all
-            n = g_spare_n - base < 64 ? g_spare_n - base : 64;
-            for (uint32_t i = 0; i < n; i++) { sz[i] = g_spare[base + i]->size; ty[i] = g_spare[base + i]->type; }
-            int p = spare_pick(sz, ty, n, mr->size, mr->memoryTypeBits);
-            if (p >= 0 && (pick < 0 || g_spare[base + p]->size < g_spare[pick]->size)) pick = (int)base + p;
+        int pick = -1;
+        if (ih_reuse_on()) {
+            uint64_t best = 0;
+            for (uint32_t i = 0; i < g_spare_n; ++i) {
+                const spare_mem *s = g_spare[i];
+                if (!ih_spare_better(s->size, s->type, mr->size, mr->memoryTypeBits, best)) continue;
+                pick = (int)i;
+                best = s->size;
+                if (best == mr->size) break;
+            }
+        } else {
+            uint64_t sz[64]; uint32_t ty[64]; uint32_t n = 0;
+            for (uint32_t base = 0; base < g_spare_n; base += n) {   // in blocks of 64 (no array on the stack grows with the list), the smallest fit of all
+                n = g_spare_n - base < 64 ? g_spare_n - base : 64;
+                for (uint32_t i = 0; i < n; i++) { sz[i] = g_spare[base + i]->size; ty[i] = g_spare[base + i]->type; }
+                int p = spare_pick(sz, ty, n, mr->size, mr->memoryTypeBits);
+                if (p >= 0 && (pick < 0 || g_spare[base + p]->size < g_spare[pick]->size)) pick = (int)base + p;
+            }
         }
         spare_mem *s = pick >= 0 ? g_spare[pick] : NULL;
         if (s) { g_spare[pick] = g_spare[--g_spare_n]; g_spare_bytes -= s->size; g_spare_taken++; g_spare_taken_bytes += s->size; }
@@ -81,6 +93,9 @@ static void spare_sweep_(uint64_t now) {   // under g_bk, at a present: spares u
 }
 static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
     pthread_mutex_lock(&g_spare_mu); uint32_t n = g_spare_n; uint64_t b = g_spare_bytes, tk = g_spare_taken, tb = g_spare_taken_bytes, ex = g_spare_expired; pthread_mutex_unlock(&g_spare_mu);
+    LOG("[perf] image_reuse fast=%d combined=%llu existing_block=%llu exact=%llu blocks_skipped=%llu spare_hits=%llu cumulative=1",
+        ih_reuse_on(), (unsigned long long)g_ih_combined, (unsigned long long)g_ih_reused, (unsigned long long)g_ih_exact,
+        (unsigned long long)g_ih_skipped, (unsigned long long)tk);
     LOG("[vk] image allocations: %llu, %.1f ms in all (%.2f ms each; by size <256 KB %llu / %.0f ms, <1 MB %llu / %.0f ms, <8 MB %llu / %.0f ms, larger %llu / %.0f ms); spares taken %llu (%.0f MB), kept %u (%.0f MB), let go %llu (cumulative; DM_VK_IMAGE_SPARE%s)", (unsigned long long)g_ia_n,
         g_ia_ns / 1e6, g_ia_n ? g_ia_ns / 1e6 / g_ia_n : 0.0, (unsigned long long)g_ia_sn[0], g_ia_sns[0] / 1e6, (unsigned long long)g_ia_sn[1], g_ia_sns[1] / 1e6,
         (unsigned long long)g_ia_sn[2], g_ia_sns[2] / 1e6, (unsigned long long)g_ia_sn[3], g_ia_sns[3] / 1e6, (unsigned long long)tk, tb / 1048576.0, n, b / 1048576.0, (unsigned long long)ex, spare_on() ? "" : "=0: off");

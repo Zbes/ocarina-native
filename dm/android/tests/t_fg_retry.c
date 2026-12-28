@@ -6,10 +6,11 @@
 // Source and GPU times in milliseconds. The guard sees only original
 // frames. Generated pairs are reported by the presenter as in fg_begin.
 static double gpu;
+static int fast=1;
 static double sample(void) { return gpu; }
 static int interval(fg_load *s, uint64_t ns) {
     if (!s->hold) ++s->pairs;
-    return fg_load_tick(s,1,s->serial+1,s->last+ns,sample);
+    return fg_load_tick_mode(s,1,s->serial+1,s->last+ns,sample,fast);
 }
 static int window(fg_load *s, double source, double busy) {
     gpu=busy;
@@ -23,7 +24,41 @@ static void recover(fg_load *s) {
     assert(!s->bypass);
 }
 
+static void check_room(void) {
+    fg_load s={0};
+    assert(!fg_load_tick(&s,1,1,1000000000,sample));
+    fg_load start=s;
+    assert(!window(&s,36.47,30.4));
+    assert(!window(&s,37.05,29.81));
+    assert(s.reason && !strcmp(s.reason,"gpu_room") && !s.bypass && !s.settle);
+    for (int i=0;i<4;i++) assert(!window(&s,37.05,29.81) && !s.reason);
+    // Sudden pressure can still start a real probe.
+    assert(!window(&s,37,31));
+    assert(window(&s,37,31));
+    assert(window(&s,33.5,29.5));
+    assert(window(&s,33.5,29.6)); // renewed pressure resets the counter
+    assert(window(&s,33.5,29.4));
+    assert(!window(&s,33.5,29.4));
+    assert(s.bypass && s.settle==2 && !strcmp(s.reason,"gpu_recovered"));
+    s=start;
+    assert(!window(&s,37,32));
+    assert(window(&s,37,32));
+    for (int i=0;i<4;i++) assert(window(&s,33.5,29.4));
+    assert(!window(&s,33.5,-1) && !strcmp(s.reason,"no_sample"));
+    // Legacy policy remains independently selectable.
+    fast=0;
+    s=start;
+    assert(!window(&s,36.47,30.4));
+    assert(window(&s,37.05,29.81));
+    for (int i=0;i<4;i++) assert(window(&s,33.5,29.4));
+    assert(window(&s,33.5,25));
+    assert(!window(&s,33.5,25));
+    fast=1;
+    puts("PASS: adaptive FG checks GPU room, recovery, renewed pressure and opt-out");
+}
+
 int main(void) {
+    check_room();
     fg_load s={0};
     assert(!fg_load_tick(&s,1,1,1000000000,sample));
     assert(!window(&s,38.96,30.2));

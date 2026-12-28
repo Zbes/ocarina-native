@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.14 Command replay, image allocation, staging and adaptive interpolation
+
+Version 1.14 uses versionCode 20 and the 1.13 signing identity. Check the signed upgrade over 1.13 and run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` on a Linux host with Vulkan and the ARM64 cross toolchain. Compare the same route with the same driver, resolution, cap, power profile and cache state. Record source FPS independently of generated presents. Each change has a developer switch. Setting `DM_VK_SAFE` disables all four changes.
+
+- `DM_VK_STATE_REUSE=0` disables comparison against live immutable blend, color, mask, multisample, polygon, depth and vertex state. Check the counters in `exec_ops` and individual long frames in `exec_slow`. The four timings cover elapsed host time, including waits. Initial setup ends at the first classified operation. Later binds and barriers belong to the current run.
+- `DM_VK_IMAGE_REUSE_FAST=0` restores separate memory queries and full searches. Check cumulative `image_reuse` totals for combined queries, existing blocks, exact matches, skipped blocks and spare hits. Keep image lifetimes, dedicated allocation checks and placement order unchanged.
+- `DM_VK_STG_REUSE=0` disables reuse of older tails in the same chunk and extra retention after a successful allocation of at least 4 ms. Keep the eight-block pool limit. Compare `tex_stage` with the path, chunk wait, pool access and allocation times on `tex_slow`.
+- `DM_VK_FG_RECOVER=0` restores the previous adaptive policy. With 30 FPS priority enabled, `gpu_room` retains interpolation when two slow windows show a source to GPU gap of at least 5 ms, the GPU mean is below 30.5 ms and the latest GPU sample is below 30 ms. It still checks the next two windows. After a trial below 32 ms GPU time, two stable windows can resume interpolation with `gpu_recovered` when the source gain is at most 4 ms, source intervals are at most 34.5 ms and GPU samples are at most 29.5 ms. The normal headroom and pressure checks remain active.
+
 ### 1.13 NVN replay, GPU scheduling and long sessions
 
 Version 1.13 uses versionCode 19 and the 1.12 signing identity. Run the 1.12 checks, update over 1.12, and verify the new fields through log export. Use the same save, route, driver, resolution and frame generation mode for comparisons. Compare per-frame timing and actual display gaps separately. Keep cold and warm runs separate.

@@ -1188,6 +1188,7 @@ static int hud_draw(uint32_t idx, VkImageView image, VkSampler sampler, VkRect2D
 static _Atomic int64_t g_submissions;
 // JNI owns the selection. The window thread owns all GPU resources.
 static _Atomic unsigned g_fg_request, g_fg_active;
+static int g_fg_recover;
 static int g_fg_adaptive; // opt-in, set once by android_main on the window thread
 static jlong JNICALL n_submissions(JNIEnv *e, jclass c) {
     (void)e; (void)c;
@@ -1265,7 +1266,7 @@ static int fg_begin(vkb_frame *fr) {
         fg_load *l=&fg_state.load;
         int was=l->hold;
         int eligible=fg_load_eligible(dm_fps_fixed(),refresh) && dm_fps_unlock_on();
-        int hold=fg_load_tick(l,eligible,fr->n,now,vk_hud_gpu_ms);
+        int hold=fg_load_tick_mode(l,eligible,fr->n,now,vk_hud_gpu_ms,g_fg_recover);
         if (hold!=was) {
             // fg_begin is only reached after completing any pending original.
             // Retain the resources, but never interpolate across a hold.
@@ -2001,6 +2002,8 @@ void android_main(struct android_app *app) {
     mid_wait_enabled=!(wait_fg && *wait_fg=='0');
     const char *adaptive_fg=getenv("DM_VK_FG_ADAPTIVE");
     g_fg_adaptive=adaptive_fg && !strcmp(adaptive_fg,"1");
+    const char *fast_fg=getenv("DM_VK_FG_RECOVER");
+    g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);
     {   // and its dumps, before the host opens them: the frame table, and each audio output's PCM (<file>, <file>.<N>)
         kept += keep_prev(getenv("DM_NVN_TSV")); const char *ad = getenv("DM_AUDIO_DUMP");

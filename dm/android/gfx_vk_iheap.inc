@@ -72,16 +72,30 @@ static int ih_on(void) {
                    v == 2 ? "every image" : "the shared GPU textures", (unsigned long long)(IH_MAX >> 20), v == 1 ? "=targets" : ""); else LOG("[vk] image memory: an allocation per image (DM_VK_IMAGE_HEAP=0)"); }
     return v;
 }
-// Whether the driver wants the image's memory to be its own (requires or prefers a dedicated allocation; Vulkan 1.1)
-static int ih_dedicated(VkImage img) {
+#include "img_reuse.h"
+static int ih_reuse_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_IMAGE_REUSE_FAST");
+        on = !vk_safe() && !(e && *e == '0');
+    }
+    return on;
+}
+static uint64_t g_ih_combined, g_ih_exact, g_ih_skipped, g_ih_reused;   // under g_bk
+static PFN_vkGetImageMemoryRequirements2 ih_get_query2(void) {
     static PFN_vkGetImageMemoryRequirements2 f; static int got;
     if (!got) { got = 1; if (!(VK_API_VERSION_MAJOR(g_vk.props.apiVersion) == 1 && VK_API_VERSION_MINOR(g_vk.props.apiVersion) < 1)) f = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(g_vk.dev, "vkGetImageMemoryRequirements2"); }
-    if (!f) return 0;
-    VkMemoryDedicatedRequirements dr = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
-    VkMemoryRequirements2 r2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dr};
-    VkImageMemoryRequirementsInfo2 ri = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = img};
-    f(g_vk.dev, &ri, &r2);
-    return dr.requiresDedicatedAllocation || dr.prefersDedicatedAllocation;
+    return f;
+}
+// Query once for this image, preserving the heap's dedicated allocation
+// check. A 1.0 device or an unavailable query uses the previous path.
+static int ih_requirements(VkImage img, uint32_t cls, VkMemoryRequirements *mr) {
+    if (ih_reuse_on() && cls <= 1 && (ih_on() == 2 || (cls == 1 && ih_on() == 1))) {
+        int dedicated = ih_query2(ih_get_query2(), g_vk.dev, img, mr);
+        if (dedicated >= 0) return dedicated;
+    }
+    vkGetImageMemoryRequirements(g_vk.dev, img, mr);
+    return -1;
 }
 // A new block of memory type mt for images of kind cls, not yet in the array: NULL when it could not be had
 static ih_blk *ih_block_new(uint32_t mt, uint32_t cls) {
@@ -141,9 +155,12 @@ static void ih_want(uint32_t mt, uint32_t cls) {   // (g_ih_mu held) keep IH_RES
 }
 // A range for an image (under g_bk): the block's memory, the offset to bind it at, the bytes taken and the memory type through the pointers; 0 when the image takes the
 // spare list's path (too large, the driver wants its own memory, the heap off, or no block could be had)
-static int ih_alloc(VkImage img, const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint64_t *off, uint32_t *type, ih_blk **blk) {
+static int ih_alloc(VkImage img, int dedicated, const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint64_t *off, uint32_t *type, ih_blk **blk) {
     int on = ih_on(); if (!on || mr->size > IH_MAX || !mr->size || g_ih_cls > 1 || (on == 1 && g_ih_cls != 1)) return 0;
-    if (ih_dedicated(img)) { g_ih_ded++; return 0; }
+    if (dedicated < 0) dedicated = ih_query2(ih_get_query2(), g_vk.dev, img, NULL);
+    else g_ih_combined++;
+    if (dedicated > 0) { g_ih_ded++; return 0; }
+    const int fast = ih_reuse_on();
     uint64_t al = mr->alignment > 1 ? mr->alignment : 1, g = g_vk.props.limits.bufferImageGranularity;
     if (g > al) al = g;   // (every image here is optimal: this only keeps any linear one apart)
     uint32_t cls = g_ih_cls;
@@ -151,11 +168,15 @@ static int ih_alloc(VkImage img, const VkMemoryRequirements *mr, VkDeviceMemory 
     int bi = -1, ri = -1; uint64_t best = 0;
     for (uint32_t i = 0; i < g_ih_n; i++) {
         ih_blk *b = g_ih[i]; if (b->cls != cls || b->drain || !(mr->memoryTypeBits >> b->type & 1u) || b->l.free < mr->size) continue;
-        uint64_t left; int r = ih_best(&b->l, mr->size, al, &left);
-        if (r >= 0 && (bi < 0 || left < best)) { bi = (int)i; ri = r; best = left; }
+        uint64_t left;
+        int r = fast ? ih_reuse_best(&b->l, mr->size, al, &left) : ih_best(&b->l, mr->size, al, &left);
+        if (r >= 0 && (bi < 0 || left < best)) {
+            bi = (int)i; ri = r; best = left;
+            if (fast && !left) { g_ih_skipped += g_ih_n - i - 1; break; }
+        }
     }
     uint64_t o = UINT64_MAX; ih_blk *b = NULL;
-    if (bi >= 0 && (o = ih_take(&g_ih[bi]->l, ri, mr->size, al)) != UINT64_MAX) { b = g_ih[bi]; b->empty_since = 0; if (ih_empty(b->type, cls) < (uint32_t)ih_reserve_now()) ih_want(b->type, cls);
+    if (bi >= 0 && (o = ih_take(&g_ih[bi]->l, ri, mr->size, al)) != UINT64_MAX) { b = g_ih[bi]; g_ih_reused++; g_ih_exact += best == 0; b->empty_since = 0; if (ih_empty(b->type, cls) < (uint32_t)ih_reserve_now()) ih_want(b->type, cls);
         if (iht()) { fprintf(g_iht, "a %llu %u %u %llu %llu %u %llu\n", (unsigned long long)atomic_load(&g_presents), cls, b->type, (unsigned long long)mr->size, (unsigned long long)al, b->id, (unsigned long long)o); iht_end(); } }
     pthread_mutex_unlock(&g_ih_mu);
     if (!b) {   // a new block here: none holds the image (outside the lock: the completion thread only gives ranges back, and never to a block not in the array yet)

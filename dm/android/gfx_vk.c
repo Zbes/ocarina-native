@@ -828,8 +828,17 @@ typedef struct { VkBuffer b; VkDeviceSize off; uint8_t *p; int st; } stg_sl;   /
 enum { SP_BLOCK = 16u << 20, SP_MAXREQ = SP_BLOCK, SP_KEEP = 128u << 20, SP_NBLK = SP_KEEP / SP_BLOCK, SP_TRIM = 4096, SP_ST = 1 << 24 };   // SP_MAXREQ: a 1920x1080 RGBA8 or RGBA16F linear target (8.3 / 16.6 MB) and its uploads stay pooled
 static pthread_mutex_t g_sp_mu = PTHREAD_MUTEX_INITIALIZER; static stg_t g_sp_free[SP_NBLK]; static int g_sp_nfree, g_sp_nblk, g_sp_low;   // under g_sp_mu: the free list, the blocks alive, the free list's least length this window
 static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full, g_sp_made; static _Atomic uint64_t g_sp_trimmed;   // slices cut, requests over SP_MAXREQ, requests with the pool at its cap, blocks made / trimmed
+#include "staging_fit.h"
+static int g_sp_reuse;
+static unsigned g_sp_grace; // under g_sp_mu
+enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
+static const char *const sp_path[SP_PATHS] = {"current", "tail", "free", "new", "private"};
+typedef struct { uint64_t chunk_ns, pool_ns, alloc_ns; unsigned path; } sp_trace;
+static struct { uint64_t count[SP_PATHS], chunk_ns, pool_ns, alloc_ns; } g_sp_uploads;
 static int stg_pool_on(void) {
     if (g_sp_on < 0) { const char *e = getenv("DM_VK_STG_POOL"); g_sp_on = !(e && *e == '0');
+        e = getenv("DM_VK_STG_REUSE");
+        g_sp_reuse = g_sp_on && !getenv("DM_VK_SAFE") && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
         else LOG("[vk] DM_VK_STG_POOL=0: a staging buffer per request"); }
     return g_sp_on;
@@ -841,40 +850,60 @@ static VkDeviceSize stg_align(int texel) {   // a slice's offset alignment: lcm 
     VkDeviceSize t = texel > 0 ? (VkDeviceSize)texel : 1;
     return base / sp_gcd(base, t) * t;   // base is a multiple of 4: lcm(base, t) is a multiple of lcm(t, 4)
 }
-static stg_t *sp_block(void) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
+static stg_t *sp_block(sp_trace *trace) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
     stg_t b; int got = 0, make = 0;
+    uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&g_sp_mu);
     if (g_sp_nfree) { b = g_sp_free[--g_sp_nfree]; got = 1; if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree; }
     else if (g_sp_nblk < SP_NBLK) { g_sp_nblk++; make = 1; }
     pthread_mutex_unlock(&g_sp_mu);
+    if (trace) trace->pool_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
     if (make) {
-        if (!(got = stg_new(&b, SP_BLOCK))) { pthread_mutex_lock(&g_sp_mu); g_sp_nblk--; pthread_mutex_unlock(&g_sp_mu); RED_ONCE(4, "staging pool block of %u bytes failed", SP_BLOCK); }
+        t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        got = stg_new(&b, SP_BLOCK);
+        uint64_t cost = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        if (trace) trace->alloc_ns += cost;
+        if (got && g_sp_reuse && cost >= SP_SLOW_NEW_NS) {
+            pthread_mutex_lock(&g_sp_mu);
+            g_sp_grace = SP_GRACE_WINDOWS;
+            pthread_mutex_unlock(&g_sp_mu);
+        }
+        if (!got) { pthread_mutex_lock(&g_sp_mu); g_sp_nblk--; pthread_mutex_unlock(&g_sp_mu); RED_ONCE(4, "staging pool block of %u bytes failed", SP_BLOCK); }
         else if (!g_sp_made++) LOG("[vk] staging: first pool block, memory type %u (flags %#x)", g_stg_mt, g_stg_mt < g_vk.mp.memoryTypeCount ? g_vk.mp.memoryTypes[g_stg_mt].propertyFlags : 0);
     }
     if (!got) return NULL;
+    if (trace) trace->path = make ? SP_NEW : SP_FREE;
     if (C->nsb == C->csb) { C->csb = C->csb ? 2 * C->csb : 4; C->sb = realloc(C->sb, C->csb * sizeof *C->sb); }
     b.used = 0; C->sb[C->nsb] = b; return &C->sb[C->nsb++];
 }
 // n bytes of staging that live until the current chunk completes; texel: the texel block size of the image copies made through it (0: none). By value: see above
-static stg_sl stg_take(VkDeviceSize n, int texel) {
+static stg_sl stg_take_traced(VkDeviceSize n, int texel, sp_trace *trace) {
     stg_sl s; memset(&s, 0, sizeof s);
-    if (!cur()) return s;
+    if (!C) {
+        uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+        if (!cur()) return s;
+        if (trace) trace->chunk_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+    }
     if (!n) n = 16;
     if (stg_pool_on()) {
         if (n > SP_MAXREQ) g_sp_big++;
         else {
-            VkDeviceSize a = stg_align(texel), o = 0; stg_t *k = C->nsb ? &C->sb[C->nsb - 1] : NULL;
-            if (k) o = (k->used + a - 1) / a * a;
-            if (!k || o + n > k->n) { k = sp_block(); o = 0; }   // the rest of a block too full for this request stays unused until the chunk completes
+            uint64_t o = 0;
+            int slot = sp_pick_tail(C->sb, C->nsb, n, stg_align(texel), g_sp_reuse, &o);
+            stg_t *k = slot >= 0 ? &C->sb[slot] : sp_block(trace);
+            if (trace && slot >= 0 && slot + 1 < C->nsb) trace->path = SP_TAIL;
             if (k) { k->used = o + n; g_sp_slices++; s.b = k->b; s.off = o; s.p = k->p + o; s.st = SP_ST + (int)(k - C->sb); return s; }
             g_sp_full++;
         }
     }
     if (C->nstg == C->capstg) { C->capstg = C->capstg ? 2 * C->capstg : 32; C->stg = realloc(C->stg, C->capstg * sizeof *C->stg); }
+    uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     if (!stg_new(&C->stg[C->nstg], n)) { RED_ONCE(1, "staging buffer of %llu bytes failed", (unsigned long long)n); return s; }
+    if (trace) { trace->path = SP_PRIVATE; trace->alloc_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; }
     s.b = C->stg[C->nstg].b; s.p = C->stg[C->nstg].p; s.st = C->nstg++;
     return s;
 }
+static stg_sl stg_take(VkDeviceSize n, int texel) { return stg_take_traced(n, texel, NULL); }
 // the completion thread, in chunk_done after the chunk's write-backs: its blocks back to the free list
 static void sp_done(chunk *c) {
     if (g_sp_on <= 0 || !c->nsb) return;   // g_sp_on: set before the completion thread started (chunks_init)
@@ -889,7 +918,7 @@ static void sp_trim(void) {
     if (g_sp_on <= 0) return;
     if (++win >= SP_TRIM) { win = 0;
         pthread_mutex_lock(&g_sp_mu);
-        for (int k = g_sp_low; k > 0 && g_sp_nfree && ngone < SP_NBLK; k--) gone[ngone++] = g_sp_free[--g_sp_nfree];   // the free list never held fewer than g_sp_low: that many were idle the whole window
+        for (int k = sp_trim_count(g_sp_low, &g_sp_grace); k > 0 && g_sp_nfree && ngone < SP_NBLK; k--) gone[ngone++] = g_sp_free[--g_sp_nfree];   // the free list never held fewer than g_sp_low: that many were idle the whole window
         g_sp_low = g_sp_nfree;
         pthread_mutex_unlock(&g_sp_mu); }
     if (!ngone) return;
@@ -2049,7 +2078,11 @@ static vtex *vt_create_(const tex_t *t) {
     if (v->samples > 1) ic.mipLevels = 1;
     if (v->fixed_fmt && mut) ic.pNext = &fli;
     if (vkCreateImage(g_vk.dev, &ic, NULL, &v->img) != VK_SUCCESS) { RED_ONCE(15, "vkCreateImage %ux%ux%u ×%u levels %u format %d failed", v->w, v->h, v->d, v->layers, v->levels, f); free(v); return NULL; }
-    VkMemoryRequirements mr; vkGetImageMemoryRequirements(g_vk.dev, v->img, &mr);
+    // Exclude the same compressed render targets from the heap before querying the image.
+    uint32_t cls0 = g_ih_cls;
+    uint32_t image_cls = cls0 == 1 && v->fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && v->fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK ? 2 : cls0;
+    VkMemoryRequirements mr;
+    int dedicated = ih_requirements(v->img, image_cls, &mr);
     if ((u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && v->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !conv && v->w >= 256 && v->h >= 256 && v->levels == 1 && v->layers == 1 && v->d == 1 && v->samples == 1) {
         // a compressed target needs room for its metadata beside the texels: the size says whether the driver kept UBWC (above)
         static int n; uint64_t raw = (uint64_t)v->w * v->h * (uint64_t)fmt_bytes(f);
@@ -2073,8 +2106,8 @@ static vtex *vt_create_(const tex_t *t) {
     }
     uint64_t msz = 0;
     // a block-compressed GPU texture: vt_clear_new can't clear it and nothing may fill it, so its memory is fresh as before (the spare path), not a heap range's old bytes
-    uint32_t cls0 = g_ih_cls; if (cls0 == 1 && v->fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && v->fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) g_ih_cls = 2;
-    v->mem = img_mem(v->img, &mr, &msz, &v->mem_type, &v->mem_off, &v->mem_blk); g_ih_cls = cls0;
+    g_ih_cls = image_cls;
+    v->mem = img_mem(v->img, dedicated, &mr, &msz, &v->mem_type, &v->mem_off, &v->mem_blk); g_ih_cls = cls0;
     if (!v->mem) { RED_ONCE(16, "image memory of %llu bytes failed", (unsigned long long)mr.size); vkDestroyImage(g_vk.dev, v->img, NULL); free(v); return NULL; }
     vkBindImageMemory(g_vk.dev, v->img, v->mem, v->mem_off); im_in(v, msz);
     vt_clear_new(v);
@@ -2112,8 +2145,8 @@ static int vt_storage_up(vtex *v) {
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = u, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     if (!why && vkCreateImage(g_vk.dev, &ic, NULL, &img) != VK_SUCCESS) why = "vkCreateImage failed";
     if (!why) {
-        vkGetImageMemoryRequirements(g_vk.dev, img, &mr);
-        g_ih_cls = v->shared != 0; mem = img_mem(img, &mr, &msz, &mty, &moff, &mblk); g_ih_cls = 0;
+        int dedicated = ih_requirements(img, v->shared != 0, &mr);
+        g_ih_cls = v->shared != 0; mem = img_mem(img, dedicated, &mr, &msz, &mty, &moff, &mblk); g_ih_cls = 0;
         if (!mem) why = "no memory for it"; else vkBindImageMemory(g_vk.dev, img, mem, moff);
     }
     VkCommandBuffer c = why ? VK_NULL_HANDLE : cb(); if (!why && !c) why = "no command buffer";
@@ -2161,6 +2194,7 @@ static int upload_batch_on(void) {
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
     uint64_t view_end, staging, copy_start, copy_end, record;
+    sp_trace stage;
     uint32_t regions, calls;
     int small_chain, pooled, sampled;
     struct rusage before_copy;
@@ -2186,6 +2220,12 @@ static int64_t up_cpu_us(const struct rusage *r) {
 static struct { uint64_t count, view, setup, copy, record, peak, regions, calls, small_chains; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
+    LOG("[perf] tex_stage reuse=%d current=%llu tail=%llu free=%llu new=%llu private=%llu chunk_ms=%.2f pool_ms=%.2f alloc_ms=%.2f",
+        g_sp_reuse, (unsigned long long)g_sp_uploads.count[SP_CURRENT], (unsigned long long)g_sp_uploads.count[SP_TAIL],
+        (unsigned long long)g_sp_uploads.count[SP_FREE], (unsigned long long)g_sp_uploads.count[SP_NEW],
+        (unsigned long long)g_sp_uploads.count[SP_PRIVATE], g_sp_uploads.chunk_ns / 1e6,
+        g_sp_uploads.pool_ns / 1e6, g_sp_uploads.alloc_ns / 1e6);
+    memset(&g_sp_uploads, 0, sizeof g_sp_uploads);
     LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu small_chains=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
@@ -2255,6 +2295,10 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
     atomic_fetch_add(&g_up_ns, dt);
     if (r) {
         g_up_window.count++;
+        g_sp_uploads.count[times.stage.path]++;
+        g_sp_uploads.chunk_ns += times.stage.chunk_ns;
+        g_sp_uploads.pool_ns += times.stage.pool_ns;
+        g_sp_uploads.alloc_ns += times.stage.alloc_ns;
         g_up_window.view += times.view_end - t0;
         g_up_window.setup += times.copy_start - times.view_end;
         g_up_window.copy += end - times.copy_start;
@@ -2303,7 +2347,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
             if (detail) {
                 up_slow_logged++;
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
-                    " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu",
+                    " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu"
+                    " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
@@ -2312,7 +2357,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     times.staging / 1e6, times.pooled, times.small_chain,
                     (times.copy_end - times.copy_start - times.record - times.strips.wait_ns) / 1e6,
                     (end - times.copy_end) / 1e6, cpu, offcpu, minor, major, vol, invol,
-                    (unsigned long long)times.strips.array_jobs, (unsigned long long)(times.strips.burst_bytes >> 10));
+                    (unsigned long long)times.strips.array_jobs, (unsigned long long)(times.strips.burst_bytes >> 10),
+                    sp_path[times.stage.path], times.stage.chunk_ns / 1e6, times.stage.pool_ns / 1e6, times.stage.alloc_ns / 1e6);
             }
         }
     }
@@ -2412,7 +2458,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         total += pitch * rows * z * v->layers;
     }
     uint64_t stage_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    stg_sl s = stg_take(total, v->conv ? v->px : bpb); if (!s.p) { free(sp); return 0; }
+    stg_sl s = stg_take_traced(total, v->conv ? v->px : bpb, &times->stage); if (!s.p) { free(sp); return 0; }
     times->staging = clock_gettime_nsec_np(CLOCK_MONOTONIC) - stage_start;
     times->pooled = s.st >= SP_ST;
     VkCommandBuffer c = cb(); if (!c) { free(sp); return 0; }   // may end an open pass: lin_writeback takes staging too (s stays valid: stg_take)
@@ -3458,10 +3504,23 @@ static int ts_first_on(void) { static int v = -1; if (v < 0) { const char *e = g
 static uint64_t g_ts_first;   // such reports written by the GPU
 static uint64_t g_op_warned;   // ops this replay does not handle, logged once each
 static uint64_t g_mesh_skipped;   // task / mesh draws skipped (OP_DRAW with DM_PRIM_MESH_TASKS)
-void mtl_exec(const uint8_t *p) {
+static inline uint64_t replay_clock_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+#include "replay_ops.h"
+
+static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const uint8_t *a = p + 8;
+        // Attribute pass closure and any pending mesh flush to the incoming work.
+        switch (h.op) {
+            case OP_DRAW: case OP_DRAW_IDX: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
+                replay_work(walk, RP_GRAPHICS); break;
+            case OP_CLEAR_BUF: case OP_CLEAR_TEX: case OP_COPY_B2B: case OP_COPY_B2T:
+            case OP_COPY_T2B: case OP_COPY_T2T:
+                replay_work(walk, RP_TRANSFER); break;
+            case OP_DISPATCH: replay_work(walk, RP_COMPUTE); break;
+            default: break;
+        }
         if (g_mg_pend && !mg_op_keeps(&h, a)) mg_flush(0);   // a mesh group stays pending only over state the CPU keeps (gfx_vk_meshemu.inc)
         // a render pass stays open over what is done on the CPU (uniform buffer updates, buffer copies and fills, events, counters, fences: the draws took their copies of guest
         // memory when they were recorded): Super Mario Bros. Wonder updates a uniform buffer before nearly every draw, and ending the pass there made 400 passes a frame, each
@@ -3475,7 +3534,7 @@ void mtl_exec(const uint8_t *p) {
         switch (h.op) {
             case OP_END: return;
             case OP_JUMP: memcpy(&p, a, 8); continue;
-            case OP_CALL: { uint64_t t; memcpy(&t, a, 8); mtl_exec((const uint8_t *)t); break; }
+            case OP_CALL: { uint64_t t; memcpy(&t, a, 8); replay_exec_walk((const uint8_t *)t, walk); break; }
             case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v); break; }
             case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8);
                 if (DM_GAME_RENDER_COND) { int kd = t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 3 : 2; rc_note(ad, kd); rc_log_report(ad, kd); }
@@ -3527,12 +3586,62 @@ void mtl_exec(const uint8_t *p) {
             case OP_DISPATCH: if (!vk_dispatch((const p_dispatch *)a)) g_draws_dropped++; break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4); if (bits) { g_cs_gbar = 1; g_dsf_bar++; } break; }   // the replay's own syncs stand for barriers, apart from the order of dispatches (cs_game); depth copies taken before it are stale (gfx_vk_dsfeed.inc g_dsf_bar)
             case OP_VP_SWIZZLE: case OP_BEGIN: break;   // viewport swizzles are not replayed (as before the unhandled-op line)
+            case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
+                if (walk->reuse) {
+                    ++walk->stats->checked;
+                    if (replay_state_matches(h.op, a)) { ++walk->stats->reused; break; }
+                }
+                draw_state_op(h.op, a);
+                break;
             default: if (!draw_state_op(h.op, a) && h.op < 64 && !(g_op_warned & 1ull << h.op)) { g_op_warned |= 1ull << h.op; LOG("[RED] [vk] command op %u is not replayed on Vulkan: skipped", h.op); }
                 break;   // state for draws (programs, bindings, render state)
         }
         if (!h.size) { LOG("[RED] [vk] command record of size 0 (op %u) at %p: the rest of the list is skipped", h.op, (const void *)p); return; }
         p += h.size;
     }
+}
+// Host wall time only, including waits inside the replay. Counters are
+// serialized by the backend lock. Nested OP_CALL lists share one timer.
+static void replay_report(const char *tag, uint64_t frame, const replay_totals *s, int reuse) {
+    LOG("[perf] %s frame=%llu lists=%llu ms=%.3f gfx_ms=%.3f transfer_ms=%.3f compute_ms=%.3f setup_ms=%.3f gfx_ops=%llu transfer_ops=%llu dispatches=%llu runs=%llu reuse=%d checked=%llu reused=%llu",
+        tag, (unsigned long long)frame, (unsigned long long)s->packets, replay_elapsed(s) / 1e6,
+        s->ns[RP_GRAPHICS] / 1e6, s->ns[RP_TRANSFER] / 1e6, s->ns[RP_COMPUTE] / 1e6, s->ns[RP_SETUP] / 1e6,
+        (unsigned long long)s->work[RP_GRAPHICS], (unsigned long long)s->work[RP_TRANSFER],
+        (unsigned long long)s->work[RP_COMPUTE], (unsigned long long)s->transitions, reuse,
+        (unsigned long long)s->checked, (unsigned long long)s->reused);
+}
+
+void mtl_exec(const uint8_t *p) {
+    static int reuse = -1;
+    static uint64_t frame, since, last_slow;
+    static replay_totals current, window;
+    if (reuse < 0) {
+        const char *e = getenv("DM_VK_STATE_REUSE");
+        reuse = !vk_safe() && !(e && *e == '0');
+    }
+    const uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (f != frame) {
+        if (current.packets) {
+            // At most one slow line per 30 frames. Always report a severe hitch.
+            uint64_t ns = replay_elapsed(&current);
+            if (ns >= 200000000 || (ns >= 50000000 && (!last_slow || frame - last_slow >= 30))) {
+                replay_report("exec_slow", frame, &current, reuse);
+                last_slow = frame;
+            }
+            replay_accumulate(&window, &current);
+            memset(&current, 0, sizeof current);
+            if (frame - since >= 300) {
+                replay_report("exec_ops", frame, &window, reuse);
+                memset(&window, 0, sizeof window);
+                since = frame;
+            }
+        }
+        frame = f;
+    }
+    ++current.packets;
+    replay_walk walk = { &current, replay_clock_ns(), RP_SETUP, reuse };
+    replay_exec_walk(p, &walk);
+    replay_account(&walk, replay_clock_ns());
 }
 static void post_apply(const post_op *o) {   // the completion thread, when the GPU has done the commands before it
     if (o->kind == 1) { nvn_event_publish_gpu(o->val, o->mode, o->v, o->q0); return; }   // writes the word and releases the queues waiting on it (nvn_queue.inc)

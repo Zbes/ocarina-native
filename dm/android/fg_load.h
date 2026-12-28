@@ -16,7 +16,7 @@ typedef struct {
 typedef struct {
     uint64_t last, serial, span, shortest, longest;
     unsigned n, late, pairs, slow, ready, settle;
-    int hold, bypass, helped;
+    int hold, bypass, helped, room_reported;
     double trial_gpu;
     fg_load_history recent;
     double mean_ms, gpu_ms, baseline_ms;
@@ -54,7 +54,8 @@ static inline int fg_repeat_load(const fg_load *l, uint64_t now) {
            l->baseline_ms >= l->trial_gpu + 4.0;
 }
 
-static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64_t now, double (*read_ms)(void)) {
+static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, uint64_t now,
+                                    double (*read_ms)(void), int fast) {
     l->reason = 0;
     if (!eligible || !l->last || now <= l->last) {
         int held = l->hold;
@@ -95,7 +96,7 @@ static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64
         }
     } else if (!l->hold) {
         int hot = l->pairs >= 4 && l->late >= 4 && l->mean_ms >= 36.0 && l->gpu_ms >= 28.0;
-        if (!hot) l->slow = 0;
+        if (!hot) { l->slow = 0; l->room_reported = 0; }
         else if (!l->slow) {
             l->baseline_ms = l->mean_ms;
             l->trial_gpu = l->gpu_ms;
@@ -107,7 +108,14 @@ static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64
             if (fg_repeat_load(l, now)) {
                 if (!l->recent.reported) l->reason = "repeat_load";
                 l->recent.reported = 1;
+            } else if (fast && l->gpu_ms < 30.0 && l->trial_gpu < 30.5 &&
+                       l->baseline_ms >= l->trial_gpu + 5.0) {
+                // Slow arrivals with spare GPU time. Keep generating and
+                // reconsider after the next two windows, without a bypass.
+                if (!l->room_reported) l->reason = "gpu_room";
+                l->room_reported = 1;
             } else {
+                l->room_reported = 0;
                 l->recent = (fg_load_history){0};
                 l->helped = 0;
                 l->hold = 1;
@@ -128,11 +136,20 @@ static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64
             fg_load_resume(l, "no_sample");
         else {
             l->helped = 1;
-            l->ready = cool ? l->ready + 1 : 0;
-            if (l->ready >= 2) fg_load_resume(l, "headroom");
+            // For a small gain with margin on both clocks, two good
+            // windows suffice. Preserve long holds that saved substantial
+            // source time or started with a saturated GPU.
+            int recovered = fast && l->trial_gpu < 32.0 && l->mean_ms <= 34.5 &&
+                            l->gpu_ms <= 29.5 && l->baseline_ms - l->mean_ms <= 4.0;
+            l->ready = (cool || recovered) ? l->ready + 1 : 0;
+            if (l->ready >= 2) fg_load_resume(l, cool ? "headroom" : "gpu_recovered");
         }
     }
     l->span = 0;
     l->n = l->late = l->pairs = 0;
     return l->hold;
+}
+
+static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64_t now, double (*read_ms)(void)) {
+    return fg_load_tick_mode(l, eligible, serial, now, read_ms, 1);
 }
