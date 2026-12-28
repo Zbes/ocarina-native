@@ -1,11 +1,20 @@
 // One process-lifetime helper for large block-linear uploads. Only the CPU copy
-// is shared. The replay thread owns both buffers, all guest synchronization and
+// and block decompression are shared. Replay owns all buffers, guest synchronization and
 // the Vulkan commands on either side of the copy.
 #pragma once
 #include <pthread.h>
 #include <stdatomic.h>
+#include <string.h>
 #include <time.h>
 #include "../gfx/tex/nvn_deswizzle.h"
+
+typedef void (*up_bc_decode_fn)(int, const uint8_t *, size_t, uint32_t, uint32_t, uint8_t *, size_t, int);
+typedef struct {
+    up_bc_decode_fn decode;
+    uint8_t *dst;
+    uint32_t width, height;
+    int conv, px;
+} up_bc;
 
 typedef struct {
     nvn_row_layout layout;
@@ -14,12 +23,44 @@ typedef struct {
     size_t pitch;
     size_t src_stride, dst_stride;
     uint32_t step, count, per_layer;
+    up_bc bc;
     _Atomic uint32_t next;
     uint64_t helper_bytes;
     int helper_error;
 } up_stripes;
 
-typedef struct { uint64_t jobs, bytes, helper_bytes, wait_ns; } up_strip_stats;
+typedef struct { uint64_t jobs, bytes, helper_bytes, wait_ns, bc_jobs, layout_hits; } up_strip_stats;
+
+// A streamed group often repeats the same shape across textures. A serial
+// deswizzle used to walk the full mip chain several times for every level.
+// Keep only geometry, never the source pointer, texture bytes or page state.
+// Reuse requires a full descriptor match, including sparse and packaged layout.
+static int up_strip_prepare(const nvn_texdesc *d, unsigned l, unsigned layer,
+                            nvn_row_layout *out, up_strip_stats *stats) {
+    if (layer || d->target != 1 || l >= 16) return nvn_prepare_rows(d, l, layer, out);
+    static _Thread_local struct {
+        nvn_texdesc key;
+        nvn_row_layout rows[16];
+        unsigned valid;
+    } cache[8];
+    uint32_t hash = (d->width * 2654435761u) ^ (d->height * 2246822519u) ^ ((uint32_t)d->format * 3266489917u);
+    unsigned slot = hash >> 29, bit = 1u << l;
+    if (cache[slot].valid && !memcmp(&cache[slot].key, d, sizeof *d)) {
+        if (cache[slot].valid & bit) {
+            *out = cache[slot].rows[l];
+            stats->layout_hits++;
+            return 0;
+        }
+    } else {
+        cache[slot].valid = 0;
+        cache[slot].key = *d;
+    }
+    if (nvn_prepare_rows(d, l, layer, out)) return -1;
+    cache[slot].rows[l] = *out;
+    cache[slot].valid |= bit;
+    return 0;
+}
+
 static uint64_t up_strip_clock(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -31,6 +72,23 @@ static pthread_cond_t up_strip_done = PTHREAD_COND_INITIALIZER;
 static up_stripes *up_strip_pending;
 static int up_strip_busy, up_strip_running, up_strip_started;
 
+// One BC block row gives four texel rows. Decode a stripe from the just
+// unswizzled scratch rows while hot. Only the last stripe may have a partial
+// block, and the existing decoder clips it to the mip's true edge.
+static int up_strip_copy(up_stripes *j, uint32_t layer, uint32_t first, uint32_t limit) {
+    const uint8_t *src = (const uint8_t *)j->src + layer * j->src_stride;
+    uint8_t *dst = (uint8_t *)j->dst + layer * j->dst_stride;
+    if (nvn_deswizzle_rows(&j->layout, src, dst, j->pitch, first, limit)) return -1;
+    const up_bc *bc = &j->bc;
+    if (bc->decode) {
+        size_t stride = (size_t)bc->width * bc->px;
+        uint32_t y = first * 4, end = limit == j->layout.rows ? bc->height : limit * 4;
+        bc->decode(bc->conv, dst + first * j->pitch, j->pitch, bc->width, end - y,
+                   bc->dst + y * stride, stride, bc->px);
+    }
+    return 0;
+}
+
 // The mutex publishes the descriptor and synchronizes completion. Tickets only
 // allocate disjoint ranges. A late helper never owns a reserved half of the mip.
 static int up_strip_take(up_stripes *j, int helper) {
@@ -41,9 +99,7 @@ static int up_strip_take(up_stripes *j, int helper) {
         uint32_t layer = j->src_stride ? ticket / j->per_layer : 0;
         uint32_t first = (ticket - layer * j->per_layer) * j->step;
         uint32_t limit = rows - first > j->step ? first + j->step : rows;
-        const uint8_t *src = (const uint8_t *)j->src + layer * j->src_stride;
-        uint8_t *dst = (uint8_t *)j->dst + layer * j->dst_stride;
-        if (nvn_deswizzle_rows(&j->layout, src, dst, j->pitch, first, limit)) return -1;
+        if (up_strip_copy(j, layer, first, limit)) return -1;
         if (helper) j->helper_bytes += (uint64_t)(limit - first) * j->layout.row_bytes;
     }
 }
@@ -89,18 +145,18 @@ static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats)
     uint32_t rows = job->layout.rows, width = job->layout.row_bytes;
     // Aim for 128 KiB, rounding up to a whole GOB row. Tail columns and the
     // final partial GOB row use exactly the same copy code as serial decoding.
-    job->step = 8 * (1 + (128 * 1024 - 1) / 8 / width);
+    // BC decompression costs more per input byte. Keep four tickets even
+    // for a 512x512 BC4 texture (128 KiB compressed).
+    uint32_t budget = job->bc.decode ? 32 * 1024 : 128 * 1024;
+    job->step = 8 * (1 + (budget - 1) / 8 / width);
     job->per_layer = 1 + (rows - 1) / job->step;
     // Leave enough space for both participants' final, out-of-range ticket.
     if (job->per_layer > (UINT32_MAX - 2u) / layers) return -1;
     job->count = job->per_layer * layers;
     atomic_init(&job->next, 0);
     if (!up_strip_offer(job)) {
-        for (uint32_t y = 0; y < layers; y++) {
-            const uint8_t *src = (const uint8_t *)job->src + y * job->src_stride;
-            uint8_t *dst = (uint8_t *)job->dst + y * job->dst_stride;
-            if (nvn_deswizzle_rows(&job->layout, src, dst, job->pitch, 0, rows)) return -1;
-        }
+        for (uint32_t y = 0; y < layers; y++)
+            if (up_strip_copy(job, y, 0, rows)) return -1;
         return 0;
     }
     int error = up_strip_take(job, 0);
@@ -112,6 +168,7 @@ static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats)
     pthread_mutex_unlock(&up_strip_mu);
     stats->wait_ns += up_strip_clock() - join_start;
     stats->jobs++;
+    stats->bc_jobs += job->bc.decode != NULL;
     stats->bytes += (uint64_t)width * rows * layers;
     stats->helper_bytes += job->helper_bytes;
     return error || job->helper_error ? -1 : 0;
@@ -120,15 +177,30 @@ static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats)
 
 static int up_strip_decode(const nvn_texdesc *d, unsigned l, unsigned layer, const void *src,
                            void *dst, size_t pitch, size_t size, int enabled, up_strip_stats *stats) {
-    if (!enabled || !nvn_gob_switch2 || size < 512 * 1024 || d->target == 2)
+    if (!enabled || !nvn_gob_switch2 || d->target == 2)
         return nvn_deswizzle(d, l, layer, src, dst, pitch);
 
     up_stripes j = {.src = src, .dst = dst, .pitch = pitch};
-    if (nvn_prepare_rows(d, l, layer, &j.layout) || pitch < j.layout.row_bytes) return -1;
+    if (up_strip_prepare(d, l, layer, &j.layout, stats) || pitch < j.layout.row_bytes) return -1;
     uint32_t rows = j.layout.rows, width = j.layout.row_bytes;
-    if (width < 64 || rows < 16 || (uint64_t)width * rows < 512 * 1024)
+    if (size < 512 * 1024 || width < 64 || rows < 16 || (uint64_t)width * rows < 512 * 1024)
         return nvn_deswizzle_rows(&j.layout, src, dst, pitch, 0, rows);
     return up_strip_run(&j, 1, stats);
+}
+
+// Only for software BC uploads. The caller owns one mip-sized scratch
+// buffer. Return 0 to retain its original two-pass path, 1 on completion.
+static int up_strip_bc(const nvn_texdesc *d, unsigned l, unsigned layer, const void *src,
+                       void *scratch, size_t pitch, up_bc bc, int enabled, up_strip_stats *stats) {
+    if (!enabled || !nvn_gob_switch2 || !bc.decode || d->target == 2 ||
+        d->format < 0x41 || d->format > 0x50 || !bc.width || bc.height < 64 ||
+        l >= 32 || (d->height >> l) != bc.height || (d->width >> l ? d->width >> l : 1) != bc.width ||
+        pitch * (uint64_t)((bc.height - 1) / 4 + 1) < 128 * 1024)
+        return 0;
+    up_stripes j = {.src = src, .dst = scratch, .pitch = pitch, .bc = bc};
+    if (up_strip_prepare(d, l, layer, &j.layout, stats) || j.layout.slices != 1 ||
+        j.layout.row_bytes != pitch || j.layout.rows != (bc.height - 1) / 4 + 1) return 0;
+    return up_strip_run(&j, 1, stats) ? -1 : 1;
 }
 
 // The input advances by an entire tiled mip chain per layer, the output
@@ -137,15 +209,22 @@ static int up_strip_decode(const nvn_texdesc *d, unsigned l, unsigned layer, con
 static int up_strip_layers(const nvn_texdesc *d, unsigned l, uint32_t layers, const void *src,
                            void *dst, size_t pitch, size_t size, int enabled, up_strip_stats *stats) {
     if (!enabled || !nvn_gob_switch2 || layers < 2 || !size || size > SIZE_MAX / layers ||
-        size * layers < 512 * 1024 || (d->target != 4 && d->target != 8 && d->target != 9))
+        (d->target != 4 && d->target != 8 && d->target != 9))
         return 0;
     nvn_texlayout t;
     nvn_tex_layout(d, &t);
     if (layers != t.layers || !t.layer_size || t.layer_size > SIZE_MAX / layers) return 0;
     up_stripes j = {.src = src, .dst = dst, .pitch = pitch,
                     .src_stride = (size_t)t.layer_size, .dst_stride = size};
-    if (nvn_prepare_rows(d, l, 0, &j.layout) || j.layout.slices != 1 || j.layout.rows < 8 ||
-        j.layout.row_bytes < 64 || j.layout.row_bytes != pitch ||
+    if (nvn_prepare_rows(d, l, 0, &j.layout) || j.layout.slices != 1 || !pitch ||
+        j.layout.row_bytes != pitch ||
         size / pitch != j.layout.rows || size % pitch) return 0;
+    // Reuse one layout across tiny mip tails too, without waking a helper.
+    if (size * layers < 512 * 1024 || j.layout.rows < 8 || pitch < 64) {
+        for (uint32_t y = 0; y < layers; y++)
+            if (up_strip_copy(&j, y, 0, j.layout.rows)) return -1;
+        stats->layout_hits += layers - 1;
+        return 1;
+    }
     return up_strip_run(&j, layers, stats) ? -1 : 1;
 }

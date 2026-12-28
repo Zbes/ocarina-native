@@ -85,6 +85,7 @@ typedef struct { const char *name; void *fn; } nvn_impl;
 
 static int g_log;
 static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
+#include "nvn_capture_lock.h"
 static _Atomic uint64_t g_serial;
 uint64_t nvn_new_serial(void) { return ++g_serial; }
 void nvn_serial_floor(uint64_t s) { uint64_t c = atomic_load(&g_serial); while (c < s && !atomic_compare_exchange_weak(&g_serial, &c, s)) {} }
@@ -809,8 +810,10 @@ NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
 // replay (nvn_mtl.m) does not define it: this weak one does nothing
 __attribute__((weak)) void mtl_prog_keys_changed(const prog_t *p) { (void)p; }
 NVN(nvnProgramFinalize, void, NVNprogram *p) {
-    pthread_mutex_lock(&g_sub_mu); mtl_prog_forget((const prog_t *)p); mtl_prog_release((prog_t *)p); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    mtl_prog_forget((const prog_t *)p); mtl_prog_release((prog_t *)p);
     ((prog_t *)p)->magic = 0; mtl_prog_keys_changed((prog_t *)p);
+    pthread_mutex_unlock(&g_nvn_capture_mu);
 }
 // A program's per-stage keys, one record per SetShaders, found by prog_t.serial (bit i of ok = stage i computed). A game may copy an NVNprogram after SetShaders and draw with
 // the copy, as on the console the struct holds the whole program: Unity does (Ori and the Will of the Wisps: 135 single-stage programs a boot). The copy carries the serial
@@ -877,9 +880,15 @@ int prog_c1(const prog_t *p, unsigned st, uint32_t *start, uint32_t *end) {
     return 1;
 }
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
-    prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
+#if DM_ANDROID
+    // Build the key record before publishing its serial. A concurrent submit
+    // snapshots either the old program or all stages of the new one.
+    prog_t pending = {0}, *o = &pending;
+#else
+    prog_t *o = (prog_t *)p;
     pthread_mutex_lock(&g_sub_mu); mtl_prog_release(o); pthread_mutex_unlock(&g_sub_mu);
+#endif
     o->nstage = n; memcpy(o->sd, sd, n * sizeof *sd); o->serial = nvn_new_serial();
     // The keys are computed here (see prog_key in nvn_obj.h): the control section is only guaranteed valid during this call; the code area lives in a memory pool and stays valid while the program is in use
     static int dump = -1; if (dump < 0) dump = getenv("DM_NVN_SHDUMP") != NULL;
@@ -905,7 +914,18 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
             }
         }
     }
-    mtl_prog_keys_changed(o);   // the record is complete: what a replay draw resolved from it since mtl_prog_release above (the new serial, old or reset keys and c1 ranges) is let go
+#if DM_ANDROID
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    o = (prog_t *)p;
+    mtl_prog_release(o);
+    o->nstage = pending.nstage;
+    memcpy(o->sd, pending.sd, n * sizeof *sd);
+    o->serial = pending.serial;
+    mtl_prog_keys_changed(o);
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+#else
+    mtl_prog_keys_changed(o);
+#endif
     OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);
     mtl_prog_prefetch(o);   // its libraries load in the background now, not at its first draw
     return 1;
@@ -931,6 +951,40 @@ static _Atomic uint64_t g_sync_ns;
 // them out of the frame's cost on the thread that starts its frames: what they wait for (the replay, the GPU) is a cost term of its own. Leaving out instead the replay thread's
 // sleep to its grid (mtl_present_slept_ns) took a sleep the game had not waited for out of its work: with 30 ms more work a frame the cost read 0.3-1.1 refreshes for 32 ms frames
 static __thread uint64_t t_host_wait;
+#if DM_ANDROID
+#include "nvn_caller.h"
+static __thread nc_caller t_caller;
+static _Atomic uint64_t g_caller_epoch;
+static nc_clock caller_clock(void) {
+    return (nc_clock){now_ns(), clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)};
+}
+// Avoid per-draw instrumentation. Sample only bulk submissions, acquires,
+// blocking SyncWait and QueueFinish on a thread that presents frames.
+#define CALLER_START() nc_clock caller_at = t_caller.start.cpu ? caller_clock() : (nc_clock){0}
+#define CALLER_END(kind) do { if (t_caller.start.cpu) nc_api(&t_caller, kind, caller_at, caller_clock()); } while (0)
+static void dm_android_submit_note(uint64_t lock, uint64_t wall, uint64_t cpu) {
+    if (t_caller.start.cpu) nc_copy(&t_caller, lock, wall, cpu);
+}
+static void caller_log(const char *event, uint64_t f, const nc_sample *s, unsigned count, unsigned missed) {
+    if (!count) {
+        LOG("[perf] %s frame=%llu samples=0 missed=%u", event, (unsigned long long)f, missed);
+        return;
+    }
+    double ms = 1e-6 / count;
+    // The rest includes command recording and any uninstrumented runtime
+    // calls. Wall minus CPU also includes preemption, not just blocking.
+    LOG("[perf] %s frame=%llu samples=%u missed=%u calls=%u wall_ms=%.3f thread_cpu_ms=%.3f "
+        "api_wall_ms=%.3f api_cpu_ms=%.3f outside_wall_ms=%.3f outside_cpu_ms=%.3f "
+        "submit_ms=%.3f acquire_ms=%.3f sync_finish_ms=%.3f lock_ms=%.3f copy_ms=%.3f copy_cpu_ms=%.3f",
+        event, (unsigned long long)f, count, missed, s->submits, s->wall*ms, s->cpu*ms,
+        nc_api_wall(s)*ms, s->api_cpu*ms, (s->wall - nc_api_wall(s))*ms, (s->cpu - s->api_cpu)*ms,
+        s->api[NC_SUBMIT]*ms, s->api[NC_ACQUIRE]*ms, s->api[NC_WAIT]*ms,
+        s->lock*ms, s->copy*ms, s->copy_cpu*ms);
+}
+#else
+#define CALLER_START() ((void)0)
+#define CALLER_END(kind) ((void)0)
+#endif
 // The host's pipeline threads (the NVN queue's replay, Android's recorder): their CPU time a frame is another of ul_tick's cost terms, as the GPU's is
 enum { NSTAGE = 4 };
 static pthread_t g_stage[NSTAGE]; static _Atomic int g_stage_ok[NSTAGE], g_nstage;
@@ -954,11 +1008,23 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA waits 15 s on a frame sync it initialized again and has not fenced yet,
     // and aborts on TIMEOUT_EXPIRED, a shipped path, so on the console that wait does not expire (upstream nxnative; DOOM spun on it in peanuts-native 93d38dc6)
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; uint64_t t0=now_ns(); dm_host_work++; int ok=nvn_sync_wait(o,timeout); dm_host_work--; atomic_fetch_add(&g_sync_ns,now_ns()-t0); t_host_wait+=now_ns()-t0; return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
+    if (o->fenced == 3) {
+        if (nvn_sync_wait(o, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        CALLER_START();
+        uint64_t t0 = now_ns(); dm_host_work++; int ok = nvn_sync_wait(o, timeout); dm_host_work--;
+        uint64_t elapsed = now_ns() - t0;
+        atomic_fetch_add(&g_sync_ns, elapsed); t_host_wait += elapsed;
+        CALLER_END(NC_WAIT);
+        return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
     if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     // A blocking wait for the GPU is a kernel wait on the Switch: the thread is off its core meanwhile (dm_host_work: a thread it holds back runs, hle_thread.c thr_runnable)
-    uint64_t t0 = now_ns(); dm_host_work++; int ok = w(o->fence, timeout); dm_host_work--; atomic_fetch_add(&g_sync_ns, now_ns() - t0); t_host_wait += now_ns() - t0;   // the frame's blocked SyncWait time (@sync_ms)
+    CALLER_START();
+    uint64_t t0 = now_ns(); dm_host_work++; int ok = w(o->fence, timeout); dm_host_work--;
+    uint64_t elapsed = now_ns() - t0;
+    atomic_fetch_add(&g_sync_ns, elapsed); t_host_wait += elapsed;
+    CALLER_END(NC_WAIT);
     { static _Atomic uint64_t n, ns, acq, lag; uint64_t d = now_ns() - t0, k = atomic_fetch_add(&n, 1) + 1; atomic_fetch_add(&ns, d); if (o->fenced == 2) atomic_fetch_add(&acq, 1);
       atomic_fetch_add(&lag, mtl_last_fence() - o->fence);   // submissions made since the fence: 0 = waits for the newest
       if (!(k & 255)) LOG("[nvn] SyncWait blocked %llu times: mean %.2f ms, window acquires %llu, mean submissions behind the newest %.2f", (unsigned long long)k, (double)atomic_load(&ns) / 1e6 / (double)k,
@@ -1015,7 +1081,11 @@ NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *in
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
 NVN(nvnQueueFlush, void, NVNqueue *q) { (void)q; }
-NVN(nvnQueueFinish, void, NVNqueue *q) { uint64_t t0 = now_ns(); dm_host_work++; nvn_queue_finish((queue_t *)q); dm_host_work--; t_host_wait += now_ns() - t0; }   // a GPU wait, off the guest core (nvnSyncWait)
+NVN(nvnQueueFinish, void, NVNqueue *q) {
+    CALLER_START();
+    uint64_t t0 = now_ns(); dm_host_work++; nvn_queue_finish((queue_t *)q); dm_host_work--; t_host_wait += now_ns() - t0;
+    CALLER_END(NC_WAIT);
+}
 
 // ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
 #define CB(c) ((cmd_t *)(c))
@@ -1542,6 +1612,9 @@ __attribute__((weak)) void dm_gl_drain(void) {}   // dm/gfx/gl/hle_gl.m: the sam
 void dm_gfx_suspend(int on) {
     pthread_mutex_lock(&g_susp_mu);
     g_susp = on != 0;
+#if DM_ANDROID
+    atomic_fetch_add_explicit(&g_caller_epoch, 1, memory_order_relaxed);
+#endif
     if (on) while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
     else pthread_cond_broadcast(&g_susp_cv);
     pthread_mutex_unlock(&g_susp_mu);
@@ -1559,8 +1632,10 @@ void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
 _Atomic uint64_t dm_game_vsyncs, dm_game_present_ns;
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
+    CALLER_START();
     ((queue_t *)q)->submits++;
     nvn_queue_submit((queue_t *)q,n,(const uint64_t *)h);
+    CALLER_END(NC_SUBMIT);
 }
 
 // Commands that only affect GPU state / only execute on the GPU: the null device only counts them (the thunk has already counted)
@@ -1682,6 +1757,7 @@ static uint64_t *win_pfence(const void *w) {
 }
 #endif
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
+    CALLER_START();
     win_t *o = (win_t *)w;
     int n = window_active(o);
     *idx = n ? o->next++ % n : 0;
@@ -1732,6 +1808,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     if (s) { nvn_sync_release((sync_t *)s); ((sync_t *)s)->fenced = 2; ((sync_t *)s)->fence = mtl_last_fence(); }
 #endif   // The swapchain texture becomes available once the commits before this point have completed (fenced 2: an acquire sync, for the wait ledger)
     if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_hw = t_host_wait; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
+    CALLER_END(NC_ACQUIRE);
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }
 // The older API (NVN 53, Super Mario 3D World + Bowser's Fury): the queue waits for the texture on the GPU and no sync object is handed out. The host replays in submission order, so later commands already come after earlier presents; the same as WindowAcquireTexture without a sync object
@@ -1805,6 +1882,9 @@ typedef struct {
     uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned pso, lib, up, rup, hy;
 #ifdef __ANDROID__
     double work_ms, acquire_ms, pq_ms, gpu_wait_ms, sync_ms;
+#if DM_ANDROID
+    nc_sample caller;
+#endif
 #endif
 } lf_rec;   // hy: draws with a hybrid (pulling) pipeline
 static lf_rec g_lf[LFN];
@@ -2678,6 +2758,10 @@ static void fstep_tick(const win_t *o, int c) {
     }
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+#if DM_ANDROID
+    nc_sample caller = nc_end(&t_caller, atomic_load_explicit(&g_frame, memory_order_relaxed),
+                              atomic_load_explicit(&g_caller_epoch, memory_order_relaxed), caller_clock());
+#endif
     (void)q; win_t *o = (win_t *)w; o->presents++;
     if (fps_high()) high_cap_tick();
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)dm_movie_playing(), __ATOMIC_RELAXED);   // the stubs' copy of the movie state (hle.h)
@@ -2786,6 +2870,15 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
 #ifdef __ANDROID__
             r->work_ms = wk; r->acquire_ms = g_acq_wait_ns / 1e6; r->pq_ms = g_pq_wait_ns / 1e6;
             r->gpu_wait_ms = gpu_wait_ms; r->sync_ms = sync_ms;
+#if DM_ANDROID
+            r->caller = caller;
+            static nc_window cw;
+            nc_add(&cw, &caller);
+            if (cw.n + cw.missed >= TWIN) {
+                caller_log("caller_window", f, &cw.sum, cw.n, cw.missed);
+                cw = (nc_window){0};
+            }
+#endif
 #endif
             r->hy = (unsigned)(hy - phy); plns = lns; ppns = pns; pup = up; prup = rup; pub = ub; phy = hy;
         }
@@ -2814,6 +2907,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                   (unsigned long long)r->f, r->t_s, r->fr, r->work_ms, r->nv,
                   r->acquire_ms, r->pq_ms, r->sync_ms, r->gpu_wait_ms, g,
                   r->pso, r->lib, r->make_ms, r->up_mb, r->up_ms);
+#if DM_ANDROID
+              caller_log("caller_hitch", r->f, &r->caller, !!r->caller.wall, !r->caller.wall);
+#endif
           }
 #endif
           if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[512];
@@ -2849,6 +2945,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         if (g_tsv && mtl_link_tick(n, &lt, &ll, &lk, &lg)) { trow(f - 8, "@link_target_ms", lt * 1e3 - g_t0_ns / 1e6); trow(f - 8, "@link_lead_ms", ll); trow(f - 8, "@link_ticks", lk); trow(f - 8, "@link_gap_ms", lg); } }
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     prev_out = now_ns();
+#if DM_ANDROID
+    // dump_frame advanced g_frame. Keep only consecutive presents by this thread.
+    nc_begin(&t_caller, atomic_load_explicit(&g_frame, memory_order_relaxed),
+             atomic_load_explicit(&g_caller_epoch, memory_order_relaxed), caller_clock());
+#endif
 }
 
 // ---------- State-only interfaces used by newer-SDK games (SMBW): buffer objects, pool / sampler / texture queries, views, color state, device and window ----------

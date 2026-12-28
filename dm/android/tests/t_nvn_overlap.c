@@ -1,0 +1,155 @@
+// Run the real NVN submitter, scheduler, descriptor walk and worker with a
+// synthetic backend. Stop the first replay *inside* its critical section:
+// capture of later work must still return and its fence must not signal.
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include "../../gfx/nvn/nvn_capture.h"
+
+#define DM_ANDROID 1
+static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
+#include "../../gfx/nvn/nvn_capture_lock.h"
+static _Atomic uint64_t g_nvn_ns, g_sub_wall_ns, g_cum_sub_wall_ns, g_sub_cpu_ns, g_cum_sub_cpu_ns;
+static __thread uint64_t t_host_wait;
+static __thread int dm_host_work;
+static unsigned submit_calls;
+static void dm_android_submit_note(uint64_t wait, uint64_t wall, uint64_t cpu) {
+    (void)wait; (void)wall; (void)cpu;
+    ++submit_calls;   // the submitting thread only
+}
+static uint64_t clock_gettime_nsec_np(clockid_t clock_id) {
+    struct timespec ts;
+    assert(clock_gettime(clock_id, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+#define now_ns() clock_gettime_nsec_np(CLOCK_MONOTONIC)
+#define die(...) abort()
+#define LOG(...) fprintf(stderr, __VA_ARGS__)
+#define pthread_setname_np(name) ((void)0)
+#define pthread_set_qos_class_self_np(q, p) ((void)0)
+#define dm_host_mutex_lock pthread_mutex_lock
+static int pthread_cond_timedwait_relative_np(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
+    struct timespec end;
+    assert(clock_gettime(CLOCK_REALTIME, &end) == 0);
+    end.tv_sec += t->tv_sec;
+    end.tv_nsec += t->tv_nsec;
+    if (end.tv_nsec >= 1000000000) { ++end.tv_sec; end.tv_nsec -= 1000000000; }
+    return pthread_cond_timedwait(cv, mu, &end);
+}
+static uint64_t dm_nvn_frame_count(void) { return 1; }
+static void nvn_stage_thread(void) {}
+static void ft_del_drain(void) {}
+static void nvn_ft_poll(void) {}
+static void gfx_enter(void) {}
+static void gfx_leave(void) {}
+static void mtl_prepare(void) {}
+static void mtl_queue_activate(uint64_t serial) { assert(serial == 77); }
+static void mtl_set_queue_origin_lower_left(int origin) { (void)origin; }
+static void mtl_sub_begin(void) {}
+static _Atomic uint64_t submitted;
+static uint64_t mtl_sub_commit(void) { return ++submitted; }
+static uint64_t mtl_last_fence(void) { return submitted; }
+static uint64_t mtl_completed_fence(void) { return submitted; }
+static int mtl_wait(uint64_t f, uint64_t timeout) { (void)timeout; return f <= submitted; }
+#include "../../gfx/nvn/nvn_queue.inc"
+
+void *objc_autoreleasePoolPush(void) { return NULL; }
+void objc_autoreleasePoolPop(void *p) { (void)p; }
+void mtl_set_frame(uint64_t f) { assert(f == 1); }
+void mtl_sub_index(const uint64_t *h, int n) { assert(h && n == 1); }
+void mtl_exec_rest(const uint64_t *h, int n) { assert(!h && !n); }
+void mtl_present_wait(uint64_t ticket) { (void)ticket; abort(); }
+uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
+    (void)t; (void)period; (void)crop; abort();
+}
+
+enum { JOBS = 32 };
+static _Atomic unsigned pins, releases;
+static unsigned seen;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static int stalled, proceed;
+static prog_t program;
+static tex_t texture;
+void mtl_prog_snapshot(prog_t *dst, const prog_t *src) {
+    assert(pthread_mutex_trylock(&g_nvn_capture_mu) == EBUSY);
+    *dst = *src;
+}
+void mtl_prog_unpin(prog_t *p) { assert(p->serial == ++releases); }
+void mtl_tex_pin(uint64_t serial) { assert(serial == 42); ++pins; }
+void mtl_tex_unpin(uint64_t serial) { assert(serial == 42 && atomic_fetch_sub(&pins, 1) > 0); }
+
+typedef struct {
+    op_hdr bind;
+    p_bind_program bp;
+    op_hdr clear;
+    p_clear_tex ct;
+    op_hdr end;
+} records;
+
+void mtl_exec(const uint8_t *handle) {
+    if (!seen) {
+        pthread_mutex_lock(&gate);
+        stalled = 1;
+        pthread_cond_signal(&changed);
+        while (!proceed) pthread_cond_wait(&changed, &gate);
+        pthread_mutex_unlock(&gate);
+    }
+    const records *r = (const records *)handle;
+    ++seen;
+    assert(r->bind.op == OP_BIND_PROGRAM && r->clear.op == OP_CLEAR_TEX && r->end.op == OP_END);
+    assert(r->bp.prog != &program && r->bp.prog->serial == seen);
+    assert(r->ct.tex != &texture && r->ct.tex->serial == 42 && r->ct.tex->off == 100 + seen);
+    assert(r->ct.mask == (int)seen);
+}
+
+int main(void) {
+    alarm(20);   // a lock regression must fail rather than hang the runner
+    queue_t q = {.serial = 77};
+    records r = {
+        .bind = {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, .bp = {.prog = &program},
+        .clear = {OP_CLEAR_TEX, 8 + sizeof(p_clear_tex)}, .ct = {.tex = &texture},
+        .end = {OP_END, 8}
+    };
+    uint64_t handle = (uintptr_t)&r;
+    texture.serial = 42;
+    for (unsigned i = 1; i <= JOBS; ++i) {
+        pthread_mutex_lock(&g_nvn_capture_mu);
+        program.serial = i;
+        pthread_mutex_unlock(&g_nvn_capture_mu);
+        texture.off = 100 + i;
+        r.ct.mask = (int)i;
+        nvn_queue_submit(&q, 1, &handle);
+        if (i == 1) {
+            pthread_mutex_lock(&gate);
+            while (!stalled) pthread_cond_wait(&changed, &gate);
+            pthread_mutex_unlock(&gate);
+            assert(pthread_mutex_trylock(&g_sub_mu) == EBUSY);
+        }
+    }
+    assert(submit_calls == JOBS && pins == JOBS && !releases && !submitted);
+    sync_t fence = {0};
+    nvn_queue_fence(&q, &fence);
+    assert(!nvn_sync_wait(&fence, 0));
+    // The caller is free to reuse every source object after submit returns.
+    program.serial = texture.serial = 0;
+    memset(&r, 0, sizeof r);
+    // A trailing empty job cannot retire until all prior snapshots are freed.
+    nvn_queue_submit(&q, 0, NULL);
+    pthread_mutex_lock(&gate);
+    proceed = 1;
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&gate);
+    nvn_queue_finish(&q);
+    assert(nvn_sync_wait(&fence, 0));
+    nvn_sync_release(&fence);
+    assert(seen == JOBS && submitted == JOBS && !pins && releases == JOBS);
+    nvn_queue_forget(&q);
+    puts("PASS: Android NVN capture during stalled replay, ordered snapshots, pins and fences");
+}

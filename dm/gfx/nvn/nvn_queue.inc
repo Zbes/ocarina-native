@@ -249,8 +249,10 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count();
     // No scheduler lock while copying descriptors or resolving shader libraries.
-    uint64_t w0=now_ns(); dm_host_mutex_lock(&g_sub_mu);
-    uint64_t wait=now_ns()-w0; t_host_wait+=wait;   // held while the replay replays: the caller's host wait (ul_tick)
+    // Android captures only into this job. The worker never sees its objects
+    // until publication under nq_mu, after every snapshot and pin is complete.
+    uint64_t w0=now_ns(); dm_host_mutex_lock(&g_nvn_capture_mu);
+    uint64_t wait=now_ns()-w0; t_host_wait+=wait;
     void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i],0); nq_end(j);
     cost=nq_cost_end(cost);
@@ -259,8 +261,12 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     nq_submit_stats sample;
     uint64_t frame=j->frame;
     int report=nq_submit_sample(&totals,frame,wait,cost.wall,cost.cpu,&sample);
+    dm_android_submit_note(wait,cost.wall,cost.cpu);
 #endif
-    objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+    objc_autoreleasePoolPop(pool);
+#if !DM_ANDROID
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+#endif
     pthread_mutex_lock(&nq_mu);
     for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
         if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
@@ -268,10 +274,13 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     }
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
 #if DM_ANDROID
+    // Keep capture order through enqueue. nq_mu never nests a capture lock.
+    // The worker may already have retired j, so use only the local sample.
+    pthread_mutex_unlock(&g_nvn_capture_mu);
     if (report) {
         uint64_t n=frame-sample.first;
         LOG("[perf] submit_frames=%llu submit_calls=%llu lock_ms_per_frame=%.3f copy_ms_per_frame=%.3f "
-            "copy_cpu_ms_per_frame=%.3f lock_peak_ms=%.3f copy_peak_ms=%.3f",
+            "copy_cpu_ms_per_frame=%.3f lock_peak_ms=%.3f copy_peak_ms=%.3f capture_lock=1",
             (unsigned long long)n, (unsigned long long)sample.calls, sample.wait_ns/1e6/n,
             sample.wall_ns/1e6/n, sample.cpu_ns/1e6/n, sample.wait_peak_ns/1e6, sample.wall_peak_ns/1e6);
     }

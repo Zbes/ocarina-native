@@ -2158,11 +2158,12 @@ typedef struct { uint64_t view_end, copy_start, record; uint32_t regions, calls;
 static struct { uint64_t count, view, setup, copy, record, peak, regions, calls; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
-    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f",
+    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
         (unsigned long long)g_up_window.strips.jobs, g_up_window.strips.bytes / 1048576.0, g_up_window.strips.helper_bytes / 1048576.0,
-        g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6);
+        g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6,
+        (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits);
     memset(&g_up_window, 0, sizeof g_up_window);
 }
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
@@ -2198,16 +2199,19 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.bytes += times.strips.bytes;
         g_up_window.strips.helper_bytes += times.strips.helper_bytes;
         g_up_window.strips.wait_ns += times.strips.wait_ns;
+        g_up_window.strips.bc_jobs += times.strips.bc_jobs;
+        g_up_window.strips.layout_hits += times.strips.layout_hits;
         g_up_window.record += times.record;
         if (dt >= 8000000) {
             static unsigned logged;
             if (logged < 80) {
                 logged++;
-                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f",
+                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
-                    v->layers, v->levels, times.strips.wait_ns / 1e6, times.record / 1e6);
+                    v->layers, v->levels, times.strips.wait_ns / 1e6, times.record / 1e6,
+                    v->conv, (unsigned long long)times.strips.bc_jobs);
             }
         }
     }
@@ -2297,8 +2301,16 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
                     tmp = malloc(n ? n : 1);
                     if (!tmp) { free(sp); return 0; }
                 }
-                if (up_strip_decode(&t->d, l, y, src, tmp, pitch, pitch * rows * z, upload_parallel_on(), &times->strips)) { RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target); up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0; }
-                for (uint32_t k = 0; k < z; k++) bc_decode(v->conv, tmp + k * pitch * rows, pitch, w, h, s.p + off + (size_t)k * w * v->px * h, (size_t)w * v->px, v->px);
+                int decoded = 0;
+                if (z == 1 && v->conv >= CONV_BC1 && v->conv <= CONV_BC7)
+                    decoded = up_strip_bc(&t->d, l, y, src, tmp, pitch,
+                        (up_bc){bc_decode, s.p + off, w, h, v->conv, v->px}, upload_parallel_on(), &times->strips);
+                if (decoded < 0 || (!decoded && up_strip_decode(&t->d, l, y, src, tmp, pitch, pitch * rows * z, upload_parallel_on(), &times->strips))) {
+                    RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target);
+                    up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0;
+                }
+                if (!decoded) for (uint32_t k = 0; k < z; k++)
+                    bc_decode(v->conv, tmp + k * pitch * rows, pitch, w, h, s.p + off + (size_t)k * w * v->px * h, (size_t)w * v->px, v->px);
             } else if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) tbr_fill(s.p + off, out, t->mem, t->L.size);   // rows of 16384 texels (vt_create): the buffer's bytes as they lie
             else if (is_linear(t)) {   // linear: block rows at the texture's stride (its layer's bytes over its block rows, as GetStorageSize gives them)
                 if (l || z > 1) { RED_ONCE(22, "linear texture with levels or depth: only level 0 of a 2D one is read"); off += out; continue; }
@@ -2603,10 +2615,7 @@ void vt_drop_pool(const void *pool) {
 }
 #include "gfx_vk_evict.inc"   // images no draw has used for a while, evicted when their content is still in guest memory (vt_evict)
 void mtl_tex_init(const tex_t *t) { (void)t; }
-static void tex_drop(uint64_t serial) {   // g_bk held
-    vtex *v = nvn_hm_del(&g_tex, &serial); nvn_hm_del(&g_cpuw, &serial);
-    if (v) { g_vt_gen++; vt_unref(v); }   // a shared image stays for the next object over its storage
-}
+static void tex_drop(uint64_t serial);   // g_bk held, see the queue scheduler's hooks
 static int tex_pinned_release(uint64_t serial);   // with the queue scheduler's hooks
 void mtl_tex_release(tex_t *t) {
     if (!t->serial || tex_pinned_release(t->serial)) return;   // a queued job or the bound targets still name it: dropped at its last unpin
@@ -4002,9 +4011,29 @@ static int tex_unpin_(uint64_t serial) {   // 1: the game finalized it meanwhile
     return drop;
 }
 void mtl_tex_unpin(uint64_t serial) { if (serial && tex_unpin_(serial)) { pthread_mutex_lock(&g_bk); tex_drop(serial); pthread_mutex_unlock(&g_bk); } }
-static int tex_pinned_release(uint64_t serial) {
-    pthread_mutex_lock(&g_pin_mu); tex_pin *p = nvn_hm_get(&g_pins, &serial); if (p) p->released = 1; pthread_mutex_unlock(&g_pin_mu);
+static int tex_mark_released(uint64_t serial) {   // g_pin_mu held
+    tex_pin *p = nvn_hm_get(&g_pins, &serial);
+    if (p) p->released = 1;
     return p != NULL;
+}
+static int tex_pinned_release(uint64_t serial) {
+    pthread_mutex_lock(&g_pin_mu);
+    int pinned = tex_mark_released(serial);
+    pthread_mutex_unlock(&g_pin_mu);
+    return pinned;
+}
+static void tex_drop(uint64_t serial) {   // g_bk held
+    // Capture can pin the serial again between the last unpin and taking
+    // g_bk. Hand the release to that new owner or detach both entries while
+    // pins are stable. Destruction can call Vulkan and must not block pins.
+    pthread_mutex_lock(&g_pin_mu);
+    vtex *v = NULL;
+    if (!tex_mark_released(serial)) {
+        v = nvn_hm_del(&g_tex, &serial);
+        nvn_hm_del(&g_cpuw, &serial);
+    }
+    pthread_mutex_unlock(&g_pin_mu);
+    if (v) { g_vt_gen++; vt_unref(v); }
 }
 // NVN's bound state carries over to the next submission, but a job's snapshots go once it is replayed: at each commit the bound programs and render targets are copied into
 // the replay's own, as nvn_mtl.m queue_program_preserve and rt_preserve_bound do, and the targets' serials stay pinned while bound. Read every source before writing: a stage

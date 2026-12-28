@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.07 performance and log checks
+
+Version 1.07 uses versionCode 13. Keep the existing package ID and certificate for upgrades from 1.06. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_upload_stripes.sh`. The overlap test stalls the actual queue worker inside a synthetic backend and checks later captures, fences and object lifetimes. Upload tests compare against sequential conversion, including clipped blocks and helper startup failure.
+
+For the Y700 comparison use the same power mode, route and save, system driver, 720p to 1080p GSR 1, light FXAA, 30 FPS and the same frame generation setting. Restart once after updating, then collect at least 60 seconds after the loading transition. The 1.06 reference includes a 50-second busy interval around 27.1 source FPS. There are no 1.07 gameplay measurements yet.
+
+- `submit_frames` now reports capture-lock contention. It no longer includes the old wait behind Vulkan replay. Compare end-to-end frame times and display gaps as well. A shorter lock wait alone does not establish an FPS gain.
+- `tex_uploads` counts reused layouts and parallel software BC conversions. Zero BC jobs is normal with hardware support or small uploads. `tex_slow` also reports conversion mode.
+- `caller_window` reports per-sample mean milliseconds between returning from one present and entering the next on the same thread. Counts are totals. A presenter change, suspend or invalid clock invalidates the interval. `caller_hitch` uses the same frame ID as the delayed GPU hitch report.
+- `thread_cpu_ms` includes `api_cpu_ms`. The latter covers command submission, window acquisition, blocking sync waits and queue finish. `outside_cpu_ms` includes game code, command recording and unmeasured host work. It does not isolate guest instructions. Wall time includes time off CPU. Lock and copy are inside submit. Worker replay, GPU and upload timings can overlap these intervals.
+
 ### 1.06 performance and log checks
 
 Version 1.06 uses versionCode 12 with the same application ID and signing identity as 1.05. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh`, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`. Tests use synthetic records and textures. The command test compares the snapshot field walk with the eligible records and checks control boundaries. The upload test compares serial output with striped output, including helper startup failure.

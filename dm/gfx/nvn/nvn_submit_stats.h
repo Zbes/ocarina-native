@@ -1,4 +1,4 @@
-// Submission callers serialize under g_sub_mu. Keep the sums there and log
+// Submission callers serialize under g_nvn_capture_mu. Keep the sums there and log
 // a detached snapshot after enqueue. Times use nanoseconds. A queue wait can
 // overlap the replay and other callers, so these are not additive frame costs.
 #pragma once

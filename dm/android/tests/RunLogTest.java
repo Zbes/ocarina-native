@@ -22,6 +22,8 @@ public final class RunLogTest {
         String prefix = "[  34.567] [dm] ";
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
+                "[perf] caller_window frame=300 samples=299 missed=1 calls=1794 wall_ms=33.302 thread_cpu_ms=19.3 api_wall_ms=6.1 api_cpu_ms=2.1 outside_wall_ms=27.202 outside_cpu_ms=17.2 submit_ms=4.1 acquire_ms=1.2 sync_finish_ms=0.8 lock_ms=0.4 copy_ms=0.9 copy_cpu_ms=0.8",
+                "[perf] caller_hitch frame=304 samples=1 missed=0 calls=6 wall_ms=108.0 thread_cpu_ms=37.0",
                 "[perf] pipeline_save paced=0 ok=1 ms=25.7",
                 "[perf] pipeline_list graphics_restored=1 dropped=0",
                 "[perf] prewarm_history local=200 latest=100 prior=110 repeated=77",

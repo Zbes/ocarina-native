@@ -10,7 +10,7 @@ if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     ln -s /usr/include/vk_video "$tmp/include/vk_video"
 fi
 flags=(-std=c11 -O2 -Wall -Wextra -Werror)
-for t in c2_rows rec_group stage_window submit_stats pc_journal pw_recent pw_load draw_layout temporal_probe; do
+for t in c2_rows rec_group stage_window submit_stats nvn_caller pc_journal pw_recent pw_load draw_layout temporal_probe; do
     src="dm/android/tests/t_$t.c"
     cc "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie "$src" -lm -o "$tmp/$t"
     "$tmp/$t"
@@ -28,4 +28,14 @@ cc "${capture[@]}" -o "$tmp/capture"
 if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     aarch64-linux-gnu-gcc -static "${capture[@]}" -o "$tmp/arm-capture"
     qemu-aarch64 "$tmp/arm-capture"
+fi
+
+# Block replay on a synthetic command. Independent submits must stay ordered,
+# keep their snapshots and pins, and never signal the blocked fence early.
+overlap=(-std=gnu11 -O2 -pthread -Idm/gfx/nvn/include dm/android/tests/t_nvn_overlap.c dm/gfx/nvn/nvn_capture.c)
+cc "${overlap[@]}" -o "$tmp/overlap"
+timeout 30 "$tmp/overlap"
+if [[ ${CHECK_ARM64:-0} == 1 ]]; then
+    aarch64-linux-gnu-gcc -static "${overlap[@]}" -o "$tmp/arm-overlap"
+    timeout 60 qemu-aarch64 "$tmp/arm-overlap"
 fi

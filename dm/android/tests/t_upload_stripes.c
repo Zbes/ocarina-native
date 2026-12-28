@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define BCDEC_IMPLEMENTATION
+#define BCDEC_STATIC
+#define BCDEC_BC4BC5_PRECISE
+#include "../../third_party/bcdec/bcdec.h"
 
 static int fail_start;
 static int start_thread(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
@@ -61,7 +65,7 @@ static void compare(nvn_texdesc d, size_t pad, int enabled, int expect_job) {
 
 // Tiled storage is layer-major. Staging is mip-major. Compare every
 // destination layer against the serial decoder, including odd ASTC tails.
-static void compare_layers(nvn_texdesc d, unsigned level) {
+static void compare_layers(nvn_texdesc d, unsigned level, int parallel) {
     nvn_texlayout storage;
     nvn_tex_layout(&d, &storage);
     nvn_row_layout r;
@@ -81,8 +85,9 @@ static void compare_layers(nvn_texdesc d, unsigned level) {
     assert(!up_strip_layers(&d, level, storage.layers - 1, src, got + 31, pitch, per, 1, &stats));
     assert(!stats.jobs);
     assert(up_strip_layers(&d, level, storage.layers, src, got + 31, pitch, per, 1, &stats) == 1);
-    assert(stats.jobs == (fail_start ? 0u : 1u));
-    assert(stats.bytes == (fail_start ? 0 : size) && stats.helper_bytes <= size);
+    assert(stats.jobs == (!fail_start && parallel ? 1u : 0u));
+    assert(stats.bytes == (!fail_start && parallel ? size : 0) && stats.helper_bytes <= size);
+    assert(stats.layout_hits == (parallel ? 0 : storage.layers - 1));
     for (unsigned y = 0; y < storage.layers; y++) {
         assert(!nvn_deswizzle(&d, level, y, src, ref, pitch));
         assert(!memcmp(ref, got + 31 + y * per, per));
@@ -90,6 +95,78 @@ static void compare_layers(nvn_texdesc d, unsigned level) {
     for (size_t i = 0; i < 31; i++) assert(got[i] == 0xcd);
     for (size_t i = 31 + size; i < size + 64; i++) assert(got[i] == 0xcd);
     free(src); free(ref); free(got);
+}
+
+// Use the same BC4/5 decoder as the host. Test both cropped edges and the
+// output pointer passed to every stripe against a whole-level conversion.
+static void convert(int sign, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h,
+                    uint8_t *dst, size_t stride, int px) {
+    uint8_t tile[32];
+    for (unsigned y = 0; y < h; y += 4) for (unsigned x = 0; x < w; x += 4) {
+        const uint8_t *b = src + (y / 4) * pitch + (x / 4) * 8 * px;
+        if (px == 1) bcdec_bc4(b, tile, 4, sign);
+        else bcdec_bc5(b, tile, 8, sign);
+        size_t n = (w - x < 4 ? w - x : 4) * px;
+        for (unsigned r = 0; r < 4 && y + r < h; r++)
+            memcpy(dst + (y + r) * stride + x * px, tile + r * 4 * px, n);
+    }
+}
+
+static void compare_bc(nvn_texdesc d, unsigned level, unsigned layer) {
+    nvn_texlayout storage;
+    nvn_tex_layout(&d, &storage);
+    nvn_row_layout r;
+    assert(!nvn_prepare_rows(&d, level, layer, &r));
+    unsigned w = d.width >> level, h = d.height >> level;
+    int px = d.format >= 0x4b ? 2 : 1, sign = !(d.format & 1);
+    size_t pitch = r.row_bytes, raw = pitch * r.rows, out = (size_t)w * h * px;
+    uint8_t *src = malloc(storage.size), *tmp = malloc(raw + 64), *ref = malloc(out + 64), *got = malloc(out + 64);
+    assert(src && tmp && ref && got);
+    uint32_t seed = 9;
+    for (size_t k = 0; k < storage.size; k++) {
+        seed = seed * 1664525u + 1013904223u;
+        src[k] = seed >> 24;
+    }
+    memset(tmp, 0xcd, raw + 64);
+    memset(ref, 0xef, out + 64);
+    memset(got, 0xef, out + 64);
+    assert(!nvn_deswizzle(&d, level, layer, src, tmp + 32, pitch));
+    convert(sign, tmp + 32, pitch, w, h, ref + 31, w * px, px);
+    memset(tmp, 0xcd, raw + 64);
+    up_bc bc = {convert, got + 31, w, h, sign, px};
+    up_strip_stats stats = {0};
+    assert(!up_strip_bc(&d, level, layer, src, tmp + 32, pitch, bc, 0, &stats));
+    assert(!up_strip_bc(&d, level, layer, src, tmp + 32, pitch + 1, bc, 1, &stats));
+    assert(up_strip_bc(&d, level, layer, src, tmp + 32, pitch, bc, 1, &stats) == 1);
+    assert(stats.bc_jobs == !fail_start && stats.helper_bytes <= raw);
+    assert(!memcmp(ref, got, out + 64));
+    for (unsigned k = 0; k < 32; k++)
+        assert(tmp[k] == 0xcd && tmp[32 + raw + k] == 0xcd);
+    free(src); free(tmp); free(ref); free(got);
+}
+
+static void compare_cached(void) {
+    nvn_texdesc d = {1, 0x7b, 0, 0, 1536, 1536, 1, 11, 0};
+    up_strip_stats stats = {0};
+    for (int variant = 0; variant < 3; variant++) {
+        d.flags = variant == 1 ? 0x20 : 0;
+        d.pkg_block_h = variant == 2 ? 1 : 0;
+        uint64_t old = stats.layout_hits;
+        for (int pass = 0; pass < 2; pass++) {
+            for (unsigned l = 0; l < d.levels; l++) {
+                nvn_row_layout got, ref;
+                assert(!nvn_prepare_rows(&d, l, 0, &ref));
+                assert(!up_strip_prepare(&d, l, 0, &got, &stats));
+                assert(got.base == ref.base && got.storage_width == ref.storage_width &&
+                       got.row_bytes == ref.row_bytes && got.rows == ref.rows &&
+                       got.slices == ref.slices && got.th == ref.th && got.td == ref.td);
+            }
+            assert(stats.layout_hits == old + pass * d.levels);
+        }
+        nvn_row_layout unused;
+        assert(up_strip_prepare(&d, d.levels, 0, &unused, &stats) == -1);
+        assert(up_strip_prepare(&d, 0, 1, &unused, &stats) == -1);
+    }
 }
 
 static void *contend(void *unused) {
@@ -105,6 +182,7 @@ int main(int argc, char **argv) {
     nvn_gob_switch2 = 0;
     compare(rgba, 0, 1, 0);
     nvn_gob_switch2 = 1;
+    compare_cached();
     compare(rgba, 0, 0, 0);
     compare((nvn_texdesc){1, 0x25, 0, 0, 512, 255, 1, 1, 0}, 0, 1, 0);
     compare((nvn_texdesc){2, 0x25, 0, 0, 512, 257, 3, 2, 0}, 9, 1, 0);
@@ -119,10 +197,16 @@ int main(int argc, char **argv) {
     astc.flags = 0x20;
     compare(astc, 7, 1, 1);
     // 56.47 MiB in all. A single level-zero layer is only 467,856 bytes.
-    compare_layers((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 0);
-    compare_layers((nvn_texdesc){9, 0x80, 0, 0, 1365, 1365, 12, 5, 0}, 1);
-    compare_layers((nvn_texdesc){8, 0x25, 0, 0, 256, 256, 1, 3, 0}, 0);
-    compare_layers((nvn_texdesc){4, 0x7d, 0x20, 0, 1323, 993, 4, 3, 0}, 0);
+    compare_layers((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 0, 1);
+    compare_layers((nvn_texdesc){9, 0x80, 0, 0, 1365, 1365, 12, 5, 0}, 1, 1);
+    compare_layers((nvn_texdesc){8, 0x25, 0, 0, 256, 256, 1, 3, 0}, 0, 1);
+    compare_layers((nvn_texdesc){4, 0x7d, 0x20, 0, 1323, 993, 4, 3, 0}, 0, 1);
+    compare_layers((nvn_texdesc){4, 0x8e, 0, 0, 131, 131, 90, 8, 0, 1}, 7, 0);
+    compare_layers((nvn_texdesc){8, 0x25, 0, 0, 256, 256, 1, 3, 0}, 2, 0);
+    compare_bc((nvn_texdesc){1, 0x49, 0, 0, 512, 512, 1, 10, 0}, 0, 0);
+    compare_bc((nvn_texdesc){1, 0x49, 0, 0, 1152, 1152, 1, 11, 0}, 0, 0);
+    compare_bc((nvn_texdesc){4, 0x4c, 0, 0, 1311, 1031, 2, 4, 0}, 1, 1);
+    puts("PASS: software BC stripes, cached and layered mip tails");
     pthread_t threads[4];
     for (unsigned i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, contend, NULL));
     for (unsigned i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
