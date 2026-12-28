@@ -51,7 +51,7 @@ def uid():return shell('pm','list','packages','-U',pkg)
 previous=sys.argv[2] if len(sys.argv)>2 else None
 assert 'Success' in adb('install',previous or apk)
 identity=uid()
-if previous: assert 'versionName=0.9' in shell('dumpsys','package',pkg)
+if previous: assert 'versionName=1.0' in shell('dumpsys','package',pkg)
 start()
 d=wait('Choose game file','Export logs')
 for attempt in range(4):
@@ -68,8 +68,8 @@ assert uid()==identity
 start()
 shell('wm','user-rotation','lock','1')
 time.sleep(1.7)
-d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v1.0','Ocarina Android')
-assert 'versionName=1.0' in shell('dumpsys','package',pkg)
+d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v1.05','Ocarina Android')
+assert 'versionName=1.05' in shell('dumpsys','package',pkg)
 screen('home')
 print('PASS: Android install -r retains language and UID and shows the update button')
 touch(d['업데이트 확인'])
@@ -84,13 +84,71 @@ screen('update')
 touch(d['확인'])
 wait('게임 파일 선택','로그 내보내기')
 print('PASS: update dialog opens, responds and returns to launcher')
-touch(wait('로그 내보내기')['로그 내보내기'])
+def log_menu():
+    touch(wait('로그 내보내기')['로그 내보내기'])
+    return wait('Google Drive로 공유','텍스트 파일로 저장…')
+d=log_menu()
+assert '갱신할 로그 파일 연결…' in d
+touch(d['텍스트 파일로 저장…'])
 time.sleep(2)
 assert 'documentsui' in shell('dumpsys','activity','activities').lower()
 shell('input','keyevent','BACK')
 time.sleep(1)
 print('PASS: the upgraded launcher opens the Android document picker')
-
+# Use synthetic records and the Android DocumentsUI local Downloads provider.
+# No Google account, Play services identity or user data are used by this test.
+logdir='/sdcard/Android/data/'+pkg+'/files'
+shell('mkdir','-p',logdir)
+def putlog(data):
+    with open('/tmp/diag.txt','w') as f:f.write(data)
+    adb('push','/tmp/diag.txt',logdir+'/log.txt')
+putlog('[perf] draw_window draws_peak=111\n[perf] /private/path\n[perf] token=do-not-copy\n')
+d=log_menu()
+touch(d['갱신할 로그 파일 연결…'])
+touch(wait('위치 선택')['위치 선택'])
+time.sleep(2)
+for _ in range(5):
+    d=view()
+    btn=next((n for label,n in d.items() if label.casefold()=='save' or n.get('resource-id')=='android:id/button1'),None)
+    if btn is not None and btn.get('enabled')=='true':break
+    time.sleep(1)
+else: raise AssertionError(list(d)[:32])
+touch(btn)
+time.sleep(2)
+path='/sdcard/Download/Ocarina-Android-latest.txt'
+def checklog(value,absent):
+    for i in range(15):
+        try:
+            body=shell('cat',path)
+            if value in body:break
+        except sh.CalledProcessError:pass
+        time.sleep(1)
+    else:raise AssertionError('Missing test diagnostic')
+    assert 'Ocarina Android 1.05' in body and 'do-not-copy' not in body and '/private' not in body and absent not in body
+checklog('draws_peak=111','draws_peak=222')
+shell('am','force-stop',pkg)
+start('org.nxnative.android.RETURN_TO_LAUNCHER')
+putlog('[perf] draws_peak=222\n')
+d=log_menu()
+touch(d['연결한 로그 파일 갱신'])
+checklog('draws_peak=222','draws_peak=111')
+putlog('[perf] /private/path\n')
+touch(log_menu()['연결한 로그 파일 갱신'])
+time.sleep(2)
+checklog('draws_peak=222','draws_peak=111')
+touch(log_menu()['파일 연결 해제'])
+assert '갱신할 로그 파일 연결…' in log_menu()
+shell('input','keyevent','BACK')
+time.sleep(1)
+print('PASS: filtered diagnostics, persistent single-document writes, no overwrite on empty input, unlink')
+putlog('[perf] draws_peak=333\n')
+if 'package:com.google.android.apps.docs' not in shell('pm','list','packages','com.google.android.apps.docs').splitlines():
+    touch(log_menu()['Google Drive로 공유'])
+    time.sleep(3)
+    assert 'documentsui' in shell('dumpsys','window').lower(),list(view())[:16]
+    shell('input','keyevent','BACK')
+    time.sleep(1)
+    print('PASS: Drive missing on clean emulator, fallback to DocumentsUI succeeded')
 # One empty marker shows settings without preparing or starting a title.
 base='/sdcard/Android/data/'+pkg+'/files/games/0400486024DEC000'
 shell('mkdir','-p',base+'/code')
