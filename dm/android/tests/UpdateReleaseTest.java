@@ -16,6 +16,13 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.newer("1.0", "1.05");
         assert UpdateRelease.newer("1.1", "1.05");
         assert UpdateRelease.newer("1.06", "1.05");
+        assert !UpdateRelease.newer("1.05", "1.06");
+        assert !UpdateRelease.newer("1.06", "1.06");
+        assert !UpdateRelease.newer("1.06", "1.0.6");
+        assert UpdateRelease.newer("1.07", "1.06");
+        assert UpdateRelease.newer("1.1", "1.06");
+        assert !UpdateRelease.newer("1.06", "1.1");
+        assert UpdateRelease.newer("1.10", "1.9");
         assert UpdateRelease.newer("1.0", "0.9");
         assert !UpdateRelease.newer("0.9", "1.0");
         assert !UpdateRelease.newer("1.0", "1.0.0");
