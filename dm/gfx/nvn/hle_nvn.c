@@ -10,6 +10,9 @@
 // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
 #include "../../host/hle.h"
 #include "nvn_protos.h"
+#ifdef __ANDROID__
+#include "../../android/hitch_burst.h"
+#endif
 #include "nvn_count.h"
 #include "nvn_tex.h"
 #include "../tex/nvn_deswizzle.h"
@@ -2901,15 +2904,24 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
 #ifdef __ANDROID__
           // Pair samples from the same NVN frame using the existing delayed
           // query. Timings can overlap. A negative GPU sample means unavailable.
-          static double last_hitch_s = -1.0;
-          if (on && f > 8 && r->f == f - 8 && (r->fr > 100.0 || g > 100.0) && r->t_s - last_hitch_s >= 1.0) {
-              last_hitch_s = r->t_s;
+          static dm_hitch_gate gate;
+          dm_hitch_skips skipped;
+          int slot = on && f > 8 && r->f == f - 8
+              ? dm_hitch_step(&gate, r->t_s, r->f, g > r->fr ? g : r->fr, &skipped) : 0;
+          if (slot == DM_HITCH_TAIL) {
+              LOG("[perf] hitch_tail stream=nvn suppressed=%u suppressed_frame=%llu suppressed_peak_ms=%.2f",
+                  skipped.count, (unsigned long long)skipped.frame, skipped.peak_ms);
+          } else if (slot) {
               LOG("[perf] nvn_hitch frame=%llu t_s=%.3f frame_ms=%.2f work_ms=%.2f nvn_ms=%.2f "
                   "acquire_ms=%.2f pq_ms=%.2f sync_ms=%.2f gpu_wait_ms=%.2f gpu_ms=%.2f "
-                  "pipelines=%u libraries=%u create_ms=%.2f upload_mb=%.2f upload_ms=%.2f",
+                  "pipelines=%u libraries=%u create_ms=%.2f upload_mb=%.2f upload_ms=%.2f "
+                  "upload_count=%u reuploads=%u hitch_slot=%d hitch_source=%s suppressed=%u "
+                  "suppressed_frame=%llu suppressed_peak_ms=%.2f",
                   (unsigned long long)r->f, r->t_s, r->fr, r->work_ms, r->nv,
                   r->acquire_ms, r->pq_ms, r->sync_ms, r->gpu_wait_ms, g,
-                  r->pso, r->lib, r->make_ms, r->up_mb, r->up_ms);
+                  r->pso, r->lib, r->make_ms, r->up_mb, r->up_ms, r->up, r->rup, slot,
+                  r->fr > 100.0 ? (g > 100.0 ? "both" : "frame") : "gpu", skipped.count,
+                  (unsigned long long)skipped.frame, skipped.peak_ms);
 #if DM_ANDROID
               caller_log("caller_hitch", r->f, &r->caller, !!r->caller.wall, !r->caller.wall);
 #endif

@@ -16,6 +16,8 @@ typedef struct {
     uint64_t mapped_fast, mapped_relaxed;
     uint64_t turns_saved, mapped_api_ns, mapped_gpu_ns, mapped_ordered_ns, mapped_scan_ns;
     uint64_t wake_ns, wake_count;
+    uint64_t multi_ns, multi_parks, multi_heads, multi_timeouts, multi_relaxed;
+    uint64_t multi_wakes, multi_submits, multi_wake_ns;
 } nq_replay_frame;
 
 // Unsignalled stores can release a mapped word. Give short waits two
@@ -24,6 +26,46 @@ typedef struct {
 static inline long nq_poll_ns(unsigned reasons, uint64_t elapsed) {
     if (!(reasons & NQ_WAIT_MAPPED)) return 1000000;
     return elapsed < 250000 ? 250000 : elapsed < 750000 ? 500000 : 1000000;
+}
+
+// Track each queue, since a producer can rotate through many event words.
+// An ordered release requires replaying another job (enqueue wakes replay).
+// A callback latches and signals directly. A single plain-store observation
+// revokes the hint; keep the last such word conservative even after training.
+enum { NQ_MULTI_CONFIRM = 8 };
+typedef struct { uintptr_t scanned; unsigned notified; } nq_multi_history;
+static inline void nq_multi_release(nq_multi_history *h, uintptr_t key, int latched, uint64_t fence) {
+    if (!latched && !fence) {
+        h->notified = 0;
+        h->scanned = key;
+    } else if (h->notified < NQ_MULTI_CONFIRM) ++h->notified;
+}
+static inline int nq_multi_ready(const nq_multi_history *h, uintptr_t key) {
+    return h->notified == NQ_MULTI_CONFIRM && key != h->scanned;
+}
+
+// Only relax a pure mapped sleep if every blocked head qualifies. Keep
+// the 1 ms ceiling and a 500 us first check in case a writer changes.
+static inline long nq_multi_poll_ns(nq_replay_frame *f, int all_ready, uint64_t elapsed) {
+    if (!all_ready || elapsed >= 750000) return nq_poll_ns(NQ_WAIT_MAPPED, elapsed);
+    long tick = elapsed < 500000 ? 500000 : 1000000;
+    if (tick > nq_poll_ns(NQ_WAIT_MAPPED, elapsed)) ++f->multi_relaxed;
+    return tick;
+}
+
+// A subset of mapped time, once per actual sleep, never once per queue.
+// A timeout can race a publication before the mutex is reacquired.
+static inline void nq_multi_park(nq_replay_frame *f, unsigned heads, uint64_t start,
+                                uint64_t end, int timeout, uint64_t published, int submit) {
+    f->multi_ns += end - start;
+    ++f->multi_parks;
+    f->multi_heads += heads;
+    if (timeout) ++f->multi_timeouts;
+    if (published && published >= start && end >= published) {
+        ++f->multi_wakes;
+        if (submit) ++f->multi_submits;
+        f->multi_wake_ns += end - published;
+    }
 }
 
 // A guest can mix explicit notifications and plain stores, even on one
@@ -156,6 +198,14 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.mapped_scan_ns += f->mapped_scan_ns;
         w->sum.wake_ns += f->wake_ns;
         w->sum.wake_count += f->wake_count;
+        w->sum.multi_ns += f->multi_ns;
+        w->sum.multi_parks += f->multi_parks;
+        w->sum.multi_heads += f->multi_heads;
+        w->sum.multi_timeouts += f->multi_timeouts;
+        w->sum.multi_relaxed += f->multi_relaxed;
+        w->sum.multi_wakes += f->multi_wakes;
+        w->sum.multi_submits += f->multi_submits;
+        w->sum.multi_wake_ns += f->multi_wake_ns;
     }
     s->end = now;
     s->epoch = epoch;

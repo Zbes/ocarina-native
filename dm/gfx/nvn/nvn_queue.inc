@@ -67,6 +67,9 @@ static const cap_ops nq_snapshot_ops={nq_snapshot_address,nq_snapshot_object};
 typedef struct nq_queue {
     struct nq_queue *next; uint64_t serial, physical, present; int origin, waited;   // waited: an event or sync wait was passed since its last continuation ran (mtl_queue_waited)
     nq_job *first, *last; nq_receipt *tail;
+#if DM_ANDROID
+    nq_multi_history mapped_history;
+#endif
 } nq_queue;
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
 // Only the replay worker can publish a receipt. Waking every client on
@@ -82,6 +85,16 @@ static int nq_handoff;
 static nq_node *nq_single_park;
 static uint64_t nq_single_published;
 static unsigned nq_park_reasons;
+static int nq_multi_parked, nq_multi_submit;
+static uint64_t nq_multi_published;
+// First matching publication or newly runnable queue, under nq_mu. An
+// append behind a blocked head cannot make that queue runnable by itself.
+static void nq_multi_notify(int submit) {
+    if (nq_multi_parked && !nq_multi_published) {
+        nq_multi_published = now_ns();
+        nq_multi_submit = submit;
+    }
+}
 #endif
 // Move a consumed turn to the back, including a post-signal bookkeeping turn.
 static void nq_rotate(nq_queue *q) {
@@ -148,6 +161,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
             n->wait_fence=gpu_fence;
 #if DM_ANDROID
             if (n == nq_single_park) nq_single_published=now_ns();
+            nq_multi_notify(0);
 #endif
         }
     }
@@ -190,6 +204,12 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)frame, (unsigned long long)s->turns_saved,
         s->mapped_api_ns*ms, s->mapped_gpu_ns*ms, s->mapped_ordered_ns*ms, s->mapped_scan_ns*ms,
         (unsigned long long)s->wake_count, s->wake_count ? s->wake_ns*1e-3/s->wake_count : 0.0);
+    LOG("[perf] mapped_multi frame=%llu multi_ms=%.3f multi_parks=%llu multi_heads=%llu "
+        "multi_timeouts=%llu multi_relaxed=%llu multi_wakes=%llu multi_submits=%llu multi_wake_us=%.1f",
+        (unsigned long long)frame, s->multi_ns*ms, (unsigned long long)s->multi_parks,
+        (unsigned long long)s->multi_heads, (unsigned long long)s->multi_timeouts,
+        (unsigned long long)s->multi_relaxed, (unsigned long long)s->multi_wakes,
+        (unsigned long long)s->multi_submits, s->multi_wakes ? s->multi_wake_ns*1e-3/s->multi_wakes : 0.0);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -228,6 +248,8 @@ static void *nq_worker(void *unused) {
     nq_poll_history history = {0};
     const char *poll_setting = getenv("DM_NVN_MAPPED_POLL");
     int tune_poll = !(poll_setting && *poll_setting == '0');
+    const char *multi_setting = getenv("DM_NVN_MULTI_WAIT");
+    int tune_multi = tune_poll && !(multi_setting && *multi_setting == '0') && !getenv("DM_VK_SAFE");
 #endif
     for(;;) {
 #if DM_ANDROID
@@ -243,6 +265,7 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
             nq_node *mapped_head=NULL;
             unsigned mapped_count=0;
+            int all_ready=tune_multi;
 #endif
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue;
@@ -276,6 +299,7 @@ static void *nq_worker(void *unused) {
                         n->mapped_word=(uintptr_t)n->event;
                         mapped_head=n;
                         ++mapped_count;
+                        if(all_ready) all_ready=nq_multi_ready(&q->mapped_history,n->mapped_word);
 #endif
                         n->waiting=1; reasons|=NQ_WAIT_MAPPED; continue;
                     }
@@ -301,8 +325,9 @@ static void *nq_worker(void *unused) {
             tick.tv_nsec=nq_poll_ns(reasons,parked-mapped_since);
             if(tune_poll && reasons==NQ_WAIT_MAPPED && mapped_count==1)
                 tick.tv_nsec=nq_word_poll_ns(&history,&replay.frame,mapped_head->mapped_word,parked-mapped_since);
-#endif
-#if DM_ANDROID
+            nq_multi_parked=reasons==NQ_WAIT_MAPPED && mapped_count>1;
+            if(nq_multi_parked)
+                tick.tv_nsec=nq_multi_poll_ns(&replay.frame,all_ready,parked-mapped_since);
             nq_park_reasons=reasons;
             nq_single_park=(reasons==NQ_WAIT_MAPPED && mapped_count==1) ? mapped_head : NULL;
             nq_single_published=0;
@@ -314,6 +339,12 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
             uint64_t resumed=now_ns();
             nq_replay_park(&replay.frame,reasons,resumed-parked,rc==ETIMEDOUT);
+            if(nq_multi_parked) {
+                nq_multi_park(&replay.frame,mapped_count,parked,resumed,rc==ETIMEDOUT,
+                              nq_multi_published,nq_multi_submit);
+                nq_multi_parked=0;
+                nq_multi_published=0;
+            }
             if(nq_single_park) {
                 nq_single_park->mapped_wait_ns+=resumed-parked;
                 if(nq_single_published && resumed>=nq_single_published) {
@@ -334,6 +365,7 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
         if(n->kind==NQ_EVENT && n->mapped_word) {
             nq_mapped_release(&history,&replay.frame,n->mapped_word,!n->event,n->wait_fence,n==expired_head);
+            if(tune_multi) nq_multi_release(&q->mapped_history,n->mapped_word,!n->event,n->wait_fence);
             nq_wait_cost(&replay.frame,!n->event,n->wait_fence,n->mapped_wait_ns);
         }
         if(nq_handoff && n->kind==NQ_COMMANDS && n->event) j->signal_turn=1;
@@ -449,7 +481,17 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
         p+=h.size;
     }
 }
-static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_signal(&nq_ready_cv); }
+static void nq_enqueue(nq_queue *q,nq_job *j) {
+    if(q->last) q->last->next=j;
+    else {
+        q->first=j;
+#if DM_ANDROID
+        nq_multi_notify(1);
+#endif
+    }
+    q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++;
+    pthread_cond_signal(&nq_ready_cv);
+}
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count();

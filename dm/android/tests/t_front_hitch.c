@@ -30,13 +30,23 @@ int main(void) {
     assert(strstr(line,"present_ms=8.00 copy_ms=5.00 async_ms=3.00 async_timeouts=1 other_ms=87.00"));
     sample(&w,4,0,0,3400);
     sample(&w,5,0,0,3450);
-    assert(logs==1 && w.suppressed==1);
+    assert(logs==1 && w.gate.skipped.count==1);
     sample(&w,6,0,0,4220);
     assert(logs==2 && strstr(line,"prev_frame=5 gap_ms=770.00 kind=real extra=0"));
     assert(strstr(line,"async_timeouts=0 other_ms=755.00 suppressed=1"));
+    assert(strstr(line,"hitch_slot=1 suppressed_frame=4 suppressed_peak_ms=180.00"));
+    sample(&w,7,0,0,4480);
+    assert(logs==3 && strstr(line,"hitch_slot=2"));
+    sample(&w,8,0,0,5010);
+    assert(logs==4 && strstr(line,"frame=8 prev_frame=7 gap_ms=530.00"));
+    assert(strstr(line,"hitch_slot=3"));
+    sample(&w,9,0,0,5140);
+    assert(logs==4);
+    for (unsigned ms=5190;ms<=6190;ms+=50) sample(&w,10,0,0,ms);
+    assert(logs==5 && strstr(line,"hitch_tail stream=front suppressed=1 suppressed_frame=9 suppressed_peak_ms=130.00"));
     w=(struct front_window){0};
     sample(&w,7,0,0,20000);
-    assert(logs==2);
+    assert(logs==5);
     puts("front_hitch PASS");
     return 0;
 }

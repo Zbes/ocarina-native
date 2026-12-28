@@ -30,8 +30,31 @@ static void check_word_history(void) {
     assert(f.mapped_fast == 2 && f.mapped_relaxed == 1);
 }
 
+static void check_multi_history(void) {
+    nq_replay_frame f = {0};
+    nq_multi_history a = {0}, b = {0};
+    for (unsigned i = 0; i < NQ_MULTI_CONFIRM; ++i) {
+        assert(!nq_multi_ready(&a, 4));
+        nq_multi_release(&a, 4, 1, 0);
+        nq_multi_release(&b, 8, 0, 77);
+    }
+    assert(nq_multi_ready(&a, 4) && nq_multi_ready(&b, 8));
+    assert(nq_multi_poll_ns(&f, 1, 0) == 500000);
+    assert(nq_multi_poll_ns(&f, 1, 250000) == 500000);
+    assert(nq_multi_poll_ns(&f, 1, 500000) == 1000000);
+    assert(nq_multi_poll_ns(&f, 1, 750000) == 1000000);
+    nq_multi_release(&b, 8, 0, 0);
+    assert(nq_multi_ready(&a, 4) && !nq_multi_ready(&b, 8));
+    for (unsigned i = 0; i < NQ_MULTI_CONFIRM; ++i) nq_multi_release(&b, 12, 1, 13);
+    assert(!nq_multi_ready(&b, 8) && nq_multi_ready(&b, 12));
+    for (unsigned i = 0; i <= 1000000; i += 25000)
+        assert(nq_multi_poll_ns(&f, 0, i) == nq_poll_ns(NQ_WAIT_MAPPED, i));
+    assert(f.multi_relaxed == 2);
+}
+
 int main(void) {
     check_word_history();
+    check_multi_history();
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 0) == 250000);
     assert(nq_poll_ns(NQ_WAIT_MAPPED | NQ_WAIT_RECEIPT, 250000) == 500000);
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 750000) == 1000000);
@@ -51,6 +74,11 @@ int main(void) {
                                     .empty=0, .blocked=0};
         nq_replay_park(&s.frame, 0, 80, 0);
         nq_replay_park(&s.frame, NQ_WAIT_MAPPED, 17, 1);
+        nq_replay_park(&s.frame, NQ_WAIT_MAPPED, 10, 0);
+        nq_replay_park(&s.frame, NQ_WAIT_MAPPED, 20, 1);
+        nq_multi_park(&s.frame, 2, 80, 90, 0, 85, 1);
+        nq_multi_park(&s.frame, 3, 90, 110, 1, 0, 0);
+        assert(nq_multi_poll_ns(&s.frame, 1, 0)==500000);
         nq_replay_park(&s.frame, NQ_WAIT_GPU_EVENT, 8, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT, 6, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT | NQ_WAIT_MAPPED, 4, 0);
@@ -75,10 +103,14 @@ int main(void) {
     assert(report.sum.commands == 296 * 450 && report.sum.commands_cpu == 296 * 400);
     assert(report.sum.present == 296 * 100 && report.sum.present_cpu == 296 * 32);
     assert(report.sum.pace == 296 * 270 && report.sum.pace_cpu == 296 * 5);
-    assert(report.sum.empty == 296 * 80 && report.sum.blocked == 296 * 35);
-    assert(report.sum.mapped == 296 * 17 && report.sum.gpu_event == 296 * 8);
+    assert(report.sum.empty == 296 * 80 && report.sum.blocked == 296 * 65);
+    assert(report.sum.mapped == 296 * 47 && report.sum.gpu_event == 296 * 8);
     assert(report.sum.receipt == 296 * 6 && report.sum.mixed == 296 * 4);
-    assert(report.sum.poll_timeouts == 296);
+    assert(report.sum.poll_timeouts == 296 * 2);
+    assert(report.sum.multi_ns == 296 * 30 && report.sum.multi_parks == 296 * 2);
+    assert(report.sum.multi_heads == 296 * 5 && report.sum.multi_timeouts == 296);
+    assert(report.sum.multi_wakes == 296 && report.sum.multi_submits == 296);
+    assert(report.sum.multi_wake_ns == 296 * 5 && report.sum.multi_relaxed == 296);
     assert(report.sum.mapped_api_ns == 296 * 8 && report.sum.mapped_gpu_ns == 296 * 2);
     assert(report.sum.mapped_ordered_ns == 296 * 6 && report.sum.mapped_scan_ns == 296);
     assert(report.sum.turns_saved == 296 * 6 && report.sum.wake_ns == 296 * 5);

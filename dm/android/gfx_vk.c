@@ -2166,6 +2166,10 @@ static up_hint_budget g_hint_budget;
 static unsigned g_hint_faults, g_hint_attempts, g_hint_queued;
 static uint64_t g_hint_bytes;
 static _Atomic unsigned g_hint_ok, g_hint_error;
+static int g_ahead_enabled;  // replay only
+static _Atomic uint64_t g_ahead_until, g_ahead_next;
+static _Atomic unsigned g_ahead_attempts, g_ahead_queued, g_ahead_kib, g_ahead_recent;
+static unsigned g_ahead_matched;
 static int up_file_advice(const tex_t *t, up_file_hint *h);
 static int64_t up_cpu_us(const struct rusage *r) {
     return ((int64_t)r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
@@ -2184,12 +2188,19 @@ static void upload_stat(void) {
     LOG("[perf] tex_array jobs=%llu mib=%.2f second_mib=%.2f",
         (unsigned long long)g_up_window.strips.array_jobs,
         g_up_window.strips.array_bytes / 1048576.0, g_up_window.strips.burst_bytes / 1048576.0);
+    LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f",
+        (unsigned long long)g_up_window.strips.wide_jobs, (unsigned long long)g_up_window.strips.single_jobs,
+        g_up_window.strips.single_bytes / 1048576.0, g_up_window.strips.single_helper_bytes / 1048576.0);
     // A successful advice call only means the kernel accepted the request.
     // A completion can land in the following reporting window.
     unsigned hinted = atomic_exchange(&g_hint_ok, 0);
     unsigned errors = atomic_exchange(&g_hint_error, 0);
     LOG("[perf] tex_prefetch slow_faults=%u attempts=%u queued=%u kib=%llu accepted=%u errors=%u",
         g_hint_faults, g_hint_attempts, g_hint_queued, (unsigned long long)(g_hint_bytes >> 10), hinted, errors);
+    LOG("[perf] tex_ahead init_attempts=%u init_queued=%u init_kib=%u init_duplicates=%u replay_matches=%u",
+        atomic_exchange(&g_ahead_attempts, 0), atomic_exchange(&g_ahead_queued, 0),
+        atomic_exchange(&g_ahead_kib, 0), atomic_exchange(&g_ahead_recent, 0), g_ahead_matched);
+    g_ahead_matched = 0;
     g_hint_faults = g_hint_attempts = g_hint_queued = 0;
     g_hint_bytes = 0;
     memset(&g_up_window, 0, sizeof g_up_window);
@@ -2216,6 +2227,14 @@ static int upload_array_on(void) {
     }
     return enabled;
 }
+static int upload_chain_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_UPLOAD_CHAIN");
+        enabled = !e || strcmp(e, "0");
+    }
+    return enabled;
+}
 static int vt_upload(vtex *v, const tex_t *t, int track) {
     struct rusage ru0, ru1; int fl = up_faults_on() && !getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
@@ -2236,6 +2255,10 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.helper_bytes += times.strips.helper_bytes;
         g_up_window.strips.array_jobs += times.strips.array_jobs;
         g_up_window.strips.array_bytes += times.strips.array_bytes;
+        g_up_window.strips.wide_jobs += times.strips.wide_jobs;
+        g_up_window.strips.single_jobs += times.strips.single_jobs;
+        g_up_window.strips.single_bytes += times.strips.single_bytes;
+        g_up_window.strips.single_helper_bytes += times.strips.single_helper_bytes;
         g_up_window.strips.burst_bytes += times.strips.burst_bytes;
         g_up_window.strips.wait_ns += times.strips.wait_ns;
         g_up_window.strips.bc_jobs += times.strips.bc_jobs;
@@ -2259,7 +2282,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     major = after.ru_majflt - before->ru_majflt;
                     if (major > 0) {
                         g_hint_faults++;
-                        up_hint_fault(&g_hint_budget, atomic_load(&g_presents));
+                        uint64_t now = atomic_load(&g_presents);
+                        up_hint_fault(&g_hint_budget, now);
+                        if (g_ahead_enabled) atomic_store(&g_ahead_until, now + 240);
                     }
                     vol = after.ru_nvcsw - before->ru_nvcsw;
                     invol = after.ru_nivcsw - before->ru_nivcsw;
@@ -2295,6 +2320,8 @@ static void tex_willneed(const tex_t *t) {
     if (mode < 0) {
         const char *e = getenv("DM_VK_TEX_WILLNEED");
         mode = e && *e == '1' ? 1 : (!e || !strcmp(e, "auto")) && upload_parallel_on() ? 2 : 0;
+        const char *ahead = getenv("DM_VK_TEX_AHEAD");
+        g_ahead_enabled = mode == 2 && (!ahead || strcmp(ahead, "0"));
         if (mode == 1) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload");
     }
     if (!mode || !t->mem || !t->L.size) return;
@@ -2306,10 +2333,12 @@ static void tex_willneed(const tex_t *t) {
             t->d.target == NVN_TEXTURE_TARGET_BUFFER || !up_hint_permit(&g_hint_budget, atomic_load(&g_presents))) return;
         up_file_hint h = {0};
         g_hint_attempts++;
-        if (up_file_advice(t, &h) && up_hint_offer(h)) {
+        if (!up_file_advice(t, &h)) return;
+        int result = g_ahead_enabled ? up_hint_submit(h, atomic_load(&g_presents), 0) : up_hint_offer(h);
+        if (result == UP_HINT_SENT) {
             g_hint_queued++;
             g_hint_bytes += h.bytes;
-        }
+        } else if (result == UP_HINT_RECENT) g_ahead_matched++;
         return;
     }
     const uintptr_t piece = 128u << 10; uintptr_t a = (uintptr_t)t->mem & ~(uintptr_t)4095, e = ((uintptr_t)t->mem + t->L.size + 4095) & ~(uintptr_t)4095;
@@ -2380,9 +2409,11 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     times->sampled = up_slow_logged < 80 && !getrusage(RUSAGE_THREAD, &times->before_copy);
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     int array_batch = 0;
-    if (v->layers >= 64 && !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
+    if ((v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
+        !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels)
-        array_batch = up_strip_array(&t->d, v->layers, src, t->L.size, s.p, total, upload_array_on(), &times->strips);
+        array_batch = up_strip_array(&t->d, v->layers, src, t->L.size, s.p, total, upload_array_on(),
+                                     upload_chain_on(), &times->strips);
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         const nvn_row_layout *mip = times->small_chain ? &mips[l] : NULL;
@@ -2718,7 +2749,25 @@ void vt_drop_pool(const void *pool) {
     pthread_mutex_unlock(&g_bk);
 }
 #include "gfx_vk_evict.inc"   // images no draw has used for a while, evicted when their content is still in guest memory (vt_evict)
-void mtl_tex_init(const tex_t *t) { (void)t; }
+// Initialization can precede first use by several submissions. Only consider
+// packaged, block-linear textures here. No replay tables, Vulkan calls, reads
+// from guest storage or helper creation on this path. Missing a hint is safe.
+void mtl_tex_init(const tex_t *t) {
+    uint64_t until = atomic_load_explicit(&g_ahead_until, memory_order_relaxed);
+    if (!until || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_HINT_MIN ||
+        is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
+        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
+    uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
+    if (!up_ahead_ticket(&g_ahead_next, frame, until)) return;
+    atomic_fetch_add(&g_ahead_attempts, 1);
+    up_file_hint h = {0};
+    if (!up_file_advice(t, &h)) return;
+    int result = up_hint_submit(h, frame, 1);
+    if (result == UP_HINT_SENT) {
+        atomic_fetch_add(&g_ahead_queued, 1);
+        atomic_fetch_add(&g_ahead_kib, (unsigned)(h.bytes >> 10));
+    } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_ahead_recent, 1);
+}
 static void tex_drop(uint64_t serial);   // g_bk held, see the queue scheduler's hooks
 static int tex_pinned_release(uint64_t serial);   // with the queue scheduler's hooks
 void mtl_tex_release(tex_t *t) {
@@ -3053,8 +3102,7 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
 }
 
 static int up_file_advice(const tex_t *t, up_file_hint *h) {
-    static long page;
-    if (!page) page = sysconf(_SC_PAGESIZE);
+    long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
     if (g_fb_fd >= 0 && g_fb) {
         for (uint32_t i = 0; i < g_fb_n; i++) {

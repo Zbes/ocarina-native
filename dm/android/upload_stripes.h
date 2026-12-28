@@ -16,7 +16,8 @@ typedef struct {
     uint32_t width, height;
     int conv, px;
 } up_bc;
-enum { UP_MIP_LIMIT = 16, UP_SERIAL_BYTES = 512 * 1024 };
+enum { UP_MIP_LIMIT = 16, UP_SERIAL_BYTES = 512 * 1024,
+       UP_CHAIN_MIN = 192 * 1024, UP_CHAIN_MAX = 768 * 1024 };
 typedef struct {
     nvn_row_layout rows[UP_MIP_LIMIT];
     size_t offset[UP_MIP_LIMIT], stride[UP_MIP_LIMIT];
@@ -40,6 +41,7 @@ typedef struct {
 typedef struct {
     uint64_t jobs, bytes, helper_bytes, wait_ns, bc_jobs, layout_hits;
     uint64_t array_jobs, array_bytes, burst_bytes;
+    uint64_t wide_jobs, single_jobs, single_bytes, single_helper_bytes;
 } up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
@@ -81,7 +83,7 @@ static int up_strip_prepare(const nvn_texdesc *d, unsigned l, unsigned layer,
     return 0;
 }
 
-// Small, unconverted tiled 2D chains never need a helper. Use the decoder's
+// For small, unconverted tiled 2D chains, use the decoder's
 // own pitches for both staging and copying, with one key comparison for the
 // whole chain. Snapshot geometry before staging can call back into replay.
 static size_t up_small_mips(const nvn_texdesc *d, nvn_row_layout *rows,
@@ -126,7 +128,7 @@ static up_stripes *up_burst_pending;
 static int up_burst_started;
 static int up_strip_busy, up_strip_running, up_strip_started;
 
-// Replay sends an offset in the pool file, never a pointer to a texture
+// Init and replay send an offset in the pool file, never a pointer to a texture
 // or a guest page. Only a complete span inside one live piece qualifies.
 // Keep requests page-aligned and wholly inside the source, including on
 // devices with 16 KiB pages.
@@ -169,18 +171,56 @@ static inline int up_hint_permit(up_hint_budget *b, uint64_t frame) {
 static up_file_hint up_hint_pending;
 static int up_hint_active;
 
+// Cheap admission before looking up a file piece on the initializing thread.
+// No retries on contention, and a late thread cannot reopen an older frame.
+enum { UP_AHEAD_ATTEMPTS = 4, UP_AHEAD_RECENT = 8 };
+static inline int up_ahead_ticket(_Atomic uint64_t *next, uint64_t frame, uint64_t until) {
+    if (frame >= until || frame >= UINT64_MAX / UP_AHEAD_ATTEMPTS) return 0;
+    uint64_t first = frame * UP_AHEAD_ATTEMPTS;
+    uint64_t old = atomic_load_explicit(next, memory_order_relaxed);
+    if (old >= first + UP_AHEAD_ATTEMPTS) return 0;
+    return atomic_compare_exchange_strong_explicit(next, &old, (old < first ? first : old) + 1,
+                                                    memory_order_relaxed, memory_order_relaxed);
+}
+
+// Accessed only under up_strip_mu. If an early request already covered the
+// same file bytes, replay need not give the kernel the same advice again.
+typedef struct { int fd; uint64_t offset, frame; size_t bytes; } up_ahead_entry;
+typedef struct { up_ahead_entry recent[UP_AHEAD_RECENT]; unsigned write; } up_ahead_history;
+static inline int up_ahead_seen(const up_ahead_history *a, up_file_hint h, uint64_t frame) {
+    for (unsigned i = 0; i < UP_AHEAD_RECENT; ++i) {
+        const up_ahead_entry *e = &a->recent[i];
+        if (e->bytes && e->fd == h.fd && e->offset == h.offset && e->bytes >= h.bytes &&
+            frame - e->frame < 8) return 1;
+    }
+    return 0;
+}
+static inline void up_ahead_save(up_ahead_history *a, up_file_hint h, uint64_t frame) {
+    a->recent[a->write++ % UP_AHEAD_RECENT] = (up_ahead_entry){h.fd, h.offset, frame, h.bytes};
+}
+
 // Optional work only. Never start or wait for a thread for read-ahead.
 // While the helper is issuing a file hint it owns no stripe, so replay
 // can complete a concurrent upload on its own and cancel the offer.
-static inline int up_hint_offer(up_file_hint h) {
-    if (pthread_mutex_trylock(&up_strip_mu)) return 0;
-    int ok = up_strip_started > 0 && !up_strip_busy && !up_hint_active && !up_hint_pending.issue;
-    if (ok) {
+enum { UP_HINT_BUSY, UP_HINT_SENT, UP_HINT_RECENT };
+static inline int up_hint_submit(up_file_hint h, uint64_t frame, int early) {
+    static up_ahead_history a;
+    if (pthread_mutex_trylock(&up_strip_mu)) return UP_HINT_BUSY;
+    int ok = UP_HINT_BUSY;
+    if (a.recent[0].bytes && up_ahead_seen(&a, h, frame)) {
+        ok = UP_HINT_RECENT;
+    } else if (up_strip_started > 0 && !up_strip_busy && !up_hint_active && !up_hint_pending.issue) {
+        ok = UP_HINT_SENT;
+        if (early) up_ahead_save(&a, h, frame);
         up_hint_pending = h;
         pthread_cond_signal(&up_strip_work);
     }
     pthread_mutex_unlock(&up_strip_mu);
     return ok;
+}
+
+static inline int up_hint_offer(up_file_hint h) {
+    return up_hint_submit(h, 0, 0) == UP_HINT_SENT;
 }
 
 // One BC block row gives four texel rows. Decode a stripe from the just
@@ -198,6 +238,30 @@ static int up_strip_copy(up_stripes *j, uint32_t layer, uint32_t first, uint32_t
                    bc->dst + y * stride, stride, bc->px);
     }
     return 0;
+}
+
+// Split a medium 2D texture's main mip on complete GOB rows. The smaller
+// levels share a final ticket, so even a long chain only wakes one helper once.
+static int up_single_take(up_stripes *j, uint64_t *copied) {
+    const up_array_plan *p = j->array;
+    for (;;) {
+        uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (ticket >= j->count) return 0;
+        if (ticket == j->count - 1) {
+            for (unsigned l = 1; l < p->levels; l++) {
+                const nvn_row_layout *r = &p->rows[l];
+                uint8_t *dst = (uint8_t *)j->dst + p->offset[l];
+                if (nvn_deswizzle_rows(r, j->src, dst, r->row_bytes, 0, r->rows)) return -1;
+                if (copied) *copied += p->stride[l];
+            }
+        } else {
+            const nvn_row_layout *r = p->rows;
+            uint32_t first = ticket * j->step;
+            uint32_t end = r->rows - first > j->step ? first + j->step : r->rows;
+            if (nvn_deswizzle_rows(r, j->src, j->dst, r->row_bytes, first, end)) return -1;
+            if (copied) *copied += (uint64_t)(end - first) * r->row_bytes;
+        }
+    }
 }
 
 // Source layers contain complete mip chains. Walk each layer once while
@@ -226,7 +290,7 @@ static int up_array_take(up_stripes *j, uint64_t *copied) {
 // The mutex publishes the descriptor and synchronizes completion. Tickets only
 // allocate disjoint ranges. A late helper never owns a reserved half of the mip.
 static int up_strip_take(up_stripes *j, uint64_t *copied) {
-    if (j->array) return up_array_take(j, copied);
+    if (j->array) return j->array->layers == 1 ? up_single_take(j, copied) : up_array_take(j, copied);
     uint32_t rows = j->layout.rows;
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
@@ -286,7 +350,7 @@ static int up_strip_offer(up_stripes *j) {
         up_strip_busy = 1;
         up_strip_pending = j;
         pthread_cond_signal(&up_strip_work);
-        if (j->array) {
+        if (j->array && j->array->layers > 1) {
             if (!up_burst_started) {
                 pthread_t thread;
                 if (pthread_create(&thread, NULL, up_strip_thread, &up_burst_started)) up_burst_started = -1;
@@ -323,36 +387,53 @@ static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *st
     return error || job->helper_error ? -1 : 0;
 }
 
-// A compact array formerly made one complete walk per mip, including
-// serial sweeps of the tails. Validate every stride and destination before
+// Compact arrays group adjacent layers. Bigger layers get a ticket each.
+// A single 2D chain splits rows. Validate every stride and destination before
 // publishing work. Unsupported layouts retain the existing per-mip path.
 static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
-                          void *dst, size_t total, int enabled, up_strip_stats *stats) {
-    if (!enabled || !nvn_gob_switch2 || d->target != 4 || layers < 64 ||
-        layers > 2048 || d->levels < 2 || d->levels > UP_MIP_LIMIT || total < 1024 * 1024)
+                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats) {
+    if (!enabled || !nvn_gob_switch2 || !d->width || !d->height || (d->flags & 0x50) ||
+        d->levels < 2 || d->levels > UP_MIP_LIMIT)
+        return 0;
+    if (layers == 1) {
+        if (!extend || d->target != 1 || total < UP_CHAIN_MIN || total > UP_CHAIN_MAX) return 0;
+    } else if (d->target != 4 || layers < 64 || layers > 2048 || total < 1024 * 1024)
         return 0;
     nvn_texlayout t;
     nvn_tex_layout(d, &t);
-    if (t.layers != layers || !t.layer_size || t.layer_size > (128u << 10) ||
+    if (t.layers != layers || !t.layer_size || t.layer_size > (extend ? 1024u << 10 : 128u << 10) ||
         t.layer_size * layers != storage || t.size != storage) return 0;
     up_array_plan p = {.levels=d->levels, .layers=layers};
     size_t offset = 0;
     for (unsigned l = 0; l < p.levels; l++) {
         nvn_row_layout *r = &p.rows[l];
-        if (nvn_prepare_rows(d, l, 0, r) || r->slices != 1 || !r->row_bytes || !r->rows ||
+        if (up_strip_prepare(d, l, 0, r, stats) || r->slices != 1 || !r->row_bytes || !r->rows ||
             r->base >= t.layer_size) return 0;
         uint64_t stride = (uint64_t)r->row_bytes * r->rows;
-        if (stride > (total - offset) / layers) return 0;
+        if (stride > t.layer_size - r->base || stride > (total - offset) / layers) return 0;
         p.offset[l] = offset;
         p.stride[l] = (size_t)stride;
         offset += p.stride[l] * layers;
     }
     if (offset != total) return 0;
     up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)t.layer_size, .array=&p};
-    job.step = (uint32_t)((128u << 10) / t.layer_size);
+    if (layers == 1) {
+        if (p.rows[0].row_bytes < 64 || p.stride[0] >= UP_SERIAL_BYTES) return 0;
+        job.step = 8 * (1 + (48 * 1024 - 1) / 8 / p.rows[0].row_bytes);
+        job.count = 2 + (p.rows[0].rows - 1) / job.step;
+        if (job.count < 4) return 0;
+        if (up_strip_dispatch(&job, total, stats)) return -1;
+        stats->single_jobs++;
+        stats->single_bytes += total;
+        stats->single_helper_bytes += job.helper_bytes;
+        return 1;
+    }
+    int wide = t.layer_size > (128u << 10);
+    job.step = wide ? 1 : (uint32_t)((128u << 10) / t.layer_size);
     job.count = 1 + (layers - 1) / job.step;
     if (job.count < 8) return 0;
     if (up_strip_dispatch(&job, total, stats)) return -1;
+    stats->wide_jobs += wide;
     stats->array_jobs++;
     stats->array_bytes += total;
     return 1;

@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.12 texture scheduling, multi-queue waits and hitch diagnostics
+
+Version 1.12 uses versionCode 18 and the 1.11 signing identity. Repeat the 1.11 checks and install over 1.11 without clearing data. Compare the same route and driver at the same internal resolution, first with interpolation off. Keep cold and warm runs separate. Each switch below reverts only the indicated change.
+
+- `DM_VK_UPLOAD_CHAIN=0` disables the extended layer and single-texture scheduling. Compare `tex_chain` work distribution, upload duration and replay CPU time. Helper bytes do not imply a speedup.
+- `DM_VK_TEX_AHEAD=0` keeps replay-time advice alone. In auto mode, a slow upload with major faults opens a 240-present window for early hints. The initialization path attempts up to four 128 KiB requests per present for eligible packaged textures, using the existing idle helper and only file offsets. Eight recent offers suppress duplicates for up to eight presents. `tex_ahead` counts early attempts, accepted offers, duplicates and replay matches. The `tex_prefetch` accepted/error counters cover both paths. Advice does not guarantee residency. Compare major faults and off-CPU time on slow uploads.
+- `DM_NVN_MULTI_WAIT=0` restores the original polling cadence for multi-queue waits. `mapped_multi` reports parks, timeouts, relaxed checks and wake latency. Multi-wait time is included in mapped time. Do not sum them.
+- `front_hitch` and `nvn_hitch` have separate rolling one-second slots for delays over 100 ms, at least 250 ms and at least 500 ms. The next detail or a quiet-period `hitch_tail` reports suppressed count, peak delay and frame. A delayed GPU result is attributed to its original frame. Align frame IDs before comparing stages. The metrics overlap.
+
 ### 1.11 event handoff, array uploads and ARM64 command packing
 
 Version 1.11 uses versionCode 17 and the 1.10 signing identity. Run the 1.10 checks including `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh`, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`.

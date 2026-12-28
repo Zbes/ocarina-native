@@ -1,8 +1,8 @@
-# Ocarina Android · 1.11
+# Ocarina Android · 1.12
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.11/ocarina-native-z-1.11.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.11) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.12) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.10에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.11에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.12 변경 사항
+
+- 큰 텍스처 배열과 단일 텍스처의 작은 밉맵을 조건에 따라 보조 스레드와 나눠 처리합니다.
+- 텍스처를 읽다가 저장장치 접근으로 지연이 발생하면, 이후 일부 텍스처는 초기화 시점부터 앞부분을 미리 읽도록 요청합니다. 같은 범위의 중복 요청을 줄였습니다.
+- 여러 NVN 큐가 동시에 대기할 때, 각 큐에서 완료 알림이 꾸준히 확인된 경우에만 반복 확인 간격을 늘립니다.
+- 연속으로 멈췄을 때 첫 지연 뒤에 오는 250ms 이상, 500ms 이상 지연을 추가로 기록합니다. 기록 횟수 제한으로 생략된 구간은 가장 긴 지연과 프레임 번호를 남깁니다.
+
+해상도, 업스케일러, FXAA와 프레임 생성 설정은 유지합니다. Y700 4세대에서의 실제 성능 변화는 아직 측정하지 않았습니다.
 
 ## 1.11 변경 사항
 
@@ -206,7 +215,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.11](https://github.com/Zbes/ocarina-native/releases/download/1.11/ocarina-native-z-1.11.apk). Install over versions 0.1 through 1.10 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.12](https://github.com/Zbes/ocarina-native/releases/download/1.12/ocarina-native-z-1.12.apk). Install over versions 0.1 through 1.11 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+In 1.12, eligible large array uploads and single-texture mip chains share CPU work. After slow uploads with major faults, the app can request file read-ahead at texture initialization. Multi-queue waits poll less often after consistent notifications. Logs capture consecutive hitches and the largest suppressed delay. Graphics settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 
 In 1.11 NVN signals avoid private fence allocations while retaining queue order. Eligible large 2D texture arrays share CPU work across layers and process the mip chain together. ARM64 uses a shorter packing path for common Vulkan descriptor writes. Diagnostic logs report wait times and work distribution. Graphics and frame generation settings are unchanged. Performance on the Y700 Gen 4 still needs device testing.
 

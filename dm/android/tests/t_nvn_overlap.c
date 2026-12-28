@@ -35,12 +35,14 @@ static uint64_t clock_gettime_nsec_np(clockid_t clock_id) {
 #define pthread_setname_np(name) ((void)0)
 #define pthread_set_qos_class_self_np(q, p) ((void)0)
 #define dm_host_mutex_lock pthread_mutex_lock
-static _Atomic unsigned short_parks, regular_parks;
+static _Atomic unsigned short_parks, regular_parks, first_tick;
 static int pthread_cond_timedwait_relative_np(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
     // Client waits below use only zero/infinite timeouts. Observe the
     // worker entering real timed sleeps, without relying on wall time.
     if (t->tv_nsec == 125000 || t->tv_nsec == 250000 || t->tv_nsec == 500000) ++short_parks;
     if (t->tv_nsec == 1000000) ++regular_parks;
+    unsigned armed = 1;
+    atomic_compare_exchange_strong(&first_tick, &armed, (unsigned)t->tv_nsec);
     struct timespec end;
     assert(clock_gettime(CLOCK_REALTIME, &end) == 0);
     end.tv_sec += t->tv_sec;
@@ -278,6 +280,54 @@ static void test_handoff(queue_t *reader) {
     puts("PASS: NVN cross-queue signal turn retains explicit and dependent physical fences");
 }
 
+static void test_multi_waits(void) {
+    queue_t readers[2] = {{.serial=80}, {.serial=81}};
+    sync_t done[2] = {0};
+    _Atomic uint32_t words[2] = {0};
+    struct {
+        op_hdr wait;
+        uintptr_t event;
+        uint32_t mode, value;
+        op_hdr end;
+    } rec = {{OP_WAIT_EVENT, 24}, 0, 0, 1, {OP_END, 8}};
+    uint64_t handle = (uintptr_t)&rec;
+    const char *multi = getenv("DM_NVN_MULTI_WAIT"), *poll = getenv("DM_NVN_MAPPED_POLL");
+    int enabled = !(multi && *multi=='0') && !(poll && *poll=='0') && !getenv("DM_VK_SAFE");
+
+    for (unsigned round = 0; round < NQ_MULTI_CONFIRM + 2; ++round) {
+        // Install both blocked heads before allowing a scan. Inspect the
+        // requested first timeout, independent of scheduling jitter.
+        nvn_queue_test_hold(1);
+        for (unsigned i = 0; i < 2; ++i) {
+            atomic_store(&words[i], 0);
+            rec.event = (uintptr_t)&words[i];
+            nvn_queue_submit(&readers[i], 1, &handle);
+            nvn_queue_fence(&readers[i], &done[i]);
+        }
+        atomic_store(&first_tick, 1);
+        nvn_queue_test_hold(0);
+        wait_for_park(&first_tick, 1);
+        int trained = round == NQ_MULTI_CONFIRM;
+        assert(first_tick == (enabled && trained ? 500000u : 250000u));
+        assert(!nvn_sync_wait(&done[0], 0) && !nvn_sync_wait(&done[1], 0));
+
+        // A raw store must make progress without a signal even after both
+        // queues train. This one writer forces the next pair to fall back.
+        if (trained) atomic_store_explicit(&words[0], 1, memory_order_release);
+        else nvn_event_publish((volatile uint32_t *)&words[0], 0, 1);
+        assert(nvn_sync_wait(&done[0], UINT64_MAX));
+        assert(!nvn_sync_wait(&done[1], 0));
+        nvn_event_publish((volatile uint32_t *)&words[1], 0, 1);
+        assert(nvn_sync_wait(&done[1], UINT64_MAX));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        nvn_sync_release(&done[i]);
+        nvn_queue_forget(&readers[i]);
+    }
+    puts(enabled ? "PASS: multi-queue callback training and raw-store fallback"
+                 : "PASS: original multi-queue polling and raw-store fallback");
+}
+
 int main(void) {
     alarm(20);   // a lock regression must fail rather than hang the runner
     queue_t q = {.serial = 77};
@@ -321,6 +371,7 @@ int main(void) {
     assert(seen == JOBS && submitted == JOBS && !pins && releases == JOBS);
     test_queue_waits(&q);
     test_handoff(&q);
+    test_multi_waits();
     nvn_queue_forget(&q);
     puts("PASS: Android NVN capture during stalled replay, ordered snapshots, pins and fences");
 }

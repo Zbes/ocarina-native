@@ -118,12 +118,14 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     memset(ref, 0xcd, n + 64);
     memset(got, 0xcd, n + 64);
     up_strip_stats stats = {0};
-    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 0, &stats));
-    assert(!up_strip_array(&d, t.layers - 1, src, t.size, got + 31, n, 1, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size - 1, got + 31, n, 1, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n - 1, 1, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n + 1, 1, &stats));
-    assert(!stats.jobs && !stats.array_jobs && !memcmp(ref, got, n + 64));
+    int single = t.layers == 1, wide = !single && t.layer_size > (128u << 10);
+    if (single || wide) assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, 0, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 0, 1, &stats));
+    assert(!up_strip_array(&d, t.layers - 1, src, t.size, got + 31, n, 1, 1, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size - 1, got + 31, n, 1, 1, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n - 1, 1, 1, &stats));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n + 1, 1, 1, &stats));
+    assert(!stats.jobs && !stats.array_jobs && !stats.single_jobs && !memcmp(ref, got, n + 64));
     for (int pass = 0; pass < 2; pass++) {
         if (pass) memset(src, 0x39, t.size);
         size_t off = 0;
@@ -134,10 +136,13 @@ static void compare_array(nvn_texdesc d, int exclusive) {
             }
         }
         assert(off == n);
-        assert(up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, &stats) == 1);
+        assert(up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, single || wide || pass, &stats) == 1);
         assert(!memcmp(ref, got, n + 64));
     }
-    assert(stats.array_jobs == 2 && stats.array_bytes == 2 * n);
+    assert(stats.array_jobs == (single ? 0u : 2u) && stats.array_bytes == (single ? 0 : 2 * n));
+    assert(stats.wide_jobs == (wide ? 2u : 0u));
+    assert(stats.single_jobs == (single ? 2u : 0u) && stats.single_bytes == (single ? 2 * n : 0));
+    if (single) assert(!stats.burst_bytes && stats.single_helper_bytes == stats.helper_bytes);
     assert(stats.burst_bytes <= stats.helper_bytes && stats.helper_bytes <= stats.bytes);
     if (exclusive) assert(stats.jobs == (fail_start ? 0u : 2u));
     if (fail_start || fail_burst) assert(!stats.burst_bytes);
@@ -319,6 +324,30 @@ static void test_hints(nvn_texdesc rgba) {
     p.off = 0;
     assert(up_hint_span(&p, p.lo + 13, 512 * 1024, 16384, &hint));
     assert(hint.offset == 16384 && hint.bytes == UP_HINT_LIMIT);
+    _Atomic uint64_t next = 0;
+    assert(!up_ahead_ticket(&next, 0, 0));
+    for (int i = 0; i < UP_AHEAD_ATTEMPTS; ++i) assert(up_ahead_ticket(&next, 300, 540));
+    assert(!up_ahead_ticket(&next, 300, 540) && !up_ahead_ticket(&next, 299, 540));
+    assert(up_ahead_ticket(&next, 301, 540) && up_ahead_ticket(&next, 539, 540));
+    assert(!up_ahead_ticket(&next, 540, 540));
+    assert(!up_ahead_ticket(&next, UINT64_MAX - 1, UINT64_MAX));
+    up_ahead_history history = {0};
+    assert(!up_ahead_seen(&history, hint, 50));
+    up_ahead_save(&history, hint, 50);
+    assert(up_ahead_seen(&history, hint, 50) && up_ahead_seen(&history, hint, 57));
+    assert(!up_ahead_seen(&history, hint, 58) && !up_ahead_seen(&history, hint, 49));
+    up_file_hint other = hint;
+    other.fd++;
+    assert(!up_ahead_seen(&history, other, 51));
+    other = hint; other.bytes++;
+    assert(!up_ahead_seen(&history, other, 51));
+    other = hint; other.bytes /= 2;
+    assert(up_ahead_seen(&history, other, 51));
+    for (unsigned i = 0; i < UP_AHEAD_RECENT; ++i) {
+        other.offset += 16384;
+        up_ahead_save(&history, other, 51);
+    }
+    assert(!up_ahead_seen(&history, hint, 51));
     up_hint_budget b = {0};
     assert(!up_hint_permit(&b, 1000));
     up_hint_fault(&b, 1000);
@@ -330,11 +359,14 @@ static void test_hints(nvn_texdesc rgba) {
         return;
     }
     alarm(30);
-    while (!up_hint_offer(hint)) usleep(100);
+    while (up_hint_submit(hint, 60, 1) != UP_HINT_SENT) usleep(100);
     pthread_mutex_lock(&hint_mu);
     while (!arrived) pthread_cond_wait(&hint_cv, &hint_mu);
     pthread_mutex_unlock(&hint_mu);
+    assert(up_hint_submit(hint, 61, 0) == UP_HINT_RECENT);
+    assert(up_hint_submit(hint, 68, 0) == UP_HINT_BUSY);
     assert(!up_hint_offer(hint));
+    puts("PASS: early file advice, bounded attempts, deduplication and expiry");
     compare(rgba, 0, 1, 1);
     compare_array((nvn_texdesc){4, 0x4b, 0, 0, 128, 128, 200, 8, 0}, 1);
     pthread_mutex_lock(&hint_mu);
@@ -372,16 +404,25 @@ int main(int argc, char **argv) {
     assert(!up_strip_started);
     compare(rgba, 0, 1, 1);
     assert(up_strip_started == (fail_start ? -1 : 1));
+    up_strip_stats small = {0};
+    nvn_texdesc tiny = {1, 0x49, 0, 0, 256, 256, 1, 9, 0};
+    assert(!up_strip_array(&tiny, 1, NULL, 0, NULL, UP_CHAIN_MIN - 1, 1, 1, &small));
+    assert(!up_strip_array(&tiny, 1, NULL, 0, NULL, UP_CHAIN_MAX + 1, 1, 1, &small));
+    compare_array((nvn_texdesc){1, 0x49, 0, 0, 576, 576, 1, 10, 0}, 1);
+    compare_array((nvn_texdesc){1, 0x8c, 0, 0, 1024, 1024, 1, 11, 0}, 1);
     assert(!up_burst_started);
     // Simulate extra worker creation failure before any array helper runs.
     fail_burst = 1;
     compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 200, 8, 0}, 1);
+    compare_array((nvn_texdesc){4, 0x80, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);
     pthread_mutex_lock(&up_strip_mu);
     assert(up_burst_started == (fail_start ? 0 : -1));
     up_burst_started = 0;  // only the failed launch is reset for this test
     pthread_mutex_unlock(&up_strip_mu);
     fail_burst = 0;
     test_hints(rgba);
+    compare_array((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);
+    puts("PASS: 576/1024 medium chains and 1365x1365x90 wide arrays with serial fallback");
     compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 378, 8, 0}, 1);
     compare_array((nvn_texdesc){4, 0x4b, 0, 0, 128, 128, 200, 8, 0}, 1);
     assert(up_burst_started == (fail_start ? 0 : 1));
