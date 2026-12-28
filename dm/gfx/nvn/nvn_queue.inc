@@ -19,6 +19,9 @@ typedef struct nq_node {
     unsigned kind, mode, closed, waiting; volatile uint32_t *event; uint32_t value;
     uint64_t wait_fence, event_predecessor; unsigned wait_kind; const sync_t *sync_source; nq_receipt *receipt;
     tex_t texture; double period; int crop[4];
+#if DM_ANDROID
+    uint64_t queued_ns, queued_epoch;   // NQ_PRESENT only
+#endif
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame; uint64_t seq; struct nq_job *live_prev, *live_next; } nq_job;
@@ -118,6 +121,20 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 }
 #if DM_ANDROID
 #include "nvn_submit_stats.h"
+#include "nvn_replay_stats.h"
+
+static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
+    const nq_replay_frame *s = &w->sum;
+    double ms = w->samples ? 1e-6 / w->samples : 0;
+    LOG("[perf] replay_window frame=%llu samples=%u missed=%u interval_ms=%.3f "
+        "cmd_cpu_ms=%.3f cmd_offcpu_ms=%.3f present_cpu_ms=%.3f present_offcpu_ms=%.3f "
+        "pace_ms=%.3f pace_cpu_ms=%.3f empty_ms=%.3f blocked_ms=%.3f queue_age_ms=%.3f queue_peak_ms=%.3f",
+        (unsigned long long)frame, w->samples, w->missed, w->elapsed*ms,
+        s->commands_cpu*ms, nq_offcpu(s->commands, s->commands_cpu)*ms,
+        s->present_cpu*ms, nq_offcpu(s->present, s->present_cpu)*ms,
+        s->pace*ms, s->pace_cpu*ms, s->empty*ms, s->blocked*ms,
+        w->queue_age*ms, w->queue_peak*1e-6);
+}
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
 static nq_cost nq_cost_begin(void) {
@@ -149,7 +166,14 @@ static void *nq_worker(void *unused) {
     nvn_stage_thread();   // its CPU time a frame is a cost term of the unlocked pacer (hle_nvn.c ul_tick)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
     uint64_t frame=UINT64_MAX;
+#if DM_ANDROID
+    nq_replay_stats replay = {0};
+    nq_replay_window report;
+#endif
     for(;;) {
+#if DM_ANDROID
+        int report_ready = 0;
+#endif
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL; uint64_t idle0=0;
         for(;;) {
         scan_again:;
@@ -181,8 +205,18 @@ static void *nq_worker(void *unused) {
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
             if(!idle0) idle0=now_ns(); nq_idle_kind|=pending?2:1;
+#if DM_ANDROID
+            uint64_t parked = now_ns();
+#endif
             if(mapped_event_wait) { struct timespec tick={0,1000000}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick); }
             else pthread_cond_wait(&nq_cv,&nq_mu);
+#if DM_ANDROID
+            // Count each sleep by its reason before waiting. A wake can
+            // change an empty queue into one parked on an event or sync.
+            uint64_t idle = now_ns() - parked;
+            if (pending) replay.frame.blocked += idle;
+            else replay.frame.empty += idle;
+#endif
         }
         if(idle0) nq_idle_ns+=now_ns()-idle0;   // (Ocarina Native: the timeline above)
         j->first=n->next; if(!j->first) j->last=NULL;
@@ -192,6 +226,9 @@ static void *nq_worker(void *unused) {
         if(n->kind==NQ_FENCE) nq_publish(n->receipt,q->physical);
         pthread_mutex_unlock(&nq_mu);
         uint64_t fence=0, present=0;
+#if DM_ANDROID
+        uint64_t present_start = n->kind == NQ_PRESENT ? now_ns() : 0;
+#endif
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
             dm_host_work++; mtl_prepare(); dm_host_work--;
@@ -206,13 +243,39 @@ static void *nq_worker(void *unused) {
             } else {
                 present=mtl_present(&n->texture,n->period,n->crop); mtl_tex_unpin(n->texture.serial);
             }
-            nq_cost_end(cost); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+            cost=nq_cost_end(cost);
+#if DM_ANDROID
+            if (n->kind == NQ_PRESENT) {
+                replay.frame.present = cost.wall;
+                replay.frame.present_cpu = cost.cpu;
+            } else {
+                replay.frame.commands += cost.wall;
+                replay.frame.commands_cpu += cost.cpu;
+            }
+#endif
+            gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
         }
-        if(n->kind==NQ_PRESENT) mtl_present_pace();   // DroidPlay Core: a pacing sleep, out of g_sub_mu (nvn_obj.h)
+        if (n->kind == NQ_PRESENT) {
+#if DM_ANDROID
+            nq_cost pace = nq_cost_begin();
+#endif
+            mtl_present_pace();   // a pacing sleep outside g_sub_mu (nvn_obj.h)
+#if DM_ANDROID
+            uint64_t end = now_ns(), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            replay.frame.pace = end - pace.wall;
+            replay.frame.pace_cpu = cpu - pace.cpu;
+            uint64_t epoch = atomic_load_explicit(&g_caller_epoch, memory_order_relaxed);
+            report_ready = nq_replay_finish(&replay, epoch, end, n->queued_epoch == epoch ? n->queued_ns : 0,
+                                            present_start, &report);
+#endif
+        }
         pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; } if(fence) { q->physical=fence; if(n->event) nq_event_issued(n->event,fence,n->mode,n->value); } if(n->receipt) nq_put(n->receipt); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
         // The worker detached n before replay. No queue user can reach it now.
         // A large command allocation can require an unmap, outside nq_mu.
         free(n->bytes); free(n);
+#if DM_ANDROID
+        if (report_ready) nq_replay_log(frame, &report);
+#endif
     }
     return NULL;
 }
@@ -293,6 +356,10 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
     j->receipt=nq_new(); j->frame=dm_nvn_frame_count(); nq_node *n=nq_append(j,NQ_PRESENT);
     n->texture=*t; mtl_tex_pin(t->serial); n->period=period; if(crop) memcpy(n->crop,crop,sizeof n->crop);
     pthread_mutex_lock(&nq_mu); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;
+#if DM_ANDROID
+    n->queued_epoch = atomic_load_explicit(&g_caller_epoch, memory_order_relaxed);
+    n->queued_ns = now_ns();
+#endif
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }
 void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }

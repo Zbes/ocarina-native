@@ -43,6 +43,12 @@ static inline uint64_t nc_api_wall(const nc_sample *s) {
     return s->api[NC_SUBMIT] + s->api[NC_ACQUIRE] + s->api[NC_WAIT];
 }
 
+// Clock sampling can report a few more CPU ticks than wall ticks. These
+// deltas include scheduler descheduling and any uninstrumented blocking.
+static inline uint64_t nc_offcpu(uint64_t wall, uint64_t cpu) {
+    return wall > cpu ? wall - cpu : 0;
+}
+
 // A presenter switch leaves a gap in this thread's frame numbers. Never
 // subtract different threads' CPU clocks or bridge a suspend/resume.
 static inline nc_sample nc_end(nc_caller *c, uint64_t frame, uint64_t epoch, nc_clock at) {

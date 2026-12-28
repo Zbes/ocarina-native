@@ -17,6 +17,7 @@ static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
 #include "../../gfx/nvn/nvn_capture_lock.h"
 static _Atomic uint64_t g_nvn_ns, g_sub_wall_ns, g_cum_sub_wall_ns, g_sub_cpu_ns, g_cum_sub_cpu_ns;
 static __thread uint64_t t_host_wait;
+static _Atomic uint64_t g_caller_epoch;
 static __thread int dm_host_work;
 static unsigned submit_calls;
 static void dm_android_submit_note(uint64_t wait, uint64_t wall, uint64_t cpu) {

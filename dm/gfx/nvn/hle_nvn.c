@@ -975,11 +975,14 @@ static void caller_log(const char *event, uint64_t f, const nc_sample *s, unsign
     // calls. Wall minus CPU also includes preemption, not just blocking.
     LOG("[perf] %s frame=%llu samples=%u missed=%u calls=%u wall_ms=%.3f thread_cpu_ms=%.3f "
         "api_wall_ms=%.3f api_cpu_ms=%.3f outside_wall_ms=%.3f outside_cpu_ms=%.3f "
-        "submit_ms=%.3f acquire_ms=%.3f sync_finish_ms=%.3f lock_ms=%.3f copy_ms=%.3f copy_cpu_ms=%.3f",
+        "submit_ms=%.3f acquire_ms=%.3f sync_finish_ms=%.3f lock_ms=%.3f copy_ms=%.3f copy_cpu_ms=%.3f "
+        "outside_offcpu_ms=%.3f api_offcpu_ms=%.3f",
         event, (unsigned long long)f, count, missed, s->submits, s->wall*ms, s->cpu*ms,
         nc_api_wall(s)*ms, s->api_cpu*ms, (s->wall - nc_api_wall(s))*ms, (s->cpu - s->api_cpu)*ms,
         s->api[NC_SUBMIT]*ms, s->api[NC_ACQUIRE]*ms, s->api[NC_WAIT]*ms,
-        s->lock*ms, s->copy*ms, s->copy_cpu*ms);
+        s->lock*ms, s->copy*ms, s->copy_cpu*ms,
+        nc_offcpu(s->wall - nc_api_wall(s), s->cpu - s->api_cpu)*ms,
+        nc_offcpu(nc_api_wall(s), s->api_cpu)*ms);
 }
 #else
 #define CALLER_START() ((void)0)

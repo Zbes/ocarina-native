@@ -10,7 +10,7 @@ if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     ln -s /usr/include/vk_video "$tmp/include/vk_video"
 fi
 flags=(-std=c11 -O2 -Wall -Wextra -Werror)
-for t in c2_rows rec_group stage_window submit_stats nvn_caller pc_journal pw_recent pw_load draw_layout temporal_probe; do
+for t in c2_rows rec_group stage_window submit_stats nvn_caller nvn_replay fg_present pc_journal pw_recent pw_load draw_layout temporal_probe; do
     src="dm/android/tests/t_$t.c"
     cc "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie "$src" -lm -o "$tmp/$t"
     "$tmp/$t"

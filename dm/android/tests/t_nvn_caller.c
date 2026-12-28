@@ -19,6 +19,9 @@ int main(void) {
     assert(s.wall == 2000 && s.cpu == 500 && s.submits == 2);
     assert(s.api[NC_SUBMIT] == 390 && s.lock == 210 && s.copy == 155 && s.copy_cpu == 144);
     assert(s.wall - nc_api_wall(&s) == 990 && s.cpu - s.api_cpu == 330);
+    assert(nc_offcpu(s.wall - nc_api_wall(&s), s.cpu - s.api_cpu) == 660);
+    assert(nc_offcpu(nc_api_wall(&s), s.api_cpu) == 840);
+    assert(nc_offcpu(30, 31) == 0);
     assert(!nc_end(&c, 12, 2, end).wall);  // another presenter advanced the frame
     assert(!nc_end(&c, 11, 3, end).wall);  // suspend
     assert(!nc_end(&c, 11, 2, (nc_clock){3000, 0}).wall);

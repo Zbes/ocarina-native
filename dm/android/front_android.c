@@ -30,6 +30,7 @@
 #include "hle_haptics.h"
 #include "app_version.h"
 #include "front_hitch.h"
+#include "fg_present.h"
 
 int main(int argc, char **argv);   // main.c
 void dm_focus_set(int st);
@@ -803,6 +804,7 @@ static struct display_samples {
     uint64_t since, last, total, longest;
     unsigned gaps, slow;
 } scan;
+static fg_tracker reports;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -816,16 +818,19 @@ static void vs_read(void) {   // the main thread, before a present
         int resets = g_vf.resets; vs_fit_start(atomic_load(&g_vs_r)); if (again) g_vf.resets = resets;
         if (!again || resets <= 3) LOG("[front] the swapchain reports its vsyncs (VK_GOOGLE_display_timing; DM_VK_PRESENT_TIMING=0 turns their use off): the display refreshes every %.3f ms", atomic_load(&g_vs_r) / 1e6);
     }
-    VkPastPresentationTimingGOOGLE past[8]; uint32_t n = 8;   // VK_INCOMPLETE: the older ones are dropped next time
+    VkPastPresentationTimingGOOGLE past[16]; uint32_t n = 16;
     VkResult r = g_vs_past(g_dev, g_sc, &n, past);
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !n) return;
-    if (past[n - 1].actualPresentTime) atomic_store_explicit(&g_vs_at, past[n - 1].actualPresentTime, memory_order_relaxed);
+    if (r == VK_INCOMPLETE) ++reports.count.partial;
+    uint64_t newest = atomic_load_explicit(&g_vs_at, memory_order_relaxed);
+    uint64_t period = atomic_load_explicit(&g_vs_r, memory_order_relaxed);
     int again = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint64_t at=past[i].actualPresentTime;
-        if (!at) continue;
-        again |= vs_fit(at);
+        fg_track_report(&reports, past[i].presentID, at, period);
         if (at<=scan.since || at<=scan.last) continue;
+        if (at > newest) newest = at;
+        again |= vs_fit(at);
         if (scan.last) {
             uint64_t gap=at-scan.last;
             scan.total+=gap;
@@ -834,6 +839,7 @@ static void vs_read(void) {   // the main thread, before a present
         }
         scan.last=at;
     }
+    if (newest) atomic_store_explicit(&g_vs_at, newest, memory_order_relaxed);
     if (again) g_vs_again = 1;   // asked again before the next present
     // DM_VK_PRESENT_STATS=1: how long each picture was on screen, in refreshes, from the times the swapchain reports, and how many came up more than a refresh after
     // the time asked for; a line every 600 pictures
@@ -1193,6 +1199,9 @@ static struct {
     fg_clock clock;
     fg_load load;
     fg_slot slot;
+    fg_grid grid;
+    int prompt;
+    uint64_t source_seq;
     int refused;
     uint64_t half, start, resume_at;
     unsigned source, present, generated, skipped;
@@ -1202,6 +1211,8 @@ static struct {
 static void fg_reset(void) {
     fg_state.real.img=VK_NULL_HANDLE;
     fg_state.load=(fg_load){0};
+    fg_state.grid=(fg_grid){0};
+    fg_state.prompt=0;
     fg_state.clock=(fg_clock){0}; fg.valid=0;
     fg_state.candidate_w=fg_state.candidate_h=0;
     fg_state.start=fg_state.resume_at=0;
@@ -1224,6 +1235,9 @@ static void fg_window_down(void) {
     hitch=(struct front_window){0};
     fg_gpu_down(); fg_reset(); fg_state.bad=0;
     scan=(struct display_samples){0};
+    reports=(fg_tracker){0};
+    g_vs_sc=VK_NULL_HANDLE;
+    atomic_store(&g_vs_at,0);
 }
 static int fg_begin(vkb_frame *fr) {
     if (!(atomic_load(&g_fg_active)&1u) || atomic_load(&g_bg)) return 0;
@@ -1303,13 +1317,12 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     fr.show_at=fg_state.slot.acquire==now ? fg_state.slot.target : 0;
     fg_state.real=fr;
     fg_state.refused=0;
+    fg_state.prompt=1;
+    fg_state.source_seq=atomic_load(&g_frames);
 }
 static int fg_timeout(void) {
-    if (!fg_state.real.img) return 4;
-    uint64_t now=mono_ns();
-    if (now>=fg_state.slot.acquire) return 1;
-    uint64_t ms=(fg_state.slot.acquire-now+999999)/1000000;
-    return ms<4 ? (int)ms : 4;
+    int pending=fg_state.real.img!=VK_NULL_HANDLE;
+    return fg_poll_ms(&fg_state.prompt,pending,fg_state.slot.acquire,pending ? mono_ns() : 0);
 }
 
 // Android presentation timings, in CPU wall time. No extra GPU waits.
@@ -1342,6 +1355,17 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         "display_over50=%u fg_acquire_retries=%u async_fence_timeouts=%u",
         g_nimg, (int)vkb()->has_display_timing, scan.gaps, scan.total ? scan.gaps*1e9/scan.total : 0.0,
         scan.longest*1e-6, scan.slow, ps.retries, ps.fence_busy);
+    if (vkb()->has_display_timing) {
+        const fg_counts *c=&reports.count;
+        LOG("[perf] present_ids mid_sent=%u real_sent=%u solo_sent=%u mid_seen=%u real_seen=%u solo_seen=%u "
+            "mid_late=%u real_late=%u solo_late=%u zero_time=%u same_time=%u older=%u unknown=%u "
+            "expired=%u partial=%u mid_rebased=%u real_adjusted=%u",
+            c->sent[FG_MID],c->sent[FG_REAL],c->sent[FG_SOLO],
+            c->seen[FG_MID],c->seen[FG_REAL],c->seen[FG_SOLO],
+            c->late[FG_MID],c->late[FG_REAL],c->late[FG_SOLO],
+            c->zero,c->same,c->older,c->unknown,c->expired,c->partial,c->rebased,c->adjusted);
+        reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
+    }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
     ps = (struct present_stats){.start=end, .last=queued};
 }
@@ -1383,12 +1407,17 @@ static int frame_draw(void) {
     if (extra) fr=fg_state.real;
     else if (fr.n == g_shown || sc_encoding(fr.fmt)) { vkb_frame_unlock(); return 1; }
     uint64_t acquire_start=mono_ns();
-    uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, extra ? 0 : 100000000ull, g_acq, VK_NULL_HANDLE, &idx);
+    // Do not stall the replay publisher for up to 100 ms while the
+    // compositor owns every image. Release its lock between FG attempts.
+    int bounded=!extra && (atomic_load(&g_fg_active)&1u);
+    uint64_t budget=extra ? 0 : bounded ? 1000000ull : 100000000ull;
+    uint32_t idx; VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, budget, g_acq, VK_NULL_HANDLE, &idx);
     uint64_t acquired=mono_ns();
     hitch.acquire+=acquired-acquire_start;
     if (r==VK_TIMEOUT || r==VK_NOT_READY) hitch.retry++;
     if (extra && (r==VK_TIMEOUT || r==VK_NOT_READY)) { fg_state.refused=1; ps.retries++; }
-    if (!extra && r == VK_TIMEOUT && ++ps.timeout == 1) LOG("[perf] acquire_timeout_ms=100");
+    if (!extra && (r==VK_TIMEOUT || r==VK_NOT_READY) && ++ps.timeout==1)
+        LOG("[perf] acquire_timeout_ms=%u",(unsigned)(budget/1000000));
     if (r == VK_ERROR_OUT_OF_DATE_KHR) g_sc_stale = 1;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (!extra) vkb_frame_unlock();
@@ -1452,7 +1481,20 @@ static int frame_draw(void) {
     VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &g_cb,
                        .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done[idx]};
-    vs_read(); uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
+    vs_read();
+    if (generated && vkb()->has_display_timing) {
+        int dm_fps_fixed(void);
+        uint64_t requested=fr.show_at;
+        fr.show_at=fg_grid_mid(&fg_state.grid,requested,mono_ns(),atomic_load(&g_vs_r),
+                               fg_state.half,dm_fps_fixed());
+        if (fg_state.grid.refresh) fg_state.half=2*fg_state.grid.refresh;
+        reports.count.rebased+=requested!=fr.show_at;
+    } else if (extra && vkb()->has_display_timing) {
+        uint64_t requested=fr.show_at;
+        fr.show_at=fg_grid_real(&fg_state.grid,requested,mono_ns());
+        reports.count.adjusted+=requested!=fr.show_at;
+    } else fg_state.grid=(fg_grid){0};
+    uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
     uint64_t submit_start = mono_ns();
     pthread_mutex_lock(&vkb()->qmu);
@@ -1489,10 +1531,12 @@ static int frame_draw(void) {
         vk_driver_lost(submit);
     } else {
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            if (pi.pNext) fg_track_submit(&reports,vid,generated ? FG_MID : extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
             fg_submitted(generated,queued);
             if (generated) fg_schedule(fr,queued);
         } else {
             fg.valid=0;
+            fg_state.grid=(fg_grid){0};
             if (r==VK_ERROR_OUT_OF_DATE_KHR || r==VK_ERROR_SURFACE_LOST_KHR) g_sc_stale=1;
             else vk_bad("vkQueuePresentKHR",r);
         }
@@ -1509,7 +1553,11 @@ static int frame_draw(void) {
             }
         }
     }
-    if (extra) fg_state.real.img=VK_NULL_HANDLE;
+    if (extra) {
+        fg_state.real.img=VK_NULL_HANDLE;
+        // A source wake may have been consumed by this original.
+        fg_state.prompt=fg_state.source_seq!=atomic_load(&g_frames);
+    }
     else { g_shown=fr.n; vkb_frame_unlock(); }
     if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && !atomic_load(&g_bg)) {
         uint64_t end=mono_ns();
@@ -1851,6 +1899,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
         case APP_CMD_RESUME:
             hitch=(struct front_window){0};
             status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()};
+            reports=(fg_tracker){0};
             fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0);
             dm_autotdp_foreground(1);
             if (game || state == ST_PREP) hold_sync();

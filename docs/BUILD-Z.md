@@ -2,6 +2,16 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.08 presentation and CPU checks
+
+Version 1.08 uses versionCode 14 and the 1.07 certificate. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_fg.sh`. Include RunLogTest and UpdateReleaseTest with assertions enabled. The timing test covers late GPU completion, 6,000 pairs with jitter, nonmatching panels, missing reports and ID wrap.
+
+For an on-device comparison keep the 1.07 settings below. Compare the same route after background preparation, first at 120 Hz with the 30 FPS cap and motion interpolation, then with interpolation disabled. Check input delay, suspend/resume, changing FG mid-run and a scene cut. The 1.07 test showed about 28 source FPS and 45 distinct display timestamps per second in one busy interval. No 1.08 hardware result is assumed.
+
+- `present_ids` counts successfully submitted intermediate (mid), paired original (real) and standalone (solo) outputs with timing enabled. Seen reports have nonzero timestamps. Late reports exceed the requested time by more than one refresh. Equal or older timestamps do not advance the display clock. Reports can cross five-second boundaries or expire when their slot is reused after 64 IDs. Missing reports cannot establish how many frames were dropped.
+- `replay_window` spans 300 presents, measured between ends of pacing calls. Command and present CPU and off-CPU time describe the worker. Empty and blocked measure its condition waits. Queue age runs from enqueue until the worker takes the present and can overlap these times. Peak age is per present. Suspend boundaries are excluded.
+- `caller_window` splits off-CPU time inside and outside selected NVN calls on the submitting thread. That includes descheduling. Do not add these overlapping timelines to estimate frame time.
+
 ### 1.07 performance and log checks
 
 Version 1.07 uses versionCode 13. Keep the existing package ID and certificate for upgrades from 1.06. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_upload_stripes.sh`. The overlap test stalls the actual queue worker inside a synthetic backend and checks later captures, fences and object lifetimes. Upload tests compare against sequential conversion, including clipped blocks and helper startup failure.
