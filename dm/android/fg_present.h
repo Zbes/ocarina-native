@@ -69,25 +69,25 @@ typedef struct {
     uint32_t id;
     uint8_t used, kind;
     uint64_t target;
-} fg_record;
+} fg_present_record;
 typedef struct {
     unsigned sent[FG_KINDS], seen[FG_KINDS], late[FG_KINDS];
     unsigned zero, same, older, unknown, expired, partial, rebased, adjusted;
 } fg_counts;
 typedef struct {
-    fg_record slot[FG_RECORDS];
+    fg_present_record slot[FG_RECORDS];
     fg_counts count;
     uint64_t latest;
 } fg_tracker;
 
 static inline void fg_track_submit(fg_tracker *t, uint32_t id, unsigned kind, uint64_t target) {
-    fg_record *p = &t->slot[id % FG_RECORDS];
+    fg_present_record *p = &t->slot[id % FG_RECORDS];
     if (p->used) ++t->count.expired;
-    *p = (fg_record){id,1,(uint8_t)kind,target};
+    *p = (fg_present_record){id,1,(uint8_t)kind,target};
     ++t->count.sent[kind];
 }
 static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, uint64_t r) {
-    fg_record *p = &t->slot[id % FG_RECORDS];
+    fg_present_record *p = &t->slot[id % FG_RECORDS];
     if (!p->used || p->id != id) { ++t->count.unknown; return; }
     p->used = 0;
     if (!actual) { ++t->count.zero; return; }
