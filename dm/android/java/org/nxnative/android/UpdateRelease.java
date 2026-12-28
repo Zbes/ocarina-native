@@ -17,9 +17,9 @@ final class UpdateRelease {
     private static int[] numbers(String version) throws IOException {
         if (version == null || !version.matches("[0-9]{1,8}(\\.[0-9]{1,8}){1,2}"))
             throw new IOException("Unsupported release version");
-        // 1.05 is the maintenance release between 1.0 and 1.1. Keep the
-        // public tag verbatim for URLs, normalize only for comparisons.
-        if ("1.05".equals(version)) version = "1.0.5";
+        // The 1.0x maintenance tags (1.05, 1.06, ...) sort between 1.0 and 1.1.
+        // Preserve the public tag for URLs. Only normalize the comparison key.
+        if (version.matches("1\\.0[1-9]")) version = "1.0." + version.charAt(3);
         String[] parts = version.split("\\.");
         int[] n = new int[3];
         for (int i = 0; i < parts.length; ++i) n[i] = Integer.parseInt(parts[i]);
