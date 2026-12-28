@@ -23,14 +23,16 @@ public final class RunLogTest {
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
                 "[perf] caller_window frame=300 samples=299 missed=1 calls=1794 wall_ms=33.302 thread_cpu_ms=19.3 api_wall_ms=6.1 api_cpu_ms=2.1 outside_wall_ms=27.202 outside_cpu_ms=17.2 submit_ms=4.1 acquire_ms=1.2 sync_finish_ms=0.8 lock_ms=0.4 copy_ms=0.9 copy_cpu_ms=0.8 outside_offcpu_ms=10.002 api_offcpu_ms=4.0",
-                "[perf] replay_window frame=300 samples=299 missed=1 interval_ms=33.330 cmd_cpu_ms=21.800 cmd_offcpu_ms=0.800 present_cpu_ms=0.350 present_offcpu_ms=0.310 pace_ms=6.000 pace_cpu_ms=0.020 empty_ms=3.210 blocked_ms=0.010 queue_age_ms=17.000 queue_peak_ms=23.010",
+                "[perf] replay_window frame=300 samples=299 missed=1 interval_ms=33.330 cmd_cpu_ms=21.800 cmd_offcpu_ms=0.800 present_cpu_ms=0.350 present_offcpu_ms=0.310 pace_ms=6.000 pace_cpu_ms=0.020 empty_ms=3.210 blocked_ms=0.010 queue_age_ms=17.000 queue_peak_ms=23.010 mapped_ms=0.003 gpu_event_ms=0.002 receipt_ms=0.004 mixed_ms=0.001 poll_timeouts=1",
+                "[perf] fg_fence instant=12 completed=126 worker_timeout=1 fallback=0 wait_ms=1.344 wake_ms=0.083 wake_max_ms=0.175",
+                "[perf] tex_slow=256x256 fmt=0x49 mib=0.04 total_ms=58.65 view_ms=0.01 setup_ms=0.05 copy_record_ms=58.59 strip_mib=0.00 helper_mib=0.00 layers=1 levels=9 join_ms=0.00 record_ms=0.01 conv=0 bc_jobs=0 staging_ms=0.02 pooled=1 small_chain=1 copy_work_ms=58.53 tail_ms=0.05 replay_cpu_ms=0.44 replay_offcpu_ms=58.15 minflt=5 majflt=1 nvcsw=3 nivcsw=2",
                 "[perf] present_ids mid_sent=141 real_sent=140 solo_sent=0 mid_seen=136 real_seen=130 solo_seen=0 mid_late=25 real_late=12 solo_late=0 zero_time=2 same_time=4 older=1 unknown=0 expired=2 partial=0 mid_rebased=32 real_adjusted=10",
                 "[perf] caller_hitch frame=304 samples=1 missed=0 calls=6 wall_ms=108.0 thread_cpu_ms=37.0",
                 "[perf] pipeline_save paced=0 ok=1 ms=25.7",
                 "[perf] pipeline_list graphics_restored=1 dropped=0",
                 "[perf] prewarm_history local=200 latest=100 prior=110 repeated=77",
                 "[perf] temporal_probe frame=100 scene=1280x720 output=1920x1080 passes=81 depth_passes=34 first_depth_vk=126 rg_passes=1 first_rg_vk=83 rg_slot_mask=4 paired_passes=1 cs_rg_binds=0 first_cs_vk=0 motion=unknown jitter=unknown",
-                "[perf] draw_window present=300 frames=300 draws_avg=987.4 draws_peak=2012 passes_avg=211.3 registry_locks_avoided=12345 vertex_layout_reused=1024 pending_waits=100 pipeline_count=64 pipeline_total_ms=87.20",
+                "[perf] draw_window present=300 frames=300 draws_avg=987.4 draws_peak=2012 passes_avg=211.3 registry_locks_avoided=12345 vertex_layout_reused=1024 dynamic_reused=40235 pending_waits=100 pipeline_count=64 pipeline_total_ms=87.20",
                 "[perf] driver=system fps=10.06",
                 "[perf] bind_frames=300 bind_pairs=140 bind_other_draws=160 c2_full_fills=17",
                 "[perf] rec_group_frames=300 barriers=900 barriers_folded=4 small_groups=256 read_updates_saved=983",

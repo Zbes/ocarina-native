@@ -35,7 +35,12 @@ static uint64_t clock_gettime_nsec_np(clockid_t clock_id) {
 #define pthread_setname_np(name) ((void)0)
 #define pthread_set_qos_class_self_np(q, p) ((void)0)
 #define dm_host_mutex_lock pthread_mutex_lock
+static _Atomic unsigned short_parks, regular_parks;
 static int pthread_cond_timedwait_relative_np(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
+    // Client waits below use only zero/infinite timeouts. Observe the
+    // worker entering real timed sleeps, without relying on wall time.
+    if (t->tv_nsec == 250000 || t->tv_nsec == 500000) ++short_parks;
+    if (t->tv_nsec == 1000000) ++regular_parks;
     struct timespec end;
     assert(clock_gettime(CLOCK_REALTIME, &end) == 0);
     end.tv_sec += t->tv_sec;
@@ -110,6 +115,79 @@ void mtl_exec(const uint8_t *handle) {
     assert(r->ct.mask == (int)seen);
 }
 
+static void wait_for_park(_Atomic unsigned *counter, unsigned before) {
+    while (atomic_load(counter) == before) nanosleep(&(struct timespec){0, 100000}, NULL);
+    // The clock adapter increments the counter under nq_mu. Synchronize
+    // with its release so the test never signals before the worker parks.
+    pthread_mutex_lock(&nq_mu);
+    pthread_mutex_unlock(&nq_mu);
+}
+
+static void test_queue_waits(queue_t *q) {
+    _Atomic uint32_t word = 0;
+    struct {
+        op_hdr wait;
+        uintptr_t event;
+        uint32_t mode, value;
+        op_hdr end;
+    } rec = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word, 0, 1, {OP_END, 8}};
+    uint64_t handle = (uintptr_t)&rec;
+    sync_t done = {0}, dependent = {0};
+    queue_t other = {.serial = 78};
+
+    // The first mapped check is short. An unnotified guest store must
+    // eventually release a parked queue even after the poll backs off.
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    wait_for_park(&short_parks, 0);
+    wait_for_park(&regular_parks, 0);
+    assert(!nvn_sync_wait(&done, 0));
+    atomic_store_explicit(&word, 1, memory_order_release);
+    assert(nvn_sync_wait(&done, UINT64_MAX));
+
+    // The stale word matches, but an unresolved ADD prevents bypass.
+    // Another queue snapshots this receipt before its owner releases it.
+    uint64_t next = submitted + 1;
+    pthread_mutex_lock(&nq_mu);
+    nq_event_issued((volatile uint32_t *)&word, next, 1, 0);
+    pthread_mutex_unlock(&nq_mu);
+    unsigned before = regular_parks, initial = short_parks;
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    nvn_queue_wait_sync(&other, &done);
+    nvn_queue_fence(&other, &dependent);
+    wait_for_park(&regular_parks, before);
+    assert(short_parks == initial);
+    assert(!nvn_sync_wait(&done, 0) && !nvn_sync_wait(&dependent, 0));
+    nvn_sync_release(&done);
+    nvn_event_publish_gpu((volatile uint32_t *)&word, 1, 0, next);
+    submitted = next;
+    nvn_queue_gpu_progress();
+    assert(nvn_sync_wait(&dependent, UINT64_MAX));
+    nvn_sync_release(&dependent);
+    nvn_queue_forget(&other);
+
+    // An exact queued WRITE may be followed at encoding time, but a
+    // following client fence must still carry the writer's physical fence.
+    next = submitted + 1;
+    atomic_store(&word, 0);
+    pthread_mutex_lock(&nq_mu);
+    nq_event_issued((volatile uint32_t *)&word, next, 0, 1);
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    uint64_t physical = 0;
+    pthread_mutex_lock(&nq_mu);
+    while (!nq_sync_encoded(&done, &physical)) pthread_cond_wait(&nq_cv, &nq_mu);
+    pthread_mutex_unlock(&nq_mu);
+    assert(physical == next && !nvn_sync_wait(&done, 0));
+    nvn_event_publish_gpu((volatile uint32_t *)&word, 0, 1, next);
+    submitted = next;
+    nvn_queue_gpu_progress();
+    assert(nvn_sync_wait(&done, 0));
+    nvn_sync_release(&done);
+}
+
 int main(void) {
     alarm(20);   // a lock regression must fail rather than hang the runner
     queue_t q = {.serial = 77};
@@ -151,6 +229,7 @@ int main(void) {
     assert(nvn_sync_wait(&fence, 0));
     nvn_sync_release(&fence);
     assert(seen == JOBS && submitted == JOBS && !pins && releases == JOBS);
+    test_queue_waits(&q);
     nvn_queue_forget(&q);
     puts("PASS: Android NVN capture during stalled replay, ordered snapshots, pins and fences");
 }

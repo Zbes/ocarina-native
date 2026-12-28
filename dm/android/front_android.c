@@ -31,6 +31,7 @@
 #include "app_version.h"
 #include "front_hitch.h"
 #include "fg_present.h"
+#include "fg_fence_wait.h"
 
 int main(int argc, char **argv);   // main.c
 void dm_focus_set(int st);
@@ -335,6 +336,12 @@ static VkCommandBuffer fg_prefix;
 static VkFence g_copy_fence;
 static VkFence g_fence; static VkSemaphore g_acq, g_done[8];
 static int g_submit_broken, g_async_fence; // status or FG history still in flight
+static fg_waiter mid_waiter=FG_WAITER_INIT;
+static int mid_wait_enabled;
+static struct mid_stats {
+    uint64_t waits, delays, peak_delay;
+    unsigned instant, complete, timed_out, fallback;
+} mid_stats;
 static void fg_window_down(void);
 static void compose_down(void);
 static char g_vk_why[160];   // the call that failed last, for the fallback's line (vk_window_first)
@@ -400,6 +407,8 @@ static int vk_init(void) {   // the NVN replay's device (gfx_vk.c vkb): the wind
 static void hud_window_down(void);   // the performance overlay's views and framebuffers on the swapchain's images (below)
 static void vk_window_down(void) {
     if (!g_dev) return;
+    fg_wait_stop(&mid_waiter);
+    mid_stats=(struct mid_stats){0};
     pthread_mutex_lock(&vkb()->qmu); vkDeviceWaitIdle(g_dev); pthread_mutex_unlock(&vkb()->qmu);
     g_async_fence=0;
     hud_window_down();
@@ -1320,7 +1329,35 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     fg_state.prompt=1;
     fg_state.source_seq=atomic_load(&g_frames);
 }
+// The replay texture has already been released by the prefix fence.
+// Never touch g_fence again until the worker returns or teardown joins it.
+// A slow driver gets one bounded wait, then the normal responsive fallback.
+static fg_fence_result mid_wait(void *ctx) {
+    (void)ctx;
+    fg_fence_result r={.begin=mono_ns()};
+    r.status=vkWaitForFences(g_dev,1,&g_fence,1,32000000ull);
+    r.end=mono_ns();
+    return r;
+}
+static void mid_wake(void *ctx) {
+    ALooper_wake((ALooper *)ctx);
+}
+static void mid_dispatch(void) {
+    if (!mid_wait_enabled || !g_app || !g_app->looper) return;
+    // Avoid a round trip for GPU work already finished during present.
+    VkResult s=vkWaitForFences(g_dev,1,&g_fence,1,0);
+    if (s==VK_SUCCESS) {
+        mid_stats.instant++;
+        g_async_fence=0;
+    } else if (s!=VK_TIMEOUT) {
+        g_submit_broken=1;
+        vk_bad("vkWaitForFences",s); vk_driver_lost(s);
+    } else if (fg_wait_start(&mid_waiter,mid_wait,mid_wake,g_app->looper)) {
+        fg_state.prompt=0;
+    } else mid_stats.fallback++;
+}
 static int fg_timeout(void) {
+    if (mid_waiter.active) return fg_wait_ready(&mid_waiter) ? 0 : 4;
     int pending=fg_state.real.img!=VK_NULL_HANDLE;
     return fg_poll_ms(&fg_state.prompt,pending,fg_state.slot.acquire,pending ? mono_ns() : 0);
 }
@@ -1355,6 +1392,15 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         "display_over50=%u fg_acquire_retries=%u async_fence_timeouts=%u",
         g_nimg, (int)vkb()->has_display_timing, scan.gaps, scan.total ? scan.gaps*1e9/scan.total : 0.0,
         scan.longest*1e-6, scan.slow, ps.retries, ps.fence_busy);
+    unsigned jobs=mid_stats.complete+mid_stats.timed_out;
+    if (jobs || mid_stats.instant || mid_stats.fallback) {
+        double scale=jobs ? 1e-6/jobs : 0;
+        LOG("[perf] fg_fence instant=%u completed=%u worker_timeout=%u fallback=%u "
+            "wait_ms=%.3f wake_ms=%.3f wake_max_ms=%.3f",
+            mid_stats.instant,mid_stats.complete,mid_stats.timed_out,mid_stats.fallback,
+            mid_stats.waits*scale,mid_stats.delays*scale,mid_stats.peak_delay*1e-6);
+        mid_stats=(struct mid_stats){0};
+    }
     if (vkb()->has_display_timing) {
         const fg_counts *c=&reports.count;
         LOG("[perf] present_ids mid_sent=%u real_sent=%u solo_sent=%u mid_seen=%u real_seen=%u solo_seen=%u "
@@ -1373,6 +1419,26 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
 static int frame_draw(void) {
     int st = atomic_load(&g_state);
     sc_follow_window();
+    // Even the status screen reuses the submit fence. Losing a pending
+    // original on pause must not let status_draw race the worker.
+    if (mid_waiter.active) {
+        fg_fence_result r;
+        if (!fg_wait_take(&mid_waiter,&r)) return 1;
+        uint64_t delay=mono_ns()-r.end;
+        mid_stats.waits+=r.end-r.begin;
+        mid_stats.delays+=delay;
+        if (delay>mid_stats.peak_delay) mid_stats.peak_delay=delay;
+        if (r.status==VK_SUCCESS) {
+            g_async_fence=0;
+            mid_stats.complete++;
+        } else if (r.status==VK_TIMEOUT) {
+            mid_stats.timed_out++;   // g_async_fence stays armed
+        } else {
+            g_submit_broken=1;
+            vk_bad("vkWaitForFences",(VkResult)r.status); vk_driver_lost((VkResult)r.status);
+            return 1;
+        }
+    }
     if (!g_sc || (st != ST_GAME && st != ST_DEMO)) { hitch=(struct front_window){0}; fg_reset(); return 0; }
     // History and status submissions use the same command buffer, but no
     // replay texture. Check their fence before taking the publisher's lock.
@@ -1560,6 +1626,11 @@ static int frame_draw(void) {
     }
     else { g_shown=fr.n; vkb_frame_unlock(); }
     if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && !atomic_load(&g_bg)) {
+        // Only a timed pair has an immediate acquire. Leave host pacing,
+        // failed submissions and the ordinary source path untouched.
+        if (generated && split && !g_submit_broken && g_async_fence &&
+            fg_state.real.img && fg_state.slot.acquire==queued)
+            mid_dispatch();
         uint64_t end=mono_ns();
         front_queued(&hitch,fr.n,generated,extra,acquired,submit_start,locked,queued,presented,copy_wait);
         if (!extra) present_sample(start, ready, acquire_start, acquired, submit_start, queued, presented, end, direct);
@@ -1898,6 +1969,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
             break;
         case APP_CMD_RESUME:
             hitch=(struct front_window){0};
+            mid_stats=(struct mid_stats){0};
             status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()};
             reports=(fg_tracker){0};
             fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0);
@@ -1925,6 +1997,8 @@ void android_main(struct android_app *app) {
     unsigned enabled=initial_fg && !strcmp(initial_fg,"1");
     atomic_store(&g_fg_request,enabled);
     atomic_store(&g_fg_active,enabled);
+    const char *wait_fg=getenv("DM_VK_FG_WAIT");
+    mid_wait_enabled=!(wait_fg && *wait_fg=='0');
     const char *adaptive_fg=getenv("DM_VK_FG_ADAPTIVE");
     g_fg_adaptive=adaptive_fg && !strcmp(adaptive_fg,"1");
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);

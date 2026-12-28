@@ -5509,8 +5509,9 @@ static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) { 
 // Vertex bindings repeat only when the draw before bound the same buffer at the same offset (bindings start at each draw's first vertex: bind_vbufs).
 // DM_VK_BIND_FILTER=0 (env.txt): every draw records every bind, as before
 static int bind_filter(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_BIND_FILTER"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_BIND_FILTER=0: every draw records every bind"); } return v; }
-enum { BF_PIPE = 1, BF_VP = 2, BF_SC = 4, BF_BC = 8, BF_CM0 = 16, BF_CM1 = 32, BF_WM0 = 64, BF_WM1 = 128, BF_REF0 = 256, BF_REF1 = 512, BF_DB = 1024, BF_IB = 2048, BF_VI = 4096 };
-static struct { VkCommandBuffer cb; uint32_t ok, vbok; VkPipeline pipe; VkViewport vp; VkRect2D sc; float bc[4], db[3]; uint32_t cm[2], wm[2], ref[2];
+#include "draw_dynamic.h"
+enum { BF_PIPE = 1, BF_IB = 2048, BF_VI = 4096 };
+static struct { VkCommandBuffer cb; uint32_t ok, vbok; VkPipeline pipe; dyn_v dyn;
                 VkBuffer ib; VkDeviceSize io; VkIndexType it; VkBuffer vb[32]; VkDeviceSize vo[32];
                 uint32_t vnb, vna; VkVertexInputBindingDescription2EXT vib[32]; VkVertexInputAttributeDescription2EXT via[16]; } g_bf;   // ok / vbok: what is known (BF_*; vertex binding i); vib / via: the vertex input (vin_set)
 static uint64_t g_bf_skip[4], g_bf_made[4];   // binds left out / recorded: 0 pipeline, 1 dynamic state, 2 vertex buffers, 3 index buffer
@@ -5526,8 +5527,8 @@ static void bf_pipeline(VkCommandBuffer c, VkPipeline p) {
     if (bf_cb(c) && (g_bf.ok & BF_PIPE) && g_bf.pipe == p) { g_bf_skip[0]++; return; }
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p); g_bf.pipe = p; g_bf.ok = (g_bf.ok | BF_PIPE) & ~(uint32_t)BF_VI; g_bf_made[0]++;   // the vertex input set again after
 }   // a new pipeline (Vulkan keeps it across binds of pipelines that take it per draw; drivers have lost it there before: BananaNative's hardening)
-static int bf_same(VkCommandBuffer c, uint32_t bit, void *sh, const void *v, size_t n) {   // 1: dynamic state bit already holds v (the call is left out); else it is noted
-    if (!bf_cb(c)) return 0;
+static int bf_same(int filter, uint32_t bit, void *sh, const void *v, size_t n) {   // 1: dynamic state bit already holds v (the call is left out); else it is noted
+    if (!filter) return 0;
     if ((g_bf.ok & bit) && !memcmp(sh, v, n)) { g_bf_skip[1]++; return 1; }
     memcpy(sh, v, n); g_bf.ok |= bit; g_bf_made[1]++; return 0;
 }
@@ -6008,7 +6009,10 @@ static void pso_memo_note(const pipe_key *k, int prim, pipe_t *pp, pipe_t *pm) {
 // the pipeline key of the draw being made, over k's zeroed bits with its shaders set: the bound state (D), the pass (P), the primitive and the origin
 static void pipe_key_build(pipe_key *k, int prim) {
     k->z = !g_depth_zero; k->rp = P.rp; k->rk = P.key; k->ncolor = P.key.ncolor; k->ll = (uint8_t)g_queue_ll;
-    memcpy(k->attr, D.attr, sizeof k->attr); memcpy(k->stream, D.stream, sizeof k->stream);
+    // All callers zero k. With dynamic vertex input vin_set consumes the
+    // live layout and the pipeline key always retains zero attributes/streams.
+    int dynamic_layout = g_vin_dyn && draw_layout_on();
+    if (!dynamic_layout) { memcpy(k->attr, D.attr, sizeof k->attr); memcpy(k->stream, D.stream, sizeof k->stream); }
     k->topo = (uint8_t)topo_of(prim); k->restart = (uint8_t)D.restart.on; k->depth_clamp = (uint8_t)D.depth_clamp;
     // the state objects field by field over zeroed bits: bind_state copies the game's objects whole, and the bits the fields leave over (16 of colour's 32, 24 of polygon's,
     // 18 of each blend's 64, 25 of depth / stencil's) are whatever the game's object held (on its stack, without SetDefaults): each value made a new pipeline key
@@ -6022,11 +6026,12 @@ static void pipe_key_build(pipe_key *k, int prim) {
     // targets that are not there or not blended, write masks of absent targets, depth / stencil functions while their test is off, primitive restart of a list topology,
     // multisample and alpha-test fields the pipeline does not take) made a new pipeline of the same one again and again: 54,164 pipelines listed in a session of
     // Super Mario Bros. Wonder, a creation (about 2 ms on the Adreno) every few frames
-    { uint32_t vin = k->sh[0]->io_in, streams = 0;
+    if (!dynamic_layout) { uint32_t vin = k->sh[0]->io_in, streams = 0;
       for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &k->attr[i], 4); if (!(vin >> i & 1)) k->attr[i] = 0; else if (a.fmt) streams |= 1u << a.stream; }
       for (int s = 0; s < 16; s++) if (!(streams >> s & 1)) k->stream[s] = (vs_st){0, 0};
       if (g_vin_dyn) { memset(k->attr, 0, sizeof k->attr); memset(k->stream, 0, sizeof k->stream); }   // set per draw (vin_set): no pipeline of its own for each vertex layout
-      for (uint32_t i = 0; i < 8; i++) if (i >= k->ncolor || !(k->color.blend_en >> i & 1)) memset(&k->blend[i], 0, sizeof k->blend[i]);
+    }
+    { for (uint32_t i = 0; i < 8; i++) if (i >= k->ncolor || !(k->color.blend_en >> i & 1)) memset(&k->blend[i], 0, sizeof k->blend[i]);
       if (k->ncolor < 8) k->chmask.mask &= (1u << (4 * k->ncolor)) - 1;
       // the alpha test's function stays in the key while a test runs (a fragment shader and a float colour 0): its pipeline's fragment module is the
       // alpha-test variant, made by the function and the reference (ps_alpha_mod, VkSpecializationInfo)
@@ -6046,18 +6051,25 @@ static void pipe_key_build(pipe_key *k, int prim) {
 // its 1024 × 1024 grid (rd_draw 2: the vertex shader's fragment form, spv_vsfrag.h)
 // A draw's dynamic state: its values from the bound state (draw_dyn_get), then set where the command buffer holds others (draw_dyn_put). A mesh group's draw takes its
 // values when it is bound and sets them when the group is recorded (gfx_vk_meshemu.inc)
-typedef struct { VkViewport v; VkRect2D sc; float bc[4]; uint32_t cm[2], wm[2], ref[2]; float db[3]; } dyn_v;
+static uint64_t g_dyn_reused;
 static void draw_dyn_put(VkCommandBuffer c, const dyn_v *d) {
-    if (!bf_same(c, BF_VP, &g_bf.vp, &d->v, sizeof d->v)) vkCmdSetViewport(c, 0, 1, &d->v);
-    if (!bf_same(c, BF_SC, &g_bf.sc, &d->sc, sizeof d->sc)) vkCmdSetScissor(c, 0, 1, &d->sc);
-    if (!bf_same(c, BF_BC, g_bf.bc, d->bc, sizeof g_bf.bc)) vkCmdSetBlendConstants(c, d->bc);
-    if (!bf_same(c, BF_CM0, &g_bf.cm[0], &d->cm[0], 4)) vkCmdSetStencilCompareMask(c, VK_STENCIL_FACE_FRONT_BIT, d->cm[0]);
-    if (!bf_same(c, BF_CM1, &g_bf.cm[1], &d->cm[1], 4)) vkCmdSetStencilCompareMask(c, VK_STENCIL_FACE_BACK_BIT, d->cm[1]);
-    if (!bf_same(c, BF_WM0, &g_bf.wm[0], &d->wm[0], 4)) vkCmdSetStencilWriteMask(c, VK_STENCIL_FACE_FRONT_BIT, d->wm[0]);
-    if (!bf_same(c, BF_WM1, &g_bf.wm[1], &d->wm[1], 4)) vkCmdSetStencilWriteMask(c, VK_STENCIL_FACE_BACK_BIT, d->wm[1]);
-    if (!bf_same(c, BF_REF0, &g_bf.ref[0], &d->ref[0], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_BIT, d->ref[0]);
-    if (!bf_same(c, BF_REF1, &g_bf.ref[1], &d->ref[1], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_BACK_BIT, d->ref[1]);
-    if (!bf_same(c, BF_DB, g_bf.db, d->db, sizeof d->db)) vkCmdSetDepthBias(c, d->db[0], d->db[1], d->db[2]);
+    // bf_cb resets all validity bits on a command buffer change. Only an
+    // exact match of all ten valid fields can bypass the individual checks.
+    int filter = bf_cb(c);
+    dyn_v *prev = &g_bf.dyn;
+    if (filter && draw_layout_on() && draw_dynamic_match(g_bf.ok, prev, d)) {
+        g_bf_skip[1] += 10; g_dyn_reused++; return;
+    }
+    if (!bf_same(filter, BF_VP, &prev->v, &d->v, sizeof d->v)) vkCmdSetViewport(c, 0, 1, &d->v);
+    if (!bf_same(filter, BF_SC, &prev->sc, &d->sc, sizeof d->sc)) vkCmdSetScissor(c, 0, 1, &d->sc);
+    if (!bf_same(filter, BF_BC, prev->bc, d->bc, sizeof prev->bc)) vkCmdSetBlendConstants(c, d->bc);
+    if (!bf_same(filter, BF_CM0, &prev->cm[0], &d->cm[0], 4)) vkCmdSetStencilCompareMask(c, VK_STENCIL_FACE_FRONT_BIT, d->cm[0]);
+    if (!bf_same(filter, BF_CM1, &prev->cm[1], &d->cm[1], 4)) vkCmdSetStencilCompareMask(c, VK_STENCIL_FACE_BACK_BIT, d->cm[1]);
+    if (!bf_same(filter, BF_WM0, &prev->wm[0], &d->wm[0], 4)) vkCmdSetStencilWriteMask(c, VK_STENCIL_FACE_FRONT_BIT, d->wm[0]);
+    if (!bf_same(filter, BF_WM1, &prev->wm[1], &d->wm[1], 4)) vkCmdSetStencilWriteMask(c, VK_STENCIL_FACE_BACK_BIT, d->wm[1]);
+    if (!bf_same(filter, BF_REF0, &prev->ref[0], &d->ref[0], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_BIT, d->ref[0]);
+    if (!bf_same(filter, BF_REF1, &prev->ref[1], &d->ref[1], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_BACK_BIT, d->ref[1]);
+    if (!bf_same(filter, BF_DB, prev->db, d->db, sizeof d->db)) vkCmdSetDepthBias(c, d->db[0], d->db[1], d->db[2]);
 }
 static void draw_dyn_get(dyn_v *d, int rd) {
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (D.has_vp) { vx = D.vp[0][0]; vy = D.vp[0][1]; vw = D.vp[0][2]; vh = D.vp[0][3]; }

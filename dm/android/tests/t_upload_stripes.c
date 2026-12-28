@@ -169,6 +169,75 @@ static void compare_cached(void) {
     }
 }
 
+// Stage cold and warm chains into a tightly packed, guarded allocation.
+// A changed source must be read even on a full layout hit. Evict the key
+// between planning and copying to exercise the replay-local snapshot.
+static void compare_small_mips(nvn_texdesc d) {
+    nvn_texlayout storage;
+    nvn_tex_layout(&d, &storage);
+    uint8_t *src = malloc(storage.size);
+    assert(src);
+    nvn_row_layout rows[UP_MIP_LIMIT], other[UP_MIP_LIMIT];
+    up_strip_stats stats = {0};
+    assert(!up_small_mips(&d, rows, 0, &stats));
+    nvn_gob_switch2 = 0;
+    assert(!up_small_mips(&d, rows, 1, &stats));
+    nvn_gob_switch2 = 1;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        uint64_t old = stats.layout_hits;
+        size_t total = up_small_mips(&d, rows, 1, &stats);
+        assert(total && total < UP_SERIAL_BYTES);
+        if (pass) {
+            assert(stats.layout_hits == old + d.levels);
+            nvn_texdesc alt = d;
+            alt.pkg_block_h = 1;
+            assert(up_small_mips(&alt, other, 1, &stats));
+            assert(stats.layout_hits == old + d.levels);
+        }
+        for (size_t i = 0; i < storage.size; i++) src[i] = (uint8_t)(i * 37 + (i >> 8) + pass);
+        uint8_t *ref = malloc(total + 64), *got = malloc(total + 64);
+        assert(ref && got);
+        memset(ref, 0xcd, total + 64);
+        memset(got, 0xcd, total + 64);
+        size_t off = 0;
+        for (unsigned l = 0; l < d.levels; l++) {
+            nvn_row_layout r;
+            assert(!nvn_prepare_rows(&d, l, 0, &r));
+            size_t n = (size_t)r.row_bytes * r.rows;
+            assert(n <= total - off);
+            assert(!nvn_deswizzle(&d, l, 0, src, ref + 31 + off, r.row_bytes));
+            assert(!nvn_deswizzle_rows(&rows[l], src, got + 31 + off, rows[l].row_bytes, 0, rows[l].rows));
+            off += n;
+        }
+        assert(off == total && !memcmp(ref, got, total + 64));
+        free(got);
+        free(ref);
+    }
+    assert(!stats.jobs);
+    free(src);
+}
+
+static void small_mip_fallback(void) {
+    nvn_row_layout rows[UP_MIP_LIMIT];
+    up_strip_stats stats = {0};
+    nvn_texdesc d = {1, 0x49, 0, 0, 256, 256, 1, 9, 0};
+    d.flags = 0x10;
+    assert(!up_small_mips(&d, rows, 1, &stats));
+    d.flags = 0;
+    d.target = 4;
+    assert(!up_small_mips(&d, rows, 1, &stats));
+    d.target = 1;
+    d.levels = UP_MIP_LIMIT + 1;
+    assert(!up_small_mips(&d, rows, 1, &stats));
+    d.levels = 1;
+    assert(!up_small_mips(&d, rows, 1, &stats));
+    d.levels = 11;
+    d.width = d.height = 1024;
+    assert(!up_small_mips(&d, rows, 1, &stats));
+    // A partial cache entry from a rejected chain cannot authorize a batch.
+    assert(!up_small_mips(&d, rows, 1, &stats));
+}
+
 static void *contend(void *unused) {
     (void)unused;
     for (int i = 0; i < 4; i++)
@@ -183,6 +252,11 @@ int main(int argc, char **argv) {
     compare(rgba, 0, 1, 0);
     nvn_gob_switch2 = 1;
     compare_cached();
+    compare_small_mips((nvn_texdesc){1, 0x49, 0, 0, 256, 256, 1, 9, 0});
+    compare_small_mips((nvn_texdesc){1, 0x7d, 0, 0, 253, 129, 1, 8, 0});
+    compare_small_mips((nvn_texdesc){1, 0x25, 0, 0, 137, 99, 1, 8, 0});
+    small_mip_fallback();
+    puts("PASS: small mip chains, source updates, layout eviction and fallbacks");
     compare(rgba, 0, 0, 0);
     compare((nvn_texdesc){1, 0x25, 0, 0, 512, 255, 1, 1, 0}, 0, 1, 0);
     compare((nvn_texdesc){2, 0x25, 0, 0, 512, 257, 3, 2, 0}, 9, 1, 0);

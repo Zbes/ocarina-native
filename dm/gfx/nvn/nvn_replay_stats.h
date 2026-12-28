@@ -4,10 +4,33 @@
 #pragma once
 #include <stdint.h>
 
+// A single sleep can have several blocked queue heads. Charge the interval
+// only once; simultaneous causes go into mixed, never any single category.
+enum { NQ_WAIT_MAPPED = 1, NQ_WAIT_GPU_EVENT = 2, NQ_WAIT_RECEIPT = 4 };
+
 typedef struct {
     uint64_t commands, commands_cpu, present, present_cpu, pace, pace_cpu;
     uint64_t empty, blocked;
+    uint64_t mapped, gpu_event, receipt, mixed, poll_timeouts;
 } nq_replay_frame;
+
+// Unsignalled stores can release a mapped word. Give short waits two
+// earlier opportunities to observe them, then revert to the 1 ms tick.
+// A pending GPU write needs its callback, not more frequent polling.
+static inline long nq_poll_ns(unsigned reasons, uint64_t elapsed) {
+    if (!(reasons & NQ_WAIT_MAPPED)) return 1000000;
+    return elapsed < 250000 ? 250000 : elapsed < 750000 ? 500000 : 1000000;
+}
+
+static inline void nq_replay_park(nq_replay_frame *f, unsigned reasons, uint64_t ns, int timeout) {
+    if (!reasons) { f->empty += ns; return; }
+    f->blocked += ns;
+    if (reasons == NQ_WAIT_MAPPED) f->mapped += ns;
+    else if (reasons == NQ_WAIT_GPU_EVENT) f->gpu_event += ns;
+    else if (reasons == NQ_WAIT_RECEIPT) f->receipt += ns;
+    else f->mixed += ns;
+    if (timeout) ++f->poll_timeouts;
+}
 
 typedef struct {
     nq_replay_frame sum;
@@ -48,6 +71,11 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.pace_cpu += f->pace_cpu;
         w->sum.empty += f->empty;
         w->sum.blocked += f->blocked;
+        w->sum.mapped += f->mapped;
+        w->sum.gpu_event += f->gpu_event;
+        w->sum.receipt += f->receipt;
+        w->sum.mixed += f->mixed;
+        w->sum.poll_timeouts += f->poll_timeouts;
     }
     s->end = now;
     s->epoch = epoch;

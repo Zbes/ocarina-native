@@ -35,30 +35,71 @@ typedef struct { uint64_t jobs, bytes, helper_bytes, wait_ns, bc_jobs, layout_hi
 // deswizzle used to walk the full mip chain several times for every level.
 // Keep only geometry, never the source pointer, texture bytes or page state.
 // Reuse requires a full descriptor match, including sparse and packaged layout.
+enum { UP_MIP_LIMIT = 16, UP_SERIAL_BYTES = 512 * 1024 };
+typedef struct {
+    nvn_texdesc key;
+    nvn_row_layout rows[UP_MIP_LIMIT];
+    unsigned valid;
+    size_t total;
+} up_row_cache;
+
+static up_row_cache *up_rows_for(const nvn_texdesc *d) {
+    static _Thread_local up_row_cache cache[8];
+    uint32_t hash = (d->width * 2654435761u) ^ (d->height * 2246822519u) ^ ((uint32_t)d->format * 3266489917u);
+    up_row_cache *c = &cache[hash >> 29];
+    if (!c->valid || memcmp(&c->key, d, sizeof *d)) {
+        c->valid = 0;
+        c->total = 0;
+        c->key = *d;
+    }
+    return c;
+}
+
 static int up_strip_prepare(const nvn_texdesc *d, unsigned l, unsigned layer,
                             nvn_row_layout *out, up_strip_stats *stats) {
-    if (layer || d->target != 1 || l >= 16) return nvn_prepare_rows(d, l, layer, out);
-    static _Thread_local struct {
-        nvn_texdesc key;
-        nvn_row_layout rows[16];
-        unsigned valid;
-    } cache[8];
-    uint32_t hash = (d->width * 2654435761u) ^ (d->height * 2246822519u) ^ ((uint32_t)d->format * 3266489917u);
-    unsigned slot = hash >> 29, bit = 1u << l;
-    if (cache[slot].valid && !memcmp(&cache[slot].key, d, sizeof *d)) {
-        if (cache[slot].valid & bit) {
-            *out = cache[slot].rows[l];
-            stats->layout_hits++;
-            return 0;
-        }
-    } else {
-        cache[slot].valid = 0;
-        cache[slot].key = *d;
+    if (layer || d->target != 1 || l >= UP_MIP_LIMIT) return nvn_prepare_rows(d, l, layer, out);
+    up_row_cache *c = up_rows_for(d);
+    unsigned bit = 1u << l;
+    if (c->valid & bit) {
+        *out = c->rows[l];
+        stats->layout_hits++;
+        return 0;
     }
     if (nvn_prepare_rows(d, l, layer, out)) return -1;
-    cache[slot].rows[l] = *out;
-    cache[slot].valid |= bit;
+    c->rows[l] = *out;
+    c->valid |= bit;
     return 0;
+}
+
+// Small, unconverted tiled 2D chains never need a helper. Use the decoder's
+// own pitches for both staging and copying, with one key comparison for the
+// whole chain. Snapshot geometry before staging can call back into replay.
+static size_t up_small_mips(const nvn_texdesc *d, nvn_row_layout *rows,
+                            int enabled, up_strip_stats *stats) {
+    if (!enabled || !nvn_gob_switch2 || d->target != 1 || d->levels < 2 ||
+        d->levels > UP_MIP_LIMIT || !d->width || !d->height) return 0;
+    up_row_cache *c = up_rows_for(d);
+    if (c->total) {
+        stats->layout_hits += d->levels;
+    } else {
+        size_t total = 0;
+        unsigned hits = 0;
+        for (unsigned l = 0; l < d->levels; l++) {
+            nvn_row_layout *r = &c->rows[l];
+            if (c->valid & (1u << l)) hits++;
+            else {
+                if (nvn_prepare_rows(d, l, 0, r)) return 0;
+                c->valid |= 1u << l;
+            }
+            uint64_t n = (uint64_t)r->row_bytes * r->rows;
+            if (r->slices != 1 || !n || n >= UP_SERIAL_BYTES - total) return 0;
+            total += (size_t)n;
+        }
+        c->total = total;
+        stats->layout_hits += hits;
+    }
+    memcpy(rows, c->rows, d->levels * sizeof *rows);
+    return c->total;
 }
 
 static uint64_t up_strip_clock(void) {
@@ -183,7 +224,7 @@ static int up_strip_decode(const nvn_texdesc *d, unsigned l, unsigned layer, con
     up_stripes j = {.src = src, .dst = dst, .pitch = pitch};
     if (up_strip_prepare(d, l, layer, &j.layout, stats) || pitch < j.layout.row_bytes) return -1;
     uint32_t rows = j.layout.rows, width = j.layout.row_bytes;
-    if (size < 512 * 1024 || width < 64 || rows < 16 || (uint64_t)width * rows < 512 * 1024)
+    if (size < UP_SERIAL_BYTES || width < 64 || rows < 16 || (uint64_t)width * rows < UP_SERIAL_BYTES)
         return nvn_deswizzle_rows(&j.layout, src, dst, pitch, 0, rows);
     return up_strip_run(&j, 1, stats);
 }

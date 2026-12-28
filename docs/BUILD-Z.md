@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.09 replay, uploads and frame generation
+
+Version 1.09 uses versionCode 15 and the 1.08 signing identity. Run the 1.08 checks, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`. The host and AArch64 tests cover mapped writes without a callback, queued writes with a dependent fence, bit-exact dynamic state, mip reuse with changed input, and late completion while the window is closing.
+
+Compare the same busy route on the same driver, power mode and graphics settings after warm-up. Check both motion interpolation on and off. Test changing the setting, returning to the launcher and suspending during a pair.
+
+- `replay_window` splits worker `blocked_ms` into mapped words, GPU events, receipts and mixed waits. Each sleep counts once. Poll timeouts are totals per window.
+- `draw_window dynamic_reused` counts complete ten-field matches. `DM_VK_DRAW_LAYOUT=0` disables this shortcut and the existing vertex layout reuse.
+- `tex_uploads small_chains` counts eligible copies. `tex_slow` includes staging, copy and cleanup timing. Thread usage, context switches and faults cover the replay thread during copy and recording. A fault can come from either mapping. A missing sample is reported as -1.
+- `fg_fence` separates immediate completions from worker completions, timeouts and startup fallback. Wait time measures the driver call. Wake delay runs from the worker's return to consumption on the window thread. A 32 ms timeout leaves the original fence armed. `DM_VK_FG_WAIT=0` restores direct polling. Compare source FPS, distinct display timestamps, late reports and long gaps alongside these counters.
+
 ### 1.08 presentation and CPU checks
 
 Version 1.08 uses versionCode 14 and the 1.07 certificate. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_fg.sh`. Include RunLogTest and UpdateReleaseTest with assertions enabled. The timing test covers late GPU completion, 6,000 pairs with jitter, nonmatching panels, missing reports and ID wrap.

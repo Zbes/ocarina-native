@@ -1,8 +1,8 @@
-# Ocarina Android · 1.08
+# Ocarina Android · 1.09
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.08/ocarina-native-z-1.08.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.08) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.09/ocarina-native-z-1.09.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.09) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.07에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.08에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,17 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.09 변경 사항
+
+720p 렌더링, 1080p 출력, 업스케일러와 계단 현상 보정 설정을 그대로 유지합니다. 이번 버전에서는 사람이 많은 구간의 프레임 저하와 간헐적인 끊김을 줄이기 위해 네 곳을 변경했습니다.
+
+- 그래픽 명령을 처리하는 스레드와 완료를 기다리는 스레드를 따로 깨웁니다. 메모리에 직접 기록되는 이벤트는 대기 초기에 더 자주 확인합니다.
+- ARM64에서 연속된 그리기 명령의 화면 영역, 블렌드 색상 등 10개 상태가 모두 같으면 한 번에 비교를 끝냅니다.
+- 작은 2D 텍스처의 밉맵별 위치와 크기를 재사용합니다. 텍스처 데이터는 매번 새로 읽으며 지연 시 CPU 실행 시간과 대기 시간을 나눠 기록합니다.
+- 프레임 생성 시 GPU가 중간 화면을 처리하는 동안 별도 스레드가 완료를 기다립니다. 1.08의 120Hz 표시 간격을 유지합니다.
+
+Y700 4세대에서의 체감과 실제 프레임 변화는 같은 장소에서 비교해야 합니다. 프레임 생성 전의 게임 FPS와 화면에 표시된 FPS를 구분해 주세요.
 
 ## 1.08 변경 사항
 
@@ -177,7 +188,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.08](https://github.com/Zbes/ocarina-native/releases/download/1.08/ocarina-native-z-1.08.apk). Install over versions 0.1 through 1.07 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.09](https://github.com/Zbes/ocarina-native/releases/download/1.09/ocarina-native-z-1.09.apk). Install over versions 0.1 through 1.08 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+In 1.09 the queue separates worker and client notifications, ARM64 compares identical draw states in one pass, and small tiled textures reuse mip geometry. Timed interpolation can wake the Android loop on GPU completion. Logs break down waits and slow uploads. Resolution, filtering and the 1.08 display schedule are unchanged. Y700 gameplay performance still needs a matched test.
 
 In 1.08, at a 30 FPS cap on 120 Hz displays with presentation timing, 2× frame generation targets two refreshes between the intermediate image and its original. Late pairs are rescheduled. Buffer acquisition releases the replay lock between short attempts. Logs track presentation IDs and separate replay CPU time, queue waits and pacing. Graphics settings are unchanged. Performance on the Y700 still needs an on-device comparison.
 

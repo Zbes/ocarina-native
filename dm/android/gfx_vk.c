@@ -2154,16 +2154,28 @@ static int upload_batch_on(void) {
 #include "upload_stripes.h"
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
-typedef struct { uint64_t view_end, copy_start, record; uint32_t regions, calls; up_strip_stats strips; } up_timing;
-static struct { uint64_t count, view, setup, copy, record, peak, regions, calls; up_strip_stats strips; } g_up_window;
+typedef struct {
+    uint64_t view_end, staging, copy_start, copy_end, record;
+    uint32_t regions, calls;
+    int small_chain, pooled, sampled;
+    struct rusage before_copy;
+    up_strip_stats strips;
+} up_timing;
+static unsigned up_slow_logged;
+static int64_t up_cpu_us(const struct rusage *r) {
+    return ((int64_t)r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
+           r->ru_utime.tv_usec + r->ru_stime.tv_usec;
+}
+static struct { uint64_t count, view, setup, copy, record, peak, regions, calls, small_chains; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
-    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu",
+    LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu small_chains=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
         (unsigned long long)g_up_window.strips.jobs, g_up_window.strips.bytes / 1048576.0, g_up_window.strips.helper_bytes / 1048576.0,
         g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6,
-        (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits);
+        (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits,
+        (unsigned long long)g_up_window.small_chains);
     memset(&g_up_window, 0, sizeof g_up_window);
 }
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
@@ -2181,7 +2193,7 @@ static int upload_parallel_on(void) {
     return enabled;
 }
 static int vt_upload(vtex *v, const tex_t *t, int track) {
-    struct rusage ru0, ru1; int fl = up_faults_on(); if (fl) getrusage(RUSAGE_THREAD, &ru0);
+    struct rusage ru0, ru1; int fl = up_faults_on() && !getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     int r = vt_upload_(v, t, track, &times);
@@ -2202,16 +2214,35 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.bc_jobs += times.strips.bc_jobs;
         g_up_window.strips.layout_hits += times.strips.layout_hits;
         g_up_window.record += times.record;
+        g_up_window.small_chains += times.small_chain;
         if (dt >= 8000000) {
-            static unsigned logged;
-            if (logged < 80) {
-                logged++;
-                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu",
+            if (up_slow_logged < 80) {
+                up_slow_logged++;
+                // Replay only. CPU and faults cover copy_record_ms, including
+                // joins, recording and cleanup. Faults may be on either mapping.
+                struct rusage after;
+                const struct rusage *before = &times.before_copy;
+                double cpu = -1, offcpu = -1;
+                long minor = -1, major = -1, vol = -1, invol = -1;
+                if (times.sampled && !getrusage(RUSAGE_THREAD, &after)) {
+                    cpu = (up_cpu_us(&after) - up_cpu_us(before)) / 1e3;
+                    offcpu = (end - times.copy_start) / 1e6 - cpu;
+                    if (offcpu < 0) offcpu = 0;
+                    minor = after.ru_minflt - before->ru_minflt;
+                    major = after.ru_majflt - before->ru_majflt;
+                    vol = after.ru_nvcsw - before->ru_nvcsw;
+                    invol = after.ru_nivcsw - before->ru_nivcsw;
+                }
+                LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
+                    " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
                     v->layers, v->levels, times.strips.wait_ns / 1e6, times.record / 1e6,
-                    v->conv, (unsigned long long)times.strips.bc_jobs);
+                    v->conv, (unsigned long long)times.strips.bc_jobs,
+                    times.staging / 1e6, times.pooled, times.small_chain,
+                    (times.copy_end - times.copy_start - times.record - times.strips.wait_ns) / 1e6,
+                    (end - times.copy_end) / 1e6, cpu, offcpu, minor, major, vol, invol);
             }
         }
     }
@@ -2273,21 +2304,34 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         g_sp_up++; g_sp_bytes += t->L.size; if (t->L.size > g_sp_max) g_sp_max = t->L.size; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { RED_ONCE(20, "packaged texture format %#x has no block size", t->d.format); free(sp); return 0; }
+    nvn_row_layout mips[UP_MIP_LIMIT];
     size_t total = 0;
-    for (unsigned l = 0; l < v->levels; l++) {
+    if (!v->conv && v->layers == 1 && v->type == VK_IMAGE_TYPE_2D && !is_linear(t) &&
+        t->L.size < UP_SERIAL_BYTES && v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels)
+        total = up_small_mips(&t->d, mips, upload_parallel_on(), &times->strips);
+    times->small_chain = total != 0;
+    if (!times->small_chain) for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         size_t pitch = v->conv ? (size_t)w * v->px : (size_t)((w + bw - 1) / bw) * bpb, rows = v->conv ? h : (h + bh - 1) / bh;
         total += pitch * rows * z * v->layers;
     }
+    uint64_t stage_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     stg_sl s = stg_take(total, v->conv ? v->px : bpb); if (!s.p) { free(sp); return 0; }
+    times->staging = clock_gettime_nsec_np(CLOCK_MONOTONIC) - stage_start;
+    times->pooled = s.st >= SP_ST;
     VkCommandBuffer c = cb(); if (!c) { free(sp); return 0; }   // may end an open pass: lin_writeback takes staging too (s stays valid: stg_take)
     uint8_t *tmp = NULL; size_t off = 0;
     up_regions copies;
     up_regions_begin(&copies, upload_batch_on());
+    // One baseline only while slow lines are enabled. Keep the helper
+    // policy intact, unlike the explicit single-thread fault diagnostic.
+    times->sampled = up_slow_logged < 80 && !getrusage(RUSAGE_THREAD, &times->before_copy);
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
-        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+        const nvn_row_layout *mip = times->small_chain ? &mips[l] : NULL;
+        size_t pitch = mip ? mip->row_bytes : (size_t)((w + bw - 1) / bw) * bpb;
+        size_t rows = mip ? mip->rows : (h + bh - 1) / bh;
         size_t out = v->conv ? (size_t)w * v->px * h * z : pitch * rows * z;
         // Decode contiguous array/cube layers together. Conversion reuses
         // one temporary surface, so it keeps its layer-at-a-time ordering.
@@ -2321,7 +2365,9 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
                     for (size_t r = 0; r < rows; r++) { size_t at = r * srow, k = at < left ? (left - at < pitch ? left - at : pitch) : 0;
                         memcpy(s.p + off + r * pitch, src + at, k); memset(s.p + off + r * pitch + k, 0, pitch - k); }
                 } else up_copy_rows(s.p + off, src, rows, pitch, srow);
-            } else if (batch < 0 || (!batch && up_strip_decode(&t->d, l, y, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips))) {
+            } else if (batch < 0 || (!batch && (mip
+                       ? nvn_deswizzle_rows(mip, src, s.p + off, pitch, 0, mip->rows)
+                       : up_strip_decode(&t->d, l, y, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips)))) {
                 RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target);
                 up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0;
             }
@@ -2338,7 +2384,8 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     up_regions_flush(&copies, c, s.b, v->img);
     times->calls = copies.calls;
     cb_barrier();
-    times->record += clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
+    times->copy_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    times->record += times->copy_end - start;
     free(tmp); free(sp);
     if (vk_debug()) LOG("[vk] upload ser=%llu mem=%p size %#llx levels %u layers %u total %zu first bytes %02x %02x %02x %02x", (unsigned long long)v->serial, t->mem, (unsigned long long)t->L.size, v->levels, v->layers, total, s.p[0], s.p[1], s.p[2], s.p[3]);
     g_up_bytes += total;
@@ -3588,7 +3635,7 @@ static uint64_t hint_gpu_end(uint64_t tk, uint64_t from, uint64_t paced) {
 // individually. Pipeline creation time includes parallel workers, so is
 // aggregate driver time, not a stall duration or part of frame time to add.
 static void draw_window(uint64_t present) {
-    static uint64_t prev, peak, start, draws0, passes0, skips0, vin0, waits0, builds0, ns0;
+    static uint64_t prev, peak, start, draws0, passes0, skips0, vin0, dyn0, waits0, builds0, ns0;
     uint64_t draws = g_draws - prev;
     prev = g_draws;
     if (draws > peak) peak = draws;
@@ -3597,14 +3644,14 @@ static void draw_window(uint64_t present) {
     uint64_t builds = atomic_load(&g_pso_made) + atomic_load(&g_cpso_made);
     uint64_t ns = atomic_load(&g_pso_ns) + atomic_load(&g_cpso_ns);
     LOG("[perf] draw_window present=%llu frames=%llu draws_avg=%.1f draws_peak=%llu passes_avg=%.1f "
-        "registry_locks_avoided=%llu vertex_layout_reused=%llu pending_waits=%llu pipeline_count=%llu pipeline_total_ms=%.2f",
+        "registry_locks_avoided=%llu vertex_layout_reused=%llu dynamic_reused=%llu pending_waits=%llu pipeline_count=%llu pipeline_total_ms=%.2f",
         (unsigned long long)present, (unsigned long long)(present - start),
         (double)(g_draws - draws0) / (present - start), (unsigned long long)peak,
         (double)(g_passes - passes0) / (present - start),
-        (unsigned long long)(g_layout_skips - skips0), (unsigned long long)(g_vin_reused - vin0),
+        (unsigned long long)(g_layout_skips - skips0), (unsigned long long)(g_vin_reused - vin0), (unsigned long long)(g_dyn_reused - dyn0),
         (unsigned long long)(waits - waits0), (unsigned long long)(builds - builds0), (double)(ns - ns0) / 1e6);
     peak = 0; start = present; draws0 = g_draws; passes0 = g_passes; skips0 = g_layout_skips;
-    vin0 = g_vin_reused; waits0 = waits; builds0 = builds; ns0 = ns;
+    vin0 = g_vin_reused; dyn0 = g_dyn_reused; waits0 = waits; builds0 = builds; ns0 = ns;
 }
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     bk_lock_fg();

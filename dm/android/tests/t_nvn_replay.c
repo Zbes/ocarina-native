@@ -3,6 +3,10 @@
 #include "../../gfx/nvn/nvn_replay_stats.h"
 
 int main(void) {
+    assert(nq_poll_ns(NQ_WAIT_MAPPED, 0) == 250000);
+    assert(nq_poll_ns(NQ_WAIT_MAPPED | NQ_WAIT_RECEIPT, 250000) == 500000);
+    assert(nq_poll_ns(NQ_WAIT_MAPPED, 750000) == 1000000);
+    assert(nq_poll_ns(NQ_WAIT_GPU_EVENT, 0) == 1000000);
     nq_replay_stats s = {0};
     nq_replay_window report;
     assert(!nq_replay_finish(&s, 0, 1000, 800, 950, &report));   // no previous boundary
@@ -12,10 +16,15 @@ int main(void) {
     assert(!nq_replay_finish(&s, 2, 52000, 51000, 50900, &report));   // broken clock
     for (unsigned i = 0; i < 296; ++i) {
         uint64_t end = s.end + 1000;
-        assert(!s.frame.commands && !s.frame.empty);
+        assert(!s.frame.commands && !s.frame.empty && !s.frame.poll_timeouts);
         s.frame = (nq_replay_frame){.commands=450, .commands_cpu=400,
                                     .present=100, .present_cpu=32, .pace=270, .pace_cpu=5,
-                                    .empty=80, .blocked=35};
+                                    .empty=0, .blocked=0};
+        nq_replay_park(&s.frame, 0, 80, 0);
+        nq_replay_park(&s.frame, NQ_WAIT_MAPPED, 17, 1);
+        nq_replay_park(&s.frame, NQ_WAIT_GPU_EVENT, 8, 0);
+        nq_replay_park(&s.frame, NQ_WAIT_RECEIPT, 6, 0);
+        nq_replay_park(&s.frame, NQ_WAIT_RECEIPT | NQ_WAIT_MAPPED, 4, 0);
         int ready = nq_replay_finish(&s, 2, end, end - 700 - i, end - 400, &report);
         assert(ready == (i == 295));
     }
@@ -24,6 +33,11 @@ int main(void) {
     assert(report.sum.present == 296 * 100 && report.sum.present_cpu == 296 * 32);
     assert(report.sum.pace == 296 * 270 && report.sum.pace_cpu == 296 * 5);
     assert(report.sum.empty == 296 * 80 && report.sum.blocked == 296 * 35);
+    assert(report.sum.mapped == 296 * 17 && report.sum.gpu_event == 296 * 8);
+    assert(report.sum.receipt == 296 * 6 && report.sum.mixed == 296 * 4);
+    assert(report.sum.poll_timeouts == 296);
+    assert(report.sum.blocked == report.sum.mapped + report.sum.gpu_event +
+                                 report.sum.receipt + report.sum.mixed);
     assert(report.queue_age == (300 + 595) * 148 && report.queue_peak == 595);
     assert(!s.window.samples && !s.window.missed && !s.window.queue_peak);
     assert(nq_offcpu(report.sum.commands, report.sum.commands_cpu) == 296 * 50);

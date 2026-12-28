@@ -1,5 +1,6 @@
 #include "nvn_capture.h"
 #include "nvn_hmap.h"
+#include "nvn_replay_stats.h"
 
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *);
@@ -63,7 +64,11 @@ typedef struct nq_queue {
     nq_job *first, *last; nq_receipt *tail;
 } nq_queue;
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
+// Only the replay worker can publish a receipt. Waking every client on
+// every enqueue, GPU progress notification and completed node just makes
+// the clients compete for nq_mu before their receipt can possibly be ready.
+static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;   // client receipts
+static pthread_cond_t nq_ready_cv = PTHREAD_COND_INITIALIZER;   // single worker
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
@@ -99,7 +104,7 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
 void nvn_queue_gpu_progress(void) {
     pthread_mutex_lock(&nq_mu); uint64_t done=mtl_completed_fence(); nq_event_write **p=&nq_event_writes;
     while(*p) { nq_event_write *w=*p; if(w->fence<=done) { *p=w->next; free(w); } else p=&w->next; }
-    pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    pthread_cond_signal(&nq_ready_cv); pthread_mutex_unlock(&nq_mu);
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
@@ -111,7 +116,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
         nq_node *n=q->first->first;
         if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? gpu_fence>=n->event_predecessor : nq_event_pending(word)<=mtl_completed_fence()) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
     }
-    pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    pthread_cond_signal(&nq_ready_cv); pthread_mutex_unlock(&nq_mu);
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
@@ -121,19 +126,20 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 }
 #if DM_ANDROID
 #include "nvn_submit_stats.h"
-#include "nvn_replay_stats.h"
 
 static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
     const nq_replay_frame *s = &w->sum;
     double ms = w->samples ? 1e-6 / w->samples : 0;
     LOG("[perf] replay_window frame=%llu samples=%u missed=%u interval_ms=%.3f "
         "cmd_cpu_ms=%.3f cmd_offcpu_ms=%.3f present_cpu_ms=%.3f present_offcpu_ms=%.3f "
-        "pace_ms=%.3f pace_cpu_ms=%.3f empty_ms=%.3f blocked_ms=%.3f queue_age_ms=%.3f queue_peak_ms=%.3f",
+        "pace_ms=%.3f pace_cpu_ms=%.3f empty_ms=%.3f blocked_ms=%.3f queue_age_ms=%.3f queue_peak_ms=%.3f "
+        "mapped_ms=%.3f gpu_event_ms=%.3f receipt_ms=%.3f mixed_ms=%.3f poll_timeouts=%llu",
         (unsigned long long)frame, w->samples, w->missed, w->elapsed*ms,
         s->commands_cpu*ms, nq_offcpu(s->commands, s->commands_cpu)*ms,
         s->present_cpu*ms, nq_offcpu(s->present, s->present_cpu)*ms,
         s->pace*ms, s->pace_cpu*ms, s->empty*ms, s->blocked*ms,
-        w->queue_age*ms, w->queue_peak*1e-6);
+        w->queue_age*ms, w->queue_peak*1e-6, s->mapped*ms, s->gpu_event*ms,
+        s->receipt*ms, s->mixed*ms, (unsigned long long)s->poll_timeouts);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -173,28 +179,34 @@ static void *nq_worker(void *unused) {
     for(;;) {
 #if DM_ANDROID
         int report_ready = 0;
+        uint64_t mapped_since = 0;
 #endif
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL; uint64_t idle0=0;
         for(;;) {
         scan_again:;
-            if(nq_test_held) { pthread_cond_wait(&nq_cv,&nq_mu); continue; }
-            int mapped_event_wait=0, pending=0;
+            if(nq_test_held) { pthread_cond_wait(&nq_ready_cv,&nq_mu); continue; }
+            unsigned reasons=0;
             for(q=nq_queues;q;q=q->next) {
-                j=q->first; if(!j) continue; n=j->first; pending=1;
+                j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
                     pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
-                    uint64_t predecessor=nq_event_pending(n->event);
+                    nq_event_write *queued=nq_event_write_of(n->event);
+                    uint64_t predecessor=queued ? queued->fence : 0;
                     if(!n->waiting) n->event_predecessor=predecessor;
                     // The queued GPU write satisfies the wait: the GPU runs this continuation after it (nq_event_write). Ocarina of Time waits on about 25 events a frame; each wait
                     // for the writer's completion left the GPU idle while the host encoded the next submission, 2 ms of its 14.5 ms frame, which its dynamic resolution read as work
-                    nq_event_write *queued=predecessor>mtl_completed_fence() ? nq_event_write_of(n->event) : NULL;
-                    // The writer's fence goes with the wait (q->physical below): a fence right behind it waits for the writer (upstream nxnative 110868ee, PR 3276)
-                    if(queued && queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=queued->fence; break; }
-                    if(predecessor>mtl_completed_fence() || !nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value)) { n->waiting=1; mapped_event_wait=1; continue; }
+                    if(predecessor>mtl_completed_fence()) {
+                        // A fence behind this wait must still wait for the writer.
+                        if(queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=predecessor; break; }
+                        n->waiting=1; reasons|=NQ_WAIT_GPU_EVENT; continue;
+                    }
+                    if(!nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value)) {
+                        n->waiting=1; reasons|=NQ_WAIT_MAPPED; continue;
+                    }
                 }
                 if(n->kind==NQ_SYNC) {
-                    if(n->receipt && !n->receipt->published) continue;
+                    if(n->receipt && !n->receipt->published) { reasons|=NQ_WAIT_RECEIPT; continue; }
                     // Targets are immutable snapshots. One Metal queue orders an encoded producer before this continuation. A sync not yet fenced when the wait was submitted
                     // (wait_kind 0) is a snapshot of nothing to wait for, and the wait passes. Sparking! ZERO, on one NVN queue, waits on a sync before that queue's own first
                     // fence of it at its first load, which runs on the console; parked here, the fence behind the wait never published and its SyncWait stalled the game (#1808)
@@ -204,18 +216,23 @@ static void *nq_worker(void *unused) {
             if(q) break;
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
-            if(!idle0) idle0=now_ns(); nq_idle_kind|=pending?2:1;
+            uint64_t parked=now_ns();
+            if(!idle0) idle0=parked;
+            nq_idle_kind|=reasons?2:1;
+            struct timespec tick={0,1000000};
 #if DM_ANDROID
-            uint64_t parked = now_ns();
+            if(!(reasons & NQ_WAIT_MAPPED)) mapped_since=0;
+            else if(!mapped_since) mapped_since=parked;
+            tick.tv_nsec=nq_poll_ns(reasons,parked-mapped_since);
 #endif
-            if(mapped_event_wait) { struct timespec tick={0,1000000}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick); }
-            else pthread_cond_wait(&nq_cv,&nq_mu);
+            int rc;
+            if(reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT))
+                rc=pthread_cond_timedwait_relative_np(&nq_ready_cv,&nq_mu,&tick);
+            else rc=pthread_cond_wait(&nq_ready_cv,&nq_mu);
 #if DM_ANDROID
-            // Count each sleep by its reason before waiting. A wake can
-            // change an empty queue into one parked on an event or sync.
-            uint64_t idle = now_ns() - parked;
-            if (pending) replay.frame.blocked += idle;
-            else replay.frame.empty += idle;
+            nq_replay_park(&replay.frame,reasons,now_ns()-parked,rc==ETIMEDOUT);
+#else
+            (void)rc;
 #endif
         }
         if(idle0) nq_idle_ns+=now_ns()-idle0;   // (Ocarina Native: the timeline above)
@@ -224,6 +241,9 @@ static void *nq_worker(void *unused) {
         if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
         if(n->kind==NQ_SYNC || n->kind==NQ_EVENT) { uint64_t f=n->receipt?n->receipt->fence:n->wait_fence; if(f>q->physical) q->physical=f; q->waited=1; }
         if(n->kind==NQ_FENCE) nq_publish(n->receipt,q->physical);
+        // Only sync/fence nodes own a receipt. Its last use is above, so
+        // retiring a wait no longer requires a second trip through nq_mu.
+        if(n->receipt) nq_put(n->receipt);
         pthread_mutex_unlock(&nq_mu);
         uint64_t fence=0, present=0;
 #if DM_ANDROID
@@ -269,7 +289,12 @@ static void *nq_worker(void *unused) {
                                             present_start, &report);
 #endif
         }
-        pthread_mutex_lock(&nq_mu); if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; } if(fence) { q->physical=fence; if(n->event) nq_event_issued(n->event,fence,n->mode,n->value); } if(n->receipt) nq_put(n->receipt); pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        if(n->kind==NQ_PRESENT || fence) {
+            pthread_mutex_lock(&nq_mu);
+            if(n->kind==NQ_PRESENT) { q->present=present; j->receipt->present=present; }
+            if(fence) { q->physical=fence; if(n->event) nq_event_issued(n->event,fence,n->mode,n->value); }
+            pthread_mutex_unlock(&nq_mu);
+        }
         // The worker detached n before replay. No queue user can reach it now.
         // A large command allocation can require an unmap, outside nq_mu.
         free(n->bytes); free(n);
@@ -307,7 +332,7 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
         p+=h.size;
     }
 }
-static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
+static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_signal(&nq_ready_cv); }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count();
@@ -362,7 +387,7 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
 #endif
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }
-void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }
+void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; pthread_cond_signal(&nq_ready_cv); pthread_mutex_unlock(&nq_mu); }
 void nvn_queue_present_release(uint64_t ticket) {
     if(!ticket) return; pthread_mutex_lock(&nq_mu); nq_put((nq_receipt *)(uintptr_t)ticket); pthread_mutex_unlock(&nq_mu);
 }
@@ -374,6 +399,9 @@ void nvn_queue_present_wait(uint64_t ticket) {
 void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
     if(p->tail) nq_set_sync(s,p->tail); else { if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence); s->fenced=1; s->fence=p->physical; }
+    // Binding an already published tail (or an idle queue) can itself
+    // satisfy a client waiting for this sync. No future publish is owed.
+    if(!p->tail || p->tail->published) pthread_cond_broadcast(&nq_cv);
     pthread_mutex_unlock(&nq_mu);
 }
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
