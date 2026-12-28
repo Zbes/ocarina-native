@@ -1,0 +1,85 @@
+name: Publish Ocarina Android 1.10
+on:
+  push:
+    branches: [build-1.10]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.10
+          run-id: 52293050731
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo '98d0923dece1ad52363afa335e39c51bad07688dca6b7cb2233ca18c66ab9695  ocarina-native-z-1.10.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.10.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.10.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='16' versionName='1.10'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '07529e38d3d0472d2bd6dec6045a76b73bcdef69'
+          test "$(gh api "$base/git/ref/heads/release/1.10" --jq .object.sha)" = '07529e38d3d0472d2bd6dec6045a76b73bcdef69'
+          test "$(gh api "$base/actions/runs/52294030636" --jq .head_sha)" = '07529e38d3d0472d2bd6dec6045a76b73bcdef69'
+          test "$(gh api "$base/actions/runs/52294030636" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/52293050731" --jq .head_sha)" = '6b6b0b44369d1b39ddfafc1c0694370152776c85'
+          test "$(gh api "$base/actions/runs/52293050731" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18047664613" --jq .digest)" = 'sha256:b3e7289bb35a287173f099649f8e39e5d483a77ff83e3af85d732f957f5eb705'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.09'
+          if gh release view 1.10 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.10")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 1.10 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.10/ocarina-native-z-1.10.apk)** · [사용 가이드](https://github.com/Zbes/ocarina-native/blob/1.10/README.md)
+
+          게임을 저장하고 종료한 뒤 런처에서 **업데이트**를 누르거나 기존 앱 위에 APK를 설치하세요. 기존 앱을 삭제하면 저장 데이터가 사라질 수 있습니다.
+
+          ### 변경 사항
+
+          - 메모리 이벤트가 풀리는 방식에 따라 첫 확인 간격을 조절합니다.
+          - 느린 텍스처 업로드에서 저장장치 읽기가 관측되면 쉬고 있는 작업 스레드를 이용해 일부 데이터를 미리 읽도록 요청합니다.
+          - GPU에 남은 작업이 적을 때 Vulkan 명령 기록 스레드를 일찍 깨웁니다.
+          - 30 FPS 적응형 프레임 생성에서 잠깐 꺼도 효과가 없었던 부하가 반복되면 최대 90초 동안 불필요한 전환을 줄입니다. GPU 부담이 커지면 다시 평가합니다.
+
+          해상도와 화질 설정을 유지합니다. Y700 4세대에서의 성능 개선 폭은 아직 측정하지 않았습니다. 게임 데이터는 포함하지 않습니다.
+
+          ### English
+
+          Install over the existing app to keep your data. This release adjusts mapped event polling, adds limited read-ahead after slow texture uploads with major faults, wakes the Vulkan recorder earlier with a short GPU queue, and avoids repeating ineffective adaptive frame generation trials under similar load. Resolution and filtering are unchanged. Performance on the Y700 Gen 4 still needs device testing. Game data is not included.
+          NOTES
+          gh release create 1.10 delivery/ocarina-native-z-1.10.apk --target 07529e38d3d0472d2bd6dec6045a76b73bcdef69 --title 'Ocarina Android 1.10' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.10" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:98d0923dece1ad52363afa335e39c51bad07688dca6b7cb2233ca18c66ab9695" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.10" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:98d0923dece1ad52363afa335e39c51bad07688dca6b7cb2233ca18c66ab9695" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.10 --jq .object.sha)" = '07529e38d3d0472d2bd6dec6045a76b73bcdef69'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.10/ocarina-native-z-1.10.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.10/ocarina-native-z-1.10.apk' -o /tmp/public.apk
+          echo '98d0923dece1ad52363afa335e39c51bad07688dca6b7cb2233ca18c66ab9695  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
