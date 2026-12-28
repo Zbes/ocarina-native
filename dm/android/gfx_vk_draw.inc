@@ -3157,7 +3157,7 @@ static void pk_record(const pipe_key *k) {   // under g_bk
     if (pk_skipped(r)) return;
     if (!g_pk_listed.klen) g_pk_listed.klen = PK_REC;
     if (nvn_hm_get(&g_pk_listed, r)) return;
-    if (!g_pk_pending.count && pc_append(&g_pk_out, pk_open, r, PK_REC))
+    if (pc_append_live(&g_pk_pending, g_pk_deferred, &g_pk_out, pk_open, r, PK_REC))
         nvn_hm_put(&g_pk_listed, r, (void *)1);
     else if (getenv("DM_PIPELINE_CACHE") && pc_defer(&g_pk_pending, g_pk_deferred, r, PK_REC) == 1 && g_pk_pending.count == 1)
         LOG("[perf] pipeline_list graphics_deferred=1");
@@ -3398,9 +3398,13 @@ static void *pw_worker(void *arg) {
     atomic_store(&g_pw_watch, 0);
     LOG("[perf] prewarm_yields=%llu worker_delay_us=8000", (unsigned long long)atomic_load(&g_pw_yields));
     atomic_store(&g_pw_state, 2);
-    if ((g_pw.ccnt > g_ck_own || g_pw.cnt > g_pk_own) && pcache_save_min(0)) {
-        if (g_pw.ccnt > g_ck_own) cs_seed_done(1);
-        if (g_pw.cnt > g_pk_own) cs_seed_done_g(1);
+    // One final snapshot for local and seed builds together. A marker
+    // acknowledges a seed only after this snapshot succeeded.
+    int seed_cs = g_pw.ccnt > g_ck_own, seed_g = g_pw.cnt > g_pk_own;
+    int built = atomic_load(&g_pw.made) || atomic_load(&g_pw.cmade) || atomic_load(&g_pw.kern);
+    if ((seed_cs || seed_g || built) && pcache_save_min(0)) {
+        if (seed_cs) cs_seed_done(1);
+        if (seed_g) cs_seed_done_g(1);
     }
     LOG("[vk] pipelines made again from the list: %d made, %d there already, %d failed, %d left out (a shader in the wrong slot) and %d (task / mesh pipelines, for a driver with "
         "mesh shaders: %d of their shaders' compute forms built here), of the first %zu of %d records, %d of them the seed's (%d repeats and %d skipped dropped: an earlier start ended in their compile); compute: %d made, "
@@ -3412,9 +3416,6 @@ static void *pw_worker(void *arg) {
     if (g_ph_list) LOG("[vk] start-up list: %llu of those hold scratch blocks (%.0f MiB of the driver's memory): compiled into its cache but not kept, made again at their first draw (DM_VK_PIPE_HEAVY)",
                        (unsigned long long)g_ph_list, g_ph_list_bytes / 1048576.0);
     free(g_pw.all); g_pw.all = NULL; free(g_pw.ck); g_pw.ck = NULL;
-    // the cache was written only when the app paused: a session that ended otherwise (killed for an update or by the system) lost what the list compiled, and the next start
-    // compiled it all again (Super Mario Bros. Wonder on the Adreno 619: about 23 ms a pipeline from the stale cache, 7 from a saved one)
-    if (atomic_load(&g_pw.made) || atomic_load(&g_pw.cmade) || atomic_load(&g_pw.kern)) vkb_pipeline_cache_save();
     pcx_list_done(); pcx_start();   // then the lean copies, if any shard is rebuilt beside (gfx_vk_pcx.inc)
     atomic_store(&g_pw_over, 1);
     return NULL;
@@ -3426,19 +3427,21 @@ static void pk_vin_norm(uint8_t *r) {   // the vertex input is set per draw: a r
     memset(r + t + offsetof(pipe_key, attr), 0, sizeof(((pipe_key *)0)->attr)); memset(r + t + offsetof(pipe_key, stream), 0, sizeof(((pipe_key *)0)->stream));
 }
 #include "pw_recent.h"
-static int pk_recent_norm(uint8_t *r) {
+static int pk_header_valid(const uint8_t *r) {
     pk_head h;
     memcpy(&h, r, sizeof h);
-    if (h.magic != PK_MAGIC || h.size != PK_TAIL) return 0;
+    return h.magic == PK_MAGIC && h.size == PK_TAIL;
+}
+static int pk_recent_norm(uint8_t *r) {
+    if (!pk_header_valid(r)) return 0;
     pk_vin_norm(r);
     return 1;
 }
 // seed: the profile's list (DM_VK_PREWARM_SEED), whose records go to g_pk_seed, so that play still appends one it meets to this device's own list (pk_record)
 static void pw_read(FILE *f, uint8_t **all, size_t *cnt, size_t *cap, int *n, int *rep, int *skip, int seed) {
-    uint8_t r[PK_REC]; pk_head h;
+    uint8_t r[PK_REC];
     while (fread(r, PK_REC, 1, f) == 1) {
-        memcpy(&h, r, sizeof h);
-        if (h.magic != PK_MAGIC || h.size != PK_TAIL) {
+        if (!pk_header_valid(r)) {
             if (seed) break;   // never change the format or identity of a supplied seed
             (*skip)++;
             continue;          // keep valid, aligned records after a bad header
@@ -6358,7 +6361,7 @@ static FILE *ck_open(const char *mode) { const char *c = getenv("DM_PIPELINE_CAC
 static void ck_record(const char *key) {   // under g_bk: a compute pipeline play made, listed once
     if (nvn_hm_get(&g_ck_listed, key)) return;
     char r[17]; memcpy(r, key, 16); r[16] = '\n';
-    if (!g_ck_pending.count && pc_append(&g_ck_out, ck_open, r, sizeof r))
+    if (pc_append_live(&g_ck_pending, g_ck_deferred, &g_ck_out, ck_open, r, sizeof r))
         nvn_hm_put(&g_ck_listed, key, (void *)1);
     else if (getenv("DM_PIPELINE_CACHE") && pc_defer(&g_ck_pending, g_ck_deferred, r, sizeof r) == 1 && g_ck_pending.count == 1)
         LOG("[perf] pipeline_list compute_deferred=1");
@@ -6384,8 +6387,7 @@ static void pc_retry_lists(void) {
 static int ck_read(FILE *f, char **keys, size_t *n, size_t *cap, int seed) {   // a list's keys not listed yet, appended to *keys (17 bytes each); → the keys it held
     char line[64]; int got = 0;
     while (fgets(line, sizeof line, f)) {
-        if (strcspn(line, "\r\n") != 16 || (!seed && line[16] != '\n')) continue;
-        if (strspn(line, "0123456789abcdefABCDEF") != 16) continue;
+        if (!pc_compute_line(line, seed)) continue;
         line[16] = 0; got++;
         if (seed) seed_id_add(1, line, 16);
         pthread_mutex_lock(&g_bk);

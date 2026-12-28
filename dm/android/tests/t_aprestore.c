@@ -26,6 +26,8 @@ static _Atomic uint64_t g_restore_queued, g_restore_sync, g_restore_waits, g_res
 static uint64_t g_ph_back[2], g_apn_queued, g_apq_built, g_apq_failed;
 static int g_pg_need = 1, active = 1, capacity = 2, layouts, fail_layout, fail_build;
 static int records, met, cached, resets, failures;
+enum { PC_EVERY = 64, LM_LONG_NS = 250000000 };
+static uint64_t t_lm_ns;
 static uint64_t clock_gettime_nsec_np(clockid_t c) {
     struct timespec ts; clock_gettime(c, &ts);
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
@@ -73,10 +75,11 @@ static void *record(void *arg) {
     return NULL;
 }
 static void sync_path(pipe_key k, pipe_t pp) {
-    int before = layouts;
+    int before = layouts, saved = cached;
     assert(apn_restore(&k, &pp) == &pp && !pp.ev && !pp.apw);
     assert(pp.p == k.id && pp.pl == k.id + 16 && pp.last == 70);
     assert(layouts == before + 1);
+    assert(cached == saved + (t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1));
 }
 int main(int argc, char **argv) {
     (void)argv;
@@ -108,7 +111,9 @@ int main(int argc, char **argv) {
     assert(cached == 2 && met == 2 && records == 2 && resets == 2 && g_apq_built == 2);
     sync_path(k, (pipe_t){.ev=1});   // queue full, layout reused
     capacity = 2;
+    t_lm_ns = LM_LONG_NS;
     sync_path(k, (pipe_t){.ev=1,.heavy=1});
+    t_lm_ns = 0;
     sync_path(k, (pipe_t){.ev=1,.met=1});
     k.tf=1; sync_path(k, (pipe_t){.ev=1}); k.tf=0;
     g_pg_need=0; sync_path(k, (pipe_t){.ev=1}); g_pg_need=1;
@@ -120,7 +125,8 @@ int main(int argc, char **argv) {
     finish(&k, &c, 0); assert(apw_take(&k, &c) && !c.p && !c.apw);
     assert(g_apq_failed == 1 && failures == 1);
     pipe_t e = {.ev=1,.heavy=1};
-    fail_build=1; assert(!apn_restore(&l, &e) && !e.p && !e.apw);
+    int saved = cached;
+    fail_build=1; assert(!apn_restore(&l, &e) && !e.p && !e.apw && cached == saved);
     puts("PASS: overlapping pipeline restores, exact binds, adoption, fallback, failed builds");
     return 0;
 }

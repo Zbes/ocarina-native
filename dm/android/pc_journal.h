@@ -60,17 +60,43 @@ static inline int pc_append(FILE **out, FILE *(*opener)(const char *),
     return 0;
 }
 
+// Local compute records are fixed-width hex plus LF. Supplied seeds can
+// have CRLF or an unterminated last line. Use the same rule for lean copies.
+static inline int pc_compute_line(const char *line, int seed) {
+    return strcspn(line, "\r\n") == 16 && (seed || line[16] == '\n') &&
+           strspn(line, "0123456789abcdefABCDEF") == 16;
+}
+
 // Bounded outage buffer. No scan or copy during normal successful appends.
-// A full queue does not mark a new record as written. A later encounter can
-// still write it once storage is available again.
-typedef struct { unsigned head, count, delay, dropped; } pc_backlog;
+enum { PC_RETRY_HIGH = PC_RETRY_CAP * 3 / 4 };
+typedef struct { unsigned head, count, delay, dropped, probed; } pc_backlog;
+static inline int pc_queued(const pc_backlog *q, const void *storage, const void *r, size_t bytes) {
+    const unsigned char *data = storage;
+    for (unsigned i = 0; i < q->count; i++)
+        if (!memcmp(data + ((q->head + i) % PC_RETRY_CAP) * bytes, r, bytes)) return 1;
+    return 0;
+}
+
+// A loading burst can fill the queue before the next present. Give a fresh
+// record one early write attempt at high water, then respect the frame delay
+// on failure. On recovery write fresh records directly while old ones drain.
+// The caller adds the key to its listed set only when this write succeeded.
+static inline int pc_append_live(pc_backlog *q, const void *storage, FILE **out,
+                                 FILE *(*opener)(const char *), const void *r, size_t bytes) {
+    if (!q->count) return pc_append(out, opener, r, bytes);
+    if (q->delay && (q->probed || q->count < PC_RETRY_HIGH)) return 0;
+    if (pc_queued(q, storage, r, bytes)) return 0;
+    int ok = pc_append(out, opener, r, bytes);
+    q->probed = !ok;
+    q->delay = ok ? 0 : PC_RETRY_FRAMES;
+    return ok;
+}
 static inline int pc_defer(pc_backlog *q, void *storage, const void *r, size_t bytes) {
     unsigned char *data = storage;
-    for (unsigned i = 0; i < q->count; i++)
-        if (!memcmp(data + ((q->head + i) % PC_RETRY_CAP) * bytes, r, bytes)) return 0;
+    if (pc_queued(q, storage, r, bytes)) return 0;
     if (q->count == PC_RETRY_CAP) { q->dropped++; return -1; }
     memcpy(data + ((q->head + q->count) % PC_RETRY_CAP) * bytes, r, bytes);
-    if (!q->count++) q->delay = PC_RETRY_FRAMES;
+    if (!q->count++) { q->delay = PC_RETRY_FRAMES; q->probed = 0; }
     return 1;
 }
 static inline int pc_retry_due(pc_backlog *q) {
@@ -79,7 +105,9 @@ static inline int pc_retry_due(pc_backlog *q) {
     return 1;
 }
 static inline void pc_retried(pc_backlog *q, int ok) {
-    if (!ok) { q->delay = PC_RETRY_FRAMES; return; }
+    q->probed = !ok;
+    q->delay = ok ? 0 : PC_RETRY_FRAMES;
+    if (!ok) return;
     q->count--;
     q->head = (q->head + 1) % PC_RETRY_CAP;
 }

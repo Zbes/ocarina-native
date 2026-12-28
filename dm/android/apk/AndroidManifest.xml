@@ -22,6 +22,8 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/ocarina_widget"/>
         </receiver>
+        <provider android:name="org.nxnative.android.LogShareProvider" android:authorities="org.nxnative.android.diagnostics"
+            android:exported="false" android:grantUriPermissions="true"/>
         <provider android:name="org.nxnative.android.UpdateProvider" android:authorities="org.nxnative.android.update"
             android:exported="false" android:grantUriPermissions="true"/>
         <!-- simpleperf from adb shell (CPU profiles of the replay on the phone); no cost at run time -->

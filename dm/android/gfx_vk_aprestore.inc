@@ -36,6 +36,7 @@ static pipe_t *apn_restore(const pipe_key *k, pipe_t *pp) {
         pp->p = VK_NULL_HANDLE; pp->pl = VK_NULL_HANDLE; return NULL;
     }
     pk_record(k);
+    pcache_made_n(t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1);
     pp->last = atomic_load(&g_presents);
     return pp;
 }

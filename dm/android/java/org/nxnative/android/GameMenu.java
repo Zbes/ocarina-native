@@ -302,7 +302,7 @@ final class GameMenu {
         list.addView(action(t("Export or import the save", "저장 데이터 관리"), t("On the game's screen in the launcher", "런처에서 내보내거나 가져올 수 있습니다."), new Runnable() { public void run() { confirmExit(true, true); } }));
 
         list.addView(action(t("Export logs", "로그 내보내기"),
-            t("Save filtered performance logs from the last two runs.", "최근 두 번의 실행에서 성능과 오류 기록을 골라 저장합니다."),
+            t("Save filtered logs from the last two runs or share to Google Drive.", "최근 두 번의 실행 기록을 저장하거나 Google Drive로 공유합니다."),
             new Runnable() { public void run() { close(); GameLogs.export(act); } }));
 
         // Back or tapping outside resumes input. Both explicit exits need confirmation.

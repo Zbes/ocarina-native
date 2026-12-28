@@ -84,6 +84,7 @@ public final class RunLogTest {
             require(capture(dir.toFile()).contains("Unavailable"));
             Files.write(current, new byte[0]);
             Files.write(previous, (prefix + "[perf] /private/file\n" + prefix + "[fg] partial").getBytes(StandardCharsets.UTF_8));
+            require(RunLog.write(dir.toFile(), new StringWriter()) == 0);
             String empty = capture(dir.toFile());
             require(empty.contains("Selected records: 0\nSource file is empty."));
             require(empty.contains("Selected records: 0\nNo complete matching diagnostics"));
@@ -97,6 +98,7 @@ public final class RunLogTest {
                 f.seek(RunLog.HEAD + RunLog.TAIL + 64);
                 f.writeBytes("\n" + frame + "\n");
             }
+            require(RunLog.write(dir.toFile(), new StringWriter()) == 3);
             String body = capture(dir.toFile());
             require(body.contains("beginning") && body.contains("previous") && body.contains(frame));
             require(!body.contains("ignored") && !body.contains("never export"));
