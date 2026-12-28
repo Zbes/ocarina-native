@@ -56,13 +56,22 @@ def uid():return shell('pm','list','packages','-U',pkg)
 assert 'Success' in adb('install',apk)
 assert 'versionName=1.05' in shell('dumpsys','package',pkg)
 start()
-for attempt in range(3):
+# During first boot an Android configuration change can recreate the activity.
+# Wait for the launcher layout to settle, then reacquire the button each time.
+time.sleep(14)
+for attempt in range(4):
     d=wait('Check for updates')
+    print('Update attempt',attempt+1,d['Check for updates'].get('bounds'))
     touch(d['Check for updates'])
-    for turn in range(12):
+    for turn in range(10):
         d=view()
+        print('After check', list(d)[:6])
         if 'Download' in d or 'OK' in d:break
+        if turn>=2 and 'Check for updates' in d:break
         time.sleep(.5)
+    if 'Check for updates' in d and 'Download' not in d and 'OK' not in d:
+        time.sleep(3)
+        continue
     if 'OK' in d:
         print('API response',list(d)[:6])
         touch(d['OK'])
