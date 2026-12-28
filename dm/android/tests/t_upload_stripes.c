@@ -238,6 +238,66 @@ static void small_mip_fallback(void) {
     assert(!up_small_mips(&d, rows, 1, &stats));
 }
 
+// The helper is deliberately stalled inside a fake filesystem. A real
+// parallel upload must finish with identical bytes before the hint returns.
+#include <unistd.h>
+static pthread_mutex_t hint_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hint_cv = PTHREAD_COND_INITIALIZER;
+static int arrived, leave_hint, left;
+static void stalled_advice(int fd, uint64_t off, size_t n) {
+    assert(fd == 41 && off == 16384 && n == UP_HINT_LIMIT);
+    pthread_mutex_lock(&hint_mu);
+    arrived = 1;
+    pthread_cond_signal(&hint_cv);
+    while (!leave_hint) pthread_cond_wait(&hint_cv, &hint_mu);
+    left = 1;
+    pthread_cond_signal(&hint_cv);
+    pthread_mutex_unlock(&hint_mu);
+}
+
+static void test_hints(nvn_texdesc rgba) {
+    fb_piece p = {.lo = 0x10000, .hi = 0x110000, .off = 0};
+    up_file_hint hint = {.fd = 41, .issue = stalled_advice};
+    assert(!up_hint_span(&p, p.lo - 1, 65536, 4096, &hint));
+    assert(!up_hint_span(&p, p.hi - 4096, 65536, 4096, &hint));
+    assert(!up_hint_span(&p, p.lo, UINT64_MAX, 4096, &hint));
+    assert(!up_hint_span(&p, p.lo, 4096, 4096, &hint));
+    assert(!up_hint_span(&p, p.lo, 65536, 0, &hint));
+    assert(!up_hint_span(&p, p.lo, 65536, 6144, &hint));
+    p.off = INT64_MAX - 4096;
+    assert(!up_hint_span(&p, p.lo, 65536, 4096, &hint));
+    p.off = 8192;
+    assert(up_hint_span(&p, p.lo + 1, 40960, 4096, &hint));
+    assert(hint.offset == 12288 && hint.bytes == 36864);
+    p.off = 0;
+    assert(up_hint_span(&p, p.lo + 13, 512 * 1024, 16384, &hint));
+    assert(hint.offset == 16384 && hint.bytes == UP_HINT_LIMIT);
+    up_hint_budget b = {0};
+    assert(!up_hint_permit(&b, 1000));
+    up_hint_fault(&b, 1000);
+    for (int i = 0; i < UP_HINT_PER_FRAME; ++i) assert(up_hint_permit(&b, 1000));
+    assert(!up_hint_permit(&b, 1000) && up_hint_permit(&b, 1001));
+    assert(up_hint_permit(&b, 1119) && !up_hint_permit(&b, 1120));
+    if (fail_start) {
+        assert(!up_hint_offer(hint));
+        return;
+    }
+    alarm(30);
+    while (!up_hint_offer(hint)) usleep(100);
+    pthread_mutex_lock(&hint_mu);
+    while (!arrived) pthread_cond_wait(&hint_cv, &hint_mu);
+    pthread_mutex_unlock(&hint_mu);
+    assert(!up_hint_offer(hint));
+    compare(rgba, 0, 1, 1);
+    pthread_mutex_lock(&hint_mu);
+    leave_hint = 1;
+    pthread_cond_signal(&hint_cv);
+    while (!left) pthread_cond_wait(&hint_cv, &hint_mu);
+    pthread_mutex_unlock(&hint_mu);
+    alarm(0);
+    puts("PASS: bounded pool file hints, guarded ranges, no upload wait on stalled advice");
+}
+
 static void *contend(void *unused) {
     (void)unused;
     for (int i = 0; i < 4; i++)
@@ -263,6 +323,7 @@ int main(int argc, char **argv) {
     assert(!up_strip_started);
     compare(rgba, 0, 1, 1);
     assert(up_strip_started == (fail_start ? -1 : 1));
+    test_hints(rgba);
     compare((nvn_texdesc){4, 0x01, 0, 0, 1025, 513, 2, 4, 0}, 3, 1, 1);
     compare((nvn_texdesc){1, 0x19, 0, 0, 671, 385, 1, 3, 0}, 11, 1, 1);
     compare((nvn_texdesc){1, 0x42, 0, 0, 1443, 859, 1, 3, 0}, 5, 1, 1);

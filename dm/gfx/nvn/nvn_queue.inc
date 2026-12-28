@@ -21,7 +21,8 @@ typedef struct nq_node {
     uint64_t wait_fence, event_predecessor; unsigned wait_kind; const sync_t *sync_source; nq_receipt *receipt;
     tex_t texture; double period; int crop[4];
 #if DM_ANDROID
-    uint64_t queued_ns, queued_epoch;   // NQ_PRESENT only
+    union { uint64_t queued_ns; uintptr_t mapped_word; };  // NQ_PRESENT or NQ_EVENT
+    uint64_t queued_epoch;
 #endif
 } nq_node;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
@@ -140,6 +141,12 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         s->pace*ms, s->pace_cpu*ms, s->empty*ms, s->blocked*ms,
         w->queue_age*ms, w->queue_peak*1e-6, s->mapped*ms, s->gpu_event*ms,
         s->receipt*ms, s->mixed*ms, (unsigned long long)s->poll_timeouts);
+    LOG("[perf] mapped_events frame=%llu mapped_api=%llu mapped_gpu=%llu mapped_ordered=%llu "
+        "mapped_scan=%llu mapped_scan_timeout=%llu mapped_fast=%llu mapped_relaxed=%llu",
+        (unsigned long long)frame, (unsigned long long)s->mapped_api,
+        (unsigned long long)s->mapped_gpu, (unsigned long long)s->mapped_ordered,
+        (unsigned long long)s->mapped_scan, (unsigned long long)s->mapped_scan_timeout,
+        (unsigned long long)s->mapped_fast, (unsigned long long)s->mapped_relaxed);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -175,17 +182,25 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
     nq_replay_stats replay = {0};
     nq_replay_window report;
+    nq_poll_history history = {0};
+    const char *poll_setting = getenv("DM_NVN_MAPPED_POLL");
+    int tune_poll = !(poll_setting && *poll_setting == '0');
 #endif
     for(;;) {
 #if DM_ANDROID
         int report_ready = 0;
         uint64_t mapped_since = 0;
+        nq_node *expired_head = NULL;
 #endif
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL; uint64_t idle0=0;
         for(;;) {
         scan_again:;
             if(nq_test_held) { pthread_cond_wait(&nq_ready_cv,&nq_mu); continue; }
             unsigned reasons=0;
+#if DM_ANDROID
+            nq_node *mapped_head=NULL;
+            unsigned mapped_count=0;
+#endif
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
@@ -196,12 +211,17 @@ static void *nq_worker(void *unused) {
                     if(!n->waiting) n->event_predecessor=predecessor;
                     // The queued GPU write satisfies the wait: the GPU runs this continuation after it (nq_event_write). Ocarina of Time waits on about 25 events a frame; each wait
                     // for the writer's completion left the GPU idle while the host encoded the next submission, 2 ms of its 14.5 ms frame, which its dynamic resolution read as work
-                    if(predecessor>mtl_completed_fence()) {
+                    if(predecessor && predecessor>mtl_completed_fence()) {
                         // A fence behind this wait must still wait for the writer.
                         if(queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=predecessor; break; }
                         n->waiting=1; reasons|=NQ_WAIT_GPU_EVENT; continue;
                     }
                     if(!nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value)) {
+#if DM_ANDROID
+                        n->mapped_word=(uintptr_t)n->event;
+                        mapped_head=n;
+                        ++mapped_count;
+#endif
                         n->waiting=1; reasons|=NQ_WAIT_MAPPED; continue;
                     }
                 }
@@ -224,6 +244,8 @@ static void *nq_worker(void *unused) {
             if(!(reasons & NQ_WAIT_MAPPED)) mapped_since=0;
             else if(!mapped_since) mapped_since=parked;
             tick.tv_nsec=nq_poll_ns(reasons,parked-mapped_since);
+            if(tune_poll && reasons==NQ_WAIT_MAPPED && mapped_count==1)
+                tick.tv_nsec=nq_word_poll_ns(&history,&replay.frame,mapped_head->mapped_word,parked-mapped_since);
 #endif
             int rc;
             if(reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT))
@@ -231,11 +253,18 @@ static void *nq_worker(void *unused) {
             else rc=pthread_cond_wait(&nq_ready_cv,&nq_mu);
 #if DM_ANDROID
             nq_replay_park(&replay.frame,reasons,now_ns()-parked,rc==ETIMEDOUT);
+            // The only consumer is this worker. No head can be retired
+            // while the worker sleeps. Attribute only unambiguous timeouts.
+            expired_head = rc==ETIMEDOUT && mapped_count==1 ? mapped_head : NULL;
 #else
             (void)rc;
 #endif
         }
         if(idle0) nq_idle_ns+=now_ns()-idle0;   // (Ocarina Native: the timeline above)
+#if DM_ANDROID
+        if(n->kind==NQ_EVENT && n->mapped_word)
+            nq_mapped_release(&history,&replay.frame,n->mapped_word,!n->event,n->wait_fence,n==expired_head);
+#endif
         j->first=n->next; if(!j->first) j->last=NULL;
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
         if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }

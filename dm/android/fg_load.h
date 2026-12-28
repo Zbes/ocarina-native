@@ -4,11 +4,21 @@
 // Optional guard for a 30 fps source with motion interpolation. Observe
 // real arrivals only, never the requested display grid or generated frames.
 // Each sample reads existing completed GPU timestamps without a queue wait.
-enum { FG_LOAD_WINDOW = 16 };
+enum { FG_LOAD_WINDOW = 16, FG_LOAD_MEMORY_S = 90 };
+
+// A failed probe in a busy room can be followed by a short quiet corridor.
+// Keep the cost of that probe across rearming, only within this session.
+typedef struct {
+    uint64_t failed_at;
+    double gpu_ms;
+    int reported;
+} fg_load_history;
 typedef struct {
     uint64_t last, serial, span, shortest, longest;
     unsigned n, late, pairs, slow, ready, settle;
-    int hold, bypass;
+    int hold, bypass, helped;
+    double trial_gpu;
+    fg_load_history recent;
     double mean_ms, gpu_ms, baseline_ms;
     const char *reason;
 } fg_load;
@@ -34,6 +44,16 @@ static inline void fg_load_resume(fg_load *l, const char *reason) {
     l->settle = 2;
 }
 
+// Only skip a known unhelpful trial when the GPU remains below a
+// 30 Hz period and the source trails it by at least 4 ms. Renewed GPU
+// pressure, a materially different load, or expiry permits another probe.
+static inline int fg_repeat_load(const fg_load *l, uint64_t now) {
+    return l->recent.failed_at && now >= l->recent.failed_at &&
+           now - l->recent.failed_at < FG_LOAD_MEMORY_S * 1000000000ull &&
+           l->trial_gpu < 1000.0/30 && l->trial_gpu < l->recent.gpu_ms + 2.0 &&
+           l->baseline_ms >= l->trial_gpu + 4.0;
+}
+
 static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64_t now, double (*read_ms)(void)) {
     l->reason = 0;
     if (!eligible || !l->last || now <= l->last) {
@@ -48,7 +68,7 @@ static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64
     if (dt >= 100000000 || serial != l->serial + 1) {
         int held = l->hold;
         *l = (fg_load){.last = now, .serial = serial, .gpu_ms = -1,
-                       .bypass = l->bypass, .baseline_ms = l->baseline_ms, .mean_ms = l->mean_ms};
+                       .recent = l->recent, .bypass = l->bypass, .baseline_ms = l->baseline_ms, .mean_ms = l->mean_ms};
         if (held) fg_load_resume(l, "discontinuity");
         return 0;
     }
@@ -78,22 +98,36 @@ static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64
         if (!hot) l->slow = 0;
         else if (!l->slow) {
             l->baseline_ms = l->mean_ms;
+            l->trial_gpu = l->gpu_ms;
             l->slow = 1;
         } else {
             l->baseline_ms = (l->baseline_ms + l->mean_ms) * 0.5;
+            l->trial_gpu = (l->trial_gpu + l->gpu_ms) * 0.5;
             l->slow = 0;
-            l->hold = 1;
-            l->settle = 2;
-            l->reason = "trial";
+            if (fg_repeat_load(l, now)) {
+                if (!l->recent.reported) l->reason = "repeat_load";
+                l->recent.reported = 1;
+            } else {
+                l->recent = (fg_load_history){0};
+                l->helped = 0;
+                l->hold = 1;
+                l->settle = 2;
+                l->reason = "trial";
+            }
         }
     } else {
         // Completed GPU timestamps lag arrivals. Judge the benefit by
         // source cadence, and use GPU time only to detect spare capacity.
-        if (l->mean_ms > 35.0 || l->baseline_ms - l->mean_ms < 2.0)
+        if (l->mean_ms > 35.0 || l->baseline_ms - l->mean_ms < 2.0) {
+            // Never learn from missing readings, or penalize an earlier
+            // gain when the workload changes later in a successful hold.
+            if (!l->helped && l->gpu_ms >= 0 && l->baseline_ms - l->mean_ms < 2.0)
+                l->recent = (fg_load_history){.failed_at=now, .gpu_ms=l->trial_gpu};
             fg_load_resume(l, "no_gain");
-        else if (!(l->gpu_ms >= 0))
+        } else if (!(l->gpu_ms >= 0))
             fg_load_resume(l, "no_sample");
         else {
+            l->helped = 1;
             l->ready = cool ? l->ready + 1 : 0;
             if (l->ready >= 2) fg_load_resume(l, "headroom");
         }

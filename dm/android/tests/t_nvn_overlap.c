@@ -39,7 +39,7 @@ static _Atomic unsigned short_parks, regular_parks;
 static int pthread_cond_timedwait_relative_np(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
     // Client waits below use only zero/infinite timeouts. Observe the
     // worker entering real timed sleeps, without relying on wall time.
-    if (t->tv_nsec == 250000 || t->tv_nsec == 500000) ++short_parks;
+    if (t->tv_nsec == 125000 || t->tv_nsec == 250000 || t->tv_nsec == 500000) ++short_parks;
     if (t->tv_nsec == 1000000) ++regular_parks;
     struct timespec end;
     assert(clock_gettime(CLOCK_REALTIME, &end) == 0);
@@ -144,6 +144,25 @@ static void test_queue_waits(queue_t *q) {
     assert(!nvn_sync_wait(&done, 0));
     atomic_store_explicit(&word, 1, memory_order_release);
     assert(nvn_sync_wait(&done, UINT64_MAX));
+
+    // A matching signal must stay latched even if a second store overwrites
+    // the word before the worker resumes. Learn the callback path, then
+    // switch the same word back to a direct writer with no notification.
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned start = short_parks;
+        atomic_store(&word, 0);
+        nvn_queue_submit(q, 1, &handle);
+        nvn_queue_fence(q, &done);
+        wait_for_park(&short_parks, start);
+        assert(!nvn_sync_wait(&done, 0));
+        if (i < 3) {
+            nvn_queue_test_hold(1);
+            nvn_event_publish((volatile uint32_t *)&word, 0, 1);
+            nvn_event_publish((volatile uint32_t *)&word, 0, 0);
+            nvn_queue_test_hold(0);
+        } else atomic_store_explicit(&word, 1, memory_order_release);
+        assert(nvn_sync_wait(&done, UINT64_MAX));
+    }
 
     // The stale word matches, but an unresolved ADD prevents bypass.
     // Another queue snapshots this receipt before its owner releases it.

@@ -30,6 +30,10 @@ public final class UpdateReleaseTest {
         assert UpdateRelease.newer("1.1", "1.06");
         assert !UpdateRelease.newer("1.06", "1.1");
         assert UpdateRelease.newer("1.10", "1.9");
+        assert UpdateRelease.newer("1.10", "1.09");
+        assert !UpdateRelease.newer("1.09", "1.10");
+        assert !UpdateRelease.newer("1.10", "1.10");
+        assert UpdateRelease.newer("1.11", "1.10");
         assert UpdateRelease.newer("1.0", "0.9");
         assert !UpdateRelease.newer("0.9", "1.0");
         assert !UpdateRelease.newer("1.0", "1.0.0");

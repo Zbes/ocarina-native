@@ -113,6 +113,63 @@ static pthread_cond_t up_strip_done = PTHREAD_COND_INITIALIZER;
 static up_stripes *up_strip_pending;
 static int up_strip_busy, up_strip_running, up_strip_started;
 
+// Replay sends an offset in the pool file, never a pointer to a texture
+// or a guest page. Only a complete span inside one live piece qualifies.
+// Keep requests page-aligned and wholly inside the source, including on
+// devices with 16 KiB pages.
+#include "pool_fileback.h"
+enum { UP_HINT_LIMIT = 128u << 10, UP_HINT_MIN = 32u << 10, UP_HINT_PER_FRAME = 4 };
+typedef struct {
+    void (*issue)(int, uint64_t, size_t);
+    int fd;
+    uint64_t offset;
+    size_t bytes;
+} up_file_hint;
+
+static inline int up_hint_span(const fb_piece *p, uintptr_t addr, uint64_t size, size_t page, up_file_hint *h) {
+    if (!page || (page & (page - 1)) || page > UP_HINT_MIN || !addr ||
+        size < UP_HINT_MIN || addr < p->lo || addr >= p->hi || size > p->hi - addr) return 0;
+    uint64_t delta = addr - p->lo;
+    if (p->off > INT64_MAX || delta > INT64_MAX - p->off) return 0;
+    uint64_t off = p->off + delta;
+    size_t skip = (size_t)(0 - off) & (page - 1);
+    size_t n = (size - skip > UP_HINT_LIMIT ? UP_HINT_LIMIT : (size_t)size - skip) & ~(page - 1);
+    if (!n || n + skip > INT64_MAX - off) return 0;
+    h->offset = off + skip;
+    h->bytes = n;
+    return 1;
+}
+
+typedef struct { uint64_t frame, until; unsigned attempts; } up_hint_budget;
+
+static inline void up_hint_fault(up_hint_budget *b, uint64_t frame) {
+    b->until = frame + 120;
+}
+static inline int up_hint_permit(up_hint_budget *b, uint64_t frame) {
+    if (frame >= b->until) return 0;
+    if (b->frame != frame) { b->frame = frame; b->attempts = 0; }
+    if (b->attempts >= UP_HINT_PER_FRAME) return 0;
+    b->attempts++;
+    return 1;
+}
+
+static up_file_hint up_hint_pending;
+static int up_hint_active;
+
+// Optional work only. Never start or wait for a thread for read-ahead.
+// While the helper is issuing a file hint it owns no stripe, so replay
+// can complete a concurrent upload on its own and cancel the offer.
+static inline int up_hint_offer(up_file_hint h) {
+    if (pthread_mutex_trylock(&up_strip_mu)) return 0;
+    int ok = up_strip_started > 0 && !up_strip_busy && !up_hint_active && !up_hint_pending.issue;
+    if (ok) {
+        up_hint_pending = h;
+        pthread_cond_signal(&up_strip_work);
+    }
+    pthread_mutex_unlock(&up_strip_mu);
+    return ok;
+}
+
 // One BC block row gives four texel rows. Decode a stripe from the just
 // unswizzled scratch rows while hot. Only the last stripe may have a partial
 // block, and the existing decoder clips it to the mip's true edge.
@@ -152,7 +209,17 @@ static void *up_strip_thread(void *unused) {
 #endif
     pthread_mutex_lock(&up_strip_mu);
     for (;;) {
-        while (!up_strip_pending) pthread_cond_wait(&up_strip_work, &up_strip_mu);
+        while (!up_strip_pending && !up_hint_pending.issue) pthread_cond_wait(&up_strip_work, &up_strip_mu);
+        if (!up_strip_pending) {
+            up_file_hint h = up_hint_pending;
+            up_hint_pending.issue = NULL;
+            up_hint_active = 1;
+            pthread_mutex_unlock(&up_strip_mu);
+            h.issue(h.fd, h.offset, h.bytes);
+            pthread_mutex_lock(&up_strip_mu);
+            up_hint_active = 0;
+            continue;
+        }
         up_stripes *j = up_strip_pending;
         up_strip_pending = NULL;
         up_strip_running = 1;

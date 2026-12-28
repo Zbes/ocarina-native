@@ -2,7 +2,36 @@
 #include <stdio.h>
 #include "../../gfx/nvn/nvn_replay_stats.h"
 
+static void check_word_history(void) {
+    nq_replay_frame f = {0};
+    nq_poll_history history = {0};
+    uintptr_t word = 0x4000, other = word + (1u << 20);
+    assert(nq_word_slot(&history, word) == nq_word_slot(&history, other));
+    assert(nq_word_poll_ns(&history, &f, word, 0) == 250000);
+    nq_mapped_release(&history, &f, word, 0, 0, 1);
+    assert(nq_word_poll_ns(&history, &f, word, 0) == 125000);
+    assert(nq_word_poll_ns(&history, &f, word, 125000) == 250000);
+    assert(nq_word_poll_ns(&history, &f, word, 250000) == 500000);
+    assert(nq_word_poll_ns(&history, &f, word, 750000) == 1000000);
+    nq_mapped_release(&history, &f, word, 1, 0, 0);
+    nq_mapped_release(&history, &f, word, 1, 0, 0);
+    assert(nq_word_poll_ns(&history, &f, word, 0) == 250000);
+    nq_mapped_release(&history, &f, word, 1, 11, 1);
+    assert(nq_word_poll_ns(&history, &f, word, 0) == 500000);
+    assert(nq_word_poll_ns(&history, &f, word, 750000) == 1000000);
+    assert(nq_word_poll_ns(&history, &f, other, 0) == 250000);
+    nq_mapped_release(&history, &f, word, 0, 12, 1);
+    nq_mapped_release(&history, &f, word, 0, 0, 0);
+    assert(nq_word_poll_ns(&history, &f, word, 0) == 125000);
+    nq_mapped_release(&history, &f, other, 1, 0, 0);
+    assert(nq_word_poll_ns(&history, &f, word, 0) == 250000);
+    assert(f.mapped_scan == 2 && f.mapped_scan_timeout == 1);
+    assert(f.mapped_gpu == 1 && f.mapped_api == 3 && f.mapped_ordered == 1);
+    assert(f.mapped_fast == 2 && f.mapped_relaxed == 1);
+}
+
 int main(void) {
+    check_word_history();
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 0) == 250000);
     assert(nq_poll_ns(NQ_WAIT_MAPPED | NQ_WAIT_RECEIPT, 250000) == 500000);
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 750000) == 1000000);
@@ -16,7 +45,7 @@ int main(void) {
     assert(!nq_replay_finish(&s, 2, 52000, 51000, 50900, &report));   // broken clock
     for (unsigned i = 0; i < 296; ++i) {
         uint64_t end = s.end + 1000;
-        assert(!s.frame.commands && !s.frame.empty && !s.frame.poll_timeouts);
+        assert(!s.frame.commands && !s.frame.empty && !s.frame.poll_timeouts && !s.frame.mapped_api);
         s.frame = (nq_replay_frame){.commands=450, .commands_cpu=400,
                                     .present=100, .present_cpu=32, .pace=270, .pace_cpu=5,
                                     .empty=0, .blocked=0};
@@ -25,6 +54,13 @@ int main(void) {
         nq_replay_park(&s.frame, NQ_WAIT_GPU_EVENT, 8, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT, 6, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT | NQ_WAIT_MAPPED, 4, 0);
+        s.frame.mapped_api = 2;
+        s.frame.mapped_gpu = 3;
+        s.frame.mapped_ordered = 4;
+        s.frame.mapped_scan = 5;
+        s.frame.mapped_scan_timeout = 2;
+        s.frame.mapped_fast = 6;
+        s.frame.mapped_relaxed = 7;
         int ready = nq_replay_finish(&s, 2, end, end - 700 - i, end - 400, &report);
         assert(ready == (i == 295));
     }
@@ -36,6 +72,10 @@ int main(void) {
     assert(report.sum.mapped == 296 * 17 && report.sum.gpu_event == 296 * 8);
     assert(report.sum.receipt == 296 * 6 && report.sum.mixed == 296 * 4);
     assert(report.sum.poll_timeouts == 296);
+    assert(report.sum.mapped_api == 296 * 2 && report.sum.mapped_gpu == 296 * 3);
+    assert(report.sum.mapped_ordered == 296 * 4 && report.sum.mapped_scan == 296 * 5);
+    assert(report.sum.mapped_scan_timeout == 296 * 2);
+    assert(report.sum.mapped_fast == 296 * 6 && report.sum.mapped_relaxed == 296 * 7);
     assert(report.sum.blocked == report.sum.mapped + report.sum.gpu_event +
                                  report.sum.receipt + report.sum.mixed);
     assert(report.queue_age == (300 + 595) * 148 && report.queue_peak == 595);

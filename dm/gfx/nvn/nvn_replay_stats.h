@@ -12,6 +12,8 @@ typedef struct {
     uint64_t commands, commands_cpu, present, present_cpu, pace, pace_cpu;
     uint64_t empty, blocked;
     uint64_t mapped, gpu_event, receipt, mixed, poll_timeouts;
+    uint64_t mapped_api, mapped_gpu, mapped_ordered, mapped_scan, mapped_scan_timeout;
+    uint64_t mapped_fast, mapped_relaxed;
 } nq_replay_frame;
 
 // Unsignalled stores can release a mapped word. Give short waits two
@@ -20,6 +22,57 @@ typedef struct {
 static inline long nq_poll_ns(unsigned reasons, uint64_t elapsed) {
     if (!(reasons & NQ_WAIT_MAPPED)) return 1000000;
     return elapsed < 250000 ? 250000 : elapsed < 750000 ? 500000 : 1000000;
+}
+
+// A guest can mix explicit notifications and plain stores, even on one
+// address. This worker-local table remembers only how a wait ended. Its
+// tags are never dereferenced or logged. No hint can satisfy a predicate.
+typedef struct { uintptr_t tag; unsigned callbacks; } nq_word_hint;
+typedef struct { nq_word_hint slots[32]; } nq_poll_history;
+
+static inline nq_word_hint *nq_word_slot(nq_poll_history *history, uintptr_t key) {
+    return &history->slots[((key >> 2) ^ (key >> 8) ^ (key >> 14)) & 31];
+}
+
+// Called once at retirement if the node ever saw an unmet mapped word.
+// A later queued WRITE can authorize ordered encoding without a callback.
+// A scan only tells us how the value was observed, not who wrote it.
+static inline void nq_mapped_release(nq_poll_history *history, nq_replay_frame *f,
+                                     uintptr_t key, int latched, uint64_t fence,
+                                     int after_timeout) {
+    nq_word_hint *h = nq_word_slot(history, key);
+    if (latched) {
+        if (fence) ++f->mapped_gpu;
+        else ++f->mapped_api;
+        if (h->tag != key) *h = (nq_word_hint){key, 1};
+        else if (h->callbacks < 3) ++h->callbacks;
+    } else if (fence) {
+        ++f->mapped_ordered;
+    } else {
+        ++f->mapped_scan;
+        if (after_timeout) ++f->mapped_scan_timeout;
+        *h = (nq_word_hint){key, 0};
+    }
+}
+
+// Advance the first check for a word seen by scanning. After three
+// consecutive notifications allow a longer initial sleep: a publisher
+// signals the condition immediately. Keep the bounded fallback for
+// addresses that change use. Never extend the steady-state 1 ms tick.
+static inline long nq_word_poll_ns(nq_poll_history *history, nq_replay_frame *f,
+                                  uintptr_t key, uint64_t elapsed) {
+    nq_word_hint *h = nq_word_slot(history, key);
+    if (key && h->tag == key) {
+        if (!h->callbacks && elapsed < 125000) {
+            ++f->mapped_fast;
+            return 125000;
+        }
+        if (h->callbacks >= 3 && elapsed < 250000) {
+            ++f->mapped_relaxed;
+            return 500000;
+        }
+    }
+    return nq_poll_ns(NQ_WAIT_MAPPED, elapsed);
 }
 
 static inline void nq_replay_park(nq_replay_frame *f, unsigned reasons, uint64_t ns, int timeout) {
@@ -76,6 +129,13 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.receipt += f->receipt;
         w->sum.mixed += f->mixed;
         w->sum.poll_timeouts += f->poll_timeouts;
+        w->sum.mapped_api += f->mapped_api;
+        w->sum.mapped_gpu += f->mapped_gpu;
+        w->sum.mapped_ordered += f->mapped_ordered;
+        w->sum.mapped_scan += f->mapped_scan;
+        w->sum.mapped_scan_timeout += f->mapped_scan_timeout;
+        w->sum.mapped_fast += f->mapped_fast;
+        w->sum.mapped_relaxed += f->mapped_relaxed;
     }
     s->end = now;
     s->epoch = epoch;

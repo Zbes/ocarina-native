@@ -24,6 +24,10 @@ public final class RunLogTest {
         for (String diagnostic : new String[] {
                 "[perf] caller_window frame=300 samples=299 missed=1 calls=1794 wall_ms=33.302 thread_cpu_ms=19.3 api_wall_ms=6.1 api_cpu_ms=2.1 outside_wall_ms=27.202 outside_cpu_ms=17.2 submit_ms=4.1 acquire_ms=1.2 sync_finish_ms=0.8 lock_ms=0.4 copy_ms=0.9 copy_cpu_ms=0.8 outside_offcpu_ms=10.002 api_offcpu_ms=4.0",
                 "[perf] replay_window frame=300 samples=299 missed=1 interval_ms=33.330 cmd_cpu_ms=21.800 cmd_offcpu_ms=0.800 present_cpu_ms=0.350 present_offcpu_ms=0.310 pace_ms=6.000 pace_cpu_ms=0.020 empty_ms=3.210 blocked_ms=0.010 queue_age_ms=17.000 queue_peak_ms=23.010 mapped_ms=0.003 gpu_event_ms=0.002 receipt_ms=0.004 mixed_ms=0.001 poll_timeouts=1",
+                "[perf] mapped_events frame=300 mapped_api=8 mapped_gpu=1 mapped_ordered=2 mapped_scan=12 mapped_scan_timeout=4 mapped_fast=5 mapped_relaxed=3",
+                "[perf] tex_prefetch slow_faults=3 attempts=130 queued=28 kib=3012 accepted=27 errors=0",
+                "[perf] rec_feed_frames=300 feed_wakes=84 submit_samples=10801 submit_lag_us=58.3 submit_lag_ge500=51",
+                "[fg] adaptive_hold=0 source_ms=37.49 gpu_ms=29.43 reason=repeat_load baseline_ms=36.87 bypass=0",
                 "[perf] fg_fence instant=12 completed=126 worker_timeout=1 fallback=0 wait_ms=1.344 wake_ms=0.083 wake_max_ms=0.175",
                 "[perf] tex_slow=256x256 fmt=0x49 mib=0.04 total_ms=58.65 view_ms=0.01 setup_ms=0.05 copy_record_ms=58.59 strip_mib=0.00 helper_mib=0.00 layers=1 levels=9 join_ms=0.00 record_ms=0.01 conv=0 bc_jobs=0 staging_ms=0.02 pooled=1 small_chain=1 copy_work_ms=58.53 tail_ms=0.05 replay_cpu_ms=0.44 replay_offcpu_ms=58.15 minflt=5 majflt=1 nvcsw=3 nivcsw=2",
                 "[perf] present_ids mid_sent=141 real_sent=140 solo_sent=0 mid_seen=136 real_seen=130 solo_seen=0 mid_late=25 real_late=12 solo_late=0 zero_time=2 same_time=4 older=1 unknown=0 expired=2 partial=0 mid_rebased=32 real_adjusted=10",

@@ -2162,6 +2162,11 @@ typedef struct {
     up_strip_stats strips;
 } up_timing;
 static unsigned up_slow_logged;
+static up_hint_budget g_hint_budget;
+static unsigned g_hint_faults, g_hint_attempts, g_hint_queued;
+static uint64_t g_hint_bytes;
+static _Atomic unsigned g_hint_ok, g_hint_error;
+static int up_file_advice(const tex_t *t, up_file_hint *h);
 static int64_t up_cpu_us(const struct rusage *r) {
     return ((int64_t)r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
            r->ru_utime.tv_usec + r->ru_stime.tv_usec;
@@ -2176,6 +2181,14 @@ static void upload_stat(void) {
         g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6,
         (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits,
         (unsigned long long)g_up_window.small_chains);
+    // A successful advice call only means the kernel accepted the request.
+    // A completion can land in the following reporting window.
+    unsigned hinted = atomic_exchange(&g_hint_ok, 0);
+    unsigned errors = atomic_exchange(&g_hint_error, 0);
+    LOG("[perf] tex_prefetch slow_faults=%u attempts=%u queued=%u kib=%llu accepted=%u errors=%u",
+        g_hint_faults, g_hint_attempts, g_hint_queued, (unsigned long long)(g_hint_bytes >> 10), hinted, errors);
+    g_hint_faults = g_hint_attempts = g_hint_queued = 0;
+    g_hint_bytes = 0;
     memset(&g_up_window, 0, sizeof g_up_window);
 }
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
@@ -2230,6 +2243,10 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     if (offcpu < 0) offcpu = 0;
                     minor = after.ru_minflt - before->ru_minflt;
                     major = after.ru_majflt - before->ru_majflt;
+                    if (major > 0) {
+                        g_hint_faults++;
+                        up_hint_fault(&g_hint_budget, atomic_load(&g_presents));
+                    }
                     vol = after.ru_nvcsw - before->ru_nvcsw;
                     invol = after.ru_nivcsw - before->ru_nivcsw;
                 }
@@ -2250,16 +2267,36 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         LOG("[vk] upload %ux%u format %#x, %.1f MiB: %.1f ms, %ld major faults", t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, ru1.ru_majflt - ru0.ru_majflt); }
     return r;
 }
-// The storage of a texture about to get its first image, read ahead before the image is made and the upload reads it. In a file-backed pool (gfx_vk_fileback.inc: texture
+// Legacy full-range diagnostic (explicit mode 1 only). In a file-backed pool (gfx_vk_fileback.inc: texture
 // pools on phones under FB_AUTO_GIB of RAM, FB_AUTO_ADRENO_GIB on Adreno) a page the kernel dropped is read back from flash by the deswizzle's fault, one read-around window at a
 // time, while the replay thread waits; asked for here, the reads go to the device together and run while the image is made. The kernel's readahead for a call is at most one
 // window (read_ahead_kb), so the range is asked in 128 KiB pieces. A page in memory costs a lookup; anonymous memory in swap is read back here instead of in the faults; a device
 // mapping takes no readahead. The idea is Asterwake's (9b996d6d). Off by default (DM_VK_TEX_WILLNEED=1: asked): on the second Odin 3 (14.8 GiB, file-backed pools) no upload
 // of a fresh session took a major fault, and with it on the uploads of the item switches in the field took 431 and 461 ms in all where 356 and 421 (2026-12-10).
-// Whether it saves the faults of a long session, once the kernel has dropped pool pages, is open: DM_VK_UP_FAULTS=1 logs them
+// The default instead uses a bounded, fault-triggered file hint via the idle
+// upload helper. DM_VK_TEX_WILLNEED=0 disables both paths.
 static void tex_willneed(const tex_t *t) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_TEX_WILLNEED"); on = e && *e == '1'; if (on) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload"); }
-    if (!on || !t->mem || !t->L.size) return;
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("DM_VK_TEX_WILLNEED");
+        mode = e && *e == '1' ? 1 : (!e || !strcmp(e, "auto")) && upload_parallel_on() ? 2 : 0;
+        if (mode == 1) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload");
+    }
+    if (!mode || !t->mem || !t->L.size) return;
+    // Auto starts only after a measured slow, faulting upload. Overlap
+    // the first block with image creation, synchronization and staging.
+    // Do not depend on whether advice ran or any pages became resident.
+    if (mode == 2) {
+        if (t->L.size < UP_HINT_MIN || !t->pool || is_linear(t) ||
+            t->d.target == NVN_TEXTURE_TARGET_BUFFER || !up_hint_permit(&g_hint_budget, atomic_load(&g_presents))) return;
+        up_file_hint h = {0};
+        g_hint_attempts++;
+        if (up_file_advice(t, &h) && up_hint_offer(h)) {
+            g_hint_queued++;
+            g_hint_bytes += h.bytes;
+        }
+        return;
+    }
     const uintptr_t piece = 128u << 10; uintptr_t a = (uintptr_t)t->mem & ~(uintptr_t)4095, e = ((uintptr_t)t->mem + t->L.size + 4095) & ~(uintptr_t)4095;
     for (; a < e; a += piece) (void)madvise((void *)a, e - a < piece ? e - a : piece, MADV_WILLNEED);   // a hint: the reads are queued, not waited for
 }
@@ -2984,6 +3021,32 @@ static int png_texels(const char *path, VkFormat f, int bpp, const uint8_t *p, u
 #include "gfx_vk_posrows.inc"   // the vertex shaders whose position reads its constant buffer rows at run time (vk_pos_rows)
 #include "gfx_vk_draw.inc"
 #include "gfx_vk_pheavy.inc"   // pipelines that hold scratch blocks, kept only while draws use them (DM_VK_PIPE_HEAVY)
+
+// fb_open owns one process-lifetime descriptor. File offsets are monotonic
+// and never reused, even after fb_gone punches a hole. A late hint therefore
+// cannot refer to a replacement guest mapping. No guest memory or lock is
+// held by the helper, even if the filesystem takes time to accept a hint.
+static void up_file_issue(int fd, uint64_t off, size_t n) {
+    if (posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED) == 0)
+        atomic_fetch_add(&g_hint_ok, 1);
+    else atomic_fetch_add(&g_hint_error, 1);
+}
+
+static int up_file_advice(const tex_t *t, up_file_hint *h) {
+    static long page;
+    if (!page) page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
+    if (g_fb_fd >= 0 && g_fb) {
+        for (uint32_t i = 0; i < g_fb_n; i++) {
+            if (!up_hint_span(&g_fb[i], (uintptr_t)t->mem, t->L.size, (size_t)page, h)) continue;
+            h->fd = g_fb_fd;
+            h->issue = up_file_issue;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_fb_mu);
+    return h->issue != NULL;
+}
 #include "gfx_vk_mesh.inc"
 #include "gfx_vk_meshemu.inc"   // the same draws in compute form, on a GPU without VK_EXT_mesh_shader
 

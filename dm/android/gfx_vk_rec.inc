@@ -21,8 +21,15 @@
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
 #include "rec_group.h"
 static uint8_t *g_rq;
-static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
-static _Atomic int g_rq_csleep, g_rq_pwait;   // the recorder waits for records / the replay waits for room or for the ring to empty
+#include "rec_feed.h"
+// Isolate the two writers and the sleep flags. Keep writes by the
+// consumer off the cache line that publishes new records.
+_Alignas(128) static _Atomic uint64_t g_rq_w;
+_Alignas(128) static _Atomic uint64_t g_rq_r;
+_Alignas(128) static rq_feed_cursor g_rq_feed;   // single producer only
+static int g_rq_feed_on;
+static _Atomic uint64_t g_rq_feed_signals, g_rq_lags, g_rq_lag_ns, g_rq_lag_slow;
+_Alignas(128) static _Atomic int g_rq_csleep, g_rq_pwait;   // the recorder waits for records / the replay waits for room or for the ring to empty
 static pthread_mutex_t g_rq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rq_cdata = PTHREAD_COND_INITIALIZER, g_rq_cspace = PTHREAD_COND_INITIALIZER;
 static VkResult g_rq_end;   // the last vkEndCommandBuffer's result (the recorder's, read after rec_drain)
 static uint64_t g_rq_records, g_rq_drains, g_rq_direct; static _Atomic uint64_t g_rq_waits_ns;   // records queued, drains, calls made directly (pNext); the replay's time waiting for the recorder
@@ -38,6 +45,9 @@ static int rec_on(void) {
     if (v < 0) { const char *e = getenv("DM_VK_RECORDER"); v = e && *e == '1';
         if (v) { g_rq = malloc(RQ_SIZE); pthread_t t; if (!g_rq || pthread_create(&t, NULL, rq_thread, NULL)) { free(g_rq); g_rq = NULL; v = 0; LOG("[RED] [vk] DM_VK_RECORDER=1: the recorder thread could not start"); }
                  else { const char *early = getenv("DM_VK_REC_EARLY"); g_rq_early_on = !(early && !strcmp(early, "0"));
+                        const char *feed = getenv("DM_VK_REC_FEED"), *timing = getenv("DM_VK_REC_TIME");
+                        g_rq_feed_on = !getenv("DM_VK_SAFE") && (!feed || strcmp(feed,"0")) && !(timing && *timing == '1');
+                        LOG("[perf] DM_VK_REC_FEED=%d", g_rq_feed_on);
                         pthread_detach(t); LOG("[vk] DM_VK_RECORDER=1: the vkCmd* calls are made on a recorder thread, DM_VK_REC_EARLY=%d", g_rq_early_on); } } }
     return v;
 }
@@ -63,6 +73,13 @@ static void rq_wake_stat(unsigned long long frame) {
     uint64_t early = atomic_exchange_explicit(&g_rq_early_signals, 0, memory_order_relaxed);
     LOG("[perf] rec_frames=%llu rec_early_signals=%llu rec_wait_ms_per_frame=%.3f",
         frame - last, (unsigned long long)early, (wait - wait0) / (1e6 * (frame - last)));
+    uint64_t count = atomic_exchange_explicit(&g_rq_lags, 0, memory_order_relaxed);
+    uint64_t lag = atomic_exchange_explicit(&g_rq_lag_ns, 0, memory_order_relaxed);
+    uint64_t slow = atomic_exchange_explicit(&g_rq_lag_slow, 0, memory_order_relaxed);
+    uint64_t feed = atomic_exchange_explicit(&g_rq_feed_signals, 0, memory_order_relaxed);
+    LOG("[perf] rec_feed_frames=%llu feed_wakes=%llu submit_samples=%llu submit_lag_us=%.1f submit_lag_ge500=%llu",
+        frame - last, (unsigned long long)feed, (unsigned long long)count,
+        count ? lag / 1e3 / (double)count : 0.0, (unsigned long long)slow);
     last = frame;
     wait0 = wait;
 }
@@ -83,34 +100,43 @@ static void rq_wait_until(uint64_t r_at_least) {   // the replay: until the reco
     atomic_fetch_add(&g_rq_waits_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0);
 }
 static void rec_drain(void) { if (g_rq) { g_rq_drains++; rq_wake_c(); rq_wait_until(atomic_load(&g_rq_w)); } }
+static inline void rq_reserve(uint64_t end) {
+    uint64_t need = end > RQ_SIZE ? end - RQ_SIZE : 0;
+    if (g_rq_feed_on && rq_feed_room(&g_rq_feed, need, &g_rq_r)) return;
+    rq_wait_until(need);
+    if (g_rq_feed_on) g_rq_feed.released = need;
+}
 // room for a record of n bytes (header included) → where to write it; rq_push publishes it
 static uint8_t *rq_take(uint32_t fn, VkCommandBuffer cb, size_t n) {
     n = (n + 15) & ~(size_t)15;   // a multiple of the header's 16 bytes: what is left before the ring's end always holds a wrap record's header
     uint64_t w = atomic_load(&g_rq_w); size_t at = (size_t)(w % RQ_SIZE);
     if (at + n > RQ_SIZE) {   // the rest of the ring is a wrap record (at least 16 bytes: records are multiples of 16)
-        rq_wait_until(w + (RQ_SIZE - at) + n > RQ_SIZE ? w + (RQ_SIZE - at) + n - RQ_SIZE : 0);
+        rq_reserve(w + (RQ_SIZE - at) + n);
         rq_hdr *h = (rq_hdr *)(void *)(g_rq + at); h->fn = R_WRAP; h->cb = VK_NULL_HANDLE; h->n = (uint32_t)(RQ_SIZE - at); w += RQ_SIZE - at; atomic_store(&g_rq_w, w); at = 0; }
-    rq_wait_until(w + n > RQ_SIZE ? w + n - RQ_SIZE : 0);
+    rq_reserve(w + n);
     rq_hdr *h = (rq_hdr *)(void *)(g_rq + at); h->fn = fn; h->n = (uint32_t)n; h->cb = cb;
     return g_rq + at;
 }
-// Publish first. The normal 64 KiB batch, end and submission keep their unconditional
-// wake policy. For a sleeping recorder with <=1 GPU chunk in flight, signal once
-// at 16 KiB as well. The consumer advances r before sleeping again. The single
-// producer remembers r to avoid signalling per call while the recorder wakes.
-enum { RQ_BATCH = 64u << 10, RQ_EARLY = 16u << 10 };
+// Publish first. A sleeper rechecks w under the mutex after setting
+// csleep. The sequentially consistent store/load pair below is required:
+// if the producer sees an awake consumer, it must see the new work before
+// parking. Drains, end-of-buffer, space and submit keep their forced wakes.
 static void rq_push(const uint8_t *rec) {
     static uint64_t early_r = UINT64_MAX;
     const rq_hdr *h = (const rq_hdr *)(const void *)rec; g_rq_records++;
     int force = h->fn == R_SUBMIT || h->fn == R_ENDCB;
     uint64_t w = atomic_load(&g_rq_w) + h->n; atomic_store(&g_rq_w, w);
-    if (force) { rq_wake_c(); return; }
+    if (force) { g_rq_feed.probed = 0; rq_wake_c(); return; }
+    if (g_rq_feed_on && !atomic_load(&g_rq_csleep)) return;
     uint64_t r = atomic_load(&g_rq_r);
     if (w - r >= RQ_BATCH) { rq_wake_c(); return; }
-    if (w - r >= RQ_EARLY && g_rq_early_on && r != early_r &&
-        atomic_load(&g_rq_csleep) && rq_gpu_shallow() && rq_wake_c()) {
+    if (!g_rq_early_on || r == early_r) return;
+    int feed = g_rq_feed_on && rq_feed_probe(&g_rq_feed, w - r);
+    if ((feed || w - r >= RQ_EARLY) && atomic_load(&g_rq_csleep) &&
+        rq_gpu_shallow() && rq_wake_c()) {
         early_r = r;
         atomic_fetch_add_explicit(&g_rq_early_signals, 1, memory_order_relaxed);
+        if (feed) atomic_fetch_add_explicit(&g_rq_feed_signals, 1, memory_order_relaxed);
     }
 }
 #define RQ_ARR(dst, p, cnt) do { if (cnt) memcpy(dst, p, (size_t)(cnt) * sizeof *(p)); dst += (size_t)(cnt) * sizeof *(p); } while (0)   // an array into the record, dst advanced
@@ -352,7 +378,7 @@ static VkResult rec_vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBuff
 typedef struct { VkFence f; VkResult *res; uint64_t *ts, t_push; } a_submit;   // res: the chunk's sub_r, written before g_rq_subs_done counts the submission; ts: its t_sub (the profiled frame's timeline: 0-1 vkQueueSubmit, 2-3 vkEndCommandBuffer, 4 the recorder's last wake)
 static uint64_t g_rq_subs_queued; static _Atomic uint64_t g_rq_subs_done; static _Atomic int g_rq_swait; static pthread_cond_t g_rq_csub = PTHREAD_COND_INITIALIZER;
 static uint64_t rec_submit(VkCommandBuffer cb, VkFence f, VkResult *res, uint64_t *ts) {
-    uint8_t *r = rq_take(R_SUBMIT, cb, sizeof(rq_hdr) + sizeof(a_submit)); *(a_submit *)(void *)(r + sizeof(rq_hdr)) = (a_submit){f, res, ts, rec_time_on() ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0}; rq_push(r);
+    uint8_t *r = rq_take(R_SUBMIT, cb, sizeof(rq_hdr) + sizeof(a_submit)); *(a_submit *)(void *)(r + sizeof(rq_hdr)) = (a_submit){f, res, ts, clock_gettime_nsec_np(CLOCK_MONOTONIC)}; rq_push(r);
     return ++g_rq_subs_queued;
 }
 static void rec_wait_submitted(uint64_t ticket) {   // the completion thread: until the recorder has submitted that one
@@ -485,6 +511,16 @@ static uint32_t rq_make(const uint8_t *rec, uint32_t published) {
         case R_BEGINCB: g_rq_nodraw = 0; vkBeginCommandBuffer(cb, (const VkCommandBufferBeginInfo *)(const void *)s); break;
         case R_ENDCB: g_rq_end = vkEndCommandBuffer(cb); break;
         case R_SUBMIT: { const a_submit *a = (const void *)s;
+                         uint64_t lag = clock_gettime_nsec_np(CLOCK_MONOTONIC) - a->t_push;
+                         // End and submit before publishing diagnostics. Never
+                         // delay a fence to wait for more commands or another chunk.
+                         // A failed end sends the fence alone, as before.
+                         if (a->ts) { a->ts[4] = g_rq_t_wake; a->ts[2] = tl_now(); }
+                         if (cb) { VkResult e = vkEndCommandBuffer(cb); if (e != VK_SUCCESS) { RED_ONCE(150, "vkEndCommandBuffer failed on the recorder: %d (the chunk's work dropped)", e); if (e == VK_ERROR_DEVICE_LOST) gpu_fault_log(e); cb = VK_NULL_HANDLE; } }
+                         if (a->ts) a->ts[3] = tl_now();
+                         *a->res = submit_or_fence(cb, a->f, " on the recorder", a->ts);   // before the count below: the completion thread reads it once the submission is counted
+                         atomic_fetch_add(&g_rq_subs_done, 1);
+                         if (atomic_load(&g_rq_swait)) { pthread_mutex_lock(&g_rq_mu); pthread_cond_broadcast(&g_rq_csub); pthread_mutex_unlock(&g_rq_mu); }
                          atomic_store_explicit(&g_rq_calls, g_rq_batch.calls, memory_order_relaxed);
                          atomic_store_explicit(&g_rq_saved, g_rq_batch.saved, memory_order_relaxed);
                          atomic_store_explicit(&g_rq_groups, g_rq_batch.groups, memory_order_relaxed);
@@ -492,14 +528,11 @@ static uint32_t rq_make(const uint8_t *rec, uint32_t published) {
                          atomic_store_explicit(&g_rq_folded, g_rq_group.folded, memory_order_relaxed);
                          atomic_store_explicit(&g_rq_short_groups, g_rq_group.groups, memory_order_relaxed);
                          atomic_store_explicit(&g_rq_extra, g_rq_group.extra, memory_order_relaxed);
-                         // a command buffer that did not end is not submitted: its fence goes alone, so the chunk still completes (its work dropped) and no wait hangs on it
-                         if (a->t_push) { uint64_t d = clock_gettime_nsec_np(CLOCK_MONOTONIC) - a->t_push; g_rqs_h[rq_bin(d)]++; g_rqs_ns += d; }   // (DM_VK_REC_TIME)
-                         if (a->ts) { a->ts[4] = g_rq_t_wake; a->ts[2] = tl_now(); }
-                         if (cb) { VkResult e = vkEndCommandBuffer(cb); if (e != VK_SUCCESS) { RED_ONCE(150, "vkEndCommandBuffer failed on the recorder: %d (the chunk's work dropped)", e); if (e == VK_ERROR_DEVICE_LOST) gpu_fault_log(e); cb = VK_NULL_HANDLE; } }
-                         if (a->ts) a->ts[3] = tl_now();
-                         *a->res = submit_or_fence(cb, a->f, " on the recorder", a->ts);   // before the count below: the completion thread reads it once the submission is counted
-                         atomic_fetch_add(&g_rq_subs_done, 1);
-                         if (atomic_load(&g_rq_swait)) { pthread_mutex_lock(&g_rq_mu); pthread_cond_broadcast(&g_rq_csub); pthread_mutex_unlock(&g_rq_mu); }
+                         // Enqueue to recorder dispatch. Excludes vkEndCommandBuffer, vkQueueSubmit and GPU time.
+                         atomic_fetch_add_explicit(&g_rq_lags, 1, memory_order_relaxed);
+                         atomic_fetch_add_explicit(&g_rq_lag_ns, lag, memory_order_relaxed);
+                         if (lag >= 500000) atomic_fetch_add_explicit(&g_rq_lag_slow, 1, memory_order_relaxed);
+                         if (rec_time_on()) { g_rqs_h[rq_bin(lag)]++; g_rqs_ns += lag; }
                          break; }
         default: break;   // R_WRAP: nothing to make
     }

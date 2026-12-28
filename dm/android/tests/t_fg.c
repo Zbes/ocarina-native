@@ -90,6 +90,22 @@ static void adaptive(void) {
     assert(!tick(&l,105000000,1) && l.bypass);
     rearm(&l);
 
+    // Similar load returns after a short recovery. Keep interpolation
+    // running instead of paying for another unhelpful hold and reset.
+    assert(!run_window(&l,38000000,30,1));
+    assert(!run_window(&l,40000000,31,1));
+    assert(l.reason && !strcmp(l.reason,"repeat_load") && !l.settle && !l.bypass);
+    for (int i=0;i<4;i++) assert(!run_window(&l,39000000,30,1) && !l.reason);
+    // A new GPU-bound episode overrides the recent result immediately.
+    assert(!run_window(&l,38000000,34,1));
+    assert(run_window(&l,40000000,35,1));
+    assert(l.reason && !strcmp(l.reason,"trial") && !l.recent.failed_at);
+    assert(!run_window(&l,39500000,33,0));
+    assert(l.recent.failed_at && l.bypass);
+    rearm(&l);
+    // Age out history on the monotonic clock, even across a gap.
+    assert(!fg_load_tick(&l,1,l.serial+1,l.last+90000000000ull,gpu_sample));
+
     // Real improvement. Hold beyond four seconds only while it helps,
     // then wait for two good windows of GPU headroom before resuming.
     trial(&l);
@@ -103,17 +119,24 @@ static void adaptive(void) {
     trial(&l);
     assert(run_window(&l,34000000,30,0));
     assert(!run_window(&l,36500000,30,0)); // gained time but still far from 30
-    assert(l.reason && !strcmp(l.reason,"no_gain"));
+    assert(l.reason && !strcmp(l.reason,"no_gain") && !l.recent.failed_at);
     rearm(&l);
 
     assert(!run_window(&l,36000000,30,1));
     assert(run_window(&l,36000000,30,1));
     assert(!run_window(&l,34500000,29,0)); // gain below 2 ms
-    assert(l.reason && !strcmp(l.reason,"no_gain"));
+    assert(l.reason && !strcmp(l.reason,"no_gain") && l.recent.failed_at);
     rearm(&l);
+    assert(!run_window(&l,36000000,30,1));
+    assert(!run_window(&l,36000000,30,1));
+    assert(l.reason && !strcmp(l.reason,"repeat_load"));
+    // Reset on a changed cap even when a trial was suppressed.
+    assert(!fg_load_tick(&l,0,l.serial+1,l.last+33333333,gpu_sample));
+    assert(!l.recent.failed_at && !l.hold);
+    assert(!tick(&l,33333333,0));
     trial(&l);
     assert(!run_window(&l,33333333,-1,0));
-    assert(l.reason && !strcmp(l.reason,"no_sample"));
+    assert(l.reason && !strcmp(l.reason,"no_sample") && !l.recent.failed_at);
     rearm(&l);
     trial(&l);
     assert(!fg_load_tick(&l,1,l.serial+2,l.last+33333333,gpu_sample));
@@ -130,6 +153,7 @@ static void adaptive(void) {
     assert(!fg_load_tick(&l,0,l.serial+1,l.last+33333333,gpu_sample)); // changed cap
     assert(!l.last && !l.pairs && !l.hold && !l.bypass);
     assert(l.reason && !strcmp(l.reason,"ineligible"));
+    puts("PASS: repeated FG pressure, expiry and stronger GPU pressure");
     puts("PASS: adaptive interpolation load, measured gain, bypass, recovery, pause and rate changes");
 }
 

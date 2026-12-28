@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.10 replay timing, file read-ahead, recorder scheduling and adaptive FG
+
+Version 1.10 uses versionCode 16 and the 1.09 signing identity. Run the 1.09 checks including `bash dm/android/tests/run_render_checks.sh`, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`. Compare the same route on the same device after warm-up, holding the cap, display mode, resolution, upscaler, AA and power profile constant. Check original frame intervals, late generated frames, stalls and battery use separately. Host tests do not measure handheld performance.
+
+- `DM_NVN_MAPPED_POLL=0` restores the previous polling cadence. The replay worker keeps a bounded history. Mapped words with a prior scan completion get an earlier first check. Repeated notifications permit a longer first sleep. The predicate is always rechecked. In `mapped_events`, api, gpu, ordered and scan classify the observed release path of waits that encountered an unmet mapped word. Scan timeout is a subset of scan. Fast and relaxed count adjusted sleep requests.
+- Leave `DM_VK_TEX_WILLNEED` unset for bounded advice after a sampled slow upload with a major fault. Use 0 to disable it or 1 for the older full-range hint. Only idle helpers can issue automatic advice on eligible file-backed spans, up to four 128 KiB requests per frame for 120 presents. The `tex_prefetch` counters track slow faults and advice activity. A successful hint does not guarantee resident pages or shorter uploads.
+- `DM_VK_REC_FEED=0` disables the additional recorder wake opportunity. With at most one submitted GPU chunk outstanding, a sleeping recorder can be notified once earlier per submission. The normal threshold and forced wakes remain. In `rec_feed_frames`, submit lag covers enqueue to recorder handling, before ending the Vulkan command buffer. This is not GPU execution time.
+- At an eligible 30 FPS cap, adaptive FG remembers a trial with less than 2 ms source interval improvement for up to 90 seconds. A similar load can produce `repeat_load` without a history reset. A higher GPU cost, a narrower source/GPU gap or expiry permits a new trial. User settings and graphics shaders are unchanged.
+
 ### 1.09 replay, uploads and frame generation
 
 Version 1.09 uses versionCode 15 and the 1.08 signing identity. Run the 1.08 checks, `bash dm/android/tests/run_arm_replay.sh` and `bash dm/android/tests/run_upload_stripes.sh`. The host and AArch64 tests cover mapped writes without a callback, queued writes with a dependent fence, bit-exact dynamic state, mip reuse with changed input, and late completion while the window is closing.
