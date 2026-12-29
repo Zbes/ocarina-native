@@ -1,4 +1,4 @@
-name: Emulator-only startup, settings and Drive tests for 1.2
+name: Verify Ocarina Android 1.2
 on:
   push:
     branches: [ci-1.2]
@@ -75,16 +75,19 @@ jobs:
           key: ocn-0c8945bf30fc8420617b3ba3fc0e20184002480e-52493972354-1
           path: out
           fail-on-cache-miss: true
-      - name: Check clean install package with an ephemeral emulator-only certificate
+      - name: Verify offline signed app identity and Android SDK version
         run: |
           set -euo pipefail
           echo '4c99ef8c644d337e9c48f44937c45b3193a11d2b174cfbfa03f6edb17ad3272e  out/port.bin' | sha256sum -c -
           bt="$ANDROID_HOME/build-tools/36.0.0"
           mkdir delivery
           apk=delivery/ocarina-native-z-1.2.apk
-          keytool -genkeypair -alias emulator -keystore "$RUNNER_TEMP/test.p12" -storetype PKCS12 -storepass android -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Emulator test only"
-          "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.p12" --ks-pass pass:android --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$apk" out/port.bin
-          "$bt/apksigner" verify --verbose "$apk"
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.194/ocarina-native-z-1.194.apk' -o /tmp/previous.apk
+          echo '00dccbfe56039fcfee97bcfd2512d9f2120f3d8a3698c75f375dd800b852fcae  /tmp/previous.apk' | sha256sum -c -
+          javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
+          java -cp "$bt/lib/apksigner.jar:/tmp/offline" OfflineApk /tmp/previous.apk out/port.bin "$apk" ci/port.sig
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
           "$bt/aapt" dump badging "$apk" > /tmp/id
           grep -F "package: name='dev.ocarinanative.zbes' versionCode='30' versionName='1.2'" /tmp/id
           "$bt/zipalign" -P 16 -c 4 "$apk"
@@ -93,14 +96,14 @@ jobs:
           with ZipFile('out/port.bin') as a, ZipFile('delivery/ocarina-native-z-1.2.apk') as b:
               assert a.namelist()==b.namelist()
               host=b.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
-              for marker in (b'DM_VK_TEX_BULK',b'bulk_arrays=',b'DM_VK_TEX_MEDIUM',b'medium_sent=',b'DM_VK_VB_BATCH',b'vb_saved=',b'index_ms=',b'vertex_ms=',b'DM_VK_FG_CREDIT',b'clock_credit=',b'DM_ADDRESS_PICK',b'address_resume_ms=',b'DM_NVN_EVENT_RETIRE',b'event_order=',b'DM_VK_TEX_PRIME',b'prime_sent=',b'DM_VK_FG_MATCH',b'ready_short=',b'game_thread frame=', b'main_offcpu_ms=', b'DM_GAME_CLOCK', b'page_objs=', b'DM_NVN_SNAPSHOT_PAGES', b'burst_plans=', b'DM_VK_TEX_BURST', b'ctrl_even=', b'DM_VK_FG_TRIAL', b'rollbacks=', b'map_hits=', b'tex_lookup=', b'img_pending=', b'DM_VK_TEX_LOOKUP', b'history_hits=', b'DM_VK_SET_HISTORY', b'subslot=', b'adjusted_even=', b'vertex_plan frame=', b'draw_phases frame=', b'DM_VK_VERTEX_PLAN', b'DM_VK_DRAW_PHASES', b'stage_warm enabled=', b'DM_VK_STG_WARM', b'capture_fast frame=', b'DM_NVN_CAPTURE_FAST', b'fg_phase enabled=', b'DM_VK_FG_PHASE', b'fg_timing samples=', b'fg_cadence gap_1=', b'DM_VK_FG_SLACK', b'tex_small faults=', b'DM_VK_TEX_SMALL', b'sync_hitch frame=', b'fence_notify frame=', b'DM_VK_FENCE_NOTIFY', b'fg_margin samples=', b'DM_VK_FG_MARGIN', b'tex_reload eligible=', b'DM_VK_TEX_RELOAD', b'upload_groups arrays=', b'DM_VK_UPLOAD_GROUPS', b'cmd_producer frame=', b'DM_NVN_PRODUCER', b'fg_spacing samples=', b'DM_VK_FG_SPACING', b'tex_cold init_sent=', b'DM_VK_TEX_COLD', b'cmd_cache frame=', b'DM_NVN_CMD_CACHE', b'stage_reserve enabled=', b'DM_VK_STG_RESERVE', b'fg_delivery guarded=', b'DM_VK_FG_RELOCK', b'DM_VK_FG_GUARD', b'draw_run_ms=', b'target_run_ms=', b'upload_in_ms=', b'wait_in_ms=', b'fast_binds=', b'vertex_updates=', b'tex_lead early_faults=', b'DM_VK_TEX_LEAD', b'exec_ops', b'exec_slow', b'image_reuse fast=', b'tex_stage reuse=', b'stage_path=', b'gpu_room', b'gpu_recovered', b'replay_phases frame=', b'replay_peak queued_frame=', b'rt_gap frame=', b'mapped_wake frame=', b'tex_fault_watch late_probes=', b'tex_chain wide_jobs=', b'tex_ahead init_attempts=', b'mapped_multi frame=', b'hitch_slot=', b'hitch_source=', b'event_handoff frame=', b'tex_array jobs=', b'rec_pack_frames=', b'mapped_events frame=', b'tex_prefetch slow_faults=', b'rec_feed_frames=', b'repeat_load', b'fg_fence instant=', b'dynamic_reused=', b'small_chains=', b'replay_offcpu_ms=', b'poll_timeouts=', b'present_ids', b'mid_rebased=', b'real_adjusted=', b'replay_window', b'queue_peak_ms=', b'outside_offcpu_ms=', b'api_offcpu_ms='):
+              for marker in (b'DM_ADDRESS_BINS',b'address_before_ms=',b'address_long_ms=',b'DM_VK_STG_BURST',b'burst_made=',b'DM_VK_TEX_FEEDBACK',b'medium_used=',b'DM_VK_FG_HEADROOM',b'lead_hint=',b'credit_pair=',b'DM_VK_TEX_BULK',b'bulk_arrays=',b'DM_VK_TEX_MEDIUM',b'medium_sent=',b'DM_VK_VB_BATCH',b'vb_saved=',b'index_ms=',b'vertex_ms=',b'DM_VK_FG_CREDIT',b'clock_credit=',b'DM_ADDRESS_PICK',b'address_resume_ms=',b'DM_NVN_EVENT_RETIRE',b'event_order=',b'DM_VK_TEX_PRIME',b'prime_sent=',b'DM_VK_FG_MATCH',b'ready_short=',b'game_thread frame=', b'main_offcpu_ms=', b'DM_GAME_CLOCK', b'page_objs=', b'DM_NVN_SNAPSHOT_PAGES', b'burst_plans=', b'DM_VK_TEX_BURST', b'ctrl_even=', b'DM_VK_FG_TRIAL', b'rollbacks=', b'map_hits=', b'tex_lookup=', b'img_pending=', b'DM_VK_TEX_LOOKUP', b'history_hits=', b'DM_VK_SET_HISTORY', b'subslot=', b'adjusted_even=', b'vertex_plan frame=', b'draw_phases frame=', b'DM_VK_VERTEX_PLAN', b'DM_VK_DRAW_PHASES', b'stage_warm enabled=', b'DM_VK_STG_WARM', b'capture_fast frame=', b'DM_NVN_CAPTURE_FAST', b'fg_phase enabled=', b'DM_VK_FG_PHASE', b'fg_timing samples=', b'fg_cadence gap_1=', b'DM_VK_FG_SLACK', b'tex_small faults=', b'DM_VK_TEX_SMALL', b'sync_hitch frame=', b'fence_notify frame=', b'DM_VK_FENCE_NOTIFY', b'fg_margin samples=', b'DM_VK_FG_MARGIN', b'tex_reload eligible=', b'DM_VK_TEX_RELOAD', b'upload_groups arrays=', b'DM_VK_UPLOAD_GROUPS', b'cmd_producer frame=', b'DM_NVN_PRODUCER', b'fg_spacing samples=', b'DM_VK_FG_SPACING', b'tex_cold init_sent=', b'DM_VK_TEX_COLD', b'cmd_cache frame=', b'DM_NVN_CMD_CACHE', b'stage_reserve enabled=', b'DM_VK_STG_RESERVE', b'fg_delivery guarded=', b'DM_VK_FG_RELOCK', b'DM_VK_FG_GUARD', b'draw_run_ms=', b'target_run_ms=', b'upload_in_ms=', b'wait_in_ms=', b'fast_binds=', b'vertex_updates=', b'tex_lead early_faults=', b'DM_VK_TEX_LEAD', b'exec_ops', b'exec_slow', b'image_reuse fast=', b'tex_stage reuse=', b'stage_path=', b'gpu_room', b'gpu_recovered', b'replay_phases frame=', b'replay_peak queued_frame=', b'rt_gap frame=', b'mapped_wake frame=', b'tex_fault_watch late_probes=', b'tex_chain wide_jobs=', b'tex_ahead init_attempts=', b'mapped_multi frame=', b'hitch_slot=', b'hitch_source=', b'event_handoff frame=', b'tex_array jobs=', b'rec_pack_frames=', b'mapped_events frame=', b'tex_prefetch slow_faults=', b'rec_feed_frames=', b'repeat_load', b'fg_fence instant=', b'dynamic_reused=', b'small_chains=', b'replay_offcpu_ms=', b'poll_timeouts=', b'present_ids', b'mid_rebased=', b'real_adjusted=', b'replay_window', b'queue_peak_ms=', b'outside_offcpu_ms=', b'api_offcpu_ms='):
                   assert marker in host, marker
               print('PASS: 1.2 timing and CPU counters present in signed ARM64 host')
               for n in a.namelist(): assert a.read(n)==b.read(n),n
           print('PASS: every packaged file matches the tested unsigned input')
           PY
           (cd delivery && sha256sum ocarina-native-z-1.2.apk | tee SHA256SUMS)
-      - name: Test clean install and same-version reinstall on Android 14
+      - name: Test the signed release on Android 14
         run: |
           set -eu
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
@@ -183,8 +186,47 @@ jobs:
           adb push /tmp/game-clock /data/local/tmp/game-clock
           adb shell chmod 755 /data/local/tmp/game-clock
           timeout 15 adb shell /data/local/tmp/game-clock
-          timeout 550 python3 -u ci/upgrade.py delivery/ocarina-native-z-1.2.apk || { timeout 8 adb logcat -b crash -d; timeout 8 adb shell dumpsys window | grep mCurrentFocus; exit 1; }
+          timeout 550 python3 -u ci/upgrade.py delivery/ocarina-native-z-1.2.apk /tmp/previous.apk || { timeout 8 adb logcat -b crash -d; timeout 8 adb shell dumpsys window | grep mCurrentFocus; exit 1; }
           bash ci/widget.sh
+      - name: Inspect emulator screens (no game files)
+        if: always()
+        run: |
+          # ImageIO is already available for the Android build. Emit small JPEG
+          # chunks so the job log never contains full-resolution emulator dumps.
+          cat > /tmp/Preview.java <<'JAVA'
+          import java.awt.*;
+          import java.awt.image.BufferedImage;
+          import java.io.*;
+          import java.util.Base64;
+          import javax.imageio.ImageIO;
+          class Preview {
+              public static void main(String[] args) throws Exception {
+                  for (String label : args) {
+                      File file = new File("/tmp/" + label + ".png");
+                      if (!file.isFile() || file.length() == 0) continue;
+                      BufferedImage image = ImageIO.read(file);
+                      double scale = 840.0 / Math.max(image.getWidth(), image.getHeight());
+                      int w = (int)Math.round(image.getWidth()*scale), h = (int)Math.round(image.getHeight()*scale);
+                      BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+                      Graphics2D g = out.createGraphics();
+                      g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                      g.drawImage(image, 0, 0, w, h, null);
+                      g.dispose();
+                      ByteArrayOutputStream jpg = new ByteArrayOutputStream();
+                      ImageIO.write(out, "jpg", jpg);
+                      String data = Base64.getEncoder().encodeToString(jpg.toByteArray());
+                      for (int i=0; i<data.length(); i+=2400)
+                          System.out.println("PREVIEW_" + label + "=" + data.substring(i, Math.min(i+2400, data.length())));
+                  }
+              }
+          }
+          JAVA
+          java -Djava.awt.headless=true /tmp/Preview.java widget appinfo home settings setup update
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-ocarina-1.2
+          path: delivery
+          retention-days: 10
   drive:
     if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
     runs-on: ubuntu-24.04
@@ -198,16 +240,34 @@ jobs:
           key: ocn-0c8945bf30fc8420617b3ba3fc0e20184002480e-52493972354-1
           path: out
           fail-on-cache-miss: true
-      - name: Prepare ephemeral emulator-only test package
+      - name: Verify offline signed app identity and Android SDK version
         run: |
           set -euo pipefail
           echo '4c99ef8c644d337e9c48f44937c45b3193a11d2b174cfbfa03f6edb17ad3272e  out/port.bin' | sha256sum -c -
           bt="$ANDROID_HOME/build-tools/36.0.0"
           mkdir delivery
           apk=delivery/ocarina-native-z-1.2.apk
-          keytool -genkeypair -alias emulator -keystore "$RUNNER_TEMP/test.p12" -storetype PKCS12 -storepass android -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Emulator test only"
-          "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.p12" --ks-pass pass:android --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$apk" out/port.bin
-          "$bt/apksigner" verify --verbose "$apk"
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.194/ocarina-native-z-1.194.apk' -o /tmp/previous.apk
+          echo '00dccbfe56039fcfee97bcfd2512d9f2120f3d8a3698c75f375dd800b852fcae  /tmp/previous.apk' | sha256sum -c -
+          javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
+          java -cp "$bt/lib/apksigner.jar:/tmp/offline" OfflineApk /tmp/previous.apk out/port.bin "$apk" ci/port.sig
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging "$apk" > /tmp/id
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='30' versionName='1.2'" /tmp/id
+          "$bt/zipalign" -P 16 -c 4 "$apk"
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile('out/port.bin') as a, ZipFile('delivery/ocarina-native-z-1.2.apk') as b:
+              assert a.namelist()==b.namelist()
+              host=b.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
+              for marker in (b'DM_ADDRESS_BINS',b'address_before_ms=',b'address_long_ms=',b'DM_VK_STG_BURST',b'burst_made=',b'DM_VK_TEX_FEEDBACK',b'medium_used=',b'DM_VK_FG_HEADROOM',b'lead_hint=',b'credit_pair=',b'DM_VK_TEX_BULK',b'bulk_arrays=',b'DM_VK_TEX_MEDIUM',b'medium_sent=',b'DM_VK_VB_BATCH',b'vb_saved=',b'index_ms=',b'vertex_ms=',b'DM_VK_FG_CREDIT',b'clock_credit=',b'DM_ADDRESS_PICK',b'address_resume_ms=',b'DM_NVN_EVENT_RETIRE',b'event_order=',b'DM_VK_TEX_PRIME',b'prime_sent=',b'DM_VK_FG_MATCH',b'ready_short=',b'game_thread frame=', b'main_offcpu_ms=', b'DM_GAME_CLOCK', b'page_objs=', b'DM_NVN_SNAPSHOT_PAGES', b'burst_plans=', b'DM_VK_TEX_BURST', b'ctrl_even=', b'DM_VK_FG_TRIAL', b'rollbacks=', b'map_hits=', b'tex_lookup=', b'img_pending=', b'DM_VK_TEX_LOOKUP', b'history_hits=', b'DM_VK_SET_HISTORY', b'subslot=', b'adjusted_even=', b'vertex_plan frame=', b'draw_phases frame=', b'DM_VK_VERTEX_PLAN', b'DM_VK_DRAW_PHASES', b'stage_warm enabled=', b'DM_VK_STG_WARM', b'capture_fast frame=', b'DM_NVN_CAPTURE_FAST', b'fg_phase enabled=', b'DM_VK_FG_PHASE', b'fg_timing samples=', b'fg_cadence gap_1=', b'DM_VK_FG_SLACK', b'tex_small faults=', b'DM_VK_TEX_SMALL', b'sync_hitch frame=', b'fence_notify frame=', b'DM_VK_FENCE_NOTIFY', b'fg_margin samples=', b'DM_VK_FG_MARGIN', b'tex_reload eligible=', b'DM_VK_TEX_RELOAD', b'upload_groups arrays=', b'DM_VK_UPLOAD_GROUPS', b'cmd_producer frame=', b'DM_NVN_PRODUCER', b'fg_spacing samples=', b'DM_VK_FG_SPACING', b'tex_cold init_sent=', b'DM_VK_TEX_COLD', b'cmd_cache frame=', b'DM_NVN_CMD_CACHE', b'stage_reserve enabled=', b'DM_VK_STG_RESERVE', b'fg_delivery guarded=', b'DM_VK_FG_RELOCK', b'DM_VK_FG_GUARD', b'draw_run_ms=', b'target_run_ms=', b'upload_in_ms=', b'wait_in_ms=', b'fast_binds=', b'vertex_updates=', b'tex_lead early_faults=', b'DM_VK_TEX_LEAD', b'exec_ops', b'exec_slow', b'image_reuse fast=', b'tex_stage reuse=', b'stage_path=', b'gpu_room', b'gpu_recovered', b'replay_phases frame=', b'replay_peak queued_frame=', b'rt_gap frame=', b'mapped_wake frame=', b'tex_fault_watch late_probes=', b'tex_chain wide_jobs=', b'tex_ahead init_attempts=', b'mapped_multi frame=', b'hitch_slot=', b'hitch_source=', b'event_handoff frame=', b'tex_array jobs=', b'rec_pack_frames=', b'mapped_events frame=', b'tex_prefetch slow_faults=', b'rec_feed_frames=', b'repeat_load', b'fg_fence instant=', b'dynamic_reused=', b'small_chains=', b'replay_offcpu_ms=', b'poll_timeouts=', b'present_ids', b'mid_rebased=', b'real_adjusted=', b'replay_window', b'queue_peak_ms=', b'outside_offcpu_ms=', b'api_offcpu_ms='):
+                  assert marker in host, marker
+              print('PASS: 1.2 timing and CPU counters present in signed ARM64 host')
+              for n in a.namelist(): assert a.read(n)==b.read(n),n
+          print('PASS: every packaged file matches the tested unsigned input')
+          PY
+          (cd delivery && sha256sum ocarina-native-z-1.2.apk | tee SHA256SUMS)
       - name: Exercise Drive share and local fallback on Android 14
         run: |
           set -eu
