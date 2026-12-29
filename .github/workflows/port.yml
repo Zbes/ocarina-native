@@ -30,7 +30,11 @@ jobs:
       - name: Python modules the packing script imports
         run: python -m pip install lz4 capstone fonttools zbic
       - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends spirv-tools glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user > /dev/null && spirv-opt --version
+        run: |
+          opts=(-o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+          sudo timeout 180 apt-get "${opts[@]}" update -qq
+          sudo timeout 240 apt-get "${opts[@]}" install -y -qq --no-install-recommends spirv-tools glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          spirv-opt --version
       - name: Validate 1.192 main CPU accounting, snapshot pages, mip scheduling and FG feedback on host and ARM64
         run: CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh
       - name: Test ARM64 index and texture paths, descriptor logic and prewarm policy
