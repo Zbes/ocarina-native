@@ -28,9 +28,7 @@ final class UpdateRelease {
         // digit is the patch level, and the next milestone is labelled 1.2.
         if (version.matches("1\\.19[1-9]")) version = "1.19." + version.charAt(4);
         if (version.equals("1.2") || version.startsWith("1.2.")) version = "1.20" + version.substring(3);
-        if (version.startsWith("1.") && version.length() >= 3 && version.charAt(2) >= '3'
-                && (version.length() == 3 || version.charAt(3) == '.'))
-            version = version.substring(0, 3) + "0" + version.substring(3);
+        if (version.equals("1.3") || version.startsWith("1.3.")) version = "1.30" + version.substring(3);
         String[] parts = version.split("\\.");
         int[] n = new int[3];
         for (int i = 0; i < parts.length; ++i) n[i] = Integer.parseInt(parts[i]);
