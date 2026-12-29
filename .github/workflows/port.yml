@@ -1,0 +1,75 @@
+name: Unpublish previous Ocarina Android test builds
+on:
+  push:
+    branches: ['archive-tests-1.2']
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  retire:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Verify latest public APK and preserve tags and test builds as drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, hashlib, time
+          base='repos/Zbes/ocarina-native/'
+          src='27344008bdfb44d611a1f0fbd2b54900927e0549'
+          expected=[[498683581,"0.3"],[498737155,"0.4"],[499095979,"0.5"],[499138792,"0.6"],[499164677,"0.7"],[499186595,"0.8"],[499212774,"0.9"],[499270770,"1.0"],[500501577,"1.05"],[500579806,"1.06"],[500616486,"1.07"],[500731489,"1.08"],[500791285,"1.09"],[500840958,"1.10"],[500917418,"1.11"],[500960392,"1.12"],[501001916,"1.13"],[501040079,"1.14"],[501686022,"1.15"],[501723890,"1.16"],[501796295,"1.17"],[501872784,"1.18"],[501904868,"1.19"],[501929634,"1.191"],[501962905,"1.192"],[502009072,"1.193"],[502141853,"1.194"]]
+          digest='bc7c53b642eaf6a5d3cd6e06aa76affd9366727c92734da225b6413daa266bb0'
+          def api(p,*args):
+              return json.loads(subprocess.check_output(['gh','api',base+p,*args]))
+          def pages(p):
+              return [v for page in api(p+'?per_page=100','--paginate','--slurp') for v in page]
+          def tags():
+              return {v['name']:v['commit']['sha'] for v in pages('tags')}
+          def check_live():
+              assert api('git/ref/heads/main')['object']['sha']==src
+              assert api('git/ref/tags/1.2')['object']['sha']==src
+              latest=api('releases/latest')
+              assert latest['tag_name']=='1.2' and not latest['draft'] and not latest['prerelease']
+              a,=latest['assets']
+              assert a['digest']=='sha256:'+digest and a['state']=='uploaded'
+              assert a['browser_download_url']=='https://github.com/Zbes/ocarina-native/releases/download/1.2/ocarina-native-z-1.2.apk'
+          for run,sha in [(52506614830,'900e3e3c91c84f92cbffb33d7d79c436070e5904'),(52506603211,'402f29cdfa1a99fc9c48fa5dc672f061242c0fc1')]:
+              check=api('actions/runs/'+str(run))
+              assert check['conclusion']=='success' and check['head_sha']==sha
+          check_live()
+          subprocess.run(['curl','-fsSL','--max-time','180','--retry','3','https://github.com/Zbes/ocarina-native/releases/download/1.2/ocarina-native-z-1.2.apk','-o','/tmp/release.apk'],check=True)
+          with open('/tmp/release.apk','rb') as apk: assert hashlib.file_digest(apk,'sha256').hexdigest()==digest
+          before=tags()
+          all_releases={r['id']:r for r in pages('releases')}
+          assert len(expected)==len(set(t for i,t in expected))==27
+          def identify(row,i,t):
+              assert t!='1.2' and row['id']==i and row['tag_name']==t and t in before,(i,t,row.get('tag_name'))
+              assert row['name']=='Ocarina Android '+t and not row.get('immutable')
+              assert row['author']['login']=='github-actions[bot]'
+              asset,=row['assets']
+              assert asset['name']=='ocarina-native-z-'+t+'.apk' and asset['state']=='uploaded'
+              return asset['id'],asset['size'],asset.get('digest')
+          saved={i:identify(all_releases[i],i,t) for i,t in expected}
+          for i,t in expected:
+              if all_releases[i]['draft']: continue
+              updated=api('releases/'+str(i),'-X','PATCH','-F','draft=true')
+              assert updated['draft'] and identify(updated,i,t)==saved[i]
+              print('Draft with APK retained',t,flush=True)
+              time.sleep(1.1)
+          for attempt in range(8):
+              after={r['id']:r for r in pages('releases')}
+              if all(after[i]['draft'] for i,t in expected): break
+              time.sleep(3)
+          assert [r['tag_name'] for r in after.values() if not r['draft']]==['1.2']
+          for i,t in expected:
+              assert after[i]['draft'] and identify(after[i],i,t)==saved[i]
+          assert tags()==before
+          check_live()
+          print('PASS: only 1.2 public, 27 test releases and APKs retained in drafts, all tag commits unchanged')
+          PY
