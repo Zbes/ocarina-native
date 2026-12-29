@@ -84,16 +84,17 @@ typedef struct {
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
     unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
     unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
+    unsigned ready_short, ready_skip;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
-// Only eligible two-slot midpoints enter this trial. A block of withheld
-// hints is the baseline for a short block of adjusted presentations.
+// Only eligible two-slot midpoints enter this trial. Compare withheld
+// hints with adjusted presentations, using the same eligibility checks.
 enum { FG_TRIAL_N = 12, FG_TRIAL_LIMIT = 16 };
 typedef struct {
     uint64_t start, until;
     uint32_t epoch, pending;
-    unsigned controls, baseline, attempts, seen, even, short_first;
+    unsigned controls, baseline, attempts, seen, even, short_first, opportunities;
 } fg_trial;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
@@ -104,7 +105,8 @@ typedef struct {
     uint64_t margin_ns, wake_at;
     unsigned pressure, reserve_ns;
     int phase_on, phase_bias;
-    int trial_on;
+    int trial_on, match_on;
+    uint64_t mid_start, ready_cost, ready_at;
     fg_trial trial;
 } fg_tracker;
 
@@ -157,7 +159,13 @@ static inline int fg_trial_hint(fg_tracker *t, uint64_t now) {
         q->start = now;
     }
     q->pending = q->epoch;
-    if (q->controls < FG_TRIAL_N) return 0;
+    if (q->controls < FG_TRIAL_N) {
+        // Group nearby observations so that a scene change is less likely
+        // to put the entire baseline in a different load regime. Never
+        // advance more candidates than we have actual baseline reports.
+        if (!t->match_on || (q->opportunities++ / 4u) % 2u == 0 ||
+            q->attempts >= q->controls) return 0;
+    }
     ++q->attempts;
     return 1;
 }
@@ -236,6 +244,7 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
 static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
                                     uint64_t now, uint64_t r) {
     t->trial.pending = 0;
+    t->mid_start = t->match_on && t->trial_on && t->phase_on ? now : 0;
     if (!t->phase_on || t->phase_bias != 2 || t->guarded || t->suspect ||
         r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
         now-t->latest > 16*r) return mid;
@@ -254,11 +263,25 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
         ++t->count.phase_low;
         return mid;
     }
+    // If the previous midpoint fence suggests the full hint would ask
+    // for an image before it can finish, halve the hint or leave it out.
+    // Do this *before* selecting controls. No change to original deadlines.
+    int shorter = 0;
+    if (normal && t->mid_start && t->ready_at && t->ready_at <= now &&
+        now-t->ready_at <= 8*r && mid-now-advance < t->ready_cost) {
+        advance = r/8;
+        if (mid-now-advance < t->ready_cost) {
+            ++t->count.ready_skip;
+            return mid;
+        }
+        shorter = 1;
+    }
     if (normal && t->trial_on && !fg_trial_hint(t, now)) {
         ++t->count.held;
         return mid;
     }
     t->count.phase_trim += normal;
+    t->count.ready_short += shorter;
     ++t->count.phase_mid;
     return mid-advance;
 }
@@ -370,8 +393,20 @@ static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t d
                                      uint64_t now, uint64_t mid, uint64_t target, uint64_t r,
                                      int margin) {
     t->wake_at = 0;
+    uint64_t start = t->mid_start;
+    t->mid_start = 0;
     if (!mid || !done || done > now || r < 8150000 || r > 8500000 ||
         target <= mid || target-mid != 2*r) return acquire;
+    // Reuse the existing completion timestamp. Follow queue/GPU pressure
+    // immediately and relax over a few frames after an isolated slow pair.
+    if (start && done > start) {
+        uint64_t cost = done-start;
+        if (cost > 2*r) cost = 2*r;
+        if (t->ready_at && start >= t->ready_at && start-t->ready_at <= 8*r &&
+            cost < t->ready_cost) cost = (cost + 3*t->ready_cost)/4;
+        t->ready_cost = cost;
+        t->ready_at = done;
+    }
     ++t->count.samples;
     t->count.late_ready += done > mid;
     if (!t->spacing || !t->latest || t->latest > now || now-t->latest > 16*r ||

@@ -60,6 +60,9 @@ typedef struct thr {
     pthread_t pt; pthread_cond_t cv;
     // Current wait: kind 0=none 1=lock 2=condition 3=address 4=synchronization object
     int wkind, woke; uint64_t waddr, wkey; uint32_t wtag; int64_t wres;
+#if defined(__ANDROID__)
+    int track_address; // Only while the main thread blocks, protected by G.
+#endif
     _Atomic int sleeping;      // inside SleepThread's timed sleep (not runnable; used by dm_yield_to_core_peers)
     int yield_pending;         // this caller woke a higher-priority thread pinned to its core: hand off before returning to guest code
     _Atomic uint64_t gave;     // how often this thread has given its core up: a guest wait, a sleep, a yield to any thread, a native wait, a service request, a pause, its exit (gave_core)
@@ -321,17 +324,26 @@ static void wake_defer(thr_t *t) {   // holding G (released while it waits)
         break;
     }
 }
-static void wake(thr_t *t, int64_t res) {
-    wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
-    note_runnable(t);
-    defer_note(t);
-}
 #if defined(__ANDROID__)
 #include "game_clock.h"
 static gc_source g_guest_clock;
 static __thread int g_clock_owner;
 int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
 #endif
+#include "address_pick.h"
+static int g_address_pick;
+static void wake_unlinked(thr_t *t, int64_t res) {
+#if defined(__ANDROID__)
+    if (t->track_address && t->wkind == 3) gc_signal(&g_guest_clock, gc_time_ns(CLOCK_MONOTONIC));
+#endif
+    t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
+    note_runnable(t);
+    defer_note(t);
+}
+static void wake(thr_t *t, int64_t res) {
+    wait_unlink(t);
+    wake_unlinked(t, res);
+}
 
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
@@ -360,9 +372,11 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
 static int64_t block(thr_t *t, int kind, int64_t ns) {
 #if defined(__ANDROID__)
     if (g_clock_owner && ns != 0) {
+        t->track_address = kind == 3;
         gc_enter(&g_guest_clock, (unsigned)kind, gc_time_ns(CLOCK_MONOTONIC));
         int64_t result = block_inner(t, kind, ns);
-        gc_leave(&g_guest_clock, gc_time_ns(CLOCK_MONOTONIC));
+        gc_finish(&g_guest_clock, gc_time_ns(CLOCK_MONOTONIC), result == R_TIMEOUT);
+        t->track_address = 0;
         return result;
     }
 #endif
@@ -654,6 +668,8 @@ uint32_t svc_thread_main_init(void) {
     guest_thread_set_id(t->id);   // main.c ran guest_thread_init before this, and no guest code has run yet
     pthread_setname_np("0x1001 main thread");
 #if defined(__ANDROID__)
+    const char *pick_mode = getenv("DM_ADDRESS_PICK");
+    g_address_pick = !pick_mode || *pick_mode != '0';
     const char *profile_main = getenv("DM_GAME_CLOCK");
     clockid_t main_id;
     if ((!profile_main || *profile_main != '0') &&
@@ -1373,7 +1389,16 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int cnt = (int)regs[3];
         pthread_mutex_lock(&G);
-        int nw = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+        // G keeps the link valid across the value check. Do not unlink
+        // until after a successful update, including the type-2 count rule.
+        address_pick first = {0};
+        int nw = 0;
+        if (g_address_pick) {
+            first = address_select(&g_wait, addr);
+            nw = first.count;
+        } else {
+            for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+        }
         int64_t r = 0;
         if (type != 0) {
             int32_t nv = val + 1;
@@ -1386,8 +1411,16 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             uint32_t e = (uint32_t)val;
             if (!cas32(addr, &e, (uint32_t)nv)) r = R_BAD_STATE;
         }
-        if (!r) { int n = 0;
-            for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(3, addr)); n++) wake(w, 0); }
+        if (!r && g_address_pick) {
+            int left = cnt > 0 && cnt < nw ? cnt : nw;
+            while (first.link && left > 0) {
+                wake_unlinked(address_remove(first), 0);
+                if (--left) first = address_select(&g_wait, addr);
+            }
+        } else if (!r) {
+            int n = 0;
+            for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(3, addr)); n++) wake(w, 0);
+        }
         pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; return 1;
     }

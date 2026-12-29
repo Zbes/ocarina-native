@@ -388,7 +388,64 @@ static void check_trial_limits(void) {
     puts("PASS: matched 120 Hz control and adjusted observations, cooldown, sparse reports and rollback");
 }
 
+static void check_local_controls(void) {
+    const uint64_t t=1000000000, r=8333332;
+    for (unsigned win=0;win<2;win++) {
+        fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1};
+        for (unsigned i=0;i<24;i++) {
+            uint64_t at=t+i*4*r;
+            int hint=fg_trial_hint(&h,at);
+            assert(hint==(int)((i/4)%2));
+            fg_present_record m={.trial_epoch=h.trial.pending,.original=hint ? at : 0};
+            h.latest=at+r;
+            int even=i%4 < (hint && win ? 3u : 2u);
+            fg_trial_score(&h,&m,even ? 2 : 3,even ? 2 : 1);
+        }
+        assert(h.count.ctrl_n==12 && h.count.ctrl_even==6);
+        assert(h.count.trial_n==12 && h.count.trial_even==(win ? 9u : 6u));
+        assert(h.count.rollbacks==1-win && !h.trial.start);
+        if (!win) assert(h.trial.until==h.latest+8000000000ull);
+    }
+    // Missed and delayed controls must not lead to speculative bursts.
+    fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1};
+    for (unsigned i=0;i<12;i++) assert(!fg_trial_hint(&h,t+i*4*r));
+    assert(!h.trial.attempts);
+    fg_present_record m={.trial_epoch=h.trial.pending};
+    h.latest=t+48*r;
+    fg_trial_score(&h,&m,3,1);
+    assert(fg_trial_hint(&h,h.latest));
+    assert(!fg_trial_hint(&h,h.latest+4*r));
+    puts("PASS: interleaved 120 Hz controls, gain threshold, late reports and no-gain cooldown");
+}
+
+static void check_mid_ready(void) {
+    const uint64_t r=8320000, t=1000000000, now=t+r/2, mid=now+r;
+    for (unsigned i=0;i<5;i++) {
+        fg_tracker h={.phase_on=1,.phase_bias=2,.trial_on=1,.match_on=i!=4,.latest=t};
+        h.slot[0]=(fg_present_record){.id=0,.seen=1,.kind=FG_REAL,.target=t-r/2,
+                                     .original=t-r/2,.actual=t};
+        h.trial=(fg_trial){.epoch=1,.start=t,.controls=FG_TRIAL_N};
+        uint64_t start=t-(i==3 ? 12 : 3)*r;
+        uint64_t cost=i==0 ? 3*r/4 : i==1 ? 7*r/8 : r;
+        h.mid_start=start;
+        assert(fg_space_real(&h,start,start+cost,start+cost,start+r,start+3*r,r,1)==start);
+        assert(!h.mid_start && h.ready_cost==cost && h.ready_at==start+cost);
+        uint64_t hint=fg_phase_mid(&h,1,mid,now,r);
+        uint64_t advance=i==2 ? 0 : i==1 ? r/8 : r/4;
+        assert(hint==mid-advance && hint>=now+r/2);
+        assert(h.count.ready_short==(i==1) && h.count.ready_skip==(i==2));
+        assert(h.trial.attempts==(i!=2) && h.trial.pending==(i!=2));
+        fg_track_mid(&h,1,hint,mid);
+        assert(fg_mid_clock(&h.slot[1])==mid && !h.trial.pending);
+        fg_relock(&h);
+        assert(!h.ready_cost && !h.ready_at && !h.mid_start);
+    }
+    puts("PASS: late midpoint fence shortens or suppresses hints without delaying originals");
+}
+
 int main(void) {
+    check_local_controls();
+    check_mid_ready();
     check_phase_trial(5,0,1,0);
     check_phase_trial(8,8,0,0);
     check_phase_trial(4,9,0,1);

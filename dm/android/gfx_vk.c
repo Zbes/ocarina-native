@@ -2338,6 +2338,9 @@ static int g_small_enabled;   // replay only
 static unsigned g_small_faults, g_small_arms;
 static _Atomic uint64_t g_small_next, g_small_until;
 static _Atomic unsigned g_small_init, g_small_replay, g_small_kib, g_small_span_skip, g_small_matches, g_small_busy;
+static _Atomic int g_prime_enabled;
+static _Atomic uint64_t g_prime_next;
+static _Atomic unsigned g_prime_attempts, g_prime_sent;
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
 
 static int up_tex_cold(const tex_t *t) {
@@ -2357,21 +2360,22 @@ static int up_replay_ticket(uint64_t frame, int cold) {
     return 1;
 }
 // Keep file advice on the existing nonblocking path. A small mip chain
-// can use one shared slot before falling back to the ordinary policy.
+// can use a reserved initialization ticket or one shared slot before
+// falling back to the ordinary policy.
 // It never takes one of the dedicated large array slots.
 enum { UP_PREP_REGULAR = 1, UP_PREP_SMALL };
 static int up_prepare_file(const tex_t *t, up_file_hint *h, uint64_t frame,
-                           int cold, int init, uint64_t until) {
+                           int cold, int init, uint64_t until, int prime) {
     int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
     unsigned priority = cold ? up_reload_width(t->L.size,
         atomic_load_explicit(&g_reload_enabled, memory_order_relaxed),
         atomic_load_explicit(&g_reload_pressure, memory_order_relaxed), wide, frame,
         atomic_load_explicit(&g_reload_until, memory_order_relaxed)) : 0;
-    int small = up_small_range(t->L.size) && t->has_layout && t->d.target == 1 &&
+    int small = prime || (up_small_range(t->L.size) && t->has_layout && t->d.target == 1 &&
         t->d.samples <= 1 && t->d.levels >= 2 && t->d.levels <= UP_MIP_LIMIT &&
         up_small_ticket(&g_small_next, frame,
                         atomic_load_explicit(&g_small_until, memory_order_relaxed),
-                        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
+                        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed)));
     if (small) {
         priority = 2;   // full aligned pages, up to 256 KiB
     } else if (priority) {
@@ -2482,10 +2486,11 @@ static void upload_stat(void) {
         atomic_exchange(&g_reload_eligible, 0), atomic_exchange(&g_reload_budget_skip, 0),
         atomic_exchange(&g_reload_span_skip, 0), atomic_exchange(&g_reload_widened, 0),
         atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
-    LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u",
+    LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u prime_attempts=%u prime_sent=%u",
         g_small_faults, g_small_arms, atomic_exchange(&g_small_init, 0), atomic_exchange(&g_small_replay, 0),
         atomic_exchange(&g_small_matches, 0), atomic_exchange(&g_small_busy, 0),
-        atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0));
+        atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0),
+        atomic_exchange(&g_prime_attempts, 0), atomic_exchange(&g_prime_sent, 0));
     g_small_faults = g_small_arms = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
@@ -2652,6 +2657,9 @@ static void tex_willneed(const tex_t *t) {
         const char *reload = getenv("DM_VK_TEX_RELOAD");
         const char *small = getenv("DM_VK_TEX_SMALL");
         g_small_enabled = g_ahead_enabled && g_lead_enabled && (!small || strcmp(small, "0"));
+        const char *prime = getenv("DM_VK_TEX_PRIME");
+        atomic_store_explicit(&g_prime_enabled, g_small_enabled && (!prime || strcmp(prime, "0")),
+                              memory_order_relaxed);
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
                               (!cold || strcmp(cold, "0")), memory_order_relaxed);
@@ -2667,7 +2675,7 @@ static void tex_willneed(const tex_t *t) {
             t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
         int cold = up_tex_cold(t);
         up_file_hint h = {0};
-        int prep = up_prepare_file(t, &h, frame, cold, 0, 0);
+        int prep = up_prepare_file(t, &h, frame, cold, 0, 0, 0);
         if (!prep) return;
         int result = g_ahead_enabled ? up_hint_submit(h, frame, 0) : up_hint_offer(h);
         if (prep == UP_PREP_SMALL) up_small_result(result, 0, h.bytes);
@@ -3200,17 +3208,26 @@ void mtl_tex_init(const tex_t *t) {
     uint64_t until = atomic_load_explicit(&g_ahead_until, memory_order_relaxed);
     int cold = up_tex_cold(t);
     if (cold) until = UINT64_MAX;   // local only, no general fault window
-    if (!until || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_HINT_MIN ||
+    int prime_on = atomic_load_explicit(&g_prime_enabled, memory_order_relaxed);
+    if ((!until && !prime_on) || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_HINT_MIN ||
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
+    // Limit cold advice to the long, single-sample 2D mip chains that
+    // can miss a page on first use. Preserve the existing shared budget.
+    int prime = prime_on && t->d.target == 1 && t->d.samples <= 1 &&
+        up_prime_ticket(&g_prime_next, frame, t->L.size, t->d.levels,
+                        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
+    if (!until && !prime) return;
+    if (prime) atomic_fetch_add(&g_prime_attempts, 1);
     up_file_hint h = {0};
-    int prep = up_prepare_file(t, &h, frame, cold, 1, until);
+    int prep = up_prepare_file(t, &h, frame, cold, 1, until, prime);
     if (!prep) return;
     int result = up_hint_submit(h, frame, 1);
     if (prep == UP_PREP_SMALL) up_small_result(result, 1, h.bytes);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
+        if (prime) atomic_fetch_add(&g_prime_sent, 1);
         if (!cold && prep != UP_PREP_SMALL && h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
         atomic_fetch_add(&g_ahead_queued, 1);
         atomic_fetch_add(&g_ahead_kib, (unsigned)(h.bytes >> 10));

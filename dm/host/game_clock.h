@@ -1,5 +1,6 @@
-// Guest main-thread accounting, sampled once per game frame. Only the main
-// guest writes this state. The presenter never acquires the scheduler lock.
+// Guest main-thread accounting, sampled once per game frame. The main guest and
+// its address signaller serialize wait updates under the scheduler lock.
+// The presenter never acquires that lock.
 #pragma once
 #include <stdatomic.h>
 #include <stdint.h>
@@ -12,12 +13,15 @@ typedef struct {
     _Atomic clockid_t clock;
     _Atomic uint64_t owner, start, total[GC_WAITS];
     _Atomic unsigned kind;
+    _Atomic uint64_t signal_at, after_signal, signals, timeouts;
 } gc_source;
 typedef struct {
     uint64_t owner, wall, cpu, wait[GC_WAITS];
+    uint64_t after_signal, signals, timeouts;
 } gc_point;
 typedef struct {
     uint64_t wall, cpu, offcpu, wait[GC_WAITS], slow_cpu, slow_off;
+    uint64_t after_signal, signals, timeouts, slow_address;
     unsigned n, slow, missed, cpu_over;
 } gc_stats;
 typedef struct {
@@ -34,6 +38,7 @@ static inline void gc_open(gc_source *s, clockid_t id) {
     s->clock = id;
     for (int i=0; i<GC_WAITS; ++i) s->total[i] = 0;
     s->start = 0;
+    s->signal_at = s->after_signal = s->signals = s->timeouts = 0;
     s->live = 1;
     ++s->seq;
 }
@@ -48,15 +53,28 @@ static inline void gc_enter(gc_source *s, unsigned kind, uint64_t at) {
     s->start = at;
     ++s->seq;
 }
-static inline void gc_leave(gc_source *s, uint64_t at) {
+// Mark the instant the address wait is satisfied. Time until return
+// includes scheduling, reacquiring the lock and priority handoff.
+static inline void gc_signal(gc_source *s, uint64_t at) {
+    if (!s->start || s->kind != 3 || s->signal_at || at < s->start) return;
+    ++s->seq;
+    s->signal_at = at;
+    ++s->signals;
+    ++s->seq;
+}
+static inline void gc_finish(gc_source *s, uint64_t at, int timed_out) {
     ++s->seq;
     uint64_t start = s->start;
     unsigned k = s->kind;
     if (start && at >= start && k && k <= GC_WAITS)
         s->total[k-1] += at - start;
+    if (s->signal_at && at >= s->signal_at) s->after_signal += at - s->signal_at;
+    if (timed_out && k == 3) ++s->timeouts;
+    s->signal_at = 0;
     s->start = 0;
     ++s->seq;
 }
+static inline void gc_leave(gc_source *s, uint64_t at) { gc_finish(s, at, 0); }
 static inline uint64_t gc_time_ns(clockid_t id) {
     struct timespec ts;
     if (clock_gettime(id, &ts) != 0) return 0;
@@ -73,9 +91,14 @@ static inline int gc_read(gc_source *s, gc_point *out) {
         for (int i=0; i<GC_WAITS; ++i) p.wait[i] = s->total[i];
         uint64_t start = s->start;
         unsigned k = s->kind;
+        uint64_t signal_at = s->signal_at;
+        p.after_signal = s->after_signal;
+        p.signals = s->signals;
+        p.timeouts = s->timeouts;
         if (seq != s->seq || !p.wall || !p.cpu) continue;
         // Split an ongoing wait at the sampling boundary, once per interval.
         if (start && start < p.wall && k && k <= GC_WAITS) p.wait[k-1] += p.wall-start;
+        if (signal_at && signal_at < p.wall) p.after_signal += p.wall-signal_at;
         *out = p;
         return 1;
     }
@@ -98,13 +121,19 @@ static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t ep
         remaining -= p.wait[i]-a.wait[i];
     }
     // Clock reads are not simultaneous. Tolerate sub-millisecond skew only.
+    if (p.after_signal < a.after_signal || p.after_signal-a.after_signal > p.wait[2]-a.wait[2] ||
+        p.signals < a.signals || p.timeouts < a.timeouts) { ++s->missed; return; }
     if (cpu > wall + 500000) { ++s->missed; return; }
     if (cpu > wall) cpu = wall;
     for (int i=0; i<GC_WAITS; ++i) s->wait[i] += p.wait[i]-a.wait[i];
+    s->after_signal += p.after_signal-a.after_signal;
+    s->signals += p.signals-a.signals;
+    s->timeouts += p.timeouts-a.timeouts;
     ++s->n;
     s->wall += wall; s->cpu += cpu; s->offcpu += wall-cpu;
     s->cpu_over += cpu > 33333333;
     if (wall > 37500000) {
+        s->slow_address += p.wait[2]-a.wait[2];
         ++s->slow; s->slow_cpu += cpu; s->slow_off += wall-cpu;
     }
 }

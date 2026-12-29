@@ -48,6 +48,16 @@ static inline int up_small_ticket(_Atomic uint64_t *next, uint64_t frame,
         next, &old, frame + 1, memory_order_relaxed, memory_order_relaxed);
 }
 
+// A long mip chain just above one read-ahead window can stall before a
+// fault burst arms the shared ticket. Reserve one attempt on initialization
+// alone. Never let replay consume it, and charge even a missed file lookup.
+static inline int up_prime_ticket(_Atomic uint64_t *next, uint64_t frame,
+                                  uint64_t bytes, unsigned levels, int pressure) {
+    return bytes >= UP_HINT_LIMIT && bytes <= UP_SMALL_MAX &&
+           levels >= 8 && levels <= UP_MIP_LIMIT &&
+           up_small_ticket(next, frame, UINT64_MAX, pressure);
+}
+
 // Initial coverage for large block-linear 2D arrays, before any fault
 // sample. Match the layer and stride bounds of the wide array copier.
 // Never speculatively read an entire texture, or grant a fault window.

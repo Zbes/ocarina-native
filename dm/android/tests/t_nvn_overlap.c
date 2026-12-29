@@ -24,7 +24,9 @@ static void dm_android_submit_note(uint64_t wait, uint64_t wall, uint64_t cpu) {
     (void)wait; (void)wall; (void)cpu;
     ++submit_calls;   // the submitting thread only
 }
+static __thread uint64_t clock_reads;
 static uint64_t clock_gettime_nsec_np(clockid_t clock_id) {
+    ++clock_reads;
     struct timespec ts;
     assert(clock_gettime(clock_id, &ts) == 0);
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
@@ -398,11 +400,15 @@ static void test_handoff(queue_t *reader) {
         nq_wait_client(UINT64_MAX);
     pthread_mutex_unlock(&nq_mu);
     assert(a == next && b == next && submitted == next && word == 0);
+    uint64_t clocks=clock_reads;
     assert(!nvn_sync_wait(&explicit_fence, 0) && !nvn_sync_wait(&tail, 0));
+    assert(clock_reads==clocks);
     nvn_event_publish_gpu((volatile uint32_t *)&word, 0, 42, next);
     hold_fence = 0;
     nvn_queue_gpu_progress();
+    clocks=clock_reads;
     assert(word == 42 && nvn_sync_wait(&tail, 0) && nvn_sync_wait(&explicit_fence, 0));
+    assert(clock_reads==clocks);
     nvn_sync_release(&tail);
     nvn_sync_release(&explicit_fence);
     nvn_queue_forget(&writer);
@@ -518,6 +524,56 @@ static void test_multi_waits(void) {
     }
     puts(enabled ? "PASS: multi-queue callback training and raw-store fallback"
                  : "PASS: original multi-queue polling and raw-store fallback");
+}
+
+// More words than hash buckets and spare slots. Insert out of order,
+// then overwrite an early signal before its physical fence has landed.
+static void test_event_retirement(void) {
+    enum { MANY=NQ_EVENT_SLOTS+10 };
+    volatile uint32_t words[MANY]={0};
+    const char *opt=getenv("DM_NVN_EVENT_RETIRE");
+    uint64_t base=submitted;
+    pthread_mutex_lock(&nq_mu);
+    assert(nq_retire==(!(opt && *opt=='0') && !getenv("DM_VK_SAFE")));
+    assert(!nq_event_writes && !nq_event_tail);
+    nq_event_counts before=nq_events;
+    for (unsigned i=0; i<MANY; ++i) {
+        unsigned k=MANY-1-i;
+        nq_event_issued(&words[k],base+1+k/2,0,100+k);
+    }
+    uint64_t final=base+MANY;
+    nq_event_issued(&words[0],final,1,2);
+    for (unsigned i=0; i<MANY; ++i) {
+        nq_event_write *w=nq_event_write_of(&words[i]);
+        assert(w && w->word==&words[i] && w->exact==(i!=0));
+        assert(w->value==(i ? 100+i : 2));
+        assert(nq_event_pending(&words[i])==(i ? base+1+i/2 : final));
+    }
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_gpu_progress();
+    submitted=base+MANY/4;
+    nvn_queue_gpu_progress();
+    pthread_mutex_lock(&nq_mu);
+    assert(nq_event_pending(&words[0])==final);
+    for (unsigned i=1; i<MANY; ++i)
+        assert(nq_event_pending(&words[i])==(i/2<MANY/4 ? 0 : base+1+i/2));
+    if (nq_retire) assert(nq_events.stopped-before.stopped==2);
+    pthread_mutex_unlock(&nq_mu);
+    submitted=final;
+    nvn_queue_gpu_progress();
+    pthread_mutex_lock(&nq_mu);
+    assert(!nq_event_writes && !nq_event_tail);
+    for (unsigned i=0; i<MANY; ++i) assert(!nq_event_write_of(&words[i]));
+    if (nq_retire) {
+        assert(nq_events.retired-before.retired==MANY && nq_event_spares==NQ_EVENT_SLOTS);
+        before=nq_events;
+        for (unsigned i=0; i<NQ_EVENT_SLOTS; ++i) nq_event_issued(&words[i],final,0,0);
+        assert(!nq_event_spares && nq_events.fresh==before.fresh);
+        assert(nq_events.reused-before.reused==NQ_EVENT_SLOTS);
+    }
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_gpu_progress();
+    puts("PASS: ordered GPU event retirement, collisions, replacement, bounded reuse and zero-time probes");
 }
 
 // Exceed the entire index to force overflow for any ASLR layout. Read
@@ -678,6 +734,7 @@ int main(void) {
     test_handoff(&q);
     test_multi_waits();
     test_wake_policy();
+    test_event_retirement();
     nvn_queue_forget(&q);
     puts("PASS: Android NVN capture during stalled replay, ordered snapshots, pins and fences");
 }

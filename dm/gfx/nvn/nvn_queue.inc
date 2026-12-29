@@ -299,10 +299,78 @@ static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work w
 // The last GPU write of each event word not yet landed: its submission's fence, and for a WRITE signal the value it leaves (exact). A wait the queued value satisfies needs no
 // completion: its continuation is encoded after the writer's on the one ordered Metal queue, as the next submission of one NVN queue is, and memory the writer's completion lands
 // on the CPU (reports, render-target readbacks) is that same in-flight case. An ADD's result depends on the writes landing before it, so such a wait still waits for them
-typedef struct nq_event_write { struct nq_event_write *next; volatile uint32_t *word; uint64_t fence; uint32_t value; int exact; } nq_event_write;
+typedef struct nq_event_write {
+    struct nq_event_write *next;
+#if DM_ANDROID
+    struct nq_event_write *prev, *bucket_next;
+#endif
+    volatile uint32_t *word;
+    uint64_t fence;
+    uint32_t value;
+    int exact;
+} nq_event_write;
 static nq_event_write *nq_event_writes;
-static uint64_t nq_event_pending(volatile uint32_t *word) { for(nq_event_write *w=nq_event_writes;w;w=w->next) if(w->word==word) return w->fence; return 0; }
-static nq_event_write *nq_event_write_of(volatile uint32_t *word) { nq_event_write *w=nq_event_writes; while(w && w->word!=word) w=w->next; return w; }
+#if DM_ANDROID
+// Under nq_mu. The same active record is indexed by its exact word for
+// queue waits and ordered by physical fence for completion. A new write
+// to a word replaces its predecessor and must move to the newer fence.
+enum { NQ_EVENT_SLOTS=64 };
+static int nq_retire;
+static nq_event_write *nq_event_tail, *nq_event_free, *nq_buckets[NQ_EVENT_SLOTS];
+static unsigned nq_event_spares;
+typedef struct { uint64_t fresh, reused, retired, stopped; } nq_event_counts;
+static nq_event_counts nq_events;
+static nq_event_write **nq_event_slot(volatile uint32_t *word) {
+    uintptr_t x=(uintptr_t)word>>2;
+    return &nq_buckets[(x^(x>>8)) & (NQ_EVENT_SLOTS-1)];
+}
+static void nq_event_detach(nq_event_write *w) {
+    if (w->prev) w->prev->next=w->next; else nq_event_writes=w->next;
+    if (w->next) w->next->prev=w->prev; else nq_event_tail=w->prev;
+}
+static void nq_event_order(nq_event_write *w) {
+    // Usually a single comparison. Keep the invariant even if a backend
+    // hands back an older fence for an empty continuation.
+    nq_event_write *p=nq_event_tail;
+    while (p && p->fence>w->fence) p=p->prev;
+    w->prev=p;
+    w->next=p ? p->next : nq_event_writes;
+    if (p) p->next=w; else nq_event_writes=w;
+    if (w->next) w->next->prev=w; else nq_event_tail=w;
+}
+static void nq_event_retire(uint64_t done) {
+    while (nq_event_writes) {
+        nq_event_write *w=nq_event_writes;
+        if (w->fence>done) { ++nq_events.stopped; break; }
+        nq_event_detach(w);
+        nq_event_write **slot=nq_event_slot(w->word);
+        while (*slot!=w) slot=&(*slot)->bucket_next;
+        *slot=w->bucket_next;
+        ++nq_events.retired;
+        if (nq_event_spares<NQ_EVENT_SLOTS) {
+            w->next=nq_event_free;
+            nq_event_free=w;
+            ++nq_event_spares;
+        } else free(w);
+    }
+}
+#endif
+static nq_event_write *nq_event_write_of(volatile uint32_t *word) {
+#if DM_ANDROID
+    if (nq_retire) {
+        nq_event_write *w=*nq_event_slot(word);
+        while (w && w->word!=word) w=w->bucket_next;
+        return w;
+    }
+#endif
+    nq_event_write *w=nq_event_writes;
+    while(w && w->word!=word) w=w->next;
+    return w;
+}
+static uint64_t nq_event_pending(volatile uint32_t *word) {
+    nq_event_write *w=nq_event_write_of(word);
+    return w ? w->fence : 0;
+}
 #if DM_ANDROID
 // Only nq_event_issued can add a pending write or replace its value.
 // A prior miss for the same still-blocked head remains a miss until
@@ -324,6 +392,30 @@ static void nq_event_issued(volatile uint32_t *word,uint64_t fence,unsigned mode
     if (nq_issue != UINT64_MAX) ++nq_issue;
 #endif
     nq_event_write *w=nq_event_write_of(word);
+#if DM_ANDROID
+    if (nq_retire) {
+        if (w) nq_event_detach(w);
+        else {
+            if (nq_event_free) {
+                w=nq_event_free;
+                nq_event_free=w->next;
+                --nq_event_spares;
+                ++nq_events.reused;
+            } else {
+                w=malloc(sizeof *w);
+                if (!w) die("event ordering allocation failed");
+                ++nq_events.fresh;
+            }
+            w->word=word;
+            nq_event_write **slot=nq_event_slot(word);
+            w->bucket_next=*slot;
+            *slot=w;
+        }
+        w->fence=fence; w->value=value; w->exact=mode==0;
+        nq_event_order(w);
+        return;
+    }
+#endif
     if(!w) { w=calloc(1,sizeof *w); if(!w) die("event ordering allocation failed"); w->word=word; w->next=nq_event_writes; nq_event_writes=w; }
     w->fence=fence; w->value=value; w->exact=mode==0;
 }
@@ -345,6 +437,10 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
 }
 void nvn_queue_gpu_progress(void) {
     pthread_mutex_lock(&nq_mu); uint64_t done=mtl_completed_fence(); nq_event_write **p=&nq_event_writes;
+#if DM_ANDROID
+    if (nq_retire) nq_event_retire(done);
+    else
+#endif
     while(*p) { nq_event_write *w=*p; if(w->fence<=done) { *p=w->next; free(w); } else p=&w->next; }
     // A plain mapped write can still need a progress wake even if no
     // explicit event callback ran. Preserve it for every mapped sleeper.
@@ -714,7 +810,9 @@ static void nq_start(void) {
     const char *reuse=getenv("DM_NVN_CMD_CACHE");
     nq_reuse_cmd=!(reuse && *reuse=='0') && !getenv("DM_VK_SAFE");
     const char *e=getenv("DM_NVN_EVENT_HANDOFF");
+    const char *retire=getenv("DM_NVN_EVENT_RETIRE");
     pthread_mutex_lock(&nq_mu);
+    nq_retire=!(retire && *retire=='0') && !getenv("DM_VK_SAFE");
     const char *producer=getenv("DM_NVN_PRODUCER");
     nq_producer=nq_reuse_cmd && !(producer && *producer=='0');
     nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
@@ -882,7 +980,10 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 #if DM_ANDROID
     nq_cmd_current.publish_wait_ns=now_ns()-publish_start;
     uint64_t quiet=0, receipt=0, physical_wait=0;
+    nq_event_counts events={0};
     if (report) {
+        events=nq_events;
+        nq_events=(nq_event_counts){0};
         quiet=nq_quiet;
         receipt=nq_receipt_ns;
         nq_quiet=nq_receipt_ns=0;
@@ -961,9 +1062,12 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             (unsigned long long)commands.page_fallback, (unsigned long long)commands.sync_visits);
         // Wait wall times across callers for nonzero nvn_sync_wait only.
         // They can overlap. Pooled is part of hits, jumps part of pooled.
-        LOG("[perf] cmd_producer frame=%llu enabled=%d pooled=%llu jumps=%llu quiet=%llu receipt_ms=%.3f fence_ms=%.3f",
+        LOG("[perf] cmd_producer frame=%llu enabled=%d pooled=%llu jumps=%llu quiet=%llu receipt_ms=%.3f fence_ms=%.3f "
+            "event_order=%d event_fresh=%llu event_reused=%llu event_retired=%llu event_stops=%llu",
             (unsigned long long)frame, nq_producer, (unsigned long long)commands.pooled,
-            (unsigned long long)commands.jumps, (unsigned long long)quiet, receipt*1e-6, physical_wait*1e-6);
+            (unsigned long long)commands.jumps, (unsigned long long)quiet, receipt*1e-6, physical_wait*1e-6,
+            nq_retire, (unsigned long long)events.fresh, (unsigned long long)events.reused,
+            (unsigned long long)events.retired, (unsigned long long)events.stopped);
     }
 #endif
 }
@@ -1001,6 +1105,17 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
 }
 static int nq_wait_phases(const sync_t *s,uint64_t timeout,uint64_t *physical_ns) {
     if (physical_ns) *physical_ns = 0;
+#if DM_ANDROID
+    // A zero-time client probe has no budget to compute. Keep both the
+    // receipt check under nq_mu and the backend's physical fence test.
+    if (!timeout && !physical_ns) {
+        uint64_t target=0;
+        pthread_mutex_lock(&nq_mu);
+        int encoded=nq_sync_encoded(s,&target);
+        pthread_mutex_unlock(&nq_mu);
+        return encoded && mtl_wait(target,0);
+    }
+#endif
     uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
     while(!nq_sync_encoded(s,&fence)) {
         uint64_t elapsed=now_ns()-start;

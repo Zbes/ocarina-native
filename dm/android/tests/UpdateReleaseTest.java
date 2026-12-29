@@ -68,6 +68,10 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.newer("1.191", "1.192");
         assert !UpdateRelease.newer("1.192", "1.192");
         assert UpdateRelease.newer("1.193", "1.192");
+        assert !UpdateRelease.newer("1.192", "1.193");
+        assert !UpdateRelease.newer("1.193", "1.193");
+        assert UpdateRelease.newer("1.2", "1.193");
+        assert !UpdateRelease.newer("1.193", "1.2");
         assert UpdateRelease.newer("1.2", "1.192");
         assert !UpdateRelease.newer("1.192", "1.2");
         assert UpdateRelease.newer("1.2", "1.191");
@@ -98,6 +102,7 @@ public final class UpdateReleaseTest {
         assert new UpdateRelease("1.0", link.replace("0.3", "1.0"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.191", link.replace("0.3", "1.191"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.192", link.replace("0.3", "1.192"), digest, 100).bytes == 100;
+        assert new UpdateRelease("1.193", link.replace("0.3", "1.193"), digest, 100).bytes == 100;
         reject("0.3", link, digest, 0);
         reject("0.3", link, digest, Long.MAX_VALUE);
         reject("0.3", link, "sha256:bad", 1);

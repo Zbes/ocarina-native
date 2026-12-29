@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.193 address signals, small texture reads, Vulkan events and interpolation
+
+The package uses versionCode 28. Upgrade from 1.192 without clearing app data. Run the 1.192 checks below and compare the same save and camera route with the same driver and a warm cache. Record 30 FPS / 120 Hz, SGSR, fixed 720p, 2x adaptive generation. Compare frame p95/p99, gaps over 50 ms, source FPS and display FPS separately. Host tests do not measure game performance.
+
+- With the scheduler mutex held, count and choose the first address waiter in one traversal. Keep priority and FIFO order and redo selection after unlinking. `DM_ADDRESS_PICK=0` uses the original list walks. In `game_thread`, `address_signals` and `address_timeouts` count signals and expired waits. `address_resume_ms` is the portion of address time per frame after signal delivery, including lock reacquisition and handoff. `slow_address_ms` averages all address wait time over intervals above 37.5 ms. These are overlapping intervals, not available frame budget.
+- `DM_VK_TEX_PRIME=0` removes the extra initialization opportunity for 128–256 KiB mip chains. Compare `prime_attempts` and `prime_sent` in `tex_small` with major faults in `tex_slow`.
+- `DM_NVN_EVENT_RETIRE=0` restores linear event tracking. Check `event_order`, allocations, reuse and retirements in `cmd_producer`. The zero-time probe still checks both encoding and physical completion.
+- `DM_VK_FG_MATCH=0` restores the sequential 1.192 trial. The new comparison alternates four eligible opportunities at a time, retaining the 8 s cooldown. `ready_short` and `ready_skip` count reduced or withheld hints based on observed midpoint completion. No extra fence wait is added.
+
 ### 1.192 CPU timing, snapshot pages, mip uploads and cadence feedback
 
 The package uses versionCode 27. Install the signed update over 1.191. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_upload_stripes.sh` with the launcher tests.

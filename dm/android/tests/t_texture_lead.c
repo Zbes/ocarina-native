@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 
-enum { UP_HINT_LIMIT = 128u << 10, UP_HINT_MIN = 32u << 10 };
+enum { UP_HINT_LIMIT = 128u << 10, UP_HINT_MIN = 32u << 10, UP_MIP_LIMIT = 16 };
 #include "../texture_lead.h"
 
 static void test_cold(void) {
@@ -68,6 +68,31 @@ static void test_reload(void) {
     puts("PASS: large array reload slots, pressure fallback and bounded extension");
 }
 
+static void test_prime(void) {
+    _Atomic uint64_t next = 0, shared = 0;
+    const size_t n = 176u << 10;
+    assert(!up_prime_ticket(&next, 0, UP_HINT_LIMIT - 1, 10, 0));
+    assert(!up_prime_ticket(&next, 0, UP_SMALL_MAX + 1, 10, 0));
+    assert(!up_prime_ticket(&next, 0, UINT64_MAX, 10, 0));
+    assert(!up_prime_ticket(&next, 0, n, 7, 0));
+    assert(!up_prime_ticket(&next, 0, n, UP_MIP_LIMIT + 1, 0));
+    assert(!up_prime_ticket(&next, 0, n, 10, 1));
+    assert(!up_small_ticket(&shared, 0, 0, 0));
+    assert(up_prime_ticket(&next, 0, n, 10, 0)); // before the first fault
+    assert(!up_prime_ticket(&next, 0, n, 10, 0));
+    assert(up_prime_ticket(&next, 1, UP_HINT_LIMIT, 8, 0));
+    assert(up_small_ticket(&shared, 1, 60, 0)); // separate burst allowance
+    assert(!up_prime_ticket(&next, 0, n, 10, 0));
+    assert(up_prime_ticket(&next, 3, UP_SMALL_MAX, UP_MIP_LIMIT, 0));
+    assert(!up_prime_ticket(&next, 2, n, 10, 0));
+    assert(!up_prime_ticket(&next, UINT64_MAX, n, 10, 0));
+    for (size_t page = 4096; page <= 16384; page *= 2) {
+        assert(up_lead_pages(n, 0, 0, page, UP_HINT_LIMIT, 2) == n);
+        assert(up_lead_pages(n, 3, page, page, UP_HINT_LIMIT, 2) == n - page);
+    }
+    puts("PASS: bounded small mip initialization advice before and during fault bursts");
+}
+
 static void test_small(void) {
     const uint64_t start = 100, end = start + 720;
     _Atomic uint64_t next = 0;
@@ -102,6 +127,7 @@ static void test_small(void) {
 }
 
 int main(void) {
+    test_prime();
     test_small();
     test_cold();
     test_reload();

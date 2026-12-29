@@ -1005,10 +1005,12 @@ static void gc_at_present(uint64_t f) {
     // The off-CPU residual may include descheduling, pacing and sleep.
     LOG("[perf] game_thread frame=%llu samples=%u missed=%u wall_ms=%.3f main_cpu_ms=%.3f "
         "main_offcpu_ms=%.3f lock_wait_ms=%.3f cond_wait_ms=%.3f address_wait_ms=%.3f "
-        "event_wait_ms=%.3f cpu_over30=%u slow_n=%u slow_cpu_ms=%.3f slow_offcpu_ms=%.3f",
+        "event_wait_ms=%.3f cpu_over30=%u slow_n=%u slow_cpu_ms=%.3f slow_offcpu_ms=%.3f "
+        "address_signals=%llu address_timeouts=%llu address_resume_ms=%.3f slow_address_ms=%.3f",
         (unsigned long long)f, s->n, s->missed, s->wall*ms, s->cpu*ms, s->offcpu*ms,
         s->wait[0]*ms, s->wait[1]*ms, s->wait[2]*ms, s->wait[3]*ms,
-        s->cpu_over, s->slow, s->slow_cpu*slow, s->slow_off*slow);
+        s->cpu_over, s->slow, s->slow_cpu*slow, s->slow_off*slow,
+        (unsigned long long)s->signals, (unsigned long long)s->timeouts, s->after_signal*ms, s->slow_address*slow);
     *s = (gc_stats){0};
 }
 #endif
