@@ -10,7 +10,9 @@ typedef struct { uint32_t stride, divisor; } vs_st;
 typedef struct { int32_t kind; uint8_t bytes[24]; } p_bind_state;
 typedef struct { int32_t first, n; uint32_t st[32]; } p_bind_vattr;
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
-static int g_d_init;
+static int g_d_init, memo;
+static uint64_t g_pso_gen;
+static int pso_memo_on(void) { return memo; }
 static struct {
     blend_st blend[8];
     uint32_t color, chmask, ms, poly, ds, attr[16];
@@ -65,9 +67,48 @@ static void test_state(void) {
     assert(!replay_state_matches(OP_BIND_VSTREAM, &v));
 }
 
+static void test_vertex_update(void) {
+    unsigned seed = 42;
+    memset(&D, 0, sizeof D);
+    g_d_init = 0;
+    p_bind_vattr a = { .n = 1, .st = {4} };
+    assert(!replay_vertex_update(OP_BIND_VATTR, &a));
+    g_d_init = 1;
+    assert(!replay_vertex_update(OP_BIND_VATTR, &a));
+    assert(!replay_vertex_update(OP_BIND_VBUF, &a));
+    for (int n = 1; n <= 16; n++) {
+        memset(&D, 0, sizeof D);
+        D.nattr = D.nstream = a.n = n;
+        p_bind_vstream b = {.n = n};
+        for (int i = 0; i < 100; i++) {
+            seed = 1664525u * seed + 1013904223u;
+            memo = i & 1;
+            uint64_t old = g_pso_gen;
+            a.st[seed % n] ^= 1;
+            assert(!replay_state_matches(OP_BIND_VATTR, &a));
+            assert(replay_vertex_update(OP_BIND_VATTR, &a));
+            assert(replay_state_matches(OP_BIND_VATTR, &a));
+            b.st[seed % n].stride ^= 4;
+            assert(!replay_state_matches(OP_BIND_VSTREAM, &b));
+            assert(replay_vertex_update(OP_BIND_VSTREAM, &b));
+            assert(replay_state_matches(OP_BIND_VSTREAM, &b));
+            assert(g_pso_gen == old + 2u * memo);
+            for (int j=n; j<16; j++)
+                assert(!D.attr[j] && !D.stream[j].stride && !D.stream[j].divisor);
+        }
+        b.n = n - 1;
+        assert(!replay_vertex_update(OP_BIND_VSTREAM, &b));
+    }
+    a.n = D.nattr = -1;
+    assert(!replay_vertex_update(OP_BIND_VATTR, &a));
+    a.n = D.nattr = 17;
+    assert(!replay_vertex_update(OP_BIND_VATTR, &a));
+    assert(replay_cursor(300,299) == 300 && replay_cursor(300,301) == 301);
+}
+
 static void test_phases(void) {
     replay_totals t = { .packets = 1 }, sum = {0};
-    replay_walk w = { &t, replay_clock_ns(), RP_SETUP, 1 };
+    replay_walk w = { &t, replay_clock_ns(), RP_SETUP, 1, 1 };
     now = 5;
     for (int i = 0; i < 10000; ++i) replay_work(&w, RP_GRAPHICS);
     assert(reads == 2);
@@ -83,17 +124,30 @@ static void test_phases(void) {
     assert(t.ns[RP_SETUP] == 5 && t.ns[RP_GRAPHICS] == 84);
     assert(t.ns[RP_TRANSFER] == 500 && t.ns[RP_COMPUTE] == 10);
     assert(t.work[RP_GRAPHICS] == 10001);
+    now = 600;
+    replay_work(&w, RP_TARGET);
+    now = 630;
+    replay_work(&w, RP_GRAPHICS);
+    assert(replay_elapsed(&t) == 630 && t.ns[RP_TARGET] == 30);
+    t.image_ns = 11;
+    t.upload_ns = 12;
+    t.wait_ns = 13;
+    t.fast_binds = 21;
+    t.vertex_updates = 5;
     t.checked = 9;
     t.reused = 4;
     replay_accumulate(&sum, &t);
     replay_accumulate(&sum, &t);
-    assert(sum.packets == 2 && sum.transitions == 8 && replay_elapsed(&sum) == 1198);
+    assert(sum.packets == 2 && sum.transitions == 12 && replay_elapsed(&sum) == 1260);
+    assert(sum.image_ns == 22 && sum.upload_ns == 24 && sum.wait_ns == 26);
+    assert(sum.fast_binds == 42 && sum.vertex_updates == 10);
     assert(sum.checked == 18 && sum.reused == 8 && sum.work[RP_TRANSFER] == 2);
 }
 
 int main(void) {
     test_state();
     test_phases();
+    test_vertex_update();
     puts("replay_ops: OK");
     return 0;
 }

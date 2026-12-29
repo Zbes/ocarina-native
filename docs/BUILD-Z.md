@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.15 Display timing, foreground recovery, draw replay and texture reads
+
+Version 1.15 uses versionCode 21 and the 1.14 signing identity. Install over 1.14 and verify the exported diagnostics. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and the existing Vulkan and launcher suites. No game data is required for these tests. The release tests do not establish gameplay performance. On a device, repeat the same route and foreground transition with the same save, cache state, driver and power profile. Compare 720p to 1080p SGSR with FXAA, 30 FPS priority and motion interpolation on a 120 Hz display. Exclude time in the background.
+
+- `DM_VK_FG_GUARD=0` disables the conditional acquisition delay. Two unresolved midpoints in twelve timed pairs with confirmed originals activate it. Two clean groups release it. The delay is bounded by one refresh and leaves the real target intact. Compare `fg_delivery` with `present_ids` and `display_over50`. A pending report can return later. Expired IDs alone cannot prove a dropped frame.
+- `DM_VK_FG_RELOCK=0` disables foreground and stale feedback recovery. With the feature enabled, drain pending reports after a 250 ms gap before invalidating old timing history. Allow up to 100 ms for fresh timing while presenting originals. Check `relocks`, `stale_reports` and the first six display windows after resume.
+- `DM_VK_REPLAY_FAST=0` disables direct state dispatch. Keep the pending mesh path and width changes on their normal paths. In `exec_ops` and `exec_slow`, draw and target runs partition graphics time. Image creation, uploads and waits are nested and can overlap. Do not sum these into replay time a second time.
+- `DM_VK_TEX_LEAD=0` restores the existing read-ahead policy. In automatic mode sampled copies taking 4–8 ms can also trigger advice when they incur major faults. Repeated faults temporarily allow up to 256 KiB for eligible small textures and arrays using two existing tickets. Compare `tex_lead` with `tex_slow` and `tex_prefetch`.
+
 ### 1.14 Command replay, image allocation, staging and adaptive interpolation
 
 Version 1.14 uses versionCode 20 and the 1.13 signing identity. Check the signed upgrade over 1.13 and run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` on a Linux host with Vulkan and the ARM64 cross toolchain. Compare the same route with the same driver, resolution, cap, power profile and cache state. Record source FPS independently of generated presents. Each change has a developer switch. Setting `DM_VK_SAFE` disables all four changes.

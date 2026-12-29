@@ -814,6 +814,8 @@ static struct display_samples {
     unsigned gaps, slow;
 } scan;
 static fg_tracker reports;
+static uint64_t fg_epoch;
+static int g_fg_guard, g_fg_relock;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -836,6 +838,7 @@ static void vs_read(void) {   // the main thread, before a present
     int again = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint64_t at=past[i].actualPresentTime;
+        if (fg_before_epoch(&reports,at,fg_epoch)) continue;
         fg_track_report(&reports, past[i].presentID, at, period);
         if (at<=scan.since || at<=scan.last) continue;
         if (at > newest) newest = at;
@@ -854,7 +857,7 @@ static void vs_read(void) {   // the main thread, before a present
     // the time asked for; a line every 600 pictures
     static int stats = -1; if (stats < 0) { const char *e = getenv("DM_VK_PRESENT_STATS"); stats = e && *e == '1'; }
     uint64_t R = atomic_load_explicit(&g_vs_r, memory_order_relaxed);
-    for (uint32_t i = 0; i < n; i++) vs_lq_add(&past[i], R);   // the display's latch (vs_lq_look)
+    for (uint32_t i = 0; i < n; i++) if (past[i].actualPresentTime>fg_epoch) vs_lq_add(&past[i], R);   // the display's latch (vs_lq_look)
     if (stats && R) {
         static uint64_t last, hist[8], late, cnt, timed;
         for (uint32_t i = 0; i < n; i++) { uint64_t a = past[i].actualPresentTime; if (!a) continue;
@@ -1249,6 +1252,22 @@ static void fg_window_down(void) {
     g_vs_sc=VK_NULL_HANDLE;
     atomic_store(&g_vs_at,0);
 }
+// A retained swapchain can outlive the activity's display mode. Drop
+// its old target and fitting history before replay starts pacing again.
+// Keep scan.last across an in-game stall so its duration remains visible.
+static void fg_relock_display(uint64_t now) {
+    fg_epoch=now;
+    fg_relock(&reports);
+    fg_state.clock=(fg_clock){0};
+    fg_state.grid=(fg_grid){0};
+    fg.valid=0;
+    atomic_store(&g_vs_at,0);
+    atomic_store(&g_vs_host,0);
+    g_vs_again=1;
+    memset(g_vq,0,sizeof g_vq);
+    memset(&g_lq,0,sizeof g_lq);
+    if (vs_lead_fixed()<0) atomic_store(&g_vs_lead,0);
+}
 static int fg_begin(vkb_frame *fr) {
     if (!(atomic_load(&g_fg_active)&1u) || atomic_load(&g_bg)) return 0;
     uint32_t w=(uint32_t)fr->crop[2], h=(uint32_t)fr->crop[3];
@@ -1278,6 +1297,10 @@ static int fg_begin(vkb_frame *fr) {
         if (hold) return 0;
     }
     if (now<fg_state.resume_at) return 0;
+    // Submit originals during clock acquisition. A driver without feedback
+    // must not disable interpolation indefinitely.
+    if (fg_epoch && vkb()->has_display_timing && !reports.latest &&
+        now>=fg_epoch && now-fg_epoch<100000000ull) return 0;
     fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, refresh);
     if (!fg_state.half) { fg.valid=0; return 0; }
     if (fr->fmt!=fg.fmt || w!=fg.w || h!=fg.h) {
@@ -1324,7 +1347,10 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     uint64_t half=fg_state.half;
     fr.img=fg.history[fg.index].img;
     fg_state.slot=fg_plan(now, vkb()->has_display_timing ? fr.show_at : 0, half);
-    fr.show_at=fg_state.slot.acquire==now ? fg_state.slot.target : 0;
+    int timed=fg_state.slot.acquire==now;
+    if (g_fg_guard && fg_state.grid.refresh && timed)
+        fg_state.slot.acquire=fg_guard_acquire(&reports,now,fr.show_at,fg_state.grid.refresh);
+    fr.show_at=timed ? fg_state.slot.target : 0;
     fg_state.real=fr;
     fg_state.refused=0;
     fg_state.prompt=1;
@@ -1411,6 +1437,9 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             c->seen[FG_MID],c->seen[FG_REAL],c->seen[FG_SOLO],
             c->late[FG_MID],c->late[FG_REAL],c->late[FG_SOLO],
             c->zero,c->same,c->older,c->unknown,c->expired,c->partial,c->rebased,c->adjusted);
+        LOG("[perf] fg_delivery guarded=%u deferred=%u mid_pending=%u mid_expired=%u real_expired=%u solo_expired=%u relocks=%u stale_reports=%u mid_returned=%u",
+            (unsigned)(g_fg_guard && reports.guarded),c->deferred,c->mid_pending,c->missed[FG_MID],
+            c->missed[FG_REAL],c->missed[FG_SOLO],c->relocks,c->stale,c->mid_returned);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1503,6 +1532,14 @@ static int frame_draw(void) {
         fr.crop[0]=fr.crop[1]=0; fr.crop[2]=(int)fr.w; fr.crop[3]=(int)fr.h;
         fg.valid=0;
     }
+    // Drain pending notifications before treating the clock as stale.
+    // Never invalidate a pair between its midpoint and original.
+    if (!extra && g_fg_relock && (atomic_load(&g_fg_active)&1u) &&
+        vkb()->has_display_timing && fg_feedback_stale(&reports,acquired)) {
+        vs_read();
+        if (fg_feedback_stale(&reports,acquired)) fg_relock_display(acquired);
+    }
+    if (fr.show_at && fr.show_at<=fg_epoch) fr.show_at=0;
     int generated = !extra && valid_crop && fg_begin(&fr);
     // the crop rectangle into the window, scaled to fit with its aspect kept
     int cw = fr.crop[2] > 0 ? fr.crop[2] : (int)fr.w, ch = fr.crop[3] > 0 ? fr.crop[3] : (int)fr.h;
@@ -1627,10 +1664,10 @@ static int frame_draw(void) {
     }
     else { g_shown=fr.n; vkb_frame_unlock(); }
     if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && !atomic_load(&g_bg)) {
-        // Only a timed pair has an immediate acquire. Leave host pacing,
-        // failed submissions and the ordinary source path untouched.
+        // The bounded guard changes the acquisition time, not the
+        // original's presentation target or the prefix fence ownership.
         if (generated && split && !g_submit_broken && g_async_fence &&
-            fg_state.real.img && fg_state.slot.acquire==queued)
+            fg_state.real.img && fg_state.real.show_at)
             mid_dispatch();
         uint64_t end=mono_ns();
         front_queued(&hitch,fr.n,generated,extra,acquired,submit_start,locked,queued,presented,copy_wait);
@@ -1973,7 +2010,10 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
             mid_stats=(struct mid_stats){0};
             status_next=0; ps=(struct present_stats){0}; scan=(struct display_samples){.since=mono_ns()};
             reports=(fg_tracker){0};
-            fg_reset(); g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0);
+            fg_reset();
+            if (game && g_fg_relock && (atomic_load(&g_fg_active)&1u))
+                fg_relock_display(scan.since);
+            g_ft_last=0; atomic_store(&g_ft_n,0); atomic_store(&g_bg, 0);
             dm_autotdp_foreground(1);
             if (game || state == ST_PREP) hold_sync();
             if (game) dm_focus_set(1);
@@ -2002,6 +2042,9 @@ void android_main(struct android_app *app) {
     mid_wait_enabled=!(wait_fg && *wait_fg=='0');
     const char *adaptive_fg=getenv("DM_VK_FG_ADAPTIVE");
     g_fg_adaptive=adaptive_fg && !strcmp(adaptive_fg,"1");
+    const char *guard_fg=getenv("DM_VK_FG_GUARD"), *relock_fg=getenv("DM_VK_FG_RELOCK");
+    g_fg_guard=!getenv("DM_VK_SAFE") && (!guard_fg || strcmp(guard_fg,"0"));
+    g_fg_relock=!getenv("DM_VK_SAFE") && (!relock_fg || strcmp(relock_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);

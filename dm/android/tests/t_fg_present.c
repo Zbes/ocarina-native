@@ -3,7 +3,50 @@
 #include "../fg_clock.h"
 #include "../fg_present.h"
 
+static void check_delivery(void) {
+    const uint64_t r=8333333, t=1000000000;
+    fg_tracker h={0};
+    // Two missing mids within 12 resolved pairs turn on a bounded
+    // acquisition guard. Original target stays fixed, even after wrap.
+    uint32_t start=UINT32_MAX-13u;
+    for (uint32_t n=0;n<40;n++) {
+        uint32_t id=start+2*n;
+        uint64_t target=t+4*n*r;
+        fg_track_submit(&h,id,FG_MID,target);
+        fg_track_submit(&h,id+1u,FG_REAL,target+2*r);
+        if (n>1) fg_track_report(&h,id,target+r/2,r);
+        fg_track_report(&h,id+1u,target+2*r+r/2,r);
+        if (n==14) assert(!h.guarded);
+        if (n==15) {
+            assert(h.guarded && h.count.mid_pending==2);
+            assert(fg_guard_acquire(&h,target,target+3*r,r)==target+r);
+            assert(fg_guard_acquire(&h,target,target+r/2,r)==target+r/2);
+            assert(fg_guard_acquire(&h,target,target-1,r)==target);
+            assert(fg_guard_acquire(&h,target,target+r,16666667)==target);
+            assert(h.count.deferred==2);
+            fg_track_report(&h,start,t+r/2,r);
+            assert(h.count.mid_returned==1);
+        }
+        if (n==38) assert(h.guarded);
+    }
+    assert(!h.guarded && h.count.missed[FG_MID]==1 && !h.count.missed[FG_REAL]);
+    assert(fg_guard_acquire(&h,t,t+r,r)==t);
+    assert(!fg_feedback_stale(&h,h.latest+250000000));
+    assert(fg_feedback_stale(&h,h.latest+250000001));
+    fg_relock(&h);
+    assert(!h.latest && !h.guarded && h.count.relocks==1 && !fg_feedback_stale(&h,t));
+    assert(fg_before_epoch(&h,t-1,t) && fg_before_epoch(&h,t,t));
+    assert(!fg_before_epoch(&h,t+1,t) && h.count.stale==2);
+    // With no timing information on either image, stale pressure must
+    // decay. No false classification as a missing midpoint.
+    h.guarded=1;
+    for (uint32_t i=0;i<100;i++) fg_track_submit(&h,i,i%2 ? FG_REAL : FG_MID,t+i*r);
+    assert(!h.guarded && h.count.mid_pending==2 && h.count.missed[FG_REAL]==18);
+    puts("PASS: bounded 120 Hz pair pacing, feedback recovery, clock relock and stale reports");
+}
+
 int main(void) {
+    check_delivery();
     const uint64_t r=8333333, t=1000000000;
     fg_grid grid={0};
     // On-time output, one missed latch and a late GPU completion.

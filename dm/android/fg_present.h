@@ -67,23 +67,80 @@ static inline int fg_poll_ms(int *prompt, int pending, uint64_t acquire, uint64_
 enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
     uint32_t id;
-    uint8_t used, kind;
+    uint8_t used, kind, seen, pending;
     uint64_t target;
 } fg_present_record;
 typedef struct {
     unsigned sent[FG_KINDS], seen[FG_KINDS], late[FG_KINDS];
     unsigned zero, same, older, unknown, expired, partial, rebased, adjusted;
+    unsigned missed[FG_KINDS], deferred, mid_pending, mid_returned, relocks, stale;
 } fg_counts;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
     fg_counts count;
     uint64_t latest;
+    unsigned pairs, suspect, guarded, quiet, idle;
 } fg_tracker;
+
+// Look eight submissions back. The matching original MUST have a valid
+// timestamp. Missing both IDs says nothing about midpoint contention.
+// The old slot stays live for a late report until normal 64-ID eviction.
+static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
+    uint32_t key = id - 8u;
+    fg_present_record *m = &t->slot[key % FG_RECORDS];
+    const fg_present_record *r = &t->slot[(key+1u) % FG_RECORDS];
+    if (m->id != key || m->kind != FG_MID || !m->target || (!m->used && !m->seen) ||
+        r->id != key+1u || r->kind != FG_REAL || !r->seen || !r->target) {
+        if (t->idle < FG_RECORDS && ++t->idle == FG_RECORDS)
+            t->pairs = t->suspect = t->quiet = t->guarded = 0;
+        return;
+    }
+    t->idle = 0;
+    if (m->used) {
+        m->pending = 1;
+        ++t->count.mid_pending;
+        ++t->suspect;
+    }
+    if (++t->pairs < 12) return;
+    if (t->suspect >= 2) t->guarded = 1;
+    if (!t->suspect && t->guarded) {
+        if (++t->quiet >= 2) t->guarded = t->quiet = 0;
+    } else t->quiet = 0;
+    t->pairs = t->suspect = 0;
+}
+
+// For a timed 30/120 pair only, leave the midpoint in the compositor
+// until its target or one refresh at most. Wake via the existing looper.
+// The real image keeps its original deadline, with no cumulative debt.
+static inline uint64_t fg_guard_acquire(fg_tracker *t, uint64_t now,
+                                         uint64_t mid, uint64_t r) {
+    if (!t->guarded || r < 8150000 || r > 8500000 || mid <= now) return now;
+    ++t->count.deferred;
+    return mid-now > r ? now+r : mid;
+}
+
+static inline int fg_feedback_stale(const fg_tracker *t, uint64_t now) {
+    return t->latest && now > t->latest && now-t->latest > 250000000ull;
+}
+static inline void fg_relock(fg_tracker *t) {
+    fg_counts c = t->count;
+    ++c.relocks;
+    *t = (fg_tracker){.count=c};
+}
+static inline int fg_before_epoch(fg_tracker *t, uint64_t at, uint64_t epoch) {
+    if (!at || at > epoch) return 0;
+    ++t->count.stale;
+    return 1;
+}
 
 static inline void fg_track_submit(fg_tracker *t, uint32_t id, unsigned kind, uint64_t target) {
     fg_present_record *p = &t->slot[id % FG_RECORDS];
-    if (p->used) ++t->count.expired;
-    *p = (fg_present_record){id,1,(uint8_t)kind,target};
+    fg_track_pair(t,id);
+    if (p->used) {
+        ++t->count.expired;
+        ++t->count.missed[p->kind];
+    }
+    *p = (fg_present_record){id,1,(uint8_t)kind,0,0,target};
     ++t->count.sent[kind];
 }
 static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, uint64_t r) {
@@ -91,6 +148,8 @@ static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, 
     if (!p->used || p->id != id) { ++t->count.unknown; return; }
     p->used = 0;
     if (!actual) { ++t->count.zero; return; }
+    p->seen = 1;
+    if (p->pending) ++t->count.mid_returned;
     ++t->count.seen[p->kind];
     if (p->target && r && actual > p->target && actual-p->target > r)
         ++t->count.late[p->kind];

@@ -41,15 +41,41 @@ static inline int replay_state_matches(uint32_t op, const void *a) {
     return 0;
 }
 
-enum replay_phase { RP_SETUP, RP_GRAPHICS, RP_TRANSFER, RP_COMPUTE, RP_PHASES };
+// Exact equality already went through replay_state_matches(). For unequal
+// bindings with the same width, only the live prefix can have changed.
+// Both reset and the general path zero the suffix. A width change, unknown
+// state, or a count needing clamping must go through draw_state_op().
+static inline int replay_vertex_update(uint32_t op, const void *a) {
+    if (!g_d_init) return 0;
+    if (op == OP_BIND_VATTR) {
+        const p_bind_vattr *b = a;
+        if ((unsigned)b->n > 16 || b->n != D.nattr) return 0;
+        memcpy(D.attr, b->st, (size_t)b->n * sizeof D.attr[0]);
+    } else if (op == OP_BIND_VSTREAM) {
+        const p_bind_vstream *b = a;
+        if ((unsigned)b->n > 16 || b->n != D.nstream) return 0;
+        memcpy(D.stream, b->st, (size_t)b->n * sizeof D.stream[0]);
+    } else return 0;
+    if (pso_memo_on()) g_pso_gen++;
+    return 1;
+}
+
+// A deferred command can carry an older frame number. Use a monotonic
+// reporting cursor so a one-frame reversal cannot wrap the unsigned age.
+static inline uint64_t replay_cursor(uint64_t previous, uint64_t incoming) {
+    return incoming > previous ? incoming : previous;
+}
+
+enum replay_phase { RP_SETUP, RP_GRAPHICS, RP_TRANSFER, RP_COMPUTE, RP_TARGET, RP_PHASES };
 typedef struct {
     uint64_t ns[RP_PHASES], work[RP_PHASES], packets, transitions, checked, reused;
+    uint64_t image_ns, upload_ns, wait_ns, fast_binds, vertex_updates;
 } replay_totals;
 typedef struct {
     replay_totals *stats;
     uint64_t start;
     enum replay_phase phase;
-    int reuse;
+    int reuse, fast;
 } replay_walk;
 
 static inline void replay_account(replay_walk *w, uint64_t now) {
@@ -77,9 +103,14 @@ static inline void replay_accumulate(replay_totals *sum, const replay_totals *s)
     sum->transitions += s->transitions;
     sum->checked += s->checked;
     sum->reused += s->reused;
+    sum->image_ns += s->image_ns;
+    sum->upload_ns += s->upload_ns;
+    sum->wait_ns += s->wait_ns;
+    sum->fast_binds += s->fast_binds;
+    sum->vertex_updates += s->vertex_updates;
 }
 
 static inline uint64_t replay_elapsed(const replay_totals *s) {
-    return s->ns[RP_SETUP] + s->ns[RP_GRAPHICS] + s->ns[RP_TRANSFER] + s->ns[RP_COMPUTE];
+    return s->ns[RP_SETUP] + s->ns[RP_GRAPHICS] + s->ns[RP_TRANSFER] + s->ns[RP_COMPUTE] + s->ns[RP_TARGET];
 }
 #endif

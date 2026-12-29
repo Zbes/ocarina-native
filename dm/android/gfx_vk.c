@@ -605,6 +605,9 @@ static void crumb(char kind, const char *a, const char *b, uint32_t n, uint32_t 
     chunk *c = C; int i = c->ncr++ % CR_MAX; c->cr[i].kind = kind; c->cr[i].a = a; c->cr[i].b = b; c->cr[i].n = n; c->cr[i].m = m;
 }
 static _Atomic uint64_t g_chunk_wait_ns;   // the replay's time in cur() waiting for a free chunk
+// Counters private to the replay thread survive the frame table's resets.
+// Sample them only at command list boundaries, including nested work.
+static __thread struct { uint64_t image, upload, wait; } t_replay_cost;
 static _Atomic uint64_t g_gpu_wait_ns;   // time waiting for the GPU to complete work (seq_wait, view_'s wait for write-backs in flight, cur()'s for a free chunk): the frame table's @gpu_wait_ms
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ccv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_seq, g_seq_done; static _Atomic uint64_t g_seq_done_a, g_seq_sub_a; static _Atomic int g_inflight_wb, g_inflight_cop, g_inflight_fwd, g_inflight_ipw; static int g_drawing;   // g_drawing: a draw is being made (its resources are in C)
@@ -723,7 +726,7 @@ static chunk *cur(void) {   // the chunk being recorded: a free one is taken (wa
     pthread_mutex_lock(&g_cmu);
     uint64_t t0 = 0, waited = 0;
     for (;;) { for (int i = 0; i < g_nchunk && !C; i++) if (!g_ch[i].busy) C = &g_ch[i]; if (C) break; if (!t0) t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); pthread_cond_wait(&g_ccv, &g_cmu); }
-    if (t0) { waited = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_chunk_wait_ns, waited); atomic_fetch_add(&g_gpu_wait_ns, waited); }
+    if (t0) { waited = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_chunk_wait_ns, waited); atomic_fetch_add(&g_gpu_wait_ns, waited); t_replay_cost.wait += waited; }
     C->busy = 1; C->seq = ++g_seq; C->nvn_fence = 0; C->ndraw = 0; C->ncr = 0; C->t_open = C->t_commit = 0; memset(C->t_sub, 0, sizeof C->t_sub); C->rq_back = 0; C->rq_slept = 0;
     pthread_mutex_unlock(&g_cmu);
     chunks_grow(waited);
@@ -1066,7 +1069,7 @@ static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   /
 }
 static void seq_wait(uint64_t seq) {
     pthread_mutex_lock(&g_cmu);
-    if (g_seq_done < seq) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); while (g_seq_done < seq) pthread_cond_wait(&g_ccv, &g_cmu); atomic_fetch_add(&g_gpu_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); }
+    if (g_seq_done < seq) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); while (g_seq_done < seq) pthread_cond_wait(&g_ccv, &g_cmu); { uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_gpu_wait_ns, dt); t_replay_cost.wait += dt; } }
     pthread_mutex_unlock(&g_cmu);
 }
 static void submit_wait(void) { uint64_t s = chunk_submit(0); if (s) seq_wait(s); }   // submit and wait until the completion thread has processed it
@@ -1083,7 +1086,7 @@ static void view_(int cops) {
     g_vsite[site][1]++;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     pthread_mutex_lock(&g_cmu); while (atomic_load(&g_inflight_wb) || (cops && atomic_load(&g_inflight_cop))) pthread_cond_wait(&g_ccv, &g_cmu); pthread_mutex_unlock(&g_cmu);
-    atomic_fetch_add(&g_gpu_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0);
+    { uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_gpu_wait_ns, dt); t_replay_cost.wait += dt; }
 }
 static void cpu_view(void) { view_(1); }
 static void wb_view(void) { view_(0); }
@@ -2002,7 +2005,7 @@ static VkFormat srgb_twin(VkFormat f) {
 static int ubwc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UBWC"); v = !(e && *e == '0') && g_fmt_list; LOG("[vk] colour images %s", v ? "list their format and its sRGB twin, so Adreno keeps their framebuffer compression (DM_VK_UBWC=0: MUTABLE_FORMAT, any format of the texel size)" : g_fmt_list ? "MUTABLE_FORMAT with no format list (DM_VK_UBWC=0)" : "MUTABLE_FORMAT with no format list (no VK_KHR_image_format_list)"); } return v; }
 static vtex *vt_create_(const tex_t *t);
 // the images made and their time: the frame rows @img_new and @img_new_ms (gfx_vk_spare.inc g_imn_n)
-static vtex *vt_create(const tex_t *t) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); vtex *v = vt_create_(t); atomic_fetch_add(&g_imn_n, 1); atomic_fetch_add(&g_imn_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); return v; }
+static vtex *vt_create(const tex_t *t) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); vtex *v = vt_create_(t); atomic_fetch_add(&g_imn_n, 1); uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_imn_ns, dt); t_replay_cost.image += dt; return v; }
 static vtex *vt_create_(const tex_t *t) {
     uint32_t m = 0; uint8_t swz[4];
     if (nvn_hm_get(&g_img_refused, &t->serial)) return NULL;
@@ -2190,6 +2193,7 @@ static int upload_batch_on(void) {
 // View includes any waits on guest writes. Setup includes page protection,
 // sparse gather and staging. Copy includes decoding and command recording.
 #include "upload_stripes.h"
+#include "texture_lead.h"
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
@@ -2212,7 +2216,12 @@ static int g_ahead_enabled;  // replay only
 static _Atomic uint64_t g_ahead_until, g_ahead_next;
 static _Atomic unsigned g_ahead_attempts, g_ahead_queued, g_ahead_kib, g_ahead_recent;
 static unsigned g_ahead_matched;
-static int up_file_advice(const tex_t *t, up_file_hint *h);
+static int g_lead_enabled;  // replay only
+static up_lead_state g_lead_state;
+static _Atomic uint64_t g_lead_until;
+static _Atomic unsigned g_lead_wide_init;
+static unsigned g_lead_early, g_lead_bursts, g_lead_wide_replay;
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide);
 static int64_t up_cpu_us(const struct rusage *r) {
     return ((int64_t)r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
            r->ru_utime.tv_usec + r->ru_stime.tv_usec;
@@ -2250,6 +2259,9 @@ static void upload_stat(void) {
         atomic_exchange(&g_ahead_kib, 0), atomic_exchange(&g_ahead_recent, 0), g_ahead_matched);
     LOG("[perf] tex_fault_watch late_probes=%u late_slow=%u late_faults=%u late_rearms=%u",
         g_watch_stats.probes, g_watch_stats.slow, g_watch_stats.faults, g_watch_stats.rearms);
+    LOG("[perf] tex_lead early_faults=%u bursts=%u wide_init=%u wide_replay=%u",
+        g_lead_early, g_lead_bursts, atomic_exchange(&g_lead_wide_init, 0), g_lead_wide_replay);
+    g_lead_early = g_lead_bursts = g_lead_wide_replay = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
     g_hint_faults = g_hint_attempts = g_hint_queued = 0;
@@ -2293,6 +2305,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
     int r = vt_upload_(v, t, track, &times);
     uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC), dt = end - t0;
     atomic_fetch_add(&g_up_ns, dt);
+    t_replay_cost.upload += dt;
     if (r) {
         g_up_window.count++;
         g_sp_uploads.count[times.stage.path]++;
@@ -2320,7 +2333,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.layout_hits += times.strips.layout_hits;
         g_up_window.record += times.record;
         g_up_window.small_chains += times.small_chain;
-        if (dt >= 8000000) {
+        int early = up_lead_early(g_lead_enabled, times.sampled, dt);
+        if (dt >= 8000000 || early) {
             // Replay only. CPU and faults cover copy_record_ms, including
             // joins, recording and cleanup. Faults may be on either mapping.
             int detail = up_slow_logged < UP_SLOW_LOG_LIMIT;
@@ -2331,11 +2345,20 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
             if (times.sampled && !getrusage(RUSAGE_THREAD, &after)) {
                 major = after.ru_majflt - before->ru_majflt;
                 uint64_t now = atomic_load_explicit(&g_presents, memory_order_relaxed);
-                if (up_watch_slow(&g_hint_budget, detail ? NULL : &g_watch_stats, now, major)) {
-                    g_hint_faults++;
+                int fault = early ? major > 0 : up_watch_slow(&g_hint_budget, detail ? NULL : &g_watch_stats, now, major);
+                if (fault) {
+                    if (early) { up_hint_fault(&g_hint_budget, now); g_lead_early++; }
+                    else g_hint_faults++;
+                    if (g_lead_enabled) {
+                        uint64_t until = up_lead_fault(&g_lead_state, now, major);
+                        if (until) {
+                            if (now >= atomic_load_explicit(&g_lead_until, memory_order_relaxed)) g_lead_bursts++;
+                            atomic_store_explicit(&g_lead_until, until, memory_order_relaxed);
+                        }
+                    }
                     if (g_ahead_enabled) atomic_store(&g_ahead_until, now + 240);
                 }
-                if (detail) {
+                if (detail && !early) {
                     cpu = (up_cpu_us(&after) - up_cpu_us(before)) / 1e3;
                     offcpu = (end - times.copy_start) / 1e6 - cpu;
                     if (offcpu < 0) offcpu = 0;
@@ -2344,7 +2367,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     invol = after.ru_nivcsw - before->ru_nivcsw;
                 }
             }
-            if (detail) {
+            if (detail && !early) {
                 up_slow_logged++;
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
                     " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu"
@@ -2383,6 +2406,8 @@ static void tex_willneed(const tex_t *t) {
         g_ahead_enabled = mode == 2 && (!ahead || strcmp(ahead, "0"));
         const char *watch = getenv("DM_VK_TEX_RESAMPLE");
         g_watch_enabled = mode == 2 && (!watch || strcmp(watch, "0"));
+        const char *lead = getenv("DM_VK_TEX_LEAD");
+        g_lead_enabled = mode == 2 && (!lead || strcmp(lead, "0"));
         if (mode == 1) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload");
     }
     if (!mode || !t->mem || !t->L.size) return;
@@ -2390,13 +2415,17 @@ static void tex_willneed(const tex_t *t) {
     // the first block with image creation, synchronization and staging.
     // Do not depend on whether advice ran or any pages became resident.
     if (mode == 2) {
+        uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
         if (t->L.size < UP_HINT_MIN || !t->pool || is_linear(t) ||
-            t->d.target == NVN_TEXTURE_TARGET_BUFFER || !up_hint_permit(&g_hint_budget, atomic_load(&g_presents))) return;
+            t->d.target == NVN_TEXTURE_TARGET_BUFFER || !up_hint_permit(&g_hint_budget, frame)) return;
         up_file_hint h = {0};
         g_hint_attempts++;
-        if (!up_file_advice(t, &h)) return;
-        int result = g_ahead_enabled ? up_hint_submit(h, atomic_load(&g_presents), 0) : up_hint_offer(h);
+        int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
+        if (!up_file_advice(t, &h, wide)) return;
+        if (h.bytes > UP_HINT_LIMIT && !up_hint_permit(&g_hint_budget, frame)) h.bytes = UP_HINT_LIMIT;
+        int result = g_ahead_enabled ? up_hint_submit(h, frame, 0) : up_hint_offer(h);
         if (result == UP_HINT_SENT) {
+            g_lead_wide_replay += h.bytes > UP_HINT_LIMIT;
             g_hint_queued++;
             g_hint_bytes += h.bytes;
         } else if (result == UP_HINT_RECENT) g_ahead_matched++;
@@ -2828,9 +2857,14 @@ void mtl_tex_init(const tex_t *t) {
     if (!up_ahead_ticket(&g_ahead_next, frame, until)) return;
     atomic_fetch_add(&g_ahead_attempts, 1);
     up_file_hint h = {0};
-    if (!up_file_advice(t, &h)) return;
+    int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
+    if (!up_file_advice(t, &h, wide)) return;
+    // Both tickets must belong to the same present, even if the
+    // initializer races another upload. Otherwise keep the first range.
+    if (h.bytes > UP_HINT_LIMIT && !up_ahead_ticket(&g_ahead_next, frame, until)) h.bytes = UP_HINT_LIMIT;
     int result = up_hint_submit(h, frame, 1);
     if (result == UP_HINT_SENT) {
+        if (h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
         atomic_fetch_add(&g_ahead_queued, 1);
         atomic_fetch_add(&g_ahead_kib, (unsigned)(h.bytes >> 10));
     } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_ahead_recent, 1);
@@ -3163,17 +3197,30 @@ static int png_texels(const char *path, VkFormat f, int bpp, const uint8_t *p, u
 // cannot refer to a replacement guest mapping. No guest memory or lock is
 // held by the helper, even if the filesystem takes time to accept a hint.
 static void up_file_issue(int fd, uint64_t off, size_t n) {
-    if (posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED) == 0)
-        atomic_fetch_add(&g_hint_ok, 1);
-    else atomic_fetch_add(&g_hint_error, 1);
+    // Keep each request within a single readahead window. Count success
+    // only if the helper issued the entire requested range.
+    while (n) {
+        size_t bytes = n > UP_HINT_LIMIT ? UP_HINT_LIMIT : n;
+        if (posix_fadvise(fd, (off_t)off, (off_t)bytes, POSIX_FADV_WILLNEED) != 0) {
+            atomic_fetch_add(&g_hint_error, 1);
+            return;
+        }
+        off += bytes;
+        n -= bytes;
+    }
+    atomic_fetch_add(&g_hint_ok, 1);
 }
 
-static int up_file_advice(const tex_t *t, up_file_hint *h) {
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
     if (g_fb_fd >= 0 && g_fb) {
         for (uint32_t i = 0; i < g_fb_n; i++) {
             if (!up_hint_span(&g_fb[i], (uintptr_t)t->mem, t->L.size, (size_t)page, h)) continue;
+            if (wide) {
+                uint64_t start = g_fb[i].off + ((uintptr_t)t->mem - g_fb[i].lo);
+                h->bytes = up_lead_bytes(t->L.size, t->L.layer_size, start, h->offset, (size_t)page, h->bytes);
+            }
             h->fd = g_fb_fd;
             h->issue = up_file_issue;
             break;
@@ -3511,10 +3558,27 @@ static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const uint8_t *a = p + 8;
+        // Draw-state records keep the active pass and phase. Stay out of
+        // pass and work classification for these hot records. A pending
+        // mesh group must still run its normal flush decision first.
+        if (walk->fast && !g_mg_pend && h.size && draw_state_is(h.op)) {
+            replay_totals *s = walk->stats;
+            s->fast_binds++;
+            if (h.op == OP_BIND_STATE || h.op == OP_BIND_VATTR || h.op == OP_BIND_VSTREAM) {
+                s->checked++;
+                if (replay_state_matches(h.op, a)) s->reused++;
+                else if (replay_vertex_update(h.op, a)) s->vertex_updates++;
+                else draw_state_op(h.op, a);
+            } else draw_state_op(h.op, a);
+            p += h.size;
+            continue;
+        }
         // Attribute pass closure and any pending mesh flush to the incoming work.
         switch (h.op) {
-            case OP_DRAW: case OP_DRAW_IDX: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
+            case OP_DRAW: case OP_DRAW_IDX:
                 replay_work(walk, RP_GRAPHICS); break;
+            case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
+                replay_work(walk, RP_TARGET); break;
             case OP_CLEAR_BUF: case OP_CLEAR_TEX: case OP_COPY_B2B: case OP_COPY_B2T:
             case OP_COPY_T2B: case OP_COPY_T2T:
                 replay_work(walk, RP_TRANSFER); break;
@@ -3603,23 +3667,30 @@ static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
 // Host wall time only, including waits inside the replay. Counters are
 // serialized by the backend lock. Nested OP_CALL lists share one timer.
 static void replay_report(const char *tag, uint64_t frame, const replay_totals *s, int reuse) {
-    LOG("[perf] %s frame=%llu lists=%llu ms=%.3f gfx_ms=%.3f transfer_ms=%.3f compute_ms=%.3f setup_ms=%.3f gfx_ops=%llu transfer_ops=%llu dispatches=%llu runs=%llu reuse=%d checked=%llu reused=%llu",
+    // The first two new spans partition gfx_ms. Memory and wait counters
+    // are nested within elapsed times and can overlap one another.
+    LOG("[perf] %s frame=%llu lists=%llu ms=%.3f gfx_ms=%.3f transfer_ms=%.3f compute_ms=%.3f setup_ms=%.3f gfx_ops=%llu transfer_ops=%llu dispatches=%llu runs=%llu reuse=%d checked=%llu reused=%llu"
+        " draw_run_ms=%.3f target_run_ms=%.3f image_ms=%.3f upload_in_ms=%.3f wait_in_ms=%.3f fast_binds=%llu vertex_updates=%llu",
         tag, (unsigned long long)frame, (unsigned long long)s->packets, replay_elapsed(s) / 1e6,
-        s->ns[RP_GRAPHICS] / 1e6, s->ns[RP_TRANSFER] / 1e6, s->ns[RP_COMPUTE] / 1e6, s->ns[RP_SETUP] / 1e6,
-        (unsigned long long)s->work[RP_GRAPHICS], (unsigned long long)s->work[RP_TRANSFER],
+        (s->ns[RP_GRAPHICS] + s->ns[RP_TARGET]) / 1e6, s->ns[RP_TRANSFER] / 1e6, s->ns[RP_COMPUTE] / 1e6, s->ns[RP_SETUP] / 1e6,
+        (unsigned long long)(s->work[RP_GRAPHICS] + s->work[RP_TARGET]), (unsigned long long)s->work[RP_TRANSFER],
         (unsigned long long)s->work[RP_COMPUTE], (unsigned long long)s->transitions, reuse,
-        (unsigned long long)s->checked, (unsigned long long)s->reused);
+        (unsigned long long)s->checked, (unsigned long long)s->reused,
+        s->ns[RP_GRAPHICS] / 1e6, s->ns[RP_TARGET] / 1e6, s->image_ns / 1e6, s->upload_ns / 1e6, s->wait_ns / 1e6,
+        (unsigned long long)s->fast_binds, (unsigned long long)s->vertex_updates);
 }
 
 void mtl_exec(const uint8_t *p) {
-    static int reuse = -1;
+    static int reuse = -1, fast;
     static uint64_t frame, since, last_slow;
     static replay_totals current, window;
     if (reuse < 0) {
         const char *e = getenv("DM_VK_STATE_REUSE");
         reuse = !vk_safe() && !(e && *e == '0');
+        e = getenv("DM_VK_REPLAY_FAST");
+        fast = reuse && !(e && *e == '0');
     }
-    const uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    const uint64_t f = replay_cursor(frame, atomic_load_explicit(&g_cur_frame, memory_order_relaxed));
     if (f != frame) {
         if (current.packets) {
             // At most one slow line per 30 frames. Always report a severe hitch.
@@ -3639,9 +3710,13 @@ void mtl_exec(const uint8_t *p) {
         frame = f;
     }
     ++current.packets;
-    replay_walk walk = { &current, replay_clock_ns(), RP_SETUP, reuse };
+    uint64_t image0 = t_replay_cost.image, upload0 = t_replay_cost.upload, wait0 = t_replay_cost.wait;
+    replay_walk walk = { &current, replay_clock_ns(), RP_SETUP, reuse, fast };
     replay_exec_walk(p, &walk);
     replay_account(&walk, replay_clock_ns());
+    current.image_ns += t_replay_cost.image - image0;
+    current.upload_ns += t_replay_cost.upload - upload0;
+    current.wait_ns += t_replay_cost.wait - wait0;
 }
 static void post_apply(const post_op *o) {   // the completion thread, when the GPU has done the commands before it
     if (o->kind == 1) { nvn_event_publish_gpu(o->val, o->mode, o->v, o->q0); return; }   // writes the word and releases the queues waiting on it (nvn_queue.inc)
