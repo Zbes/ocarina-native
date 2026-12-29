@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.2.1 texture stalls and presentation timing
+
+The package uses versionCode 31 with the existing signing identity. Test the upgrade from 1.2, including language retention and log export. Compare the same route and cold/warm cache state with the system Qualcomm driver, 720p, low shadows, the same GSR strength and a 30 FPS cap. Compare source FPS separately from display timing. Do not combine the current and previous sessions.
+
+- `DM_VK_TEX_PAGES=0` restores the previous read-ahead ranges. After a major fault the new path can cover single-level 2D textures from 32 to under 128 KiB and the 512–768 KiB range of mip chains. Compare `page_single` and `page_tail` with `tex_slow` major faults and off-CPU time. Queuing a hint does not guarantee a cache hit.
+- `DM_VK_STG_BORROW=0` disables borrowing surplus idle staging blocks for grouped arrays of at least 32 MiB. Compare the cumulative `array_borrow` counter with private allocation time in the same scene. The staging cap is unchanged.
+- The game_thread window reports `wake_tid` (guest thread ordinal, zero if unknown), `wake_n`, `wake_ms`, `wake_total_ms` and `wake_lost`. Times measure the portion above 2 ms before a signal, averaged over sampled frames. A signaller can depend on other work. Its total is a diagnostic, not an estimate of CPU cost.
+- In adaptive 30 FPS / 120 Hz mode, compare `sparse_try`, `sparse_stale`, `sparse_tight` and `sparse_hint` with `sparse_even` / `sparse_seen`. A zero denominator means no outcome is known. Check gap counts across all measured pairs, including unadjusted pairs. An earlier midpoint must not delay the original frame.
+
 ### 1.2 first stable release
 
 The install ID remains `dev.ocarinanative.zbes`, versionCode 30. Upgrade from 1.194 using the same signing certificate. Check that 1.194 accepts the exact 1.2 asset and that a new install rejects a downgrade. Run the ARM64 and Vulkan checks below before testing the same save, camera route and power mode at 720p and 30 FPS on a 120 Hz display.

@@ -7,6 +7,12 @@
 #include <time.h>
 
 enum { GC_WAITS = 4 }; // lock, condition, address, synchronization
+// Only waits over 2 ms go through this bounded history. The scheduler
+// publishes one record under the existing sequence; attribution and
+// ranking are done by the presenter, never while holding the scheduler lock.
+enum { GC_HISTORY = 16, GC_SENDERS = 32 };
+typedef struct { uint64_t tid, start, excess; } gc_wake;
+typedef struct { uint64_t tid, ns, n; } gc_sender;
 typedef struct {
     _Atomic unsigned seq;
     _Atomic int live;
@@ -15,20 +21,25 @@ typedef struct {
     _Atomic unsigned kind;
     _Atomic uint64_t signal_at, after_signal, signals, timeouts;
     _Atomic uint64_t long_ns, long_signals;
+    struct { _Atomic uint64_t tid, start, excess; } recent[GC_HISTORY];
 } gc_source;
 typedef struct {
     uint64_t owner, wall, cpu, wait[GC_WAITS];
     uint64_t after_signal, signals, timeouts, long_ns, long_signals;
+    gc_wake recent[GC_HISTORY];
 } gc_point;
 typedef struct {
     uint64_t wall, cpu, offcpu, wait[GC_WAITS], slow_cpu, slow_off;
     uint64_t after_signal, signals, timeouts, slow_address, slow_resume;
     uint64_t long_ns, long_signals;
     unsigned n, slow, missed, cpu_over;
+    gc_sender senders[GC_SENDERS];
+    uint64_t wake_total, wake_lost;
+    unsigned top;
 } gc_stats;
 typedef struct {
     gc_point prev;
-    uint64_t frame, epoch;
+    uint64_t frame, epoch, valid_from;
     gc_stats stats;
 } gc_window;
 
@@ -63,14 +74,22 @@ static inline uint64_t gc_excess(uint64_t start, uint64_t end) {
 }
 // Mark the instant the address wait is satisfied. Time until return
 // includes scheduling, reacquiring the lock and priority handoff.
-static inline void gc_signal(gc_source *s, uint64_t at) {
+static inline void gc_signal_from(gc_source *s, uint64_t at, uint64_t tid) {
     if (!s->start || s->kind != 3 || s->signal_at || at < s->start) return;
     ++s->seq;
     s->signal_at = at;
     ++s->signals;
-    if (gc_excess(s->start, at)) ++s->long_signals;
+    uint64_t excess = gc_excess(s->start, at);
+    if (excess) {
+        unsigned i = s->long_signals % GC_HISTORY;
+        s->recent[i].tid = tid;
+        s->recent[i].start = s->start;
+        s->recent[i].excess = excess;
+        ++s->long_signals;
+    }
     ++s->seq;
 }
+static inline void gc_signal(gc_source *s, uint64_t at) { gc_signal_from(s, at, 0); }
 static inline void gc_finish(gc_source *s, uint64_t at, int timed_out) {
     ++s->seq;
     uint64_t start = s->start;
@@ -110,6 +129,9 @@ static inline int gc_read(gc_source *s, gc_point *out) {
         p.timeouts = s->timeouts;
         p.long_ns = s->long_ns;
         p.long_signals = s->long_signals;
+        for (unsigned i=0; i<GC_HISTORY && i<p.long_signals; ++i) {
+            p.recent[i] = (gc_wake){s->recent[i].tid, s->recent[i].start, s->recent[i].excess};
+        }
         if (seq != s->seq || !p.wall || !p.cpu) continue;
         // Split an ongoing wait at the sampling boundary, once per interval.
         if (start && start < p.wall && k && k <= GC_WAITS) p.wait[k-1] += p.wall-start;
@@ -122,9 +144,35 @@ static inline int gc_read(gc_source *s, gc_point *out) {
     return 0;
 }
 
+// Attribute excess to the guest thread that signalled the wait. This is
+// elapsed wait time, not CPU time spent by that thread. Unlike long_ns
+// (split at frame boundaries), charge each wait only at the signal.
+static inline void gc_attribute(gc_stats *s, const gc_point *p, uint64_t first, uint64_t since) {
+    if (p->long_signals - first > GC_HISTORY) {
+        s->wake_lost += p->long_signals - first - GC_HISTORY;
+        first = p->long_signals - GC_HISTORY;
+    }
+    for (uint64_t seq=first; seq<p->long_signals; ++seq) {
+        gc_wake r = p->recent[seq % GC_HISTORY];
+        if (!r.tid || r.start < since || !r.excess) { ++s->wake_lost; continue; }
+        unsigned i = 0;
+        while (i<GC_SENDERS && s->senders[i].tid && s->senders[i].tid != r.tid) ++i;
+        if (i==GC_SENDERS) { ++s->wake_lost; continue; }
+        gc_sender *v = &s->senders[i];
+        v->tid = r.tid;
+        v->ns += r.excess;
+        ++v->n;
+        if (v->ns > s->senders[s->top].ns) s->top = i;
+        s->wake_total += r.excess;
+    }
+}
+
 static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t epoch) {
     gc_point a = w->prev;
     int contiguous = w->epoch == epoch && frame == w->frame + 1;
+    // Do not charge a signal covering a pause or missing sample.
+    uint64_t since = w->valid_from;
+    w->valid_from = p.wall;
     w->prev = p;
     w->frame = frame;
     w->epoch = epoch;
@@ -143,6 +191,8 @@ static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t ep
         p.long_ns-a.long_ns > (p.wait[2]-a.wait[2]) - (p.after_signal-a.after_signal)) { ++s->missed; return; }
     if (cpu > wall + 500000) { ++s->missed; return; }
     if (cpu > wall) cpu = wall;
+    w->valid_from = since ? since : a.wall;
+    gc_attribute(s, &p, a.long_signals, w->valid_from);
     for (int i=0; i<GC_WAITS; ++i) s->wait[i] += p.wait[i]-a.wait[i];
     s->after_signal += p.after_signal-a.after_signal;
     s->signals += p.signals-a.signals;

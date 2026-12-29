@@ -67,6 +67,22 @@ int main(void) {
     assert(!sp_burst_keep(7, 10, 30, 3000, 0));
     assert(!sp_burst_keep(7, 10, 5410, 5120, 0));
     assert(sp_warm_hold_array(6, 7) && !sp_warm_hold_array(7, 7));
+    // A 90-layer burst can consume three 16 MiB prefixes and fit its
+    // last layers in an ordinary block without draining the free list.
+    const unsigned layer = 626288, bytes = layer * 90;
+    unsigned idle = 6, left = bytes;
+    while (left > CAP && sp_array_borrow(idle, 7, bytes, 5120, 0)) {
+        --idle;
+        left -= (CAP / layer) * layer;
+    }
+    assert(idle == 3 && left > 0 && left <= CAP);
+    assert(!sp_array_borrow(3, 7, bytes, 5120, 0));
+    assert(!sp_array_borrow(6, 7, bytes, 5119, 0));
+    assert(!sp_array_borrow(6, 7, bytes, 5120, 1));
+    assert(!sp_array_borrow(6, 7, 32 * MIB - 1, 5120, 0));
+    assert(!sp_array_borrow(6, 3, bytes, 5120, 0));
+    assert(!sp_array_borrow(7, 7, bytes, 5120, 0)); // already free
+    puts("PASS: grouped staging borrows only idle surplus for large arrays");
     puts("PASS: first burst uses only idle pool capacity with pressure and cost limits");
     assert(replay(0) == 3 && replay(1) == 2);
     stg_t b[] = {{CAP, CAP - MIB}, {CAP, CAP - 2 * MIB}, {CAP, 0}};

@@ -518,7 +518,67 @@ static void check_mid_headroom(void) {
     puts("PASS: measured midpoint headroom, matched controls, original deadlines and rollback");
 }
 
+static void check_sparse_mid(void) {
+    const uint64_t r=8320000, t=1000000000, vs=t+28*r, mid=vs+3*r/2;
+    for (unsigned i=0;i<14;i++) {
+        fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1};
+        uint32_t base=UINT32_MAX-9u;
+        fg_track_submit(&h,base,FG_REAL,t-r/2);
+        fg_track_report(&h,base,t,r);
+        for (unsigned j=0;j<3;j++) {
+            uint32_t key=base+1u+2*j;
+            uint64_t at=t+4*j*r;
+            fg_track_submit(&h,key,FG_MID,at+3*r/2);
+            fg_track_submit(&h,key+1u,FG_REAL,at+7*r/2);
+            fg_real_times(&h,key+1u,at+7*r/2,at,at,at,at,r,1);
+            uint64_t first=j==1 ? (i==10 ? 1u : 2u) : 3u;
+            if (i!=11 || j!=1) fg_track_report(&h,key,at+first*r,r);
+            fg_track_report(&h,key+1u,at+4*r,r);
+            fg_track_pair(&h,key+8u);
+        }
+        assert((h.phase_history==FG_PATTERN_31_22_31)==(i!=10 && i!=11));
+        uint32_t id=base+15u+(i==12 ? 2u : 0u);
+        h.slot[(id-1u)%FG_RECORDS]=(fg_present_record){.id=id-1u,.kind=FG_REAL,
+            .seen=1,.target=vs-r/2,.original=vs-r/2,.actual=vs};
+        h.latest=vs;
+        h.ready_at=vs-(i==3 ? 9 : 1)*r;
+        h.ready_cost=i==4 ? 0 : 3*r/4;
+        h.guarded=i==5;
+        if (i==6) h.suspect=1;
+        if (i==7) h.headroom_on=0;
+        h.trial=(fg_trial){.epoch=1,.start=vs,.controls=i==8 ? 0 : 1,.opportunities=1};
+        if (i==9) h.trial.until=mid+r;
+        uint64_t now=mid-3*r/4-125000-r/16+(i==2);
+        uint64_t nominal=mid+(i==13 ? r : 0u);
+        uint64_t hint=fg_phase_mid(&h,id,nominal,now,r);
+        assert(hint==nominal-(i<2 ? r/16 : 0));
+        assert(h.trial.attempts==(i<2));
+        assert(h.count.sparse_stale==(i==3 || i==4));
+        assert(h.count.sparse_tight==(i==2));
+        fg_track_mid(&h,id,hint,nominal);
+        assert(fg_mid_clock(&h.slot[id%FG_RECORDS])==nominal);
+        fg_track_submit(&h,id+1u,FG_REAL,nominal+2*r);
+        fg_real_times(&h,id+1u,nominal+2*r,vs+r,vs+r,vs+r,vs+r,r,0);
+        fg_track_report(&h,id,vs+(i==1 ? 3 : 2)*r,r);
+        fg_track_report(&h,id+1u,vs+4*r,r);
+        fg_track_pair(&h,id+8u);
+        assert(h.count.sparse_hint==(i<2) && h.count.sparse_seen==(i<2));
+        assert(h.count.sparse_even==(i==0) && h.slot[(id+1u)%FG_RECORDS].target==nominal+2*r);
+    }
+    fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1};
+    assert(!fg_trial_hint(&h,t));
+    assert(!fg_trial_hint(&h,t+4*r)); // baseline report still missing
+    fg_present_record m={.trial_epoch=h.trial.pending};
+    h.latest=t+5*r;
+    fg_trial_score(&h,&m,3,1);
+    assert(!fg_trial_hint(&h,t+8*r));
+    assert(fg_trial_hint(&h,t+12*r));
+    assert(!fg_trial_hint(&h,t+16*r) && !fg_trial_hint(&h,t+20*r));
+    puts("PASS: intermittent 3/1 headroom, paired baseline, ID continuity and safe fallback");
+}
+
 int main(void) {
+    check_sparse_mid();
     check_mid_headroom();
     check_clock_credit();
     check_local_controls();

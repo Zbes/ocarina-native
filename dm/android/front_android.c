@@ -1234,6 +1234,7 @@ static void fg_reset(void) {
     reports.wake_at=reports.margin_ns=0;
     reports.pressure=reports.reserve_ns=0;
     reports.phase_on=reports.phase_bias=0;
+    reports.phase_history=0;
     reports.credit_due=0;
     reports.mid_start=reports.ready_cost=reports.ready_at=0;
     fg_trial_reset(&reports,0);
@@ -1484,13 +1485,15 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             "blocked=%u adjusted_seen=%u adjusted_even=%u "
             "trial=%d ctrl_n=%u ctrl_even=%u trial_n=%u trial_even=%u rollbacks=%u held=%u "
             "matched=%d ready_short=%u ready_skip=%u credit=%d clock_credit=%u "
-            "headroom=%d lead_hint=%u lead_seen=%u lead_even=%u credit_pair=%u",
+            "headroom=%d lead_hint=%u lead_seen=%u lead_even=%u credit_pair=%u "
+            "sparse_try=%u sparse_stale=%u sparse_tight=%u sparse_hint=%u sparse_seen=%u sparse_even=%u",
             g_fg_phase,c->phase_13,c->phase_22,c->phase_31,c->phase_other,
             c->phase_mid,c->phase_real,reports.phase_bias,c->phase_trim,c->phase_low,
             c->phase_blocked,c->phase_seen,c->phase_even,g_fg_trial,
             c->ctrl_n,c->ctrl_even,c->trial_n,c->trial_even,c->rollbacks,c->held,
             g_fg_match,c->ready_short,c->ready_skip,g_fg_credit,c->clock_credit,
-            g_fg_headroom,c->lead_hint,c->lead_seen,c->lead_even,c->credit_pair);
+            g_fg_headroom,c->lead_hint,c->lead_seen,c->lead_even,c->credit_pair,
+            c->sparse_try,c->sparse_stale,c->sparse_tight,c->sparse_hint,c->sparse_seen,c->sparse_even);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1659,7 +1662,10 @@ static int frame_draw(void) {
         reports.trial_on=g_fg_trial;
         reports.match_on=g_fg_match;
         reports.headroom_on=g_fg_headroom && !atomic_load(&g_vs_lead);
-        if (!reports.phase_on) reports.phase_bias=0;
+        if (!reports.phase_on) {
+            reports.phase_bias=0;
+            reports.phase_history=0;
+        }
         // fg_schedule uses fr.show_at to plan the original. Only this
         // midpoint's Vulkan presentation timestamp may advance one slot.
         display_target=fg_phase_mid(&reports,g_vs_id,fr.show_at,now,fg_state.grid.refresh);
@@ -1675,6 +1681,7 @@ static int frame_draw(void) {
     } else {
         fg_state.grid=(fg_grid){0};
         reports.phase_on=reports.phase_bias=0;
+        reports.phase_history=0;
     }
     uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(display_target, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};

@@ -195,7 +195,33 @@ static void test_feedback(void) {
     puts("PASS: bounded medium texture feedback, first use, throttling and recovery");
 }
 
+static void test_pages(void) {
+    const size_t size = 544u << 10, min = UP_HINT_MIN, limit = UP_HINT_LIMIT;
+    assert(up_page_kind(min, 1, 1, 1, 8, 9, 0, 0) == UP_PAGE_SINGLE);
+    assert(!up_page_kind(min - 1, 1, 1, 1, 8, 9, 0, 1));
+    assert(!up_page_kind(limit, 1, 1, 1, 8, 9, 0, 1));
+    assert(!up_page_kind(min, 1, 1, 1, 9, 9, 0, 1));
+    assert(!up_page_kind(min, 1, 1, 1, 8, 9, 1, 1));
+    assert(up_page_kind(size, 1, 10, 1, 8, 9, 0, 1) == UP_PAGE_TAIL);
+    assert(up_page_kind(UP_PAGE_CAP, 1, 8, 1, 8, 9, 0, 1) == UP_PAGE_TAIL);
+    assert(!up_page_kind(4 * limit, 1, 10, 1, 8, 9, 0, 1));
+    assert(!up_page_kind(UP_PAGE_CAP + 1, 1, 10, 1, 8, 9, 0, 1));
+    assert(!up_page_kind(size, 1, 10, 1, 8, 9, 0, 0));
+    assert(!up_page_kind(size, 1, 10, 1, 8, 9, 1, 1));
+    assert(!up_page_kind(size, 1, 10, 2, 8, 9, 0, 1));
+    assert(!up_page_kind(size, 4, 10, 1, 8, 9, 0, 1));
+    assert(!up_page_kind(size, 1, 7, 1, 8, 9, 0, 1));
+    _Atomic uint64_t ticket = 0;
+    assert(up_small_ticket(&ticket, 8, 9, 0) && !up_small_ticket(&ticket, 8, 9, 0));
+    assert(!up_small_ticket(&ticket, 9, 9, 0));
+    for (size_t page = 4096; page <= 16384; page *= 2) {
+        assert(up_lead_pages(size, 0, 0, page, limit, 8) == size);
+        assert(up_lead_pages(size, 1, page, page, limit, 8) == size - page);
+    }
+    puts("PASS: fault-window single-level and medium tail coverage, page and pressure limits");
+}
 int main(void) {
+    test_pages();
     test_feedback();
     test_prime();
     test_medium();

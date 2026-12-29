@@ -133,3 +133,12 @@ static inline int sp_warm_hold_array(unsigned idle, unsigned keep) {
     unsigned reserve = keep > SP_WARM_EXTRA ? keep - 1 : 2;
     return idle && idle <= keep && idle <= reserve;
 }
+
+// Large grouped uploads otherwise leave nearly every warmed block idle
+// while allocating a private buffer. A prefix may borrow the surplus.
+// Leave one block for the final slice and two for unrelated transfers.
+static inline int sp_array_borrow(unsigned idle, unsigned keep, uint64_t total,
+                                  uint64_t avail, int pressure) {
+    return !pressure && avail >= SP_BURST_MIN_MIB && total >= (32u << 20) &&
+           keep > SP_WARM_EXTRA && idle > 3 && sp_warm_hold_array(idle, keep);
+}

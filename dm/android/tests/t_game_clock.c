@@ -3,6 +3,58 @@
 #include <stdio.h>
 #include "../../host/game_clock.h"
 
+static void check_senders(void) {
+    gc_source s = {0};
+    gc_point p;
+    gc_open(&s, CLOCK_MONOTONIC);
+    gc_enter(&s, 3, 100);
+    gc_signal_from(&s, 2000100, 7); // at threshold
+    gc_finish(&s, 3000100, 0);
+    gc_enter(&s, 3, 4000100);
+    gc_signal_from(&s, 10000100, 8);
+    gc_signal_from(&s, 11000100, 9); // duplicate
+    gc_finish(&s, 12000100, 0);
+    assert(gc_read(&s, &p) && p.signals==2 && p.long_signals==1);
+    assert(p.recent[0].tid==8 && p.recent[0].excess==4000000);
+
+    // An ongoing wait spans two ticks. Only the second knows the sender.
+    gc_window w = {0};
+    p = (gc_point){.owner=1, .wall=100, .cpu=10};
+    gc_tick(&w, p, 1, 1);
+    p.wall += 4000000; p.wait[2] += 4000000; p.long_ns += 2000000;
+    gc_tick(&w, p, 2, 1);
+    assert(!w.stats.wake_total && w.stats.long_ns==2000000);
+    p.wall += 12000000; p.wait[2] += 12000000; p.long_ns += 8000000;
+    p.long_signals = p.signals = 3;
+    p.recent[0] = (gc_wake){8, 100, 4000000};
+    p.recent[1] = (gc_wake){7, 6000100, 1000000};
+    p.recent[2] = (gc_wake){7, 9000100, 5000000};
+    gc_tick(&w, p, 3, 1);
+    ++p.wall;
+    gc_tick(&w, p, 4, 1);
+    gc_sender top = w.stats.senders[w.stats.top];
+    assert(w.stats.wake_total==10000000 && !w.stats.wake_lost);
+    assert(top.tid==7 && top.n==2 && top.ns==6000000);
+    p.wall += 5000000000ull;
+    gc_tick(&w, p, 5, 2);
+    p.wall += 1000000; p.wait[2] += 1000000; p.long_ns += 1000000;
+    p.recent[3] = (gc_wake){9, 16000101, 4999000000ull};
+    ++p.signals; ++p.long_signals;
+    gc_tick(&w, p, 6, 2);
+    assert(w.stats.wake_lost==1 && w.stats.wake_total==10000000);
+
+    // More than one ring between samples, no unbounded scan or misattribution.
+    gc_stats stats = {0};
+    for (unsigned i=0; i<GC_HISTORY; ++i) p.recent[i] = (gc_wake){11, 200, 20};
+    p.long_signals = GC_HISTORY + 5;
+    gc_attribute(&stats, &p, 0, 100);
+    assert(stats.wake_lost==5 && stats.wake_total==GC_HISTORY*20);
+    assert(stats.senders[stats.top].n==GC_HISTORY);
+    gc_open(&s, CLOCK_MONOTONIC);
+    assert(gc_read(&s, &p) && !p.long_signals && !p.recent[0].tid);
+    puts("PASS: guest signaller attribution, split waits, pause, ring overflow and reset");
+}
+
 static void check_signal_split(void) {
     gc_source s = {0};
     gc_open(&s, CLOCK_MONOTONIC);
@@ -35,6 +87,7 @@ static void check_signal_split(void) {
 }
 
 int main(void) {
+    check_senders();
     check_signal_split();
     gc_source src = {0};
     gc_point x;

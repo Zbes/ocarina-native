@@ -340,7 +340,11 @@ int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
 static int g_address_pick;
 static void wake_unlinked(thr_t *t, int64_t res) {
 #if defined(__ANDROID__)
-    if (t->track_address && t->wkind == 3) gc_signal(&g_guest_clock, gc_time_ns(CLOCK_MONOTONIC));
+    if (t->track_address && t->wkind == 3) {
+        uint64_t at = gc_time_ns(CLOCK_MONOTONIC);
+        thr_t *sender = pthread_getspecific(g_keythr);
+        gc_signal_from(&g_guest_clock, at, sender ? sender->id : 0);
+    }
 #endif
     t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
     note_runnable(t);

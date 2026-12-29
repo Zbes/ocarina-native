@@ -841,8 +841,8 @@ static int g_sp_reserve_on, g_sp_wide_on;
 static struct { uint64_t arrays, parts, reused, bytes, regions, saved; } g_wide_uploads;
 static _Atomic int g_sp_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
-static int g_sp_warm_on, g_sp_burst_on;
-typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used; } sp_warm_stats;
+static int g_sp_warm_on, g_sp_burst_on, g_sp_borrow_on;
+typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used, array_borrow; } sp_warm_stats;
 static sp_warm_stats g_sp_warm; // under g_sp_mu
 static sp_reserve g_sp_reserve; // under g_sp_mu
 enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
@@ -861,6 +861,8 @@ static int stg_pool_on(void) {
         g_sp_burst_on = g_sp_warm_on && !(e && *e == '0');
         e = getenv("DM_VK_UPLOAD_GROUPS");
         g_sp_wide_on = g_sp_reuse && !(e && *e == '0');
+        e = getenv("DM_VK_STG_BORROW");
+        g_sp_borrow_on = g_sp_wide_on && g_sp_burst_on && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
         else LOG("[vk] DM_VK_STG_POOL=0: a staging buffer per request"); }
     return g_sp_on;
@@ -921,20 +923,26 @@ static unsigned sp_warm_idle(void) { // g_sp_mu held
     return sp_burst_keep(g_sp_warm.made, g_sp_warm.start, atomic_load(&g_presents),
                          atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure));
 }
-static stg_t *sp_block(sp_trace *trace, int idle_only) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
+// A nonzero array size requests an idle prefix block only. Never grow
+// the pool to partition a large array, even on a warmed device.
+static stg_t *sp_block(sp_trace *trace, size_t array_size) {
     stg_t b; int got = 0, make = 0;
     uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&g_sp_mu);
-    if (idle_only && sp_warm_hold_array(g_sp_nfree, sp_warm_idle())) {
+    unsigned keep = array_size ? sp_warm_idle() : 0;
+    int borrow = array_size && g_sp_borrow_on &&
+        sp_array_borrow(g_sp_nfree, keep, array_size, atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure));
+    if (array_size && !borrow && sp_warm_hold_array(g_sp_nfree, keep)) {
         ++g_sp_warm.held;
     } else if (g_sp_nfree) {
+        if (borrow) ++g_sp_warm.array_borrow;
         b = g_sp_free[--g_sp_nfree]; got = 1;
         if (b.warmed == 2) ++g_sp_warm.burst_used;
         if (b.warmed) { b.warmed = 0; ++g_sp_warm.used; }
         if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree;
         if (g_sp_reserve_on) sp_borrow(&g_sp_reserve, (unsigned)g_sp_nfree);
     }
-    else if (!idle_only && g_sp_nblk < SP_NBLK) { g_sp_nblk++; make = 1; }
+    else if (!array_size && g_sp_nblk < SP_NBLK) { g_sp_nblk++; make = 1; }
     pthread_mutex_unlock(&g_sp_mu);
     if (trace) trace->pool_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
     if (make) {
@@ -2356,7 +2364,22 @@ static _Atomic unsigned g_medium_attempts, g_medium_sent, g_medium_arrays, g_med
 static _Atomic int g_feedback_enabled;
 static up_medium_feedback g_medium_feedback;
 static _Atomic unsigned g_medium_used, g_medium_expired, g_medium_skip;
+static _Atomic int g_pages_enabled;
+static _Atomic uint64_t g_page_next;
+static _Atomic unsigned g_page_tail, g_page_single;
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
+
+static int up_pages_for(const tex_t *t, uint64_t frame, uint64_t until) {
+    if (frame >= until || !t->has_layout || !atomic_load_explicit(&g_pages_enabled, memory_order_relaxed) ||
+        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return 0;
+    return up_page_kind(t->L.size, t->d.target, t->d.levels, t->d.samples, frame, until,
+                        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed),
+                        atomic_load_explicit(&g_medium_enabled, memory_order_relaxed));
+}
+static void up_page_sent(int kind, size_t bytes) {
+    if (kind == UP_PAGE_TAIL && bytes > UP_MEDIUM_UNITS * UP_HINT_LIMIT) atomic_fetch_add(&g_page_tail, 1);
+    if (kind == UP_PAGE_SINGLE) atomic_fetch_add(&g_page_single, 1);
+}
 
 static int up_tex_cold(const tex_t *t) {
     return t && t->d.target == 4 && t->has_layout && t->d.samples <= 1 &&
@@ -2462,9 +2485,9 @@ static void upload_stat(void) {
         g_sp_reserve_on, blocks, unused, (unsigned long long)sr.holds, (unsigned long long)sr.hits,
         atomic_load_explicit(&g_sp_pressure, memory_order_relaxed));
     LOG("[perf] stage_warm enabled=%d made=%u used=%u held=%u failed=%u canceled=%u keep=%u alloc_ms=%.3f "
-        "burst=%d burst_made=%u burst_used=%u",
+        "burst=%d burst_made=%u burst_used=%u array_borrow=%u",
         g_sp_warm_on, sw.made, sw.used, sw.held, sw.failed, sw.canceled, keep, sw.ns * 1e-6,
-        g_sp_burst_on, sw.burst_made, sw.burst_used);
+        g_sp_burst_on, sw.burst_made, sw.burst_used, sw.array_borrow);
     LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu small_chains=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
@@ -2508,7 +2531,7 @@ static void upload_stat(void) {
         atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
     LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u prime_attempts=%u prime_sent=%u "
         "medium_attempts=%u medium_sent=%u medium_arrays=%u medium_kib=%u "
-        "medium_used=%u medium_expired=%u medium_skip=%u",
+        "medium_used=%u medium_expired=%u medium_skip=%u page_tail=%u page_single=%u",
         g_small_faults, g_small_arms, atomic_exchange(&g_small_init, 0), atomic_exchange(&g_small_replay, 0),
         atomic_exchange(&g_small_matches, 0), atomic_exchange(&g_small_busy, 0),
         atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0),
@@ -2516,7 +2539,7 @@ static void upload_stat(void) {
         atomic_exchange(&g_medium_attempts, 0), atomic_exchange(&g_medium_sent, 0),
         atomic_exchange(&g_medium_arrays, 0), atomic_exchange(&g_medium_kib, 0),
         atomic_exchange(&g_medium_used, 0), atomic_exchange(&g_medium_expired, 0),
-        atomic_exchange(&g_medium_skip, 0));
+        atomic_exchange(&g_medium_skip, 0), atomic_exchange(&g_page_tail, 0), atomic_exchange(&g_page_single, 0));
     g_small_faults = g_small_arms = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
@@ -2699,6 +2722,9 @@ static void tex_willneed(const tex_t *t) {
         atomic_store_explicit(&g_feedback_enabled, medium_on && g_small_enabled && (!prime || strcmp(prime, "0")) &&
                               (!feedback || strcmp(feedback, "0")), memory_order_relaxed);
         atomic_store_explicit(&g_medium_enabled, medium_on, memory_order_relaxed);
+        const char *pages = getenv("DM_VK_TEX_PAGES");
+        atomic_store_explicit(&g_pages_enabled, g_small_enabled && (!pages || strcmp(pages, "0")),
+                              memory_order_relaxed);
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
                               (!cold || strcmp(cold, "0")), memory_order_relaxed);
@@ -2714,12 +2740,18 @@ static void tex_willneed(const tex_t *t) {
             t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
         int cold = up_tex_cold(t);
         up_file_hint h = {0};
-        int prep = up_prepare_file(t, &h, frame, cold, 0, 0, 0);
+        uint64_t until = atomic_load_explicit(&g_ahead_until, memory_order_relaxed);
+        int page = up_pages_for(t, frame, until);
+        if (page && !up_small_ticket(&g_page_next, frame, until, 0)) page = 0;
+        int prep = page ? up_file_advice(t, &h, 0, page == UP_PAGE_TAIL ? 8u : 0u)
+                        : up_prepare_file(t, &h, frame, cold, 0, 0, 0);
+        if (page) ++g_hint_attempts;
         if (!prep) return;
         int result = g_ahead_enabled ? up_hint_submit(h, frame, 0) : up_hint_offer(h);
         if (prep == UP_PREP_SMALL) up_small_result(result, 0, h.bytes);
         if (cold) up_cold_result(result, 0, h.bytes);
         if (result == UP_HINT_SENT) {
+            up_page_sent(page, h.bytes);
             g_lead_wide_replay += !cold && prep != UP_PREP_SMALL && h.bytes > UP_HINT_LIMIT;
             g_hint_queued++;
             g_hint_bytes += h.bytes;
@@ -2791,7 +2823,7 @@ static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total
     uint32_t first = 0;
     if (!atomic_load_explicit(&g_sp_pressure, memory_order_relaxed)) {
         while (w->count + 1 < UP_GROUP_MAX && total - w->reused > SP_BLOCK) {
-            stg_t *k = sp_block(&times->stage, 1);
+            stg_t *k = sp_block(&times->stage, total);
             if (!k) break;
             unsigned n = (unsigned)(SP_BLOCK / per);
             k->used = n * per;
@@ -3263,6 +3295,7 @@ void mtl_tex_init(const tex_t *t) {
                          atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
     if (!until && !prime && !medium) return;
     int feedback = medium && atomic_load_explicit(&g_feedback_enabled, memory_order_relaxed);
+    int page = up_pages_for(t, frame, until);
     if (feedback && up_medium_skip(&g_medium_feedback, frame,
             frame < until || frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed),
             t->d.target == 4)) {
@@ -3274,11 +3307,18 @@ void mtl_tex_init(const tex_t *t) {
     int prep = 0;
     if (medium) {
         // Charge misses too. Validate the full texture against a single
-        // file piece, then offer up to 512 KiB to the idle worker.
+        // file piece. A fault window can cover up to 768 KiB instead of
+        // the ordinary 512 KiB for a narrow class of medium chains.
         atomic_fetch_add(&g_medium_attempts, 1);
         atomic_fetch_add(&g_ahead_attempts, 1);
-        if (!up_file_advice(t, &h, 0, UP_MEDIUM_UNITS)) return;
+        if (!up_file_advice(t, &h, 0, page == UP_PAGE_TAIL ? 8u : UP_MEDIUM_UNITS)) return;
+    } else if (page && up_small_ticket(&g_page_next, frame, until, 0)) {
+        // Init and replay share one extra attempt per present, including
+        // lookup misses. Keep using the existing idle helper and dedup.
+        atomic_fetch_add(&g_ahead_attempts, 1);
+        if (!up_file_advice(t, &h, 0, page == UP_PAGE_TAIL ? 8u : 0u)) return;
     } else {
+        page = 0;
         prep = up_prepare_file(t, &h, frame, cold, 1, until, prime);
         if (!prep) return;
     }
@@ -3286,6 +3326,7 @@ void mtl_tex_init(const tex_t *t) {
     if (prep == UP_PREP_SMALL) up_small_result(result, 1, h.bytes);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
+        up_page_sent(page, h.bytes);
         if (prime) atomic_fetch_add(&g_prime_sent, 1);
         if (medium) {
             if (feedback && up_medium_queued(&g_medium_feedback, frame, t->serial))

@@ -62,6 +62,20 @@ static inline int up_prime_ticket(_Atomic uint64_t *next, uint64_t frame,
 // reaches replay. Give 2D chains and short 2D arrays one shared opportunity
 // per present, independent of the small-chain and bulk-array budgets.
 enum { UP_MEDIUM_MAX = 1536u << 10, UP_MEDIUM_UNITS = 4 };
+
+// During the existing fault window cover the last pages of long chains
+// just over 512 KiB, plus single-level surfaces too small for prime.
+// Only full pages validated against one file piece are ever requested.
+enum { UP_PAGE_SINGLE = 1, UP_PAGE_TAIL = 2, UP_PAGE_CAP = 6u * UP_HINT_LIMIT };
+static inline int up_page_kind(uint64_t bytes, unsigned target, unsigned levels,
+                               unsigned samples, uint64_t frame, uint64_t until,
+                               int pressure, int medium) {
+    if (frame >= until || pressure || target != 1 || samples > 1) return 0;
+    if (levels == 1 && bytes >= UP_HINT_MIN && bytes < UP_HINT_LIMIT) return UP_PAGE_SINGLE;
+    if (medium && levels >= 8 && levels <= UP_MIP_LIMIT &&
+        bytes > UP_MEDIUM_UNITS * UP_HINT_LIMIT && bytes <= UP_PAGE_CAP) return UP_PAGE_TAIL;
+    return 0;
+}
 static inline int up_medium_ticket(_Atomic uint64_t *next, uint64_t frame,
                                    uint64_t size, uint64_t stride, unsigned target,
                                    unsigned layers, unsigned levels, unsigned samples,

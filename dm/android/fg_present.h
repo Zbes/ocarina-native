@@ -87,6 +87,7 @@ typedef struct {
     unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
     unsigned ready_short, ready_skip, clock_credit;
     unsigned lead_hint, lead_seen, lead_even, credit_pair;
+    unsigned sparse_try, sparse_stale, sparse_tight, sparse_hint, sparse_seen, sparse_even;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
@@ -108,6 +109,8 @@ typedef struct {
     unsigned pressure, reserve_ns;
     int phase_on, phase_bias;
     int trial_on, match_on, headroom_on, lead_pending;
+    uint32_t phase_id;
+    unsigned phase_history;
     uint64_t credit_due;
     uint64_t mid_start, ready_cost, ready_at;
     fg_trial trial;
@@ -194,7 +197,10 @@ static inline int fg_trial_hint(fg_tracker *t, uint64_t now) {
         // Group nearby observations so that a scene change is less likely
         // to put the entire baseline in a different load regime. Never
         // advance more candidates than we have actual baseline reports.
-        if (!t->match_on || (q->opportunities++ / 4u) % 2u == 0 ||
+        // With measured headroom a four-control block can span the
+        // whole trial. Interleave single opportunities on this path.
+        unsigned block = t->headroom_on ? 1u : 4u;
+        if (!t->match_on || (q->opportunities++ / block) % 2u == 0 ||
             q->attempts >= q->controls) return 0;
     }
     ++q->attempts;
@@ -230,6 +236,10 @@ static inline void fg_trial_score(fg_tracker *t, const fg_present_record *m,
         fg_trial_reset(t, 0); // refresh the baseline as the scene changes
 }
 
+// Record only consecutive, unadjusted 3/1 and 2/2 observations. An
+// intervening 2/2 can separate two late latches in a light scene.
+enum { FG_PATTERN_31_22_31 = (1u << 4) | (2u << 2) | 1u };
+
 // A histogram loses the ordering of a short and a long scanout. Match
 // the *previous original*, midpoint and original by consecutive IDs.
 // Ignore holes, delayed feedback across a stall, and non-120 Hz windows.
@@ -244,17 +254,32 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
         a->actual >= m->actual || m->actual >= p->actual ||
         p->actual-a->actual > 6*r) {
         t->phase_bias = 0;
+        t->phase_history = 0;
         return;
     }
     uint64_t first = (m->actual-a->actual+r/2)/r;
     uint64_t second = (p->actual-m->actual+r/2)/r;
     fg_trial_score(t, m, first, second);
+    unsigned observation = first == 3 && second == 1 ? 1u :
+                           first == 2 && second == 2 ? 2u : 0u;
+    if (!t->phase_on || !t->trial_on || !t->headroom_on || !t->match_on ||
+        t->guarded || t->suspect || m->original || !observation)
+        t->phase_history = 0;
+    else {
+        if (m->id != t->phase_id+2u) t->phase_history = 0;
+        t->phase_history = ((t->phase_history << 2) | observation) & 63u;
+        t->phase_id = m->id;
+    }
     if (m->original && m->original > m->target) {
         ++t->count.phase_seen;
         t->count.phase_even += first == 2 && second == 2;
         if (m->lead_hint) {
             ++t->count.lead_seen;
             t->count.lead_even += first == 2 && second == 2;
+            if (m->lead_hint == 2) {
+                ++t->count.sparse_seen;
+                t->count.sparse_even += first == 2 && second == 2;
+            }
         }
     }
     if (first == 1 && second == 3) {
@@ -281,14 +306,23 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
     t->trial.pending = 0;
     t->lead_pending = 0;
     t->mid_start = t->match_on && t->trial_on && t->phase_on ? now : 0;
-    if (!t->phase_on || t->phase_bias != 2 || t->guarded || t->suspect ||
+    // Samples mature eight submits later. Only the next midpoint can
+    // consume the pattern, even across ID wrap or a missed report.
+    int sparse = t->phase_bias == 1 && t->phase_history == FG_PATTERN_31_22_31 &&
+                 id == t->phase_id+10u && t->headroom_on && t->mid_start;
+    if (!t->phase_on || (t->phase_bias != 2 && !sparse) || t->guarded || t->suspect ||
         r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
         now-t->latest > 16*r) return mid;
     const fg_present_record *a = &t->slot[(id-1u) % FG_RECORDS];
     uint64_t gap = mid > a->target ? mid-a->target : 0;
     int normal = gap >= 2*r-r/64 && gap <= 2*r+r/64;
+    if (sparse) {
+        ++t->count.sparse_try;
+        t->phase_history = 0;  // at most one opportunity per pattern
+    }
     if (a->id != id-1u || a->kind != FG_REAL || (!a->used && !a->seen) ||
         !a->target || a->original != a->target ||
+        (sparse && !normal) ||
         (!normal && (gap < 3*r-r/64 || gap > 3*r+r/64)) ||
         (a->seen && mid < a->actual+(normal ? 3*r/2 : 5*r/2)-r/64)) {
         ++t->count.phase_blocked;
@@ -304,7 +338,22 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
     // Retain those choices. For a rejected 2/2 request only, fit a small
     // hint within the measured slack plus a 125 us scheduling reserve.
     int shorter = 0, narrow = 0;
-    if (!low && fresh && lead-advance < t->ready_cost) {
+    if (sparse) {
+        // Never advance a full slot or relax the measured safety floor.
+        // The original target stays on the unmodified presentation grid.
+        if (!fresh || !t->ready_cost) {
+            ++t->count.sparse_stale;
+            return mid;
+        }
+        uint64_t cost = t->ready_cost > r/2 ? t->ready_cost : r/2;
+        if (lead < cost+125000+r/16) {
+            ++t->count.sparse_tight;
+            return mid;
+        }
+        advance = r/16;
+        narrow = 2;
+        low = 0;
+    } else if (!low && fresh && lead-advance < t->ready_cost) {
         advance = r/8;
         shorter = 1;
     }
@@ -340,7 +389,10 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
     const fg_present_record *r = &t->slot[(key+1u) % FG_RECORDS];
     if (m->id != key || m->kind != FG_MID || !m->target || (!m->used && !m->seen) ||
         r->id != key+1u || r->kind != FG_REAL || !r->seen || !r->target) {
-        if (m->id == key && m->kind != FG_REAL) t->phase_bias = 0;
+        if (m->id == key && m->kind != FG_REAL) {
+            t->phase_bias = 0;
+            t->phase_history = 0;
+        }
         if (t->idle < FG_RECORDS && ++t->idle == FG_RECORDS) {
             t->pairs = t->suspect = t->quiet = t->guarded = 0;
             t->tight = t->spacing = t->clean = 0;
@@ -529,8 +581,9 @@ static inline void fg_track_mid(fg_tracker *t, uint32_t id, uint64_t target, uin
         fg_present_record *m = &t->slot[id % FG_RECORDS];
         m->original = nominal;
         if (t->lead_pending) {
-            m->lead_hint = 1;
+            m->lead_hint = (uint8_t)t->lead_pending;
             ++t->count.lead_hint;
+            if (m->lead_hint == 2) ++t->count.sparse_hint;
         }
     }
     t->lead_pending = 0;
