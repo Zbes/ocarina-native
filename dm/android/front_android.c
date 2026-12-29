@@ -815,7 +815,7 @@ static struct display_samples {
 } scan;
 static fg_tracker reports;
 static uint64_t fg_epoch;
-static int g_fg_guard, g_fg_relock;
+static int g_fg_guard, g_fg_relock, g_fg_spacing;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -1216,7 +1216,7 @@ static struct {
     int prompt;
     uint64_t source_seq;
     int refused;
-    uint64_t half, start, resume_at;
+    uint64_t half, start, resume_at, spacing_mid, mid_done;
     unsigned source, present, generated, skipped;
     uint32_t candidate_w, candidate_h;
     vkb_frame real;
@@ -1229,6 +1229,7 @@ static void fg_reset(void) {
     fg_state.clock=(fg_clock){0}; fg.valid=0;
     fg_state.candidate_w=fg_state.candidate_h=0;
     fg_state.start=fg_state.resume_at=0;
+    fg_state.spacing_mid=fg_state.mid_done=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
 // After the previous submission's fence, before taking the replay lock.
@@ -1350,6 +1351,11 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     int timed=fg_state.slot.acquire==now;
     if (g_fg_guard && fg_state.grid.refresh && timed)
         fg_state.slot.acquire=fg_guard_acquire(&reports,now,fr.show_at,fg_state.grid.refresh);
+    // An explicit presentation lead uses shifted targets. Leave it to
+    // the existing scheduler rather than mix two timing adjustments.
+    fg_state.spacing_mid=g_fg_spacing && timed && fg_state.grid.refresh &&
+                         !atomic_load(&g_vs_lead) ? fr.show_at : 0;
+    fg_state.mid_done=0;
     fr.show_at=timed ? fg_state.slot.target : 0;
     fg_state.real=fr;
     fg_state.refused=0;
@@ -1375,6 +1381,7 @@ static void mid_dispatch(void) {
     VkResult s=vkWaitForFences(g_dev,1,&g_fence,1,0);
     if (s==VK_SUCCESS) {
         mid_stats.instant++;
+        if (fg_state.spacing_mid) fg_state.mid_done=mono_ns();
         g_async_fence=0;
     } else if (s!=VK_TIMEOUT) {
         g_submit_broken=1;
@@ -1440,6 +1447,9 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         LOG("[perf] fg_delivery guarded=%u deferred=%u mid_pending=%u mid_expired=%u real_expired=%u solo_expired=%u relocks=%u stale_reports=%u mid_returned=%u",
             (unsigned)(g_fg_guard && reports.guarded),c->deferred,c->mid_pending,c->missed[FG_MID],
             c->missed[FG_REAL],c->missed[FG_SOLO],c->relocks,c->stale,c->mid_returned);
+        LOG("[perf] fg_spacing samples=%u late_ready=%u tight_pairs=%u spaced=%u capped=%u delay_ms=%.3f",
+            c->samples,c->late_ready,c->tight_pairs,c->spaced,c->capped,
+            c->spaced ? c->delay_ns*1e-6/c->spaced : 0.0);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1461,6 +1471,7 @@ static int frame_draw(void) {
         if (r.status==VK_SUCCESS) {
             g_async_fence=0;
             mid_stats.complete++;
+            if (fg_state.spacing_mid) fg_state.mid_done=r.end;
         } else if (r.status==VK_TIMEOUT) {
             mid_stats.timed_out++;   // g_async_fence stays armed
         } else {
@@ -1489,6 +1500,12 @@ static int frame_draw(void) {
     vkb_frame fr;
     int extra = fg_state.real.img != VK_NULL_HANDLE;
     if (extra) {
+        if (fg_state.spacing_mid) {
+            fg_state.slot.acquire=fg_space_real(&reports,fg_state.slot.acquire,
+                fg_state.mid_done ? fg_state.mid_done : ready,ready,
+                fg_state.spacing_mid,fg_state.slot.target,fg_state.grid.refresh);
+            fg_state.spacing_mid=0;
+        }
         if (ready<fg_state.slot.acquire) return 1;
         if (fg_overdue(fg_state.slot,ready,fg_state.half,fg_state.refused) && vkb_frame_lock(&fr)) {
             if (fr.n!=g_shown) {
@@ -1651,6 +1668,7 @@ static int frame_draw(void) {
             VkResult wait=vkWaitForFences(g_dev,1,split ? &g_copy_fence : &g_fence,1,UINT64_MAX);
             copy_wait=mono_ns()-copy_start;
             if (split) { ps.split++; g_async_fence=1; }
+            else if (generated && fg_state.spacing_mid) fg_state.mid_done=copy_start+copy_wait;
             if (wait!=VK_SUCCESS) {
                 g_submit_broken=1;
                 vk_bad("vkWaitForFences",wait); vk_driver_lost(wait);
@@ -2045,6 +2063,8 @@ void android_main(struct android_app *app) {
     const char *guard_fg=getenv("DM_VK_FG_GUARD"), *relock_fg=getenv("DM_VK_FG_RELOCK");
     g_fg_guard=!getenv("DM_VK_SAFE") && (!guard_fg || strcmp(guard_fg,"0"));
     g_fg_relock=!getenv("DM_VK_SAFE") && (!relock_fg || strcmp(relock_fg,"0"));
+    const char *spacing_fg=getenv("DM_VK_FG_SPACING");
+    g_fg_spacing=g_fg_guard && (!spacing_fg || strcmp(spacing_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);

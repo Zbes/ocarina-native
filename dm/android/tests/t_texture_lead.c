@@ -4,7 +4,35 @@
 enum { UP_HINT_LIMIT = 128u << 10, UP_HINT_MIN = 32u << 10 };
 #include "../texture_lead.h"
 
+static void test_cold(void) {
+    const uint64_t stride = 0xa0a00, size = 90 * stride;
+    const size_t n = UP_HINT_LIMIT;
+    assert(up_cold_array(size, stride, 90));
+    assert(up_cold_array(90 * 0xa1000, 0xa1000, 90));
+    assert(up_cold_array(256u << 20, 1u << 20, 256));
+    assert(!up_cold_array(8u << 20, 128u << 10, 64));
+    assert(!up_cold_array(257u << 20, 1u << 20, 257));
+    assert(!up_cold_array(63 * stride, stride, 63));
+    assert(!up_cold_array(2049 * 32768, 32768, 2049));
+    assert(!up_cold_array(128u << 20, 2u << 20, 64));
+    assert(!up_cold_array(size, 0, 90));
+    assert(!up_cold_array(size - 1, stride, 90));
+    assert(!up_cold_array(UINT64_MAX, UINT64_MAX, UINT32_MAX));
+    assert(up_lead_bytes(size, stride, 0, 0, 4096, n) == n);
+    for (unsigned page = 4096; page <= 16384; page *= 2) {
+        assert(up_lead_range(size, 1, page, page, n) == 2*n);
+        assert(up_lead_range(size, 0, page, page, n) == n);
+        assert(up_lead_range(size, page+1, page, page, n) == n);
+        assert(up_lead_range(size, 0, 1, page, n) == n);
+        assert(up_lead_range(size, 0, 0, page, n/2) == n/2);
+        uint64_t end = (uint64_t)INT64_MAX + 1 - 2*n;
+        assert(up_lead_range(size, end, end, page, n) == n);
+    }
+    assert(up_lead_range(UINT64_MAX, 0, 0, 4096, n) == n);
+}
+
 int main(void) {
+    test_cold();
     up_lead_state s = {0};
     assert(!up_lead_early(0, 1, 5000000));
     assert(!up_lead_early(1, 0, 5000000));

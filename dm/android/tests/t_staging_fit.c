@@ -50,6 +50,42 @@ int main(void) {
     assert(sp_trim_count(0, &grace) == 0);
     assert(sp_trim_count(0, &grace) == 0);
     assert(sp_trim_count(2, &grace) == 2);
+    sp_reserve pool = {0};
+    assert(sp_reserve_trim(&pool, 6, &grace, 0) == 6);
+    sp_grew(&pool, 50000);
+    assert(sp_reserve_trim(&pool, 0, &grace, 0) == 0);
+    assert(sp_reserve_trim(&pool, 5, &grace, 0) == 4);
+    sp_borrow(&pool, 2);
+    assert(pool.hits == 0);
+    sp_borrow(&pool, 0);
+    assert(pool.hits == 1 && pool.holds == 1);
+    assert(sp_reserve_trim(&pool, 3, &grace, 0) == 2);
+    assert(sp_reserve_trim(&pool, 3, &grace, 0) == 3);
+    sp_grew(&pool, 0);
+    sp_grew(&pool, 0);
+    assert(sp_reserve_trim(&pool, 8, &grace, 0) == 6);
+    assert(sp_reserve_trim(&pool, 1, &grace, 0) == 0);
+    assert(sp_reserve_trim(&pool, 7, &grace, 1) == 7);
+    assert(!pool.remaining && !pool.protected_count);
+    sp_grew(&pool, 35250000);
+    grace = SP_GRACE_WINDOWS;
+    assert(sp_reserve_trim(&pool, 0, &grace, 0) == 0);
+    assert(sp_reserve_trim(&pool, 6, &grace, 0) == 4);
+    assert(pool.protected_count == 1 && !grace);
+    for (int low = 0; low <= 8; ++low) {
+        for (unsigned legacy = 0; legacy <= SP_GRACE_WINDOWS; ++legacy) {
+            unsigned tmp = legacy;
+            sp_reserve r = {0};
+            sp_grew(&r, SP_SLOW_NEW_NS);
+            int count = sp_reserve_trim(&r, low, &tmp, 0);
+            assert(count >= 0 && count <= low && low - count <= 2);
+            for (int i = low - count; i > 0; --i) sp_borrow(&r, (unsigned)i - 1);
+            assert(r.hits == r.holds && !r.protected_count);
+            for (int i = 0; i < 3; ++i) (void)sp_reserve_trim(&r, low, &tmp, 0);
+            assert(sp_reserve_trim(&r, low, &tmp, 0) == low);
+        }
+    }
+    puts("PASS: staging reserve hits, expiry, pressure and pool bounds");
     puts("staging tail fit and trim bounds OK");
     return 0;
 }

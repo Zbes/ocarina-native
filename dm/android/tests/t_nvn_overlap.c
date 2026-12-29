@@ -160,6 +160,35 @@ static void test_command_storage(void) {
     assert(!memcmp(n->bytes, data, sizeof data));
     nq_node_free(n);
     puts("PASS: inline command alignment, exact fit, terminator spill and heap growth");
+
+    // The worker is still held in the first replay. A long command captured
+    // after a different job must overwrite all readable bytes, including END.
+    setting = getenv("DM_NVN_CMD_CACHE");
+    enabled = !(setting && *setting == '0') && !getenv("DM_VK_SAFE");
+    assert(enabled == nq_reuse_cmd);
+    static uint8_t large[98304];
+    memset(large, 0x5d, sizeof large);
+    nq_job old = {0}, next = {0};
+    n = nq_append(&old, NQ_COMMANDS);
+    nq_bytes(n, large, sizeof large);
+    nq_end(&old);
+    assert(n->capacity == 131072);
+    nq_node_free(n);
+    memset(large, 0xc7, 32768);
+    memset(large+32768, 0x3b, 8192);
+    n = nq_append(&next, NQ_COMMANDS);
+    nq_bytes(n, large, 32768);
+    uint64_t before = nq_cmd_current.hits;
+    nq_bytes(n, large+32768, 8192);
+    nq_end(&next);
+    assert(nq_cmd_current.hits == before + (unsigned)enabled);
+    assert(n->capacity == (enabled ? 131072u : 65536u));
+    assert(n->length == 40968 && !memcmp(large, n->bytes, 40960));
+    op_hdr end;
+    memcpy(&end, n->bytes+40960, sizeof end);
+    assert(end.op == OP_END && end.size == 8);
+    nq_node_free(n);
+    puts("PASS: retired command allocation, new payload and rollback");
 }
 
 static void wait_for_park(_Atomic unsigned *counter, unsigned before) {

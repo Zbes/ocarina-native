@@ -834,6 +834,9 @@ static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full, g_sp_
 #include "staging_fit.h"
 static int g_sp_reuse;
 static unsigned g_sp_grace; // under g_sp_mu
+static int g_sp_reserve_on;
+static _Atomic int g_sp_pressure; // published by replay, sampled only at a trim
+static sp_reserve g_sp_reserve; // under g_sp_mu
 enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
 static const char *const sp_path[SP_PATHS] = {"current", "tail", "free", "new", "private"};
 typedef struct { uint64_t chunk_ns, pool_ns, alloc_ns; unsigned path; } sp_trace;
@@ -842,6 +845,8 @@ static int stg_pool_on(void) {
     if (g_sp_on < 0) { const char *e = getenv("DM_VK_STG_POOL"); g_sp_on = !(e && *e == '0');
         e = getenv("DM_VK_STG_REUSE");
         g_sp_reuse = g_sp_on && !getenv("DM_VK_SAFE") && !(e && *e == '0');
+        e = getenv("DM_VK_STG_RESERVE");
+        g_sp_reserve_on = g_sp_reuse && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
         else LOG("[vk] DM_VK_STG_POOL=0: a staging buffer per request"); }
     return g_sp_on;
@@ -857,7 +862,11 @@ static stg_t *sp_block(sp_trace *trace) {   // a block for the current chunk: fr
     stg_t b; int got = 0, make = 0;
     uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&g_sp_mu);
-    if (g_sp_nfree) { b = g_sp_free[--g_sp_nfree]; got = 1; if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree; }
+    if (g_sp_nfree) {
+        b = g_sp_free[--g_sp_nfree]; got = 1;
+        if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree;
+        if (g_sp_reserve_on) sp_borrow(&g_sp_reserve, (unsigned)g_sp_nfree);
+    }
     else if (g_sp_nblk < SP_NBLK) { g_sp_nblk++; make = 1; }
     pthread_mutex_unlock(&g_sp_mu);
     if (trace) trace->pool_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
@@ -866,9 +875,10 @@ static stg_t *sp_block(sp_trace *trace) {   // a block for the current chunk: fr
         got = stg_new(&b, SP_BLOCK);
         uint64_t cost = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
         if (trace) trace->alloc_ns += cost;
-        if (got && g_sp_reuse && cost >= SP_SLOW_NEW_NS) {
+        if (got && g_sp_reuse && (g_sp_reserve_on || cost >= SP_SLOW_NEW_NS)) {
             pthread_mutex_lock(&g_sp_mu);
-            g_sp_grace = SP_GRACE_WINDOWS;
+            if (cost >= SP_SLOW_NEW_NS) g_sp_grace = SP_GRACE_WINDOWS;
+            if (g_sp_reserve_on) sp_grew(&g_sp_reserve, cost);
             pthread_mutex_unlock(&g_sp_mu);
         }
         if (!got) { pthread_mutex_lock(&g_sp_mu); g_sp_nblk--; pthread_mutex_unlock(&g_sp_mu); RED_ONCE(4, "staging pool block of %u bytes failed", SP_BLOCK); }
@@ -921,7 +931,10 @@ static void sp_trim(void) {
     if (g_sp_on <= 0) return;
     if (++win >= SP_TRIM) { win = 0;
         pthread_mutex_lock(&g_sp_mu);
-        for (int k = sp_trim_count(g_sp_low, &g_sp_grace); k > 0 && g_sp_nfree && ngone < SP_NBLK; k--) gone[ngone++] = g_sp_free[--g_sp_nfree];   // the free list never held fewer than g_sp_low: that many were idle the whole window
+        int trim = g_sp_reserve_on
+            ? sp_reserve_trim(&g_sp_reserve, g_sp_low, &g_sp_grace, atomic_load_explicit(&g_sp_pressure, memory_order_relaxed))
+            : sp_trim_count(g_sp_low, &g_sp_grace);
+        for (int k = trim; k > 0 && g_sp_nfree && ngone < SP_NBLK; k--) gone[ngone++] = g_sp_free[--g_sp_nfree];   // the free list never held fewer than g_sp_low: that many were idle the whole window
         g_sp_low = g_sp_nfree;
         pthread_mutex_unlock(&g_sp_mu); }
     if (!ngone) return;
@@ -2221,7 +2234,33 @@ static up_lead_state g_lead_state;
 static _Atomic uint64_t g_lead_until;
 static _Atomic unsigned g_lead_wide_init;
 static unsigned g_lead_early, g_lead_bursts, g_lead_wide_replay;
-static int up_file_advice(const tex_t *t, up_file_hint *h, int wide);
+static _Atomic int g_cold_enabled;
+static _Atomic unsigned g_cold_init, g_cold_replay, g_cold_matches, g_cold_busy, g_cold_kib;
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, int cold);
+
+static int up_tex_cold(const tex_t *t) {
+    return t && t->d.target == 4 && t->has_layout && t->d.samples <= 1 &&
+           up_cold_array(t->L.size, t->L.layer_size, t->d.depth) &&
+           atomic_load_explicit(&g_cold_enabled, memory_order_relaxed);
+}
+// Replay only. Charge the same four tickets, including misses, without
+// opening a fault window for any other texture in this present.
+static int up_replay_ticket(uint64_t frame, int cold) {
+    if (!cold) return up_hint_permit(&g_hint_budget, frame);
+    up_hint_budget b = g_hint_budget;
+    b.until = UINT64_MAX;
+    if (!up_hint_permit(&b, frame)) return 0;
+    g_hint_budget.frame = b.frame;
+    g_hint_budget.attempts = b.attempts;
+    return 1;
+}
+static void up_cold_result(int result, int init, size_t bytes) {
+    if (result == UP_HINT_SENT) {
+        atomic_fetch_add(init ? &g_cold_init : &g_cold_replay, 1);
+        atomic_fetch_add(&g_cold_kib, (unsigned)(bytes >> 10));
+    } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_cold_matches, 1);
+    else atomic_fetch_add(&g_cold_busy, 1);
+}
 static int64_t up_cpu_us(const struct rusage *r) {
     return ((int64_t)r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
            r->ru_utime.tv_usec + r->ru_stime.tv_usec;
@@ -2235,6 +2274,13 @@ static void upload_stat(void) {
         (unsigned long long)g_sp_uploads.count[SP_PRIVATE], g_sp_uploads.chunk_ns / 1e6,
         g_sp_uploads.pool_ns / 1e6, g_sp_uploads.alloc_ns / 1e6);
     memset(&g_sp_uploads, 0, sizeof g_sp_uploads);
+    pthread_mutex_lock(&g_sp_mu);
+    sp_reserve sr = g_sp_reserve;
+    int blocks = g_sp_nblk, unused = g_sp_nfree;
+    pthread_mutex_unlock(&g_sp_mu);
+    LOG("[perf] stage_reserve enabled=%d blocks=%d unused=%d kept_total=%llu hits_total=%llu pressure=%d",
+        g_sp_reserve_on, blocks, unused, (unsigned long long)sr.holds, (unsigned long long)sr.hits,
+        atomic_load_explicit(&g_sp_pressure, memory_order_relaxed));
     LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu small_chains=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
@@ -2262,6 +2308,10 @@ static void upload_stat(void) {
     LOG("[perf] tex_lead early_faults=%u bursts=%u wide_init=%u wide_replay=%u",
         g_lead_early, g_lead_bursts, atomic_exchange(&g_lead_wide_init, 0), g_lead_wide_replay);
     g_lead_early = g_lead_bursts = g_lead_wide_replay = 0;
+    LOG("[perf] tex_cold init_sent=%u replay_sent=%u matched=%u busy=%u kib=%u",
+        atomic_exchange(&g_cold_init, 0), atomic_exchange(&g_cold_replay, 0),
+        atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
+        atomic_exchange(&g_cold_kib, 0));
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
     g_hint_faults = g_hint_attempts = g_hint_queued = 0;
@@ -2395,8 +2445,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
 // window (read_ahead_kb), so the range is asked in 128 KiB pieces. A page in memory costs a lookup; anonymous memory in swap is read back here instead of in the faults; a device
 // mapping takes no readahead. The idea is Asterwake's (9b996d6d). Off by default (DM_VK_TEX_WILLNEED=1: asked): on the second Odin 3 (14.8 GiB, file-backed pools) no upload
 // of a fresh session took a major fault, and with it on the uploads of the item switches in the field took 431 and 461 ms in all where 356 and 421 (2026-12-10).
-// The default instead uses a bounded, fault-triggered file hint via the idle
-// upload helper. DM_VK_TEX_WILLNEED=0 disables both paths.
+// Automatic hints use the idle upload helper. Large packaged arrays
+// can receive an initial hint before faults (DM_VK_TEX_COLD=0 disables).
+// DM_VK_TEX_WILLNEED=0 disables both automatic and diagnostic hints.
 static void tex_willneed(const tex_t *t) {
     static int mode = -1;
     if (mode < 0) {
@@ -2408,24 +2459,30 @@ static void tex_willneed(const tex_t *t) {
         g_watch_enabled = mode == 2 && (!watch || strcmp(watch, "0"));
         const char *lead = getenv("DM_VK_TEX_LEAD");
         g_lead_enabled = mode == 2 && (!lead || strcmp(lead, "0"));
+        const char *cold = getenv("DM_VK_TEX_COLD");
+        atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
+                              (!cold || strcmp(cold, "0")), memory_order_relaxed);
         if (mode == 1) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload");
     }
     if (!mode || !t->mem || !t->L.size) return;
-    // Auto starts only after a measured slow, faulting upload. Overlap
-    // the first block with image creation, synchronization and staging.
+    // Retry missed early array hints here, overlapping image creation,
+    // synchronization and staging. Other textures still require a fault.
     // Do not depend on whether advice ran or any pages became resident.
     if (mode == 2) {
         uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
         if (t->L.size < UP_HINT_MIN || !t->pool || is_linear(t) ||
-            t->d.target == NVN_TEXTURE_TARGET_BUFFER || !up_hint_permit(&g_hint_budget, frame)) return;
+            t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
+        int cold = up_tex_cold(t);
+        if (!up_replay_ticket(frame, cold)) return;
         up_file_hint h = {0};
         g_hint_attempts++;
         int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
-        if (!up_file_advice(t, &h, wide)) return;
-        if (h.bytes > UP_HINT_LIMIT && !up_hint_permit(&g_hint_budget, frame)) h.bytes = UP_HINT_LIMIT;
+        if (!up_file_advice(t, &h, wide, cold)) return;
+        if (h.bytes > UP_HINT_LIMIT && !up_replay_ticket(frame, cold)) h.bytes = UP_HINT_LIMIT;
         int result = g_ahead_enabled ? up_hint_submit(h, frame, 0) : up_hint_offer(h);
+        if (cold) up_cold_result(result, 0, h.bytes);
         if (result == UP_HINT_SENT) {
-            g_lead_wide_replay += h.bytes > UP_HINT_LIMIT;
+            g_lead_wide_replay += !cold && h.bytes > UP_HINT_LIMIT;
             g_hint_queued++;
             g_hint_bytes += h.bytes;
         } else if (result == UP_HINT_RECENT) g_ahead_matched++;
@@ -2850,6 +2907,8 @@ void vt_drop_pool(const void *pool) {
 // from guest storage or helper creation on this path. Missing a hint is safe.
 void mtl_tex_init(const tex_t *t) {
     uint64_t until = atomic_load_explicit(&g_ahead_until, memory_order_relaxed);
+    int cold = up_tex_cold(t);
+    if (cold) until = UINT64_MAX;   // local only, still uses the shared present's tickets
     if (!until || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_HINT_MIN ||
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
@@ -2858,13 +2917,14 @@ void mtl_tex_init(const tex_t *t) {
     atomic_fetch_add(&g_ahead_attempts, 1);
     up_file_hint h = {0};
     int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
-    if (!up_file_advice(t, &h, wide)) return;
+    if (!up_file_advice(t, &h, wide, cold)) return;
     // Both tickets must belong to the same present, even if the
     // initializer races another upload. Otherwise keep the first range.
     if (h.bytes > UP_HINT_LIMIT && !up_ahead_ticket(&g_ahead_next, frame, until)) h.bytes = UP_HINT_LIMIT;
     int result = up_hint_submit(h, frame, 1);
+    if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
-        if (h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
+        if (!cold && h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
         atomic_fetch_add(&g_ahead_queued, 1);
         atomic_fetch_add(&g_ahead_kib, (unsigned)(h.bytes >> 10));
     } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_ahead_recent, 1);
@@ -3211,15 +3271,16 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
     atomic_fetch_add(&g_hint_ok, 1);
 }
 
-static int up_file_advice(const tex_t *t, up_file_hint *h, int wide) {
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, int cold) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
     if (g_fb_fd >= 0 && g_fb) {
         for (uint32_t i = 0; i < g_fb_n; i++) {
             if (!up_hint_span(&g_fb[i], (uintptr_t)t->mem, t->L.size, (size_t)page, h)) continue;
-            if (wide) {
+            if (wide || cold) {
                 uint64_t start = g_fb[i].off + ((uintptr_t)t->mem - g_fb[i].lo);
-                h->bytes = up_lead_bytes(t->L.size, t->L.layer_size, start, h->offset, (size_t)page, h->bytes);
+                h->bytes = cold ? up_lead_range(t->L.size, start, h->offset, (size_t)page, h->bytes)
+                                : up_lead_bytes(t->L.size, t->L.layer_size, start, h->offset, (size_t)page, h->bytes);
             }
             h->fd = g_fb_fd;
             h->issue = up_file_issue;
@@ -3998,6 +4059,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
     draw_window(atomic_load(&g_presents) + 1);
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
+    if (g_sp_reserve_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass
     ph_sweep();   // pipelines with scratch blocks no draw has bound for a while (gfx_vk_pheavy.inc)

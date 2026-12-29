@@ -41,3 +41,52 @@ static inline int sp_trim_count(int low, unsigned *grace) {
     *grace = 0;
     return low - 1;
 }
+
+// Protect the bottom of the LIFO free list only after actual demand.
+// The first trim window usually has no idle blocks after growth. A
+// second allocation in that window, or a slow one, justifies two
+// blocks across the next few trims. Hits do not renew the lifetime.
+// Caller serializes all state under the existing pool mutex.
+typedef struct {
+    unsigned remaining, target, grew, protected_count;
+    uint64_t holds, hits;
+} sp_reserve;
+
+static inline void sp_grew(sp_reserve *r, uint64_t elapsed) {
+    if (r->grew || elapsed >= SP_SLOW_NEW_NS) {
+        r->target = 2;
+        r->remaining = 4;
+    } else if (r->remaining < 3) {
+        r->target = 1;
+        r->remaining = 3;
+    }
+    r->grew = 1;
+}
+
+static inline void sp_borrow(sp_reserve *r, unsigned free_after) {
+    if (free_after < r->protected_count) {
+        r->hits++;
+        r->protected_count = free_after;
+    }
+}
+
+// The previous slow-allocation grace and the new reserve overlap.
+// Never stack them. A pressured device sheds all idle blocks eligible
+// for this sweep. Other chunks still own their in-flight ranges.
+static inline int sp_reserve_trim(sp_reserve *r, int low, unsigned *grace, int pressure) {
+    r->grew = 0;
+    r->protected_count = 0;
+    if (pressure) {
+        r->remaining = r->target = *grace = 0;
+        return low;
+    }
+    int old = sp_trim_count(low, grace);
+    if (!r->remaining) return old;
+    --r->remaining;
+    int keep = low < (int)r->target ? low : (int)r->target;
+    int trim = low - keep;
+    if (trim >= old) return old;
+    r->protected_count = (unsigned)(old - trim);
+    r->holds += r->protected_count;
+    return trim;
+}

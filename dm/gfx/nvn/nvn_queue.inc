@@ -34,14 +34,22 @@ typedef struct nq_node {
 #endif
 } nq_node;
 #if DM_ANDROID
-static int nq_inline_commands;  // immutable after pthread_once
+#include "nvn_cmd_cache.h"
+static int nq_inline_commands, nq_reuse_cmd;  // immutable after pthread_once
+static nq_cmd_cache nq_retired;
+// Producer-only under g_nvn_capture_mu. The worker touches only nq_retired.
+typedef struct {
+    uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns;
+} nq_cmd_perf;
+static nq_cmd_perf nq_cmd_current;
 static inline int nq_in_node(const nq_node *n) {
     return n->kind == NQ_COMMANDS && n->bytes == n->inline_bytes;
 }
 #endif
 static void nq_node_free(nq_node *n) {
 #if DM_ANDROID
-    if (!nq_in_node(n))
+    if (!nq_in_node(n) && !(nq_reuse_cmd && n->kind == NQ_COMMANDS &&
+                            nq_cmd_retire(&nq_retired, n->bytes, n->capacity)))
 #endif
         free(n->bytes);
     free(n);
@@ -547,6 +555,8 @@ static void nq_start(void) {
 #if DM_ANDROID
     const char *small=getenv("DM_NVN_INLINE_COMMANDS");
     nq_inline_commands=!(small && *small=='0') && !getenv("DM_VK_SAFE");
+    const char *reuse=getenv("DM_NVN_CMD_CACHE");
+    nq_reuse_cmd=!(reuse && *reuse=='0') && !getenv("DM_VK_SAFE");
     const char *e=getenv("DM_NVN_EVENT_HANDOFF");
     pthread_mutex_lock(&nq_mu);
     nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
@@ -574,12 +584,27 @@ static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
         }
         uint8_t *p;
 #if DM_ANDROID
-        if (nq_in_node(n)) {
-            p = malloc(c);
-            if (p) memcpy(p, n->bytes, n->length);
-        } else
-#endif
+        uint64_t start = now_ns();
+        int heap = n->bytes && !nq_in_node(n);
+        // Keep realloc's in-place growth for small heap buffers. For larger
+        // requests a retired block can avoid a mapping and later doublings.
+        p = nq_reuse_cmd && (!heap || c >= 65536) ? nq_cmd_take(&nq_retired, &c) : NULL;
+        if (p) {
+            if (n->length) memcpy(p, n->bytes, n->length);
+            if (heap) free(n->bytes);
+            nq_cmd_current.hits++;
+        } else if (heap) {
             p = realloc(n->bytes, c);
+            nq_cmd_current.reallocs++;
+        } else {
+            p = malloc(c);
+            if (p && n->length) memcpy(p, n->bytes, n->length);
+            nq_cmd_current.fresh++;
+        }
+        nq_cmd_current.reserve_ns += now_ns() - start;
+#else
+        p = realloc(n->bytes, c);
+#endif
         if (!p) die("queue commands allocation failed");
         n->bytes = p;
         n->capacity = c;
@@ -587,7 +612,16 @@ static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
     memcpy(n->bytes + n->length, bytes, length);
     n->length = need;
 }
-static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->last->closed) { op_hdr end={OP_END,8}; nq_bytes(j->last,&end,8); j->last->closed=1; } }
+static void nq_end(nq_job *j) {
+    nq_node *n = j->last;
+    if (!n || n->kind != NQ_COMMANDS || n->closed) return;
+    op_hdr end = {OP_END,8};
+    nq_bytes(n, &end, 8);
+    n->closed = 1;
+#if DM_ANDROID
+    nq_cmd_current.bytes += n->length;
+#endif
+}
 static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
     if(depth>64) die("NVN command call nesting exceeds64");
     for(;;) {
@@ -641,6 +675,9 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     uint64_t w0=now_ns(); dm_host_mutex_lock(&g_nvn_capture_mu);
     uint64_t wait=now_ns()-w0; t_host_wait+=wait;
     void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
+#if DM_ANDROID
+    nq_cmd_current=(nq_cmd_perf){0};
+#endif
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i],0); nq_end(j);
     cost=nq_cost_end(cost);
 #if DM_ANDROID
@@ -653,14 +690,32 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     objc_autoreleasePoolPop(pool);
 #if !DM_ANDROID
     pthread_mutex_unlock(&g_nvn_capture_mu);
+#else
+    uint64_t publish_start=now_ns();
 #endif
     pthread_mutex_lock(&nq_mu);
+#if DM_ANDROID
+    nq_cmd_current.publish_wait_ns=now_ns()-publish_start;
+#endif
     for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
         if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
         node->sync_source=NULL;
     }
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
 #if DM_ANDROID
+    // Align with submit_frames. The boundary submission enters the next window.
+    static nq_cmd_perf running;
+    nq_cmd_perf commands = {0};
+    if (report) {
+        commands = running;
+        running = (nq_cmd_perf){0};
+    }
+    running.bytes += nq_cmd_current.bytes;
+    running.hits += nq_cmd_current.hits;
+    running.fresh += nq_cmd_current.fresh;
+    running.reallocs += nq_cmd_current.reallocs;
+    running.reserve_ns += nq_cmd_current.reserve_ns;
+    running.publish_wait_ns += nq_cmd_current.publish_wait_ns;
     // Keep capture order through enqueue. nq_mu never nests a capture lock.
     // The worker may already have retired j, so use only the local sample.
     pthread_mutex_unlock(&g_nvn_capture_mu);
@@ -670,6 +725,12 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             "copy_cpu_ms_per_frame=%.3f lock_peak_ms=%.3f copy_peak_ms=%.3f capture_lock=1",
             (unsigned long long)n, (unsigned long long)sample.calls, sample.wait_ns/1e6/n,
             sample.wall_ns/1e6/n, sample.cpu_ns/1e6/n, sample.wait_peak_ns/1e6, sample.wall_peak_ns/1e6);
+        // Reserve wall time is inside copy time. Publication lock wait is outside it.
+        LOG("[perf] cmd_cache frame=%llu enabled=%d hits=%llu fresh=%llu reallocs=%llu "
+            "cmd_kib_per_frame=%.2f reserve_ms_per_frame=%.4f publish_wait_ms_per_frame=%.4f",
+            (unsigned long long)frame, nq_reuse_cmd, (unsigned long long)commands.hits,
+            (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
+            commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
     }
 #endif
 }

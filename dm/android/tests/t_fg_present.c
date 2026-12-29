@@ -18,7 +18,7 @@ static void check_delivery(void) {
         fg_track_report(&h,id+1u,target+2*r+r/2,r);
         if (n==14) assert(!h.guarded);
         if (n==15) {
-            assert(h.guarded && h.count.mid_pending==2);
+            assert(h.guarded && h.spacing && h.count.mid_pending==2);
             assert(fg_guard_acquire(&h,target,target+3*r,r)==target+r);
             assert(fg_guard_acquire(&h,target,target+r/2,r)==target+r/2);
             assert(fg_guard_acquire(&h,target,target-1,r)==target);
@@ -29,7 +29,7 @@ static void check_delivery(void) {
         }
         if (n==38) assert(h.guarded);
     }
-    assert(!h.guarded && h.count.missed[FG_MID]==1 && !h.count.missed[FG_REAL]);
+    assert(!h.guarded && !h.spacing && h.count.missed[FG_MID]==1 && !h.count.missed[FG_REAL]);
     assert(fg_guard_acquire(&h,t,t+r,r)==t);
     assert(!fg_feedback_stale(&h,h.latest+250000000));
     assert(fg_feedback_stale(&h,h.latest+250000001));
@@ -45,7 +45,48 @@ static void check_delivery(void) {
     puts("PASS: bounded 120 Hz pair pacing, feedback recovery, clock relock and stale reports");
 }
 
+static void check_spacing(void) {
+    const uint64_t r=8333332, t=1000000000;
+    fg_tracker h={0};
+    // Late by a full refresh and visible for just one, followed by
+    // regular two-refresh pairs. No missing IDs in this scenario.
+    for (uint32_t n=0;n<16;n++) {
+        uint64_t target=t+4*n*r;
+        fg_track_submit(&h,2*n,FG_MID,target);
+        fg_track_submit(&h,2*n+1,FG_REAL,target+2*r);
+        fg_track_report(&h,2*n,target+r/2+(n<4 ? r : 0),r);
+        fg_track_report(&h,2*n+1,target+2*r+r/2,r);
+        if (n<15) assert(!h.spacing);
+    }
+    assert(h.spacing && !h.guarded && h.count.tight_pairs==4);
+    const uint64_t vs=h.latest, mid=vs+r/2, target=mid+2*r;
+    // Early finish, late finish, pressure capped at one refresh, delayed
+    // wake, original already due, non-120 panel and no fresh feedback.
+    assert(fg_space_real(&h,mid,vs,vs,mid,target,r)==vs+r);
+    assert(fg_space_real(&h,mid,vs+r,vs+r,mid,target,r)==vs+2*r);
+    assert(fg_space_real(&h,mid,vs+7*r/8,vs+7*r/8,mid,target,r)==vs+7*r/8+r);
+    assert(fg_space_real(&h,mid,vs,vs+r+1,mid,target,r)==mid);
+    assert(fg_space_real(&h,mid,target,target,mid,target,r)==mid);
+    assert(fg_space_real(&h,mid,vs,vs,mid,target,2*r)==mid);
+    assert(fg_space_real(&h,mid,vs,vs,mid,target+1,r)==mid);
+    assert(h.count.spaced==3 && h.count.capped==1 && h.count.late_ready==3);
+    assert(fg_space_real(&h,mid,vs+20*r,vs+20*r,mid+20*r,target+20*r,r)==mid);
+    for (uint32_t n=16;n<40;n++) {
+        uint64_t at=t+4*n*r;
+        fg_track_submit(&h,2*n,FG_MID,at);
+        fg_track_submit(&h,2*n+1,FG_REAL,at+2*r);
+        fg_track_report(&h,2*n,at+r/2,r);
+        fg_track_report(&h,2*n+1,at+2*r+r/2,r);
+    }
+    assert(!h.spacing && !h.count.mid_pending);
+    assert(fg_space_real(&h,h.latest,h.latest,h.latest,h.latest+r/2,h.latest+5*r/2,r)==h.latest);
+    fg_relock(&h);
+    assert(!h.spacing && !h.latest && h.count.spaced==3);
+    puts("PASS: GPU completion and scanout phase spacing, no unbounded delay");
+}
+
 int main(void) {
+    check_spacing();
     check_delivery();
     const uint64_t r=8333333, t=1000000000;
     fg_grid grid={0};

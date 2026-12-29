@@ -68,18 +68,21 @@ enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
     uint32_t id;
     uint8_t used, kind, seen, pending;
-    uint64_t target;
+    uint64_t target, actual;
 } fg_present_record;
 typedef struct {
     unsigned sent[FG_KINDS], seen[FG_KINDS], late[FG_KINDS];
     unsigned zero, same, older, unknown, expired, partial, rebased, adjusted;
     unsigned missed[FG_KINDS], deferred, mid_pending, mid_returned, relocks, stale;
+    unsigned samples, late_ready, tight_pairs, spaced, capped;
+    uint64_t delay_ns;
 } fg_counts;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
     fg_counts count;
     uint64_t latest;
     unsigned pairs, suspect, guarded, quiet, idle;
+    unsigned tight, spacing, clean;
 } fg_tracker;
 
 // Look eight submissions back. The matching original MUST have a valid
@@ -91,8 +94,10 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
     const fg_present_record *r = &t->slot[(key+1u) % FG_RECORDS];
     if (m->id != key || m->kind != FG_MID || !m->target || (!m->used && !m->seen) ||
         r->id != key+1u || r->kind != FG_REAL || !r->seen || !r->target) {
-        if (t->idle < FG_RECORDS && ++t->idle == FG_RECORDS)
+        if (t->idle < FG_RECORDS && ++t->idle == FG_RECORDS) {
             t->pairs = t->suspect = t->quiet = t->guarded = 0;
+            t->tight = t->spacing = t->clean = 0;
+        }
         return;
     }
     t->idle = 0;
@@ -100,8 +105,22 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         m->pending = 1;
         ++t->count.mid_pending;
         ++t->suspect;
+    } else if (r->target > m->target && r->actual > m->actual && m->actual > m->target) {
+        // On a timed 30/120 pair, a late midpoint shown for one refresh
+        // gives warning before a whole midpoint report goes missing.
+        uint64_t half = r->target - m->target;
+        if (half >= 16300000 && half <= 17000000 &&
+            m->actual - m->target > half/2 && r->actual - m->actual < 3*half/4) {
+            ++t->tight;
+            ++t->count.tight_pairs;
+        }
     }
     if (++t->pairs < 12) return;
+    if (t->suspect >= 2 || t->tight >= 4) t->spacing = 1;
+    if (!t->suspect && !t->tight && t->spacing) {
+        if (++t->clean >= 2) t->spacing = t->clean = 0;
+    } else t->clean = 0;
+    t->tight = 0;
     if (t->suspect >= 2) t->guarded = 1;
     if (!t->suspect && t->guarded) {
         if (++t->quiet >= 2) t->guarded = t->quiet = 0;
@@ -117,6 +136,33 @@ static inline uint64_t fg_guard_acquire(fg_tracker *t, uint64_t now,
     if (!t->guarded || r < 8150000 || r > 8500000 || mid <= now) return now;
     ++t->count.deferred;
     return mid-now > r ? now+r : mid;
+}
+
+// Called once per timed midpoint, after its existing fence. A deferral
+// measured only from submission can already have elapsed by this point.
+// Estimate the first reachable latch from the most recent actual scanout.
+// Keep a quarter-refresh for latching and half a refresh for the original.
+// No deadline or simulation time changes. Never carry a delay to a retry.
+static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t done,
+                                     uint64_t now, uint64_t mid, uint64_t target, uint64_t r) {
+    if (!mid || !done || done > now || r < 8150000 || r > 8500000 ||
+        target <= mid || target-mid != 2*r) return acquire;
+    ++t->count.samples;
+    t->count.late_ready += done > mid;
+    if (!t->spacing || !t->latest || t->latest > now || now-t->latest > 16*r ||
+        target <= now || target-now <= r/2 || now-done >= r) return acquire;
+    uint64_t floor = done+r/4;
+    if (floor < mid) floor = mid;
+    uint64_t latch = fg_grid_forward(t->latest,floor,r);
+    uint64_t limit = target-r/2;
+    if (done+r < limit) limit = done+r;
+    uint64_t next = latch < limit ? latch : limit;
+    uint64_t before = acquire > now ? acquire : now;
+    if (next <= before) return acquire;
+    ++t->count.spaced;
+    t->count.capped += next < latch;
+    t->count.delay_ns += next-before;
+    return next;
 }
 
 static inline int fg_feedback_stale(const fg_tracker *t, uint64_t now) {
@@ -140,7 +186,7 @@ static inline void fg_track_submit(fg_tracker *t, uint32_t id, unsigned kind, ui
         ++t->count.expired;
         ++t->count.missed[p->kind];
     }
-    *p = (fg_present_record){id,1,(uint8_t)kind,0,0,target};
+    *p = (fg_present_record){.id=id,.used=1,.kind=(uint8_t)kind,.target=target};
     ++t->count.sent[kind];
 }
 static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, uint64_t r) {
@@ -149,6 +195,7 @@ static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, 
     p->used = 0;
     if (!actual) { ++t->count.zero; return; }
     p->seen = 1;
+    p->actual = actual;
     if (p->pending) ++t->count.mid_returned;
     ++t->count.seen[p->kind];
     if (p->target && r && actual > p->target && actual-p->target > r)

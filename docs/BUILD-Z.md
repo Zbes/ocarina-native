@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.16 Display spacing, texture reads and buffer reuse
+
+Version 1.16 uses versionCode 22 and the existing signing identity. Upgrade over 1.15 and check the log export. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and the existing Vulkan and Android tests. Compare matching 720p scenes at 30 FPS with adaptive frame generation on a 120 Hz display, keeping the driver, upscaler, FXAA and power mode fixed.
+
+- `DM_VK_FG_SPACING=0` restores the previous guard. In groups of twelve timed pairs, two unresolved midpoints or four late, tightly spaced pairs activate the additional adjustment. Two quiet groups release it. Fresh timing feedback can defer the paired acquisition until at most one refresh after completion and at least half a refresh before the original target. Explicit presentation lead disables the extra adjustment. In `fg_spacing`, delay_ms is the average requested extra delay over spaced pairs. Compare with `fg_delivery` and reported presentations. Missing reports alone cannot establish a dropped frame.
+- `DM_VK_TEX_COLD=0` disables the first speculative hint for eligible packaged 2D arrays larger than 8 MiB and at most 256 MiB. The automatic path shares the existing tickets and idle upload worker. `tex_cold` counts accepted requests and requested KiB. Neither confirms disk completion. Compare faults and upload latency on equivalent first loads.
+- `DM_NVN_CMD_CACHE=0` disables the retired storage cache. Each power of two from 4 KiB to 1 MiB can hold one block. Check `cmd_cache` with `submit_frames`. Reserve wall time is included in copy time. The publication lock wait is separate. The queue overlap tests exercise the cache and its fallback on host and ARM64.
+- `DM_VK_STG_RESERVE=0` restores the previous trim policy. A new block can keep one idle block for up to three trim windows including the current window. A second allocation in a window or one taking at least 4 ms can retain two for up to four windows. Pressure cancels protection on the next trim. In `stage_reserve`, kept_total counts additional holds across sweeps. hits_total counts borrows from the protected portion. Compare with new allocation time in `tex_stage` and watch memory pressure.
+
 ### 1.15 Display timing, foreground recovery, draw replay and texture reads
 
 Version 1.15 uses versionCode 21 and the 1.14 signing identity. Install over 1.14 and verify the exported diagnostics. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and the existing Vulkan and launcher suites. No game data is required for these tests. The release tests do not establish gameplay performance. On a device, repeat the same route and foreground transition with the same save, cache state, driver and power profile. Compare 720p to 1080p SGSR with FXAA, 30 FPS priority and motion interpolation on a 120 Hz display. Exclude time in the background.

@@ -49,6 +49,9 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.newer("1.14", "1.15");
         assert !UpdateRelease.newer("1.15", "1.15");
         assert UpdateRelease.newer("1.16", "1.15");
+        assert !UpdateRelease.newer("1.15", "1.16");
+        assert !UpdateRelease.newer("1.16", "1.16");
+        assert UpdateRelease.newer("1.17", "1.16");
         assert UpdateRelease.newer("1.0", "0.9");
         assert !UpdateRelease.newer("0.9", "1.0");
         assert !UpdateRelease.newer("1.0", "1.0.0");
@@ -63,6 +66,7 @@ public final class UpdateReleaseTest {
         assert new UpdateRelease("1.13", link.replace("0.3", "1.13"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.14", link.replace("0.3", "1.14"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.15", link.replace("0.3", "1.15"), digest, 100).bytes == 100;
+        assert new UpdateRelease("1.16", link.replace("0.3", "1.16"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.05", link.replace("0.3", "1.05"), digest, 100).bytes == 100;
         assert new UpdateRelease("0.3", link, digest, 100).bytes == 100;
         assert new UpdateRelease("1.0", link.replace("0.3", "1.0"), digest, 100).bytes == 100;
