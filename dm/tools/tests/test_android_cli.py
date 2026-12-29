@@ -81,8 +81,8 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
     System.out.println(Launcher.renderScaleMax(null) + " " + (Launcher.renderSizes("1440x810", 1080, 2) == null) + " " + (Launcher.renderSizes("1920x1080:1.33333", 1080, 1) == null) + " " + Launcher.renderSizes("1280x720:0.9,960x540:0.6", 720, 1)[3][0]);
 } }
 """, sizes)
-        own = ['810|1440 x 810 (75 %, Original)|1.0', '720|1280 x 720 (67 %)|0.88889', '540|960 x 540 (50 %)|0.66667']   # four sizes since 2026-12-14
-        kept = 'default 810, kept 0.88889: 720, 0.75: 540, 1.0: 810, x: 810'
+        own = ['810|1440 x 810 (75 %, Original)|1.0', '720|1280 x 720 (67 %)|0.88889', '648|1152 x 648 (60 %)|0.8']   # fixed choices, distinct from the dynamic range
+        kept = 'default 810, kept 0.88889: 720, 0.75: 648, 1.0: 810, x: 810'
         self.assertEqual(out.split('\n'), ['max 2', '960|1707 x 960 (89 %)|1.18519', *own, kept,
                                            'max 1', *own, kept, 'max 0', 'max 0',
                                            '0 true true 720', ''])   # no fixups table; an entry without its scale; nothing left for a build that only lowers; no game's own marked: the first
@@ -100,8 +100,8 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
     System.out.println(Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), "810").length + " " + Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), "810,x").length + " " + (Launcher.withDynamic(null, a[1]) == null));
 } }
 """, sizes, levels)
-        self.assertEqual(out.split('\n'), ['960|1707 x 960 (89 %)', '810|1440 x 810 (75 %, Original)', '720|1280 x 720 (67 %)', '540|960 x 540 (50 %)',
-                                           'dynamic|Dynamic (480 to 810 rows)', 'default 810, range 810-480, kept 0.5: 540, dynamic: 810', '4 4 true', ''])
+        self.assertEqual(out.split('\n'), ['960|1707 x 960 (89 %)', '810|1440 x 810 (75 %, Original)', '720|1280 x 720 (67 %)', '648|1152 x 648 (60 %)',
+                                           'dynamic|Dynamic (480 to 810 rows)', 'default 810, range 810-480, kept 0.5: 648, dynamic: 810', '4 4 true', ''])
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_frame_rate_starts_at_the_profiles_rate(self):
