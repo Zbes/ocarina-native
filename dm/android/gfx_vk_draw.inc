@@ -5633,6 +5633,47 @@ static int draw_plan_on(void) {
     }
     return enabled;
 }
+static uint64_t g_vb_groups, g_vb_saved;
+static int draw_vb_batch_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_VB_BATCH");
+        enabled = draw_plan_on() && bind_filter() && !(e && *e == '0');
+    }
+    return enabled;
+}
+// Only the ordinary stream slots (0..15) can be grouped. Stage all active
+// slots before changing the command shadow: a failed allocation leaves both
+// the command buffer and the shadow with their previous vertex bindings.
+typedef struct { VkBuffer vb[16]; VkDeviceSize vo[16]; } draw_stream_batch;
+static inline void bf_stream(draw_stream_batch *batch, VkCommandBuffer c, uint32_t i, VkBuffer b, VkDeviceSize o) {
+    if (!batch) { bf_vbuf(c, i, b, o); return; }
+    batch->vb[i] = b;
+    batch->vo[i] = o;
+}
+static void bf_submit_streams(VkCommandBuffer c, const draw_stream_batch *batch, uint32_t used) {
+    int filter = bf_cb(c);
+    uint32_t changed = used & 0xffffu;
+    for (uint32_t todo = changed; todo; todo &= todo - 1) {
+        unsigned i = (unsigned)__builtin_ctz(todo);
+        if (filter && (g_bf.vbok & (1u << i)) && g_bf.vb[i] == batch->vb[i] && g_bf.vo[i] == batch->vo[i]) {
+            ++g_bf_skip[2];
+            changed &= ~(1u << i);
+        } else {
+            g_bf.vb[i] = batch->vb[i];
+            g_bf.vo[i] = batch->vo[i];
+            ++g_bf_made[2];   // count logical bindings as before
+        }
+    }
+    g_bf.vbok |= changed;
+    unsigned first, n;
+    while ((n = draw_bind_run(&changed, &first)) != 0) {
+        // The asynchronous recorder copies both arrays before returning.
+        vkCmdBindVertexBuffers(c, first, n, batch->vb + first, batch->vo + first);
+        ++g_vb_groups;
+        g_vb_saved += n - 1;
+    }
+}
 static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t vhi, uint32_t base_inst, uint32_t inst) {
     if (lo < 0) lo = 0;
     uint32_t ish = inst_shift(base_inst);
@@ -5651,24 +5692,27 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
             if (r->address && at + 8 <= r->size) memcpy(f, (const void *)(uintptr_t)(r->address + at), 8); snprintf(hx + l, sizeof hx - l, " (%g %g)", f[0], f[1]); }
         LOG("[dump]   attr %d fmt %#x stream %d offset %d stride %u divisor %u vin %c direct %d size %llu as f32:%s", i, a.fmt, a.stream, a.offset, st, D.stream[a.stream].divisor,
             vs ? vs->vin[i] : '?', vfmt_direct(a.fmt, vs ? vs->vin[i] : 'f'), (unsigned long long)r->size, hx); }
+    draw_stream_batch staged;
+    draw_stream_batch *batch = (used & (used >> 1) & 0x7fffu) && draw_vb_batch_on() ? &staged : NULL;
     for (uint32_t todo = used & 0xffffu; todo; todo &= todo - 1) {
         int s = __builtin_ctz(todo);   // retain ascending binding order
         const NVNbufferRange *r = &D.vbuf[s]; uint32_t stride = D.stream[s].stride; uint64_t need = r->size;
         if (stride) { uint32_t dv = D.stream[s].divisor; int64_t last = dv ? (int64_t)base_inst + (dv > 1 && g_divisor ? (inst + dv - 1) / dv : inst) : vhi; uint64_t want = (uint64_t)(last > 0 ? last : 0) * stride + 64; if (want < need) need = want; }
         uint64_t from = (uint64_t)(D.stream[s].divisor ? ish : lo) * stride; if (from > need) from = need;   // instanced streams count from base_inst (from ish when the draw starts there: inst_shift), not lo
         VkBuffer vb; VkDeviceSize vo;
-        if (stream_fwd(vs, s, &vb, &vo)) { g_fwd++; vo += from; bf_vbuf(c, (uint32_t)s, vb, vo); continue; }   // on the GPU: fwd_find
+        if (stream_fwd(vs, s, &vb, &vo)) { g_fwd++; vo += from; bf_stream(batch, c, (uint32_t)s, vb, vo); continue; }   // on the GPU: fwd_find
         uint8_t *fill = NULL; gc_ent *ge = r->address ? gc_get((uintptr_t)r->address, r->size, 0, r->size, &fill) : NULL;   // the whole buffer kept, bound at the draw's first vertex
         if (ge) {
             if (fill) memcpy(fill, (const void *)(uintptr_t)r->address, r->size);
             if (need > ge->hi) ge->hi = need;
-            vb = gc_buf(ge); vo = ge->off + from; bf_vbuf(c, (uint32_t)s, vb, vo); continue;
+            vb = gc_buf(ge); vo = ge->off + from; bf_stream(batch, c, (uint32_t)s, vb, vo); continue;
         }
         g_gc_copy++;
         uint64_t n = need - from; uint8_t *d = ar_alloc(n ? n : 16, &vb, &vo); if (!d) return 0;
         if (r->address && n) memcpy(d, (const void *)(uintptr_t)(r->address + from), n); else memset(d, 0, 16);
-        bf_vbuf(c, (uint32_t)s, vb, vo);
+        bf_stream(batch, c, (uint32_t)s, vb, vo);
     }
+    if (batch) bf_submit_streams(c, batch, used);
     for (uint32_t todo = plan ? plan->convert : 0xffffu; todo; todo &= todo - 1) {
         int i = __builtin_ctz(todo);   // attributes as register bits (vfmt_desc)
         va_st a; memcpy(&a, &D.attr[i], 4); int kind, bits, cn = a.fmt ? vfmt_desc(a.fmt, &kind, &bits) : 0;
@@ -5828,9 +5872,11 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
     draw_phase_stats *s = &g_draw_phase;
     if (s->samples && (ns >= 200000000 || (ns >= 50000000 && (!slow || frame - slow >= 30)))) {
         LOG("[perf] draw_phases frame=%llu draws=%u samples=%u dense=%u prog_ms=%.3f view_ms=%.3f "
-            "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f",
+            "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f "
+            "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f",
             (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
-            s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6);
+            s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6,
+            s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6);
         slow = frame;
     }
     *s = (draw_phase_stats){0};
@@ -5840,14 +5886,17 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
         uint64_t ahead = g_ih_ahead;
         pthread_mutex_unlock(&g_ih_mu);
         LOG("[perf] vertex_plan frame=%llu enabled=%d hits=%llu builds=%llu "
-            "tex_lookup=%d tex_hits=%llu tex_misses=%llu img_sync=%llu img_sync_ms=%.3f img_ahead=%llu img_pending=%llu",
+            "tex_lookup=%d tex_hits=%llu tex_misses=%llu img_sync=%llu img_sync_ms=%.3f img_ahead=%llu img_pending=%llu "
+            "vb_batch=%d vb_groups=%llu vb_saved=%llu",
             (unsigned long long)frame, draw_plan_on(), (unsigned long long)g_plan_hit,
             (unsigned long long)g_plan_build, vt_lookup_on(), (unsigned long long)g_vt_lookup.hits,
             (unsigned long long)g_vt_lookup.misses, (unsigned long long)g_ih_sync, g_ih_alloc_ns * 1e-6,
-            (unsigned long long)ahead, (unsigned long long)g_ih_pending);
+            (unsigned long long)ahead, (unsigned long long)g_ih_pending, draw_vb_batch_on(),
+            (unsigned long long)g_vb_groups, (unsigned long long)g_vb_saved);
         g_vt_lookup.hits = g_vt_lookup.misses = 0;
         window = frame;
         g_plan_hit = g_plan_build = 0;
+        g_vb_groups = g_vb_saved = 0;
     }
 }
 static void rd_close(void);
@@ -6354,6 +6403,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
     if (pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { g_drop[3]++; return 0; }
     if (g_gm_np) { int gm = 0; for (int i = 0; i < 4; i++) gm |= k.sh[i] && k.sh[i]->gm; if (gm) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl); }   // (gfx_vk_gmem_noptr.inc)
     VkViewport v; VkRect2D sc; draw_dyn_state(c, &v, &sc, rd);
+    uint64_t state_end = stamp ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     // indices: copied, quads made triangles; vertex range for the vertex data copy
     int64_t vlo = 0, vhi = 0; uint32_t count = dw ? (uint32_t)dw->count : (uint32_t)di->count, inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     // More instances than any Switch game draws (2^24): the GPU would work through them until the driver's hang recovery cut the submission short, and the game drew no
@@ -6421,8 +6471,10 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
     }
     if (prim == 2 || prim == 9) RED_ONCE(99, "line loop / polygon drawn as a strip / fan");
     int64_t lo = k.sh[0]->vid || vlo < 0 ? 0 : vlo;   // the bindings start at vertex lo, and the draw counts from there; a shader reading gl_VertexIndex sees its own numbers
+    uint64_t index_end = stamp ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     if (!bind_vbufs(c, k.sh[0], lo, vhi, base_inst, inst)) { g_drop[6]++; return 0; }
     if (ib) bf_ibuf(c, ib, ioff, i32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    uint64_t vertex_end = stamp ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     // the vertex shader's fragment form: vertex v of instance i on point (i - ibase) × vspan + (v - vbase) of the draw's, the vertex numbers the draw gives gl_VertexIndex
     // ([vlo, vhi) less lo) and its first instance; 2^20 points a pass, so a draw of more is made again for each further 2^20 (spv_vsfrag.h)
     uint32_t vsf_pc[5] = {(uint32_t)(vlo - lo), (uint32_t)(vhi - vlo), base_inst - inst_shift(base_inst), 0, 0}; uint64_t vsf_n = (uint64_t)vsf_pc[1] * inst;
@@ -6439,7 +6491,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
         vs_layer_groups(c, pp, ib ? icount : count, inst, ib ? (int32_t)((di ? di->base_vertex : 0) - lo) : (int32_t)(dw->first - lo), base_inst - inst_shift(base_inst), ib != VK_NULL_HANDLE);
     g_draws++; C->ndraw++; crumb((dw ? dw->ind : di->ind) ? 'D' : 'd', k.sh[0]->key, k.sh[1] ? k.sh[1]->key : NULL, ib ? icount : count, inst);
     dsf_end();
-    draw_phase_mark(stamp, &g_draw_phase.emit);
+    if (stamp) draw_emit_finish(&g_draw_phase, stamp, state_end, index_end, vertex_end, clock_gettime_nsec_np(CLOCK_MONOTONIC));
     rdump_note_draw(k.sh[0]->key, k.sh[1] ? k.sh[1]->key : NULL);   // DM_VK_RDUMP: the pass's first draw and its draw count
     if (g_prof_cur >= 0) { prof_rec *pr = &g_prof[g_prof_cur]; uint64_t nv = (uint64_t)(ib ? icount : count) * inst; pr->draws++; pr->verts += nv;
         if (nv > pr->big) { pr->big = nv; pr->bigvs = k.sh[0]->key; pr->bigfs = k.sh[1] ? k.sh[1]->key : NULL; } }

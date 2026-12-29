@@ -56,6 +56,7 @@ typedef struct {
     uint64_t array_jobs, array_bytes, burst_bytes;
     uint64_t wide_jobs, single_jobs, single_bytes, single_helper_bytes;
     uint64_t burst_plans, tail_first, burst_join_ns;
+    uint64_t bulk_arrays, bulk_tickets, bulk_join_ns;
 } up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
@@ -323,22 +324,38 @@ static int up_array_take(up_stripes *j, uint64_t *copied) {
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
         if (ticket >= j->count) return 0;
-        uint32_t first = ticket * j->step;
-        uint32_t end = p->layers - first > j->step ? first + j->step : p->layers;
+        // For a large array, one ticket covers a stripe of mip 0 or all
+        // smaller mips of one layer. Adjacent tickets stay within that layer.
+        uint32_t first, end, level = 0, limit = p->levels, block = 0;
+        if (j->per_layer) {
+            first = ticket / j->per_layer;
+            end = first + 1;
+            block = ticket % j->per_layer;
+            if (block + 1 == j->per_layer) level = 1;
+            else limit = 1;
+        } else {
+            first = ticket * j->step;
+            end = p->layers - first > j->step ? first + j->step : p->layers;
+        }
         for (uint32_t y = first; y < end; y++) {
             const uint8_t *src = (const uint8_t *)j->src + y * j->src_stride;
             const up_layer_group *g = p->group;
             if (g) while (y >= g->first + g->count) ++g;
-            size_t base = 0;
-            for (uint32_t l = 0; l < p->levels; l++) {
+            size_t base = g && level ? g->count * p->stride[0] : 0;
+            for (uint32_t l = level; l < limit; l++) {
                 const nvn_row_layout *r = &p->rows[l];
                 uint8_t *dst;
                 if (g) {
                     dst = g->dst + base + (y - g->first) * p->stride[l];
                     base += g->count * p->stride[l];
                 } else dst = (uint8_t *)j->dst + p->offset[l] + y * p->stride[l];
-                if (nvn_deswizzle_rows(r, src, dst, r->row_bytes, 0, r->rows)) return -1;
-                if (copied) *copied += p->stride[l];
+                uint32_t lo = 0, hi = r->rows;
+                if (j->per_layer && !l) {
+                    lo = block * j->step;
+                    if (hi - lo > j->step) hi = lo + j->step;
+                }
+                if (nvn_deswizzle_rows(r, src, dst, r->row_bytes, lo, hi)) return -1;
+                if (copied) *copied += (uint64_t)(hi - lo) * r->row_bytes;
             }
         }
     }
@@ -495,6 +512,15 @@ static int up_group_array(up_array_plan *p, const up_layer_group *g, unsigned co
     return 1;
 }
 
+static int up_bulk_enabled(void) {
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_TEX_BULK");
+        enabled = !getenv("DM_VK_SAFE") && !(e && *e == '0');
+    }
+    return enabled;
+}
+
 static int up_dispatch_array(const up_array_plan *plan, const void *src, void *dst, size_t total, up_strip_stats *stats) {
     uint32_t layers = plan->layers;
     up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)plan->src_stride, .array=plan};
@@ -516,7 +542,23 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
     job.step = wide ? 1 : (uint32_t)((128u << 10) / plan->src_stride);
     job.count = 1 + (layers - 1) / job.step;
     if (job.count < 8) return 0;
+    const nvn_row_layout *main = plan->rows;
+    if (total >= (16u << 20) && plan->stride[0] >= (384u << 10) &&
+        main->row_bytes >= 64 && main->rows >= 24 && up_bulk_enabled()) {
+        // Target 128 KiB rounded up to complete GOB rows. Reserve one
+        // ticket for the tail per layer and one terminal fetch per worker.
+        job.step = 8 * (1 + (128 * 1024 - 1) / 8 / main->row_bytes);
+        job.per_layer = 2 + (main->rows - 1) / job.step;
+        if (job.per_layer > (UINT32_MAX - 3u) / layers) return 0;
+        job.count = layers * job.per_layer;
+    }
+    uint64_t before = stats->wait_ns;
     if (up_strip_dispatch(&job, total, stats)) return -1;
+    if (job.per_layer) {
+        ++stats->bulk_arrays;
+        stats->bulk_tickets += job.count;
+        stats->bulk_join_ns += stats->wait_ns - before;
+    }
     stats->wide_jobs += wide;
     stats->array_jobs++;
     stats->array_bytes += total;

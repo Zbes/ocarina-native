@@ -58,6 +58,23 @@ static inline int up_prime_ticket(_Atomic uint64_t *next, uint64_t frame,
            up_small_ticket(next, frame, UINT64_MAX, pressure);
 }
 
+// A medium mip chain can cross several file pages before the first fault
+// reaches replay. Give 2D chains and short 2D arrays one shared opportunity
+// per present, independent of the small-chain and bulk-array budgets.
+enum { UP_MEDIUM_MAX = 1536u << 10, UP_MEDIUM_UNITS = 4 };
+static inline int up_medium_ticket(_Atomic uint64_t *next, uint64_t frame,
+                                   uint64_t size, uint64_t stride, unsigned target,
+                                   unsigned layers, unsigned levels, unsigned samples,
+                                   int pressure) {
+    if (size <= UP_SMALL_MAX || size > UP_MEDIUM_MAX ||
+        levels < 8 || levels > UP_MIP_LIMIT || samples > 1) return 0;
+    if (target == 4) {
+        if (layers < 2 || layers > 16 || !stride ||
+            stride > size || stride * layers != size) return 0;
+    } else if (target != 1) return 0;
+    return up_small_ticket(next, frame, UINT64_MAX, pressure);
+}
+
 // Initial coverage for large block-linear 2D arrays, before any fault
 // sample. Match the layer and stride bounds of the wide array copier.
 // Never speculatively read an entire texture, or grant a fault window.

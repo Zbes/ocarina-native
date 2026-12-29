@@ -39,11 +39,24 @@ static inline uint32_t draw_plan_zero(const draw_vertex_plan *p, uint32_t read) 
     return read & ~p->defined & 0xffffu;
 }
 
+// Pop one maximal run of consecutive changed stream slots, in binding
+// order. Holes (including bindings already held) are never overwritten.
+// Capping the mask to the 16 stream slots keeps both ctz inputs nonzero.
+static inline unsigned draw_bind_run(uint32_t *remaining, unsigned *first) {
+    uint32_t bits = *remaining & 0xffffu;
+    if (!bits) return 0;
+    *first = (unsigned)__builtin_ctz(bits);
+    unsigned n = (unsigned)__builtin_ctz(~(bits >> *first));
+    *remaining = bits & ~(((1u << n) - 1u) << *first);
+    return n;
+}
+
 // Sample actual phase wall times, never extrapolate a sample across all
 // draws. Switch to dense sampling only inside a long frame. The caller
 // provides a fresh zeroed accumulator at the next replay frame boundary.
 typedef struct {
     uint64_t first, prog, view, textures, pipeline, sets, emit, tail;
+    uint64_t emit_state, emit_index, emit_vertex, emit_cmd;
     unsigned draws, samples, dense;
 } draw_phase_stats;
 
@@ -58,4 +71,16 @@ static inline void draw_phase_begin(draw_phase_stats *s, uint64_t now) {
 static inline void draw_phase_add(uint64_t *bucket, uint64_t *stamp, uint64_t now) {
     if (now >= *stamp) *bucket += now - *stamp;
     *stamp = now;
+}
+// Commit the breakdown only for a finished emit. Early exits still count
+// toward tail exactly as before; never advance the main stamp mid-emit.
+static inline void draw_emit_finish(draw_phase_stats *s, uint64_t *stamp, uint64_t state,
+                                    uint64_t index, uint64_t vertex, uint64_t end) {
+    if (*stamp <= state && state <= index && index <= vertex && vertex <= end) {
+        s->emit_state += state - *stamp;
+        s->emit_index += index - state;
+        s->emit_vertex += vertex - index;
+        s->emit_cmd += end - vertex;
+    }
+    draw_phase_add(&s->emit, stamp, end);
 }

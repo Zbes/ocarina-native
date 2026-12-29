@@ -3,6 +3,40 @@
 #include "../fg_clock.h"
 #include "../fg_present.h"
 
+static void check_clock_credit(void) {
+    const uint64_t r=8333333, t=1000000000;
+    const fg_clock stable={.n=10,.at=t,.desired=t,.period=4*r,.stable=2};
+    // Even with a credit the stalled frame CANNOT generate. The caller
+    // clears its history, so the next source can only capture a new seed.
+    for (int host=0;host<2;host++) {
+        fg_tracker h={.latest=t};
+        fg_clock c=stable, old=stable;
+        uint64_t now=t+(host ? 8 : 7)*r, target=t+(host ? 4 : 7)*r;
+        assert(!fg_timed_interval(&h,&c,11,now,target,r,r,1));
+        assert(!fg_interval(&old,11,now,target,r));
+        assert(c.stable==1 && !c.period && h.count.clock_credit==1);
+        assert(!fg_interval(&old,12,now+4*r,target+4*r,r));
+        assert(fg_timed_interval(&h,&c,12,now+4*r,target+4*r,r,0,0)==2*r);
+        assert(fg_timed_interval(&h,&c,13,now+8*r,target+8*r,r,0,0)==2*r);
+        assert(h.count.clock_credit==1);
+    }
+    for (int i=0;i<10;i++) {
+        fg_tracker h={.latest=i==7 ? t-12*r : t,.guarded=i==5,.suspect=i==6};
+        fg_clock c=stable;
+        if (i==8) c.stable=1;
+        uint64_t rate=i==3 ? 16666667 : r;
+        assert(!fg_timed_interval(&h,&c,i==1 ? 12 : 11,t+(i==2 ? 9 : 7)*r,
+                                  t+(i==9 ? 8 : 7)*r,rate,i==4 ? 0 : rate,i!=0));
+        assert(!h.count.clock_credit && !c.stable);
+    }
+    fg_tracker h={.latest=t};
+    fg_clock c=stable;
+    assert(!fg_timed_interval(&h,&c,11,t+7*r,t+7*r,r,r,1));
+    assert(!fg_timed_interval(&h,&c,12,t+14*r,t+14*r,r,r,1));
+    assert(!c.stable && h.count.clock_credit==1);
+    puts("PASS: isolated 30/120 hitch seeds one source earlier without crossing the gap");
+}
+
 static void check_delivery(void) {
     const uint64_t r=8333333, t=1000000000;
     fg_tracker h={0};
@@ -444,6 +478,7 @@ static void check_mid_ready(void) {
 }
 
 int main(void) {
+    check_clock_credit();
     check_local_controls();
     check_mid_ready();
     check_phase_trial(5,0,1,0);

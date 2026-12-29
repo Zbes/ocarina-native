@@ -816,7 +816,7 @@ static struct display_samples {
 static fg_tracker reports;
 static uint64_t fg_epoch;
 static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
-static int g_fg_trial, g_fg_match;
+static int g_fg_trial, g_fg_match, g_fg_credit;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -1185,7 +1185,6 @@ static int hud_draw(uint32_t idx, VkImageView image, VkSampler sampler, VkRect2D
     vkCmdEndRenderPass(g_cb);
     return 1;
 }
-#include "fg_clock.h"
 #include "fg_load.h"
 #include "gfx_vk_fg.inc"
 // Number of successful queue presents since process launch, distinct from
@@ -1287,6 +1286,7 @@ static int fg_begin(vkb_frame *fr) {
     if (!fg_state.start) fg_state.start=now;
     fg_state.source++;
     uint64_t refresh=atomic_load(&g_vs_r);
+    int credit=0;
     if (g_fg_adaptive) {
         int dm_fps_fixed(void), dm_fps_unlock_on(void);
         double vk_hud_gpu_ms(void);
@@ -1303,13 +1303,15 @@ static int fg_begin(vkb_frame *fr) {
             LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d",
                 hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass);
         if (hold) return 0;
+        credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
     if (now<fg_state.resume_at) return 0;
     // Submit originals during clock acquisition. A driver without feedback
     // must not disable interpolation indefinitely.
     if (fg_epoch && vkb()->has_display_timing && !reports.latest &&
         now>=fg_epoch && now-fg_epoch<100000000ull) return 0;
-    fg_state.half=fg_interval(&fg_state.clock, fr->n, now, fr->show_at, refresh);
+    fg_state.half=fg_timed_interval(&reports,&fg_state.clock,fr->n,now,fr->show_at,refresh,
+                                    fg_state.grid.refresh,credit);
     if (!fg_state.half) { fg.valid=0; return 0; }
     if (fr->fmt!=fg.fmt || w!=fg.w || h!=fg.h) {
         // Avoid rebuilding the pipelines for one-off changes in the visible area.
@@ -1480,12 +1482,12 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
             "blocked=%u adjusted_seen=%u adjusted_even=%u "
             "trial=%d ctrl_n=%u ctrl_even=%u trial_n=%u trial_even=%u rollbacks=%u held=%u "
-            "matched=%d ready_short=%u ready_skip=%u",
+            "matched=%d ready_short=%u ready_skip=%u credit=%d clock_credit=%u",
             g_fg_phase,c->phase_13,c->phase_22,c->phase_31,c->phase_other,
             c->phase_mid,c->phase_real,reports.phase_bias,c->phase_trim,c->phase_low,
             c->phase_blocked,c->phase_seen,c->phase_even,g_fg_trial,
             c->ctrl_n,c->ctrl_even,c->trial_n,c->trial_even,c->rollbacks,c->held,
-            g_fg_match,c->ready_short,c->ready_skip);
+            g_fg_match,c->ready_short,c->ready_skip,g_fg_credit,c->clock_credit);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -2141,6 +2143,8 @@ void android_main(struct android_app *app) {
     g_fg_match=g_fg_trial && (!match_fg || strcmp(match_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
+    const char *credit_fg=getenv("DM_VK_FG_CREDIT");
+    g_fg_credit=g_fg_match && g_fg_recover && (!credit_fg || strcmp(credit_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);
     {   // and its dumps, before the host opens them: the frame table, and each audio output's PCM (<file>, <file>.<N>)
         kept += keep_prev(getenv("DM_NVN_TSV")); const char *ad = getenv("DM_AUDIO_DUMP");

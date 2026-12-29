@@ -2,6 +2,7 @@
 // Keep the existing unscheduled and other-refresh paths in fg_clock.h.
 #pragma once
 #include <stdint.h>
+#include "fg_clock.h"
 
 typedef struct {
     uint64_t last_real, refresh;
@@ -84,7 +85,7 @@ typedef struct {
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
     unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
     unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
-    unsigned ready_short, ready_skip;
+    unsigned ready_short, ready_skip, clock_credit;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
@@ -109,6 +110,31 @@ typedef struct {
     uint64_t mid_start, ready_cost, ready_at;
     fg_trial trial;
 } fg_tracker;
+
+// A single seven-slot target (58 ms at 120 Hz), or a source arriving
+// just past the 62 ms cutoff, normally loses three consecutive pairs.
+// Keep ONE clock sample only. The hitch still presents a solo original
+// and invalidates the old image. The next valid interval can then seed
+// a fresh image, never interpolate across the hitch. A second miss,
+// pause, serial discontinuity or changed refresh gets the full reset.
+static inline uint64_t fg_timed_interval(fg_tracker *t, fg_clock *c, uint64_t n,
+                                          uint64_t now, uint64_t target, uint64_t r,
+                                          uint64_t previous_r, int recover) {
+    fg_clock prev = *c;
+    uint64_t half = fg_interval(c,n,now,target,r);
+    if (half || !recover || c->stable || prev.stable != 2 || !prev.at ||
+        !prev.desired || target <= prev.desired || n != prev.n+1 || now <= prev.at ||
+        !fg_grid_eligible(30,r,prev.period/2) || previous_r+r/64 < r || previous_r > r+r/64 ||
+        t->guarded || t->suspect || !t->latest || t->latest > now || now-t->latest > 16*r)
+        return half;
+    uint64_t dt = now-prev.at, grid = target-prev.desired;
+    if (dt >= 3*r && dt <= 8*r && grid >= 3*r-r/8 && grid <= 7*r+r/8 &&
+        (dt >= 62000000 || grid > 56000000)) {
+        c->stable = 1;
+        ++t->count.clock_credit;
+    }
+    return 0;
+}
 
 // The existing scanout stream skips repeated or out-of-order timestamps.
 static inline void fg_count_gap(fg_counts *c, uint64_t gap, uint64_t period) {

@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.194 vertex bindings, texture streaming and frame recovery
+
+The package uses versionCode 29. Test the signed update over 1.193. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_upload_stripes.sh`. Repeat the same save route with a warm cache, the same driver, 30 FPS and 120 Hz. Record source FPS and display gaps over 50 ms separately. Measure cold loads separately. Y700 results are pending.
+
+- `DM_VK_VB_BATCH=0` restores individual bindings. Check `vb_groups` and `vb_saved` in vertex_plan. The draw_phases emit total is split into state, index preparation, vertex preparation and command recording.
+- `DM_VK_TEX_MEDIUM=0` disables the extra read-ahead opportunity. Compare `medium_sent` and its `medium_arrays` subset against major faults. A queued hint does not guarantee a cache hit.
+- `DM_VK_TEX_BULK=0` restores whole-layer scheduling. Check `bulk_arrays`, `bulk_tickets` and `bulk_join_ms` against tex_slow for large arrays. The byte tests also exercise grouped staging and unavailable helpers.
+- `DM_VK_FG_CREDIT=0` restores the full clock reset after an isolated late frame. Compare `clock_credit`, solo originals and display intervals. The old image is always dropped on a missed interval.
+
 ### 1.193 address signals, small texture reads, Vulkan events and interpolation
 
 The package uses versionCode 28. Upgrade from 1.192 without clearing app data. Run the 1.192 checks below and compare the same save and camera route with the same driver and a warm cache. Record 30 FPS / 120 Hz, SGSR, fixed 720p, 2x adaptive generation. Compare frame p95/p99, gaps over 50 ms, source FPS and display FPS separately. Host tests do not measure game performance.

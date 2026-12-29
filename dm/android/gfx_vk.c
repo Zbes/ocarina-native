@@ -2341,6 +2341,9 @@ static _Atomic unsigned g_small_init, g_small_replay, g_small_kib, g_small_span_
 static _Atomic int g_prime_enabled;
 static _Atomic uint64_t g_prime_next;
 static _Atomic unsigned g_prime_attempts, g_prime_sent;
+static _Atomic int g_medium_enabled;
+static _Atomic uint64_t g_medium_next;
+static _Atomic unsigned g_medium_attempts, g_medium_sent, g_medium_arrays, g_medium_kib;
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
 
 static int up_tex_cold(const tex_t *t) {
@@ -2455,9 +2458,12 @@ static void upload_stat(void) {
         g_up_window.strips.wait_ns / 1e6, g_up_window.record / 1e6,
         (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits,
         (unsigned long long)g_up_window.small_chains);
-    LOG("[perf] tex_array jobs=%llu mib=%.2f second_mib=%.2f",
+    LOG("[perf] tex_array jobs=%llu mib=%.2f second_mib=%.2f "
+        "bulk_arrays=%llu bulk_tickets=%llu bulk_join_ms=%.3f",
         (unsigned long long)g_up_window.strips.array_jobs,
-        g_up_window.strips.array_bytes / 1048576.0, g_up_window.strips.burst_bytes / 1048576.0);
+        g_up_window.strips.array_bytes / 1048576.0, g_up_window.strips.burst_bytes / 1048576.0,
+        (unsigned long long)g_up_window.strips.bulk_arrays,
+        (unsigned long long)g_up_window.strips.bulk_tickets, g_up_window.strips.bulk_join_ns / 1e6);
     LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f "
         "burst_plans=%llu tail_first=%llu burst_join_ms=%.3f",
         (unsigned long long)g_up_window.strips.wide_jobs, (unsigned long long)g_up_window.strips.single_jobs,
@@ -2486,11 +2492,14 @@ static void upload_stat(void) {
         atomic_exchange(&g_reload_eligible, 0), atomic_exchange(&g_reload_budget_skip, 0),
         atomic_exchange(&g_reload_span_skip, 0), atomic_exchange(&g_reload_widened, 0),
         atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
-    LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u prime_attempts=%u prime_sent=%u",
+    LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u prime_attempts=%u prime_sent=%u "
+        "medium_attempts=%u medium_sent=%u medium_arrays=%u medium_kib=%u",
         g_small_faults, g_small_arms, atomic_exchange(&g_small_init, 0), atomic_exchange(&g_small_replay, 0),
         atomic_exchange(&g_small_matches, 0), atomic_exchange(&g_small_busy, 0),
         atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0),
-        atomic_exchange(&g_prime_attempts, 0), atomic_exchange(&g_prime_sent, 0));
+        atomic_exchange(&g_prime_attempts, 0), atomic_exchange(&g_prime_sent, 0),
+        atomic_exchange(&g_medium_attempts, 0), atomic_exchange(&g_medium_sent, 0),
+        atomic_exchange(&g_medium_arrays, 0), atomic_exchange(&g_medium_kib, 0));
     g_small_faults = g_small_arms = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
@@ -2560,6 +2569,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.burst_plans += times.strips.burst_plans;
         g_up_window.strips.tail_first += times.strips.tail_first;
         g_up_window.strips.burst_join_ns += times.strips.burst_join_ns;
+        g_up_window.strips.bulk_arrays += times.strips.bulk_arrays;
+        g_up_window.strips.bulk_tickets += times.strips.bulk_tickets;
+        g_up_window.strips.bulk_join_ns += times.strips.bulk_join_ns;
         g_up_window.strips.burst_bytes += times.strips.burst_bytes;
         g_up_window.strips.wait_ns += times.strips.wait_ns;
         g_up_window.strips.bc_jobs += times.strips.bc_jobs;
@@ -2660,6 +2672,8 @@ static void tex_willneed(const tex_t *t) {
         const char *prime = getenv("DM_VK_TEX_PRIME");
         atomic_store_explicit(&g_prime_enabled, g_small_enabled && (!prime || strcmp(prime, "0")),
                               memory_order_relaxed);
+        const char *medium = getenv("DM_VK_TEX_MEDIUM");
+        atomic_store_explicit(&g_medium_enabled, !medium || strcmp(medium, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
                               (!cold || strcmp(cold, "0")), memory_order_relaxed);
@@ -3218,17 +3232,34 @@ void mtl_tex_init(const tex_t *t) {
     int prime = prime_on && t->d.target == 1 && t->d.samples <= 1 &&
         up_prime_ticket(&g_prime_next, frame, t->L.size, t->d.levels,
                         atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
-    if (!until && !prime) return;
+    int medium = prime_on && !prime && atomic_load_explicit(&g_medium_enabled, memory_order_relaxed) &&
+        up_medium_ticket(&g_medium_next, frame, t->L.size, t->L.layer_size, t->d.target,
+                         t->d.depth, t->d.levels, t->d.samples,
+                         atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
+    if (!until && !prime && !medium) return;
     if (prime) atomic_fetch_add(&g_prime_attempts, 1);
     up_file_hint h = {0};
-    int prep = up_prepare_file(t, &h, frame, cold, 1, until, prime);
-    if (!prep) return;
+    int prep = 0;
+    if (medium) {
+        // Charge misses too. Validate the full texture against a single
+        // file piece, then offer up to 512 KiB to the idle worker.
+        atomic_fetch_add(&g_medium_attempts, 1);
+        atomic_fetch_add(&g_ahead_attempts, 1);
+        if (!up_file_advice(t, &h, 0, UP_MEDIUM_UNITS)) return;
+    } else {
+        prep = up_prepare_file(t, &h, frame, cold, 1, until, prime);
+        if (!prep) return;
+    }
     int result = up_hint_submit(h, frame, 1);
     if (prep == UP_PREP_SMALL) up_small_result(result, 1, h.bytes);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
         if (prime) atomic_fetch_add(&g_prime_sent, 1);
-        if (!cold && prep != UP_PREP_SMALL && h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
+        if (medium) {
+            atomic_fetch_add(&g_medium_sent, 1);
+            if (t->d.target == 4) atomic_fetch_add(&g_medium_arrays, 1);
+            atomic_fetch_add(&g_medium_kib, (unsigned)(h.bytes >> 10));
+        } else if (!cold && prep != UP_PREP_SMALL && h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
         atomic_fetch_add(&g_ahead_queued, 1);
         atomic_fetch_add(&g_ahead_kib, (unsigned)(h.bytes >> 10));
     } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_ahead_recent, 1);

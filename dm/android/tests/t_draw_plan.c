@@ -59,6 +59,27 @@ static void check_plan(void) {
         assert(!draw_plan_prepare(&p, attr, vin, 2));
     }
 }
+static void check_bind_runs(void) {
+    // All possible changed masks after filtering. Compare each recorded
+    // slot with the original one-at-a-time loop, including sparse holes.
+    for (uint32_t bits = 0; bits <= 0xffffu; ++bits) {
+        uint32_t remaining = bits;
+        unsigned first, n, groups = 0, cursor = 0;
+        while ((n = draw_bind_run(&remaining, &first)) != 0) {
+            while (cursor < 16 && !(bits & (1u << cursor))) ++cursor;
+            assert(first == cursor && first + n <= 16);
+            for (unsigned i = 0; i < n; ++i) {
+                assert(bits & (1u << cursor));
+                ++cursor;
+            }
+            assert(!(bits & (1u << cursor)));
+            assert(remaining == (bits & (~0u << cursor)));
+            ++groups;
+        }
+        assert(!remaining);
+        assert(groups == (unsigned)__builtin_popcount(bits & ~(bits << 1)));
+    }
+}
 static void check_sampling(void) {
     draw_phase_stats s = {0};
     for (unsigned i = 0; i < 128; ++i) {
@@ -75,12 +96,25 @@ static void check_sampling(void) {
     draw_phase_add(&s.tail, &stamp, 42000011);
     assert(s.textures == 1000000 && s.sets == 1000000 && s.tail == 1);
     assert(s.dense && draw_phase_sample(&s));
+    stamp = 100;
+    draw_emit_finish(&s, &stamp, 101, 103, 106, 110);
+    draw_emit_finish(&s, &stamp, 110, 111, 113, 113);
+    assert(stamp == 113 && s.emit == 13);
+    assert(s.emit_state == 1 && s.emit_index == 3 && s.emit_vertex == 5 && s.emit_cmd == 4);
+    assert(s.emit == s.emit_state + s.emit_index + s.emit_vertex + s.emit_cmd);
+    draw_phase_add(&s.tail, &stamp, 115);
+    assert(s.tail == 3);
+    draw_emit_finish(&s, &stamp, 118, 117, 119, 120);  // clock regression
+    assert(stamp == 120 && s.emit == 18);
+    assert(s.emit_state == 1 && s.emit_index == 3 && s.emit_vertex == 5 && s.emit_cmd == 4);
     s = (draw_phase_stats){0};
     assert(draw_phase_sample(&s) && !draw_phase_sample(&s));
 }
 int main(void) {
     check_plan();
+    check_bind_runs();
     check_sampling();
     puts("PASS: 4096 vertex plans, binding order, invalidation and sparse to dense draw sampling");
+    puts("PASS: 65536 vertex binding masks, ordered groups and draw emit breakdown");
     return 0;
 }

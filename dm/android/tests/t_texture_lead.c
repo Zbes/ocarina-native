@@ -93,6 +93,40 @@ static void test_prime(void) {
     puts("PASS: bounded small mip initialization advice before and during fault bursts");
 }
 
+static void test_medium(void) {
+    _Atomic uint64_t next = 0;
+    const uint64_t layer = 46u << 10, array = 9 * layer, single = 1152u << 10;
+    // Reject bad layout/target and pressure before spending a ticket.
+    assert(!up_medium_ticket(&next, 0, UP_SMALL_MAX, 0, 1, 1, 10, 1, 0));
+    assert(!up_medium_ticket(&next, 0, UP_MEDIUM_MAX+1, 0, 1, 1, 10, 1, 0));
+    assert(!up_medium_ticket(&next, 0, single, 0, 1, 1, 7, 1, 0));
+    assert(!up_medium_ticket(&next, 0, single, 0, 1, 1, UP_MIP_LIMIT+1, 1, 0));
+    assert(!up_medium_ticket(&next, 0, single, 0, 1, 1, 11, 2, 0));
+    assert(!up_medium_ticket(&next, 0, single, 0, 1, 1, 11, 1, 1));
+    assert(!up_medium_ticket(&next, 0, array, layer, 2, 9, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array, layer, 4, 0, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array, array, 4, 1, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, 17*layer, layer, 4, 17, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array, 0, 4, 9, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array, UINT64_MAX, 4, 9, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array-1, layer, 4, 9, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array+1, layer, 4, 9, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, array, layer, 4, 9, 9, 1, 1));
+    assert(up_medium_ticket(&next, 0, array, layer, 4, 9, 9, 1, 0));
+    assert(!up_medium_ticket(&next, 0, single, single, 1, 1, 11, 1, 0));
+    assert(up_medium_ticket(&next, 1, single, single, 1, 1, 11, 1, 0));
+    assert(!up_medium_ticket(&next, 1, array, layer, 4, 9, 9, 1, 0));
+    assert(up_medium_ticket(&next, 3, UP_MEDIUM_MAX, 0, 1, 1, 8, 0, 0));
+    assert(!up_medium_ticket(&next, 2, single, single, 1, 1, 11, 1, 0));
+    assert(!up_medium_ticket(&next, UINT64_MAX, single, single, 1, 1, 11, 1, 0));
+    for (size_t page = 4096; page <= 16384; page *= 2) {
+        size_t n = up_lead_pages(array, 3, page, page, UP_HINT_LIMIT, UP_MEDIUM_UNITS);
+        assert(!(n % page) && n+page-3 <= array && n+2*page-3 > array);
+        assert(up_lead_pages(single, 0, 0, page, UP_HINT_LIMIT, UP_MEDIUM_UNITS) == (512u << 10));
+    }
+    puts("PASS: medium mip chains and short arrays share one bounded read-ahead ticket");
+}
+
 static void test_small(void) {
     const uint64_t start = 100, end = start + 720;
     _Atomic uint64_t next = 0;
@@ -128,6 +162,7 @@ static void test_small(void) {
 
 int main(void) {
     test_prime();
+    test_medium();
     test_small();
     test_cold();
     test_reload();

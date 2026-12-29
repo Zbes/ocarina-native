@@ -141,6 +141,10 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     }
     assert(stats.array_jobs == (single ? 0u : 2u) && stats.array_bytes == (single ? 0 : 2 * n));
     assert(stats.wide_jobs == (wide ? 2u : 0u));
+    if (d.width == 1365 && t.layers == 90 && up_bulk_enabled()) {
+        assert(stats.bulk_arrays == 2 && stats.bulk_tickets > 2u * t.layers);
+        assert(stats.bulk_join_ns == stats.wait_ns);
+    } else assert(!stats.bulk_arrays && !stats.bulk_tickets && !stats.bulk_join_ns);
     assert(stats.single_jobs == (single ? 2u : 0u) && stats.single_bytes == (single ? 2 * n : 0));
     if (single) assert(!stats.burst_bytes && stats.single_helper_bytes == stats.helper_bytes);
     assert(stats.burst_bytes <= stats.helper_bytes && stats.helper_bytes <= stats.bytes);
@@ -528,6 +532,7 @@ int main(int argc, char **argv) {
     test_fault_watch();
     test_hints(rgba);
     compare_array((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);
+    puts("PASS: large array scheduling, complete byte comparison and helper fallback");
     puts("PASS: 576/1024 medium chains and 1365x1365x90 wide arrays with serial fallback");
     compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 378, 8, 0}, 1);
     compare_array((nvn_texdesc){4, 0x4b, 0, 0, 128, 128, 200, 8, 0}, 1);
