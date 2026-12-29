@@ -13,11 +13,16 @@ def shell(*cmd):
 def start(action='android.intent.action.MAIN'):
     category=['-c','android.intent.category.LAUNCHER'] if action.endswith('.MAIN') else []
     print(shell('am','start','-W','-n',component,'-a',action,*category))
-    time.sleep(1.3)
+    time.sleep(3.0)
 def view():
     for _ in range(5):
-        shell('uiautomator','dump','/sdcard/layout.xml')
-        data=shell('cat','/sdcard/layout.xml')
+        shell('rm','-f','/sdcard/layout.xml')
+        try:
+            shell('uiautomator','dump','/sdcard/layout.xml')
+            data=shell('cat','/sdcard/layout.xml')
+        except sh.CalledProcessError:
+            time.sleep(1)
+            continue
         if '<hierarchy' in data:
             root=ET.fromstring(data)
             out={}

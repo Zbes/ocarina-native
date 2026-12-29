@@ -13,11 +13,16 @@ def shell(*cmd):
 def start(action='android.intent.action.MAIN'):
     category=['-c','android.intent.category.LAUNCHER'] if action.endswith('.MAIN') else []
     print(shell('am','start','-W','-n',component,'-a',action,*category))
-    time.sleep(1.3)
+    time.sleep(3.0)
 def view():
     for _ in range(5):
-        shell('uiautomator','dump','/sdcard/layout.xml')
-        data=shell('cat','/sdcard/layout.xml')
+        shell('rm','-f','/sdcard/layout.xml')
+        try:
+            shell('uiautomator','dump','/sdcard/layout.xml')
+            data=shell('cat','/sdcard/layout.xml')
+        except sh.CalledProcessError:
+            time.sleep(1)
+            continue
         if '<hierarchy' in data:
             root=ET.fromstring(data)
             out={}
@@ -58,7 +63,11 @@ with open('/tmp/diag.txt','w') as f:
 adb('push','/tmp/diag.txt',logdir+'/log.txt')
 drive='com.google.android.apps.docs'
 def click():
-    touch(wait('Export logs')['Export logs'])
+    d=wait('Export logs')
+    for attempt in range(3):
+        if 'Share to Google Drive' in d:break
+        touch(d['Export logs'])
+        d=view()
     touch(wait('Share to Google Drive')['Share to Google Drive'])
     time.sleep(3)
 if 'package:'+drive in shell('pm','list','packages',drive).splitlines():
