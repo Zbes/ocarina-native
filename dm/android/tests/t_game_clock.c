@@ -3,7 +3,39 @@
 #include <stdio.h>
 #include "../../host/game_clock.h"
 
+static void check_signal_split(void) {
+    gc_source s = {0};
+    gc_open(&s, CLOCK_MONOTONIC);
+    assert(gc_excess(20, 2000020) == 0 && gc_excess(20, 2000021) == 1);
+    gc_enter(&s, 3, 100);
+    gc_signal(&s, 4000100);
+    gc_signal(&s, 5000100);
+    gc_point p;
+    assert(gc_read(&s, &p) && p.long_ns == 2000000 && p.long_signals == 1);
+    gc_finish(&s, 7000100, 0);
+    gc_enter(&s, 3, 8000100);
+    gc_finish(&s, 11000100, 1);
+    assert(gc_read(&s, &p) && p.long_ns == 3000000 && p.long_signals == 1);
+    assert(p.wait[2] == 10000000 && p.after_signal == 3000000 && p.timeouts == 1);
+    gc_open(&s, CLOCK_MONOTONIC);
+    assert(gc_read(&s, &p) && !p.long_ns && !p.long_signals);
+    gc_window w = {0};
+    p = (gc_point){.wall=100000000, .owner=1, .cpu=100};
+    gc_tick(&w, p, 1, 1);
+    p.wall += 40000000; p.cpu += 100;
+    p.wait[2] = 14000000; p.after_signal = 3000000;
+    p.long_ns = 7000000; p.long_signals = 2; p.signals = 2;
+    gc_tick(&w, p, 2, 1);
+    assert(w.stats.long_ns == 7000000 && w.stats.long_signals == 2);
+    assert(w.stats.slow_address-w.stats.slow_resume == 11000000);
+    ++p.wall; ++p.long_ns;
+    gc_tick(&w, p, 3, 1);
+    assert(w.stats.n == 1 && w.stats.missed == 2);
+    puts("PASS: address wait split, excess before signal, timeout and slow-frame accounting");
+}
+
 int main(void) {
+    check_signal_split();
     gc_source src = {0};
     gc_point x;
     assert(!gc_read(&src, &x));

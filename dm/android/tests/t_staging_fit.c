@@ -44,6 +44,30 @@ int main(void) {
             assert(low - less >= (low < 3 ? low : 3));
         }
     puts("PASS: warm staging headroom, allocation bounds, array sharing and expiry");
+    for (unsigned cap = 1; cap <= 8; ++cap) {
+        for (unsigned live = 0; live <= cap; ++live) {
+            unsigned n = live, extra = 0;
+            while (sp_burst_room(n, cap, extra, 6144, 0, 1, extra * 3000000u)) {
+                ++n; ++extra;
+                assert(n <= cap && extra <= 7);
+            }
+            assert(n == cap || extra == 7);
+            assert(!sp_burst_room(n, cap, extra, 6144, 1, 1, 0));
+        }
+    }
+    assert(!sp_burst_room(4, 8, 3, 8192, 0, 0, 0));
+    assert(!sp_burst_room(4, 8, 3, 5119, 0, 1, 0));
+    assert(!sp_burst_room(4, 8, 3, 5120, 0, 1, 24000000));
+    assert(sp_burst_room(4, 8, 3, 5120, 0, 1, 23999999));
+    assert(sp_burst_keep(7, 10, 2709, 5120, 0) == 7);
+    assert(sp_burst_keep(7, 10, 2710, 5120, 0) == 3);
+    assert(sp_burst_keep(7, 10, 20, 4096, 0) == 3);
+    assert(!sp_burst_keep(7, 10, 9, 5120, 0));
+    assert(!sp_burst_keep(7, 10, 30, 5120, 1));
+    assert(!sp_burst_keep(7, 10, 30, 3000, 0));
+    assert(!sp_burst_keep(7, 10, 5410, 5120, 0));
+    assert(sp_warm_hold_array(6, 7) && !sp_warm_hold_array(7, 7));
+    puts("PASS: first burst uses only idle pool capacity with pressure and cost limits");
     assert(replay(0) == 3 && replay(1) == 2);
     stg_t b[] = {{CAP, CAP - MIB}, {CAP, CAP - 2 * MIB}, {CAP, 0}};
     uint64_t o = 0;

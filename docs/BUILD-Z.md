@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.2 first stable release
+
+The install ID remains `dev.ocarinanative.zbes`, versionCode 30. Upgrade from 1.194 using the same signing certificate. Check that 1.194 accepts the exact 1.2 asset and that a new install rejects a downgrade. Run the ARM64 and Vulkan checks below before testing the same save, camera route and power mode at 720p and 30 FPS on a 120 Hz display.
+
+- `DM_ADDRESS_BINS=0` restores the previous wait list. Compare `address_before_ms` and `address_resume_ms`. The former includes timeouts. `address_long_ms` counts only the portion beyond 2 ms per wait.
+- `DM_VK_STG_BURST=0` disables extra staging reserves. Check `burst_made`, `burst_used` and `stage_alloc_ms`. Extra slots require at least 5120 MiB available. Stop new speculative allocations after 24 ms cumulative allocation cost. The normal 128 MiB pool cap still applies.
+- `DM_VK_TEX_FEEDBACK=0` disables the feedback loop. A successful upload within 32 presents counts as `medium_used`. Unmatched retired requests count as `medium_expired`. Fewer than 8 uses in 32 retired samples reduces attempts for up to 60 presents. Fault bursts and arrays are exempt.
+- `DM_VK_FG_HEADROOM=0` restores the previous timing policy. Compare `lead_seen` and `lead_even` against controls. `credit_pair` counts observed pairs after clock recovery. Check actual display gaps separately from source FPS and submitted frames.
+
 ### 1.194 vertex bindings, texture streaming and frame recovery
 
 The package uses versionCode 29. Test the signed update over 1.193. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_upload_stripes.sh`. Repeat the same save route with a warm cache, the same driver, 30 FPS and 120 Hz. Record source FPS and display gaps over 50 ms separately. Measure cold loads separately. Y700 results are pending.

@@ -68,7 +68,7 @@ static inline int fg_poll_ms(int *prompt, int pending, uint64_t acquire, uint64_
 enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
     uint32_t id, trial_epoch;
-    uint8_t used, kind, seen, pending, train;
+    uint8_t used, kind, seen, pending, train, lead_hint, from_credit;
     uint64_t target, actual;
     uint64_t original, queued, refresh, lock_ns, submit_ns, present_ns;
 } fg_present_record;
@@ -86,6 +86,7 @@ typedef struct {
     unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
     unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
     unsigned ready_short, ready_skip, clock_credit;
+    unsigned lead_hint, lead_seen, lead_even, credit_pair;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
@@ -106,7 +107,8 @@ typedef struct {
     uint64_t margin_ns, wake_at;
     unsigned pressure, reserve_ns;
     int phase_on, phase_bias;
-    int trial_on, match_on;
+    int trial_on, match_on, headroom_on, lead_pending;
+    uint64_t credit_due;
     uint64_t mid_start, ready_cost, ready_at;
     fg_trial trial;
 } fg_tracker;
@@ -122,6 +124,8 @@ static inline uint64_t fg_timed_interval(fg_tracker *t, fg_clock *c, uint64_t n,
                                           uint64_t previous_r, int recover) {
     fg_clock prev = *c;
     uint64_t half = fg_interval(c,n,now,target,r);
+    // A credited hitch can produce a midpoint only after one fresh seed.
+    if (!half || (t->credit_due != n+1 && t->credit_due != n)) t->credit_due = 0;
     if (half || !recover || c->stable || prev.stable != 2 || !prev.at ||
         !prev.desired || target <= prev.desired || n != prev.n+1 || now <= prev.at ||
         !fg_grid_eligible(30,r,prev.period/2) || previous_r+r/64 < r || previous_r > r+r/64 ||
@@ -132,6 +136,7 @@ static inline uint64_t fg_timed_interval(fg_tracker *t, fg_clock *c, uint64_t n,
         (dt >= 62000000 || grid > 56000000)) {
         c->stable = 1;
         ++t->count.clock_credit;
+        t->credit_due = n+2;
     }
     return 0;
 }
@@ -247,6 +252,10 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
     if (m->original && m->original > m->target) {
         ++t->count.phase_seen;
         t->count.phase_even += first == 2 && second == 2;
+        if (m->lead_hint) {
+            ++t->count.lead_seen;
+            t->count.lead_even += first == 2 && second == 2;
+        }
     }
     if (first == 1 && second == 3) {
         ++t->count.phase_13;
@@ -270,6 +279,7 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
 static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
                                     uint64_t now, uint64_t r) {
     t->trial.pending = 0;
+    t->lead_pending = 0;
     t->mid_start = t->match_on && t->trial_on && t->phase_on ? now : 0;
     if (!t->phase_on || t->phase_bias != 2 || t->guarded || t->suspect ||
         r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
@@ -285,27 +295,36 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
         return mid;
     }
     uint64_t advance = normal ? r/4 : r;
-    if (mid <= now || mid-now < advance+r/2) {
-        ++t->count.phase_low;
-        return mid;
-    }
-    // If the previous midpoint fence suggests the full hint would ask
-    // for an image before it can finish, halve the hint or leave it out.
-    // Do this *before* selecting controls. No change to original deadlines.
-    int shorter = 0;
-    if (normal && t->mid_start && t->ready_at && t->ready_at <= now &&
-        now-t->ready_at <= 8*r && mid-now-advance < t->ready_cost) {
+    uint64_t lead = mid > now ? mid-now : 0;
+    int low = lead < advance+r/2;
+    int fresh = normal && t->mid_start && t->ready_at && t->ready_at <= now &&
+                now-t->ready_at <= 8*r;
+    // The previous policy accepted a quarter refresh, or an eighth if
+    // the last GPU fence suggested the larger advance would be too early.
+    // Retain those choices. For a rejected 2/2 request only, fit a small
+    // hint within the measured slack plus a 125 us scheduling reserve.
+    int shorter = 0, narrow = 0;
+    if (!low && fresh && lead-advance < t->ready_cost) {
         advance = r/8;
-        if (mid-now-advance < t->ready_cost) {
-            ++t->count.ready_skip;
+        shorter = 1;
+    }
+    if (low || (fresh && lead-advance < t->ready_cost)) {
+        uint64_t cost = t->ready_cost > r/2 ? t->ready_cost : r/2;
+        if (!t->headroom_on || !fresh || !t->ready_cost || lead < cost+125000+r/16) {
+            if (low) ++t->count.phase_low;
+            else ++t->count.ready_skip;
             return mid;
         }
-        shorter = 1;
+        advance = lead >= cost+125000+r/8 ? r/8 : r/16;
+        narrow = 1;
+        shorter = 0;
     }
     if (normal && t->trial_on && !fg_trial_hint(t, now)) {
         ++t->count.held;
         return mid;
     }
+    // Attach a tag only to an accepted treatment, never to a control.
+    t->lead_pending = narrow;
     t->count.phase_trim += normal;
     t->count.ready_short += shorter;
     ++t->count.phase_mid;
@@ -331,6 +350,8 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         return;
     }
     t->idle = 0;
+    if (m->from_credit && m->seen && r->actual > m->actual)
+        ++t->count.credit_pair;
     fg_phase_learn(t,m,r);
     if (m->used) {
         m->pending = 1;
@@ -504,7 +525,22 @@ static inline void fg_track_mid(fg_tracker *t, uint32_t id, uint64_t target, uin
     t->trial.pending = 0;
     fg_track_submit(t,id,FG_MID,target);
     if (target && target <= nominal) t->slot[id % FG_RECORDS].trial_epoch = pending;
-    if (target && target < nominal) t->slot[id % FG_RECORDS].original = nominal;
+    if (target && target < nominal) {
+        fg_present_record *m = &t->slot[id % FG_RECORDS];
+        m->original = nominal;
+        if (t->lead_pending) {
+            m->lead_hint = 1;
+            ++t->count.lead_hint;
+        }
+    }
+    t->lead_pending = 0;
+}
+
+static inline void fg_credit_submit(fg_tracker *t, uint32_t id, uint64_t n) {
+    fg_present_record *m = &t->slot[id % FG_RECORDS];
+    if (t->credit_due && t->credit_due == n && m->id == id && m->kind == FG_MID && m->target)
+        m->from_credit = 1;
+    t->credit_due = 0;
 }
 
 // Attach the already sampled CPU timestamps only to an accepted original.

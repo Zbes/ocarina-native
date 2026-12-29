@@ -14,14 +14,16 @@ typedef struct {
     _Atomic uint64_t owner, start, total[GC_WAITS];
     _Atomic unsigned kind;
     _Atomic uint64_t signal_at, after_signal, signals, timeouts;
+    _Atomic uint64_t long_ns, long_signals;
 } gc_source;
 typedef struct {
     uint64_t owner, wall, cpu, wait[GC_WAITS];
-    uint64_t after_signal, signals, timeouts;
+    uint64_t after_signal, signals, timeouts, long_ns, long_signals;
 } gc_point;
 typedef struct {
     uint64_t wall, cpu, offcpu, wait[GC_WAITS], slow_cpu, slow_off;
-    uint64_t after_signal, signals, timeouts, slow_address;
+    uint64_t after_signal, signals, timeouts, slow_address, slow_resume;
+    uint64_t long_ns, long_signals;
     unsigned n, slow, missed, cpu_over;
 } gc_stats;
 typedef struct {
@@ -39,6 +41,7 @@ static inline void gc_open(gc_source *s, clockid_t id) {
     for (int i=0; i<GC_WAITS; ++i) s->total[i] = 0;
     s->start = 0;
     s->signal_at = s->after_signal = s->signals = s->timeouts = 0;
+    s->long_ns = s->long_signals = 0;
     s->live = 1;
     ++s->seq;
 }
@@ -53,6 +56,11 @@ static inline void gc_enter(gc_source *s, unsigned kind, uint64_t at) {
     s->start = at;
     ++s->seq;
 }
+// Time beyond 2 ms while waiting for the signal, including timeout paths.
+// Split this excess at frame boundaries just like the total wait.
+static inline uint64_t gc_excess(uint64_t start, uint64_t end) {
+    return start && end > start && end - start > 2000000 ? end - start - 2000000 : 0;
+}
 // Mark the instant the address wait is satisfied. Time until return
 // includes scheduling, reacquiring the lock and priority handoff.
 static inline void gc_signal(gc_source *s, uint64_t at) {
@@ -60,6 +68,7 @@ static inline void gc_signal(gc_source *s, uint64_t at) {
     ++s->seq;
     s->signal_at = at;
     ++s->signals;
+    if (gc_excess(s->start, at)) ++s->long_signals;
     ++s->seq;
 }
 static inline void gc_finish(gc_source *s, uint64_t at, int timed_out) {
@@ -69,7 +78,11 @@ static inline void gc_finish(gc_source *s, uint64_t at, int timed_out) {
     if (start && at >= start && k && k <= GC_WAITS)
         s->total[k-1] += at - start;
     if (s->signal_at && at >= s->signal_at) s->after_signal += at - s->signal_at;
-    if (timed_out && k == 3) ++s->timeouts;
+    if (k == 3) {
+        uint64_t excess = gc_excess(start, s->signal_at ? s->signal_at : at);
+        if (excess) s->long_ns += excess;
+        if (timed_out) ++s->timeouts;
+    }
     s->signal_at = 0;
     s->start = 0;
     ++s->seq;
@@ -95,10 +108,13 @@ static inline int gc_read(gc_source *s, gc_point *out) {
         p.after_signal = s->after_signal;
         p.signals = s->signals;
         p.timeouts = s->timeouts;
+        p.long_ns = s->long_ns;
+        p.long_signals = s->long_signals;
         if (seq != s->seq || !p.wall || !p.cpu) continue;
         // Split an ongoing wait at the sampling boundary, once per interval.
         if (start && start < p.wall && k && k <= GC_WAITS) p.wait[k-1] += p.wall-start;
         if (signal_at && signal_at < p.wall) p.after_signal += p.wall-signal_at;
+        if (k == 3) p.long_ns += gc_excess(start, signal_at ? signal_at : p.wall);
         *out = p;
         return 1;
     }
@@ -122,18 +138,23 @@ static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t ep
     }
     // Clock reads are not simultaneous. Tolerate sub-millisecond skew only.
     if (p.after_signal < a.after_signal || p.after_signal-a.after_signal > p.wait[2]-a.wait[2] ||
-        p.signals < a.signals || p.timeouts < a.timeouts) { ++s->missed; return; }
+        p.signals < a.signals || p.timeouts < a.timeouts ||
+        p.long_ns < a.long_ns || p.long_signals < a.long_signals ||
+        p.long_ns-a.long_ns > (p.wait[2]-a.wait[2]) - (p.after_signal-a.after_signal)) { ++s->missed; return; }
     if (cpu > wall + 500000) { ++s->missed; return; }
     if (cpu > wall) cpu = wall;
     for (int i=0; i<GC_WAITS; ++i) s->wait[i] += p.wait[i]-a.wait[i];
     s->after_signal += p.after_signal-a.after_signal;
     s->signals += p.signals-a.signals;
+    s->long_ns += p.long_ns-a.long_ns;
+    s->long_signals += p.long_signals-a.long_signals;
     s->timeouts += p.timeouts-a.timeouts;
     ++s->n;
     s->wall += wall; s->cpu += cpu; s->offcpu += wall-cpu;
     s->cpu_over += cpu > 33333333;
     if (wall > 37500000) {
         s->slow_address += p.wait[2]-a.wait[2];
+        s->slow_resume += p.after_signal-a.after_signal;
         ++s->slow; s->slow_cpu += cpu; s->slow_off += wall-cpu;
     }
 }

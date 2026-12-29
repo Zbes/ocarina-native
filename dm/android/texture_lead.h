@@ -75,6 +75,74 @@ static inline int up_medium_ticket(_Atomic uint64_t *next, uint64_t frame,
     return up_small_ticket(next, frame, UINT64_MAX, pressure);
 }
 
+// Init records a queued hint by the object's unique serial. Only a
+// successful upload of that same object counts as use, not a cache hit.
+// At most one medium hint per present, so each outgoing slot has had
+// a full 32 presents to reach replay. Never wait on the other thread.
+enum { UP_FEEDBACK_SLOTS = 32, UP_FEEDBACK_HOLD = 60 };
+typedef struct {
+    _Atomic int busy;
+    struct { uint64_t serial, frame; int used; } slot[UP_FEEDBACK_SLOTS];
+    uint64_t last, until;
+    unsigned next, retired, hits, phase;
+} up_medium_feedback;
+static inline int up_feedback_enter(up_medium_feedback *f) {
+    int empty = 0;
+    return atomic_compare_exchange_strong_explicit(&f->busy, &empty, 1,
+                                                   memory_order_acquire, memory_order_relaxed);
+}
+static inline void up_feedback_leave(up_medium_feedback *f) {
+    atomic_store_explicit(&f->busy, 0, memory_order_release);
+}
+static inline int up_medium_skip(up_medium_feedback *f, uint64_t frame,
+                                  int burst, int array) {
+    if (burst || array || !up_feedback_enter(f)) return 0;
+    int skip = frame >= f->last && frame < f->until && (++f->phase & 1u);
+    up_feedback_leave(f);
+    return skip;
+}
+// Return 1 for an unmatched, retired hint. Out-of-order arrivals and
+// contention simply drop a sample. Reset the rate after a quiet period.
+static inline int up_medium_queued(up_medium_feedback *f, uint64_t frame, uint64_t serial) {
+    if (!serial || !up_feedback_enter(f)) return 0;
+    unsigned i = f->next;
+    int expired = 0;
+    if (frame <= f->last && f->slot[0].serial) goto done;
+    if (frame - f->last > 4 * UP_FEEDBACK_HOLD) {
+        for (unsigned j = 0; j < UP_FEEDBACK_SLOTS; j++) f->slot[j].serial = 0;
+        i = f->retired = f->hits = 0;
+        f->until = 0;
+    }
+    if (f->slot[i].serial) {
+        expired = !f->slot[i].used;
+        f->hits += f->slot[i].used;
+        if (++f->retired == UP_FEEDBACK_SLOTS) {
+            f->until = f->hits < UP_FEEDBACK_SLOTS / 4 && frame <= UINT64_MAX - UP_FEEDBACK_HOLD
+                       ? frame + UP_FEEDBACK_HOLD : 0;
+            f->retired = f->hits = f->phase = 0;
+        }
+    }
+    f->slot[i].serial = serial;
+    f->slot[i].frame = f->last = frame;
+    f->slot[i].used = 0;
+    f->next = (i + 1) % UP_FEEDBACK_SLOTS;
+done:
+    up_feedback_leave(f);
+    return expired;
+}
+static inline int up_medium_used(up_medium_feedback *f, uint64_t frame, uint64_t serial) {
+    if (!serial || !up_feedback_enter(f)) return 0;
+    int used = 0;
+    for (unsigned i = 0; i < UP_FEEDBACK_SLOTS; i++) {
+        if (f->slot[i].serial != serial || f->slot[i].used ||
+            frame < f->slot[i].frame || frame - f->slot[i].frame >= UP_FEEDBACK_SLOTS) continue;
+        f->slot[i].used = used = 1;
+        break;
+    }
+    up_feedback_leave(f);
+    return used;
+}
+
 // Initial coverage for large block-linear 2D arrays, before any fault
 // sample. Match the layer and stride bounds of the wide array copier.
 // Never speculatively read an entire texture, or grant a fault window.

@@ -841,8 +841,8 @@ static int g_sp_reserve_on, g_sp_wide_on;
 static struct { uint64_t arrays, parts, reused, bytes, regions, saved; } g_wide_uploads;
 static _Atomic int g_sp_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
-static int g_sp_warm_on;
-typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled; } sp_warm_stats;
+static int g_sp_warm_on, g_sp_burst_on;
+typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used; } sp_warm_stats;
 static sp_warm_stats g_sp_warm; // under g_sp_mu
 static sp_reserve g_sp_reserve; // under g_sp_mu
 enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
@@ -857,6 +857,8 @@ static int stg_pool_on(void) {
         g_sp_reserve_on = g_sp_reuse && !(e && *e == '0');
         e = getenv("DM_VK_STG_WARM");
         g_sp_warm_on = g_sp_reserve_on && !(e && *e == '0');
+        e = getenv("DM_VK_STG_BURST");
+        g_sp_burst_on = g_sp_warm_on && !(e && *e == '0');
         e = getenv("DM_VK_UPLOAD_GROUPS");
         g_sp_wide_on = g_sp_reuse && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
@@ -877,8 +879,11 @@ static void sp_warm_start(void) {
     if (!g_sp_warm_on) return;
     for (;;) {
         pthread_mutex_lock(&g_sp_mu);
-        if (!sp_warm_room(g_sp_nblk, SP_NBLK, g_sp_warm.made,
-                          atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure))) {
+        uint64_t avail = atomic_load(&g_sp_avail);
+        int pressure = atomic_load(&g_sp_pressure);
+        int extra = !sp_warm_room(g_sp_nblk, SP_NBLK, g_sp_warm.made, avail, pressure);
+        if (!sp_burst_room(g_sp_nblk, SP_NBLK, g_sp_warm.made, avail, pressure,
+                           g_sp_burst_on, g_sp_warm.ns)) {
             pthread_mutex_unlock(&g_sp_mu);
             return;
         }
@@ -890,7 +895,8 @@ static void sp_warm_start(void) {
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
         pthread_mutex_lock(&g_sp_mu);
         g_sp_warm.ns += elapsed;
-        if (!got || atomic_load(&g_sp_pressure) || atomic_load(&g_sp_avail) < 3072) {
+        if (!got || atomic_load(&g_sp_pressure) ||
+            atomic_load(&g_sp_avail) < (extra ? SP_BURST_MIN_MIB : 3072u)) {
             if (got) {
                 ++g_sp_warm.canceled;
                 pthread_mutex_unlock(&g_sp_mu);
@@ -904,14 +910,16 @@ static void sp_warm_start(void) {
         if (!g_sp_warm.made) g_sp_warm.start = atomic_load(&g_presents);
         ++g_sp_warm.made;
         ++g_sp_made;
-        b.warmed = 1;
+        if (extra) ++g_sp_warm.burst_made;
+        b.warmed = extra ? 2 : 1;
         g_sp_free[g_sp_nfree++] = b;
         pthread_mutex_unlock(&g_sp_mu);
     }
 }
 static unsigned sp_warm_idle(void) { // g_sp_mu held
-    if (!g_sp_warm.made || atomic_load(&g_sp_avail) < 3072) return 0;
-    return sp_warm_keep(g_sp_warm.made, g_sp_warm.start, atomic_load(&g_presents), atomic_load(&g_sp_pressure));
+    if (!g_sp_warm.made) return 0;
+    return sp_burst_keep(g_sp_warm.made, g_sp_warm.start, atomic_load(&g_presents),
+                         atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure));
 }
 static stg_t *sp_block(sp_trace *trace, int idle_only) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
     stg_t b; int got = 0, make = 0;
@@ -921,6 +929,7 @@ static stg_t *sp_block(sp_trace *trace, int idle_only) {   // a block for the cu
         ++g_sp_warm.held;
     } else if (g_sp_nfree) {
         b = g_sp_free[--g_sp_nfree]; got = 1;
+        if (b.warmed == 2) ++g_sp_warm.burst_used;
         if (b.warmed) { b.warmed = 0; ++g_sp_warm.used; }
         if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree;
         if (g_sp_reserve_on) sp_borrow(&g_sp_reserve, (unsigned)g_sp_nfree);
@@ -2344,6 +2353,9 @@ static _Atomic unsigned g_prime_attempts, g_prime_sent;
 static _Atomic int g_medium_enabled;
 static _Atomic uint64_t g_medium_next;
 static _Atomic unsigned g_medium_attempts, g_medium_sent, g_medium_arrays, g_medium_kib;
+static _Atomic int g_feedback_enabled;
+static up_medium_feedback g_medium_feedback;
+static _Atomic unsigned g_medium_used, g_medium_expired, g_medium_skip;
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
 
 static int up_tex_cold(const tex_t *t) {
@@ -2449,8 +2461,10 @@ static void upload_stat(void) {
     LOG("[perf] stage_reserve enabled=%d blocks=%d unused=%d kept_total=%llu hits_total=%llu pressure=%d",
         g_sp_reserve_on, blocks, unused, (unsigned long long)sr.holds, (unsigned long long)sr.hits,
         atomic_load_explicit(&g_sp_pressure, memory_order_relaxed));
-    LOG("[perf] stage_warm enabled=%d made=%u used=%u held=%u failed=%u canceled=%u keep=%u alloc_ms=%.3f",
-        g_sp_warm_on, sw.made, sw.used, sw.held, sw.failed, sw.canceled, keep, sw.ns * 1e-6);
+    LOG("[perf] stage_warm enabled=%d made=%u used=%u held=%u failed=%u canceled=%u keep=%u alloc_ms=%.3f "
+        "burst=%d burst_made=%u burst_used=%u",
+        g_sp_warm_on, sw.made, sw.used, sw.held, sw.failed, sw.canceled, keep, sw.ns * 1e-6,
+        g_sp_burst_on, sw.burst_made, sw.burst_used);
     LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu small_chains=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
@@ -2493,13 +2507,16 @@ static void upload_stat(void) {
         atomic_exchange(&g_reload_span_skip, 0), atomic_exchange(&g_reload_widened, 0),
         atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
     LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u prime_attempts=%u prime_sent=%u "
-        "medium_attempts=%u medium_sent=%u medium_arrays=%u medium_kib=%u",
+        "medium_attempts=%u medium_sent=%u medium_arrays=%u medium_kib=%u "
+        "medium_used=%u medium_expired=%u medium_skip=%u",
         g_small_faults, g_small_arms, atomic_exchange(&g_small_init, 0), atomic_exchange(&g_small_replay, 0),
         atomic_exchange(&g_small_matches, 0), atomic_exchange(&g_small_busy, 0),
         atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0),
         atomic_exchange(&g_prime_attempts, 0), atomic_exchange(&g_prime_sent, 0),
         atomic_exchange(&g_medium_attempts, 0), atomic_exchange(&g_medium_sent, 0),
-        atomic_exchange(&g_medium_arrays, 0), atomic_exchange(&g_medium_kib, 0));
+        atomic_exchange(&g_medium_arrays, 0), atomic_exchange(&g_medium_kib, 0),
+        atomic_exchange(&g_medium_used, 0), atomic_exchange(&g_medium_expired, 0),
+        atomic_exchange(&g_medium_skip, 0));
     g_small_faults = g_small_arms = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
@@ -2546,6 +2563,10 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
     atomic_fetch_add(&g_up_ns, dt);
     t_replay_cost.upload += dt;
     if (r) {
+        if (t->has_layout && t->L.size > UP_SMALL_MAX && t->L.size <= UP_MEDIUM_MAX &&
+            atomic_load_explicit(&g_feedback_enabled, memory_order_relaxed) &&
+            up_medium_used(&g_medium_feedback, atomic_load_explicit(&g_presents, memory_order_relaxed), t->serial))
+            atomic_fetch_add(&g_medium_used, 1);
         g_up_window.count++;
         g_sp_uploads.count[times.stage.path]++;
         g_sp_uploads.chunk_ns += times.stage.chunk_ns;
@@ -2673,7 +2694,11 @@ static void tex_willneed(const tex_t *t) {
         atomic_store_explicit(&g_prime_enabled, g_small_enabled && (!prime || strcmp(prime, "0")),
                               memory_order_relaxed);
         const char *medium = getenv("DM_VK_TEX_MEDIUM");
-        atomic_store_explicit(&g_medium_enabled, !medium || strcmp(medium, "0"), memory_order_relaxed);
+        int medium_on = !medium || strcmp(medium, "0");
+        const char *feedback = getenv("DM_VK_TEX_FEEDBACK");
+        atomic_store_explicit(&g_feedback_enabled, medium_on && g_small_enabled && (!prime || strcmp(prime, "0")) &&
+                              (!feedback || strcmp(feedback, "0")), memory_order_relaxed);
+        atomic_store_explicit(&g_medium_enabled, medium_on, memory_order_relaxed);
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
                               (!cold || strcmp(cold, "0")), memory_order_relaxed);
@@ -3237,6 +3262,13 @@ void mtl_tex_init(const tex_t *t) {
                          t->d.depth, t->d.levels, t->d.samples,
                          atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
     if (!until && !prime && !medium) return;
+    int feedback = medium && atomic_load_explicit(&g_feedback_enabled, memory_order_relaxed);
+    if (feedback && up_medium_skip(&g_medium_feedback, frame,
+            frame < until || frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed),
+            t->d.target == 4)) {
+        atomic_fetch_add(&g_medium_skip, 1);
+        return;
+    }
     if (prime) atomic_fetch_add(&g_prime_attempts, 1);
     up_file_hint h = {0};
     int prep = 0;
@@ -3256,6 +3288,8 @@ void mtl_tex_init(const tex_t *t) {
     if (result == UP_HINT_SENT) {
         if (prime) atomic_fetch_add(&g_prime_sent, 1);
         if (medium) {
+            if (feedback && up_medium_queued(&g_medium_feedback, frame, t->serial))
+                atomic_fetch_add(&g_medium_expired, 1);
             atomic_fetch_add(&g_medium_sent, 1);
             if (t->d.target == 4) atomic_fetch_add(&g_medium_arrays, 1);
             atomic_fetch_add(&g_medium_kib, (unsigned)(h.bytes >> 10));

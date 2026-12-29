@@ -99,6 +99,16 @@ static inline int sp_warm_room(unsigned blocks, unsigned cap, unsigned made,
     return !pressure && available_mib >= 3072 && blocks < cap &&
            blocks < SP_WARM_TARGET && made < SP_WARM_EXTRA;
 }
+// Keep the regular policy on smaller devices. On a roomy device use
+// spare slots in the same pool to absorb the first upload burst. A slow
+// allocation stops further speculation, never the synchronous fallback.
+enum { SP_BURST_MIN_MIB = 5120, SP_BURST_AGE = 2700, SP_BURST_EXTRA = 4 };
+static inline int sp_burst_room(unsigned blocks, unsigned cap, unsigned made,
+                                uint64_t avail, int pressure, int enabled, uint64_t spent_ns) {
+    if (sp_warm_room(blocks, cap, made, avail, pressure)) return 1;
+    return enabled && !pressure && avail >= SP_BURST_MIN_MIB && blocks < cap &&
+           made < SP_WARM_EXTRA + SP_BURST_EXTRA && spent_ns < 24000000u;
+}
 static inline unsigned sp_warm_keep(unsigned made, uint64_t start,
                                     uint64_t now, int pressure) {
     return !pressure && now >= start && now - start < SP_WARM_AGE ? made : 0;
@@ -107,8 +117,19 @@ static inline int sp_warm_trim(int trim, int low, unsigned keep) {
     int extra = low > (int)keep ? low - (int)keep : 0;
     return trim < extra ? trim : extra;
 }
+static inline unsigned sp_burst_keep(unsigned made, uint64_t start, uint64_t now,
+                                     uint64_t avail, int pressure) {
+    if (avail < 3072) return 0;
+    unsigned keep = sp_warm_keep(made, start, now, pressure);
+    if (keep > SP_WARM_EXTRA && (avail < SP_BURST_MIN_MIB || now - start >= SP_BURST_AGE))
+        keep = SP_WARM_EXTRA;
+    return keep;
+}
 // Large arrays already have a private suffix. Keep two warmed blocks for
 // nearby small uploads that would otherwise allocate on the replay thread.
 static inline int sp_warm_hold_array(unsigned idle, unsigned keep) {
-    return idle && idle <= keep && idle <= 2;
+    // The extra blocks cover ordinary slices. Consuming them with the
+    // first large array would force a new allocation later in that burst.
+    unsigned reserve = keep > SP_WARM_EXTRA ? keep - 1 : 2;
+    return idle && idle <= keep && idle <= reserve;
 }

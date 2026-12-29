@@ -160,7 +160,43 @@ static void test_small(void) {
     puts("PASS: fault-gated small texture range, shared ticket and pressure fallback");
 }
 
+static void test_feedback(void) {
+    up_medium_feedback f = {0};
+    assert(!up_medium_used(&f, 0, 0));
+    for (unsigned i = 0; i < 32; ++i) {
+        assert(!up_medium_queued(&f, i, 100+i));
+        assert(!up_medium_used(&f, i, 200+i));
+        if (i < 7) {
+            assert(up_medium_used(&f, i, 100+i));
+            assert(!up_medium_used(&f, i, 100+i));
+        }
+    }
+    assert(!up_medium_used(&f, 39, 107)); // 32 presents old
+    for (unsigned i = 32; i < 64; ++i) {
+        assert(!up_medium_skip(&f, i, 0, 0));
+        assert(up_medium_queued(&f, i, 100+i) == (i >= 39));
+        if (i < 40) assert(up_medium_used(&f, i, 100+i));
+    }
+    assert(!up_medium_skip(&f, 64, 1, 0) && !up_medium_skip(&f, 64, 0, 1));
+    assert(up_medium_skip(&f, 64, 0, 0));
+    assert(!up_medium_skip(&f, 65, 0, 0));
+    assert(!up_medium_skip(&f, 123, 0, 0));
+    assert(!up_medium_queued(&f, 63, 999) && !up_medium_queued(&f, 61, 998));
+    assert(up_feedback_enter(&f));
+    assert(!up_medium_used(&f, 64, 163) && !up_medium_skip(&f, 66, 0, 0));
+    assert(!up_medium_queued(&f, 64, 200));
+    up_feedback_leave(&f);
+    for (unsigned i = 64; i < 96; ++i) up_medium_queued(&f, i, 100+i);
+    assert(!up_medium_skip(&f, 96, 0, 0)); // exactly 25% recovers
+    assert(!up_medium_queued(&f, 500, 700));
+    assert(up_medium_used(&f, 531, 700) && !up_medium_used(&f, 531, 195));
+    assert(!up_medium_queued(&f, UINT64_MAX, 800));
+    assert(!up_medium_skip(&f, UINT64_MAX, 0, 0));
+    puts("PASS: bounded medium texture feedback, first use, throttling and recovery");
+}
+
 int main(void) {
+    test_feedback();
     test_prime();
     test_medium();
     test_small();

@@ -118,7 +118,7 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
-static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
+static thr_t *g_wait;          // Lock, condition, synchronization and unbinned address waits
 
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
@@ -243,15 +243,22 @@ void dm_host_lock(pthread_mutex_t *m) {
 }
 
 // ---------- Wait primitives (called holding G) ----------
+#include "address_pick.h"
+static thr_t *g_addr_wait[ADDRESS_BINS];
+static int g_address_bins;    // Fixed before guest code starts.
+// An address waiter never changes kind before unlink. Condition waiters
+// can turn into lock waiters and always share the original chain.
+static inline thr_t **wait_head(int kind, uint64_t addr) {
+    return kind == 3 && g_address_bins ? &g_addr_wait[address_bin(addr)] : &g_wait;
+}
 static void wait_unlink(thr_t *t) {
-    for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
-    t->next = NULL;
+    address_unlink(wait_head(t->wkind, t->waddr), t);
 }
 // Pick a waiter in kernel order: numerically lower priority first, at equal priority the earlier registered first (holding G). kind 1 matches by lock address, 2 by condition key, 3 by address
 static uint64_t g_wseq;
 static thr_t *pick(int kind, uint64_t a) {
     thr_t *b = NULL;
-    for (thr_t *t = g_wait; t; t = t->next) {
+    for (thr_t *t = *wait_head(kind, a); t; t = t->next) {
         if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
         if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
     }
@@ -330,7 +337,6 @@ static gc_source g_guest_clock;
 static __thread int g_clock_owner;
 int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
 #endif
-#include "address_pick.h"
 static int g_address_pick;
 static void wake_unlinked(thr_t *t, int64_t res) {
 #if defined(__ANDROID__)
@@ -347,7 +353,8 @@ static void wake(thr_t *t, int64_t res) {
 
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
-    t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    thr_t **head = wait_head(kind, t->waddr);
+    t->wkind = kind; t->woke = 0; t->next = *head; *head = t; t->wseq = ++g_wseq;
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t); gave_core(t, 0);
     struct timespec dl;
@@ -670,6 +677,8 @@ uint32_t svc_thread_main_init(void) {
 #if defined(__ANDROID__)
     const char *pick_mode = getenv("DM_ADDRESS_PICK");
     g_address_pick = !pick_mode || *pick_mode != '0';
+    const char *bin_mode = getenv("DM_ADDRESS_BINS");
+    g_address_bins = g_address_pick && (!bin_mode || *bin_mode != '0');
     const char *profile_main = getenv("DM_GAME_CLOCK");
     clockid_t main_id;
     if ((!profile_main || *profile_main != '0') &&
@@ -767,6 +776,8 @@ void dm_guest_clock_advanced(void) {
     if (!dm_detclock_enabled()) return;
     pthread_mutex_lock(&G);
     for (thr_t *t = g_wait; t; t = t->next) if (t->wkind) pthread_cond_signal(&t->cv);
+    if (g_address_bins) for (unsigned i = 0; i < ADDRESS_BINS; ++i)
+        for (thr_t *t = g_addr_wait[i]; t; t = t->next) pthread_cond_signal(&t->cv);
     pthread_mutex_unlock(&G);
 }
 
@@ -1392,12 +1403,13 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // G keeps the link valid across the value check. Do not unlink
         // until after a successful update, including the type-2 count rule.
         address_pick first = {0};
+        thr_t **head = wait_head(3, addr);
         int nw = 0;
         if (g_address_pick) {
-            first = address_select(&g_wait, addr);
+            first = address_select(head, addr);
             nw = first.count;
         } else {
-            for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+            for (thr_t *w = *head; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
         }
         int64_t r = 0;
         if (type != 0) {
@@ -1415,7 +1427,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             int left = cnt > 0 && cnt < nw ? cnt : nw;
             while (first.link && left > 0) {
                 wake_unlinked(address_remove(first), 0);
-                if (--left) first = address_select(&g_wait, addr);
+                if (--left) first = address_select(head, addr);
             }
         } else if (!r) {
             int n = 0;

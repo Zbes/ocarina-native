@@ -816,7 +816,7 @@ static struct display_samples {
 static fg_tracker reports;
 static uint64_t fg_epoch;
 static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
-static int g_fg_trial, g_fg_match, g_fg_credit;
+static int g_fg_trial, g_fg_match, g_fg_credit, g_fg_headroom;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -1234,6 +1234,7 @@ static void fg_reset(void) {
     reports.wake_at=reports.margin_ns=0;
     reports.pressure=reports.reserve_ns=0;
     reports.phase_on=reports.phase_bias=0;
+    reports.credit_due=0;
     reports.mid_start=reports.ready_cost=reports.ready_at=0;
     fg_trial_reset(&reports,0);
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
@@ -1482,12 +1483,14 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
             "blocked=%u adjusted_seen=%u adjusted_even=%u "
             "trial=%d ctrl_n=%u ctrl_even=%u trial_n=%u trial_even=%u rollbacks=%u held=%u "
-            "matched=%d ready_short=%u ready_skip=%u credit=%d clock_credit=%u",
+            "matched=%d ready_short=%u ready_skip=%u credit=%d clock_credit=%u "
+            "headroom=%d lead_hint=%u lead_seen=%u lead_even=%u credit_pair=%u",
             g_fg_phase,c->phase_13,c->phase_22,c->phase_31,c->phase_other,
             c->phase_mid,c->phase_real,reports.phase_bias,c->phase_trim,c->phase_low,
             c->phase_blocked,c->phase_seen,c->phase_even,g_fg_trial,
             c->ctrl_n,c->ctrl_even,c->trial_n,c->trial_even,c->rollbacks,c->held,
-            g_fg_match,c->ready_short,c->ready_skip,g_fg_credit,c->clock_credit);
+            g_fg_match,c->ready_short,c->ready_skip,g_fg_credit,c->clock_credit,
+            g_fg_headroom,c->lead_hint,c->lead_seen,c->lead_even,c->credit_pair);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1655,6 +1658,7 @@ static int frame_draw(void) {
         reports.phase_on=g_fg_phase && fg_state.grid.refresh && vs_lead_fixed()==0;
         reports.trial_on=g_fg_trial;
         reports.match_on=g_fg_match;
+        reports.headroom_on=g_fg_headroom && !atomic_load(&g_vs_lead);
         if (!reports.phase_on) reports.phase_bias=0;
         // fg_schedule uses fr.show_at to plan the original. Only this
         // midpoint's Vulkan presentation timestamp may advance one slot.
@@ -1710,7 +1714,10 @@ static int frame_draw(void) {
     } else {
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
             if (pi.pNext) {
-                if (generated) fg_track_mid(&reports,vid,pt.desiredPresentTime,fr.show_at);
+                if (generated) {
+                    fg_track_mid(&reports,vid,pt.desiredPresentTime,fr.show_at);
+                    fg_credit_submit(&reports,vid,fr.n);
+                }
                 else fg_track_submit(&reports,vid,extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
                 if (extra) {
                     // The display fit can change by a few ns between the two presents.
@@ -2145,6 +2152,8 @@ void android_main(struct android_app *app) {
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     const char *credit_fg=getenv("DM_VK_FG_CREDIT");
     g_fg_credit=g_fg_match && g_fg_recover && (!credit_fg || strcmp(credit_fg,"0"));
+    const char *headroom_fg=getenv("DM_VK_FG_HEADROOM");
+    g_fg_headroom=g_fg_match && (!headroom_fg || strcmp(headroom_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);
     {   // and its dumps, before the host opens them: the frame table, and each audio output's PCM (<file>, <file>.<N>)
         kept += keep_prev(getenv("DM_NVN_TSV")); const char *ad = getenv("DM_AUDIO_DUMP");

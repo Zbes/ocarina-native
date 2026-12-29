@@ -18,7 +18,14 @@ static void check_clock_credit(void) {
         assert(!fg_interval(&old,12,now+4*r,target+4*r,r));
         assert(fg_timed_interval(&h,&c,12,now+4*r,target+4*r,r,0,0)==2*r);
         assert(fg_timed_interval(&h,&c,13,now+8*r,target+8*r,r,0,0)==2*r);
-        assert(h.count.clock_credit==1);
+        assert(h.count.clock_credit==1 && h.credit_due==13);
+        fg_track_mid(&h,1,now+9*r,now+9*r);
+        fg_credit_submit(&h,1,13);
+        fg_track_submit(&h,2,FG_REAL,now+11*r);
+        fg_track_report(&h,1,now+10*r,r);
+        fg_track_report(&h,2,now+12*r,r);
+        fg_track_pair(&h,9);
+        assert(!h.credit_due && h.count.credit_pair==1);
     }
     for (int i=0;i<10;i++) {
         fg_tracker h={.latest=i==7 ? t-12*r : t,.guarded=i==5,.suspect=i==6};
@@ -33,7 +40,7 @@ static void check_clock_credit(void) {
     fg_clock c=stable;
     assert(!fg_timed_interval(&h,&c,11,t+7*r,t+7*r,r,r,1));
     assert(!fg_timed_interval(&h,&c,12,t+14*r,t+14*r,r,r,1));
-    assert(!c.stable && h.count.clock_credit==1);
+    assert(!c.stable && h.count.clock_credit==1 && !h.credit_due);
     puts("PASS: isolated 30/120 hitch seeds one source earlier without crossing the gap");
 }
 
@@ -477,7 +484,42 @@ static void check_mid_ready(void) {
     puts("PASS: late midpoint fence shortens or suppresses hints without delaying originals");
 }
 
+static void check_mid_headroom(void) {
+    const uint64_t r=8320000, t=1000000000, mid=t+3*r/2;
+    for (unsigned i=0;i<11;i++) {
+        fg_tracker h={.phase_on=1,.phase_bias=2,.match_on=1,.trial_on=1,.headroom_on=i!=3,
+                      .latest=t,.ready_at=t-r,.ready_cost=r/2,.guarded=i==4,.suspect=i==5};
+        h.slot[0]=(fg_present_record){.id=0,.seen=1,.kind=FG_REAL,.target=t-r/2,
+                                     .original=t-r/2,.actual=t};
+        h.trial=(fg_trial){.epoch=1,.start=t,.controls=i==7 ? 0 : FG_TRIAL_N};
+        uint64_t lead=i==0 ? 11*r/16 : 9*r/16+125000;
+        if (i==2) { lead=r; h.ready_cost=7*r/8+1; }
+        if (i==6) h.ready_at=t-9*r;
+        if (i==8) --lead;
+        if (i==9) h.trial.until=mid+r;
+        if (i==10) h.phase_bias=1;
+        uint64_t now=mid-lead, hint=fg_phase_mid(&h,1,mid,now,r);
+        uint64_t advance=i==0 ? r/8 : i<=2 ? r/16 : 0;
+        assert(hint==mid-advance);
+        assert(hint>=now+r/2);
+        if (advance) assert(hint-now>=h.ready_cost+125000);
+        assert(h.trial.attempts==(i<=2));
+        assert(h.trial.pending==(i<=2 || i==7));
+        fg_track_mid(&h,1,hint,mid);
+        assert(fg_mid_clock(&h.slot[1])==mid && !h.lead_pending);
+        fg_track_submit(&h,2,FG_REAL,mid+2*r);
+        fg_real_times(&h,2,mid+2*r,t+r,t+r,t+r,t+r,r,0);
+        fg_track_report(&h,1,t+(i==2 ? 3 : 2)*r,r);
+        fg_track_report(&h,2,t+4*r,r);
+        fg_track_pair(&h,9);
+        assert(h.count.lead_hint==(i<=2) && h.count.lead_seen==(i<=2));
+        assert(h.count.lead_even==(i<2) && h.slot[2].target==mid+2*r);
+    }
+    puts("PASS: measured midpoint headroom, matched controls, original deadlines and rollback");
+}
+
 int main(void) {
+    check_mid_headroom();
     check_clock_credit();
     check_local_controls();
     check_mid_ready();
