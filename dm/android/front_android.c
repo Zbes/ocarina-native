@@ -1474,9 +1474,11 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
             c->tight_late,c->trimmed,reports.reserve_ns*1e-6);
         LOG("[perf] fg_phase enabled=%d gap_13=%u gap_22=%u gap_31=%u other=%u "
-            "mid_earlier=%u real_earlier=%u bias=%d",
+            "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
+            "blocked=%u adjusted_seen=%u adjusted_even=%u",
             g_fg_phase,c->phase_13,c->phase_22,c->phase_31,c->phase_other,
-            c->phase_mid,c->phase_real,reports.phase_bias);
+            c->phase_mid,c->phase_real,reports.phase_bias,c->phase_trim,c->phase_low,
+            c->phase_blocked,c->phase_seen,c->phase_even);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1697,7 +1699,8 @@ static int frame_draw(void) {
     } else {
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
             if (pi.pNext) {
-                fg_track_submit(&reports,vid,generated ? FG_MID : extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
+                if (generated) fg_track_mid(&reports,vid,pt.desiredPresentTime,fr.show_at);
+                else fg_track_submit(&reports,vid,extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
                 if (extra) {
                     // The display fit can change by a few ns between the two presents.
                     uint64_t period=fg_state.grid.refresh ? fg_state.grid.refresh : atomic_load(&g_vs_r);

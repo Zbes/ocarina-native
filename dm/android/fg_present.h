@@ -82,6 +82,7 @@ typedef struct {
     unsigned timed, original_late, final_late, moved, tight_late, trimmed;
     unsigned gaps[4];
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
+    unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
@@ -103,13 +104,19 @@ static inline void fg_count_gap(fg_counts *c, uint64_t gap, uint64_t period) {
     ++c->gaps[n < 2 ? 0 : n < 4 ? n-1 : 3];
 }
 
+// The midpoint's desired timestamp can be advanced independently of
+// the clock that spaces the original. Keep that clock for feedback.
+static inline uint64_t fg_mid_clock(const fg_present_record *m) {
+    return m->original ? m->original : m->target;
+}
+
 // Learn only from spaced originals that missed the *final* target.
 // A late midpoint shown for one refresh needs more protection, not less.
 // Use the actual slack after vkQueueSubmit, including any queue contention.
 static inline int fg_tight_late(const fg_present_record *m, const fg_present_record *p) {
     uint64_t r = p->refresh;
     return p->train && r >= 8150000 && r <= 8500000 && m->seen &&
-           p->target == p->original && p->original == m->target+2*r &&
+           p->target == p->original && p->original == fg_mid_clock(m)+2*r &&
            p->actual >= p->queued && p->actual > p->target+r &&
            p->actual >= m->actual+3*r/2 && p->queued+5*r/8 >= p->original;
 }
@@ -132,6 +139,10 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
     }
     uint64_t first = (m->actual-a->actual+r/2)/r;
     uint64_t second = (p->actual-m->actual+r/2)/r;
+    if (m->original && m->original > m->target) {
+        ++t->count.phase_seen;
+        t->count.phase_even += first == 2 && second == 2;
+    }
     if (first == 1 && second == 3) {
         ++t->count.phase_13;
         // A late original previously deferred by the spacing policy.
@@ -147,21 +158,33 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
     else t->phase_bias = 2*vote;
 }
 
-// Reclaim a slot only when the previous original and the new midpoint
-// were scheduled three refreshes apart. Two periods must remain from
-// the previous target. Leave the real target and the guard untouched.
+// A measured 3/1 can also come from a nominal 2/2 with a late latch.
+// In that case hint a quarter-refresh earlier, still inside the same
+// latch interval. Only a scheduled three-slot gap can give up a full
+// slot. Keep at least half a refresh from now for the new request.
 static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
                                     uint64_t now, uint64_t r) {
     if (!t->phase_on || t->phase_bias != 2 || t->guarded || t->suspect ||
         r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
-        now-t->latest > 16*r || mid <= now || mid-now < r+r/2) return mid;
+        now-t->latest > 16*r) return mid;
     const fg_present_record *a = &t->slot[(id-1u) % FG_RECORDS];
+    uint64_t gap = mid > a->target ? mid-a->target : 0;
+    int normal = gap >= 2*r-r/64 && gap <= 2*r+r/64;
     if (a->id != id-1u || a->kind != FG_REAL || (!a->used && !a->seen) ||
-        !a->target || a->original != a->target || (a->seen && mid < a->actual+5*r/2) ||
-        mid <= a->target || mid-a->target < 3*r-r/64 || mid-a->target > 3*r+r/64)
+        !a->target || a->original != a->target ||
+        (!normal && (gap < 3*r-r/64 || gap > 3*r+r/64)) ||
+        (a->seen && mid < a->actual+(normal ? 3*r/2 : 5*r/2)-r/64)) {
+        ++t->count.phase_blocked;
         return mid;
+    }
+    uint64_t advance = normal ? r/4 : r;
+    if (mid <= now || mid-now < advance+r/2) {
+        ++t->count.phase_low;
+        return mid;
+    }
+    t->count.phase_trim += normal;
     ++t->count.phase_mid;
-    return mid-r;
+    return mid-advance;
 }
 
 // Look eight submissions back. The matching original MUST have a valid
@@ -189,12 +212,12 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         ++t->count.mid_pending;
         ++t->suspect;
         t->reserve_ns = 0;
-    } else if (r->target > m->target && r->actual > m->actual && m->actual > m->target) {
+    } else if (r->target > fg_mid_clock(m) && r->actual > m->actual && m->actual > fg_mid_clock(m)) {
         // On a timed 30/120 pair, a late midpoint shown for one refresh
         // gives warning before a whole midpoint report goes missing.
-        uint64_t half = r->target - m->target;
+        uint64_t half = r->target - fg_mid_clock(m);
         if (half >= 16300000 && half <= 17000000 &&
-            m->actual - m->target > half/2 && r->actual - m->actual < 3*half/4) {
+            m->actual - fg_mid_clock(m) > half/2 && r->actual - m->actual < 3*half/4) {
             ++t->tight;
             ++t->count.tight_pairs;
         }
@@ -337,6 +360,11 @@ static inline void fg_track_submit(fg_tracker *t, uint32_t id, unsigned kind, ui
     }
     *p = (fg_present_record){.id=id,.used=1,.kind=(uint8_t)kind,.target=target};
     ++t->count.sent[kind];
+}
+
+static inline void fg_track_mid(fg_tracker *t, uint32_t id, uint64_t target, uint64_t nominal) {
+    fg_track_submit(t,id,FG_MID,target);
+    if (target && target < nominal) t->slot[id % FG_RECORDS].original = nominal;
 }
 
 // Attach the already sampled CPU timestamps only to an accepted original.

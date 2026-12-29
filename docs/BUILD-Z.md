@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.191 Command capture, textures, descriptors and frame timing
+
+The package uses versionCode 26. Verify the signed upgrade over 1.19. The updater compares the 1.191 tag as 1.19.1 and the planned 1.2 milestone as 1.20. Keep tag and asset strings literal. Use `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` to exercise the production cache and cadence helpers.
+
+- `DM_NVN_CAPTURE_FAST=0` disables the 512 × 4 write-once index. Each submission starts with an empty index. A full bucket sends all remaining new keys to the exact map. `overflow` counts those probes and `map_hits` counts successful map lookups.
+- `DM_VK_TEX_LOOKUP=0` disables the serial lookup and second pending heap request. Only positive results in the current texture generation are eligible. Dirty content, image bindings and views remain subject to validation. Track hits, misses, synchronous growth time and background allocations in `vertex_plan`.
+- `DM_VK_SET_HISTORY=0` restores one recent set per bucket. `DM_VK_SET_REPEAT=0` disables static set reuse. Only a complete match in the same recording can return a set. `history_hits` counts matches behind the newest entry.
+- `DM_VK_FG_PHASE=0` disables feedback correction. With a nominal two-refresh separation, repeated measured 3/1 gaps can advance the midpoint hint by a quarter refresh when enough lead remains. Check `subslot`, `blocked`, `low_lead`, `adjusted_seen` and `adjusted_even` in `fg_phase`.
+
 ### 1.19 Vertex formats, staging, command capture and 120 Hz cadence
 
 Version 1.19 uses versionCode 25 and the existing Android signer. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh`, replay, upload and launcher checks. Test the signed update over 1.18. Synthetic tests cover changed layouts and shader inputs, sample timing, pressure, command isolation and snapshot collisions, missing present IDs and timing rollback.

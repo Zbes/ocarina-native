@@ -126,16 +126,19 @@ static void iht_end(void) { if (g_iht && !(++g_iht_n % 256)) fflush(g_iht); }
 // scene whose images grow (the camera turning toward Kokiri Forest's village: 18 blocks in 1.6 s) finds its blocks made. A block's vkAllocateMemory took the replay
 // thread 7-17 ms (zeroing 32 MB blocks), and those frames were most of the late ones left. When the grower is behind, the replay makes the block itself as before
 static pthread_cond_t g_ih_cv = PTHREAD_COND_INITIALIZER;
-static int g_ih_want = -1, g_ih_thr;   // (under g_ih_mu) the memory type and kind to keep IH_RESERVE empty blocks of (2 * type + kind; -1: none asked); the thread: 0 not made, 1 running, -1 none
+static vt_heap_demand g_ih_want = {-1, -1};   // g_ih_mu, keys are 2 * memory type + image class
+static int g_ih_thr;   // 0 not made, 1 running, -1 none
+static uint64_t g_ih_pending;   // distinct requests saved while refilling the other kind, under g_bk
 static uint64_t g_ih_ahead, g_ih_ahead_ns;   // (under g_ih_mu) blocks the grower made, and their time
 static uint32_t ih_empty(uint32_t mt, uint32_t cls) { uint32_t e = 0; for (uint32_t i = 0; i < g_ih_n; i++) e += g_ih[i]->empty_since && g_ih[i]->type == mt && g_ih[i]->cls == cls; return e; }   // (g_ih_mu held)
 static void *ih_grow_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "dm-imgheap"); { void dm_android_host_thread_cpus(const char *who); dm_android_host_thread_cpus("imgheap"); }   // its CPUs, not its creator's (plat_android.c: the replay's are the fast cores with DM_FAST_CORES=1)
     pthread_mutex_lock(&g_ih_mu);
     for (;;) {
-        while (g_ih_want < 0) pthread_cond_wait(&g_ih_cv, &g_ih_mu);
-        uint32_t mt = (uint32_t)g_ih_want / 2, cls = (uint32_t)g_ih_want & 1;
-        if (ih_empty(mt, cls) >= (uint32_t)ih_reserve_now()) { g_ih_want = -1; continue; }
+        while (g_ih_want.current < 0) pthread_cond_wait(&g_ih_cv, &g_ih_mu);
+        if (g_mp_level) g_ih_want.pending = -1;
+        uint32_t mt = (uint32_t)g_ih_want.current / 2, cls = (uint32_t)g_ih_want.current & 1;
+        if (ih_empty(mt, cls) >= (uint32_t)ih_reserve_now()) { vt_heap_next(&g_ih_want, 1); continue; }
         pthread_mutex_unlock(&g_ih_mu);
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         ih_blk *b = ih_block_new(mt, cls);
@@ -144,14 +147,21 @@ static void *ih_grow_main(void *arg) {
         if (b) { uint64_t p = atomic_load(&g_presents); b->empty_since = p ? p : 1; }
         if (!b || !ih_add(b)) {   // no more blocks ahead: the replay makes them when it needs them
             if (b) { pthread_mutex_unlock(&g_ih_mu); vkFreeMemory(g_vk.dev, b->mem, NULL); ih_done(&b->l); free(b); pthread_mutex_lock(&g_ih_mu); }
-            g_ih_thr = -1; g_ih_want = -1; pthread_mutex_unlock(&g_ih_mu); return NULL;
+            g_ih_thr = -1; g_ih_want = (vt_heap_demand){-1, -1}; pthread_mutex_unlock(&g_ih_mu); return NULL;
         }
         g_ih_ahead++; g_ih_ahead_ns += dt;
+        // Rotate only after a successful block. Never wait for the worker
+        // on the replay thread, even if both classes exhaust their reserves.
+        vt_heap_next(&g_ih_want, 0);
     }
 }
 static void ih_want(uint32_t mt, uint32_t cls) {   // (g_ih_mu held) keep IH_RESERVE empty blocks of type mt for kind cls
     if (!g_ih_thr) { pthread_t t; g_ih_thr = pthread_create(&t, NULL, ih_grow_main, NULL) == 0 ? 1 : -1; if (g_ih_thr > 0) pthread_detach(t); }
-    if (g_ih_thr > 0 && g_ih_want < 0) { g_ih_want = (int)(2 * mt + (cls & 1)); pthread_cond_signal(&g_ih_cv); }
+    if (g_ih_thr > 0) {
+        int kind = vt_heap_request(&g_ih_want, (int)(2 * mt + (cls & 1)), !g_mp_level && vt_lookup_on());
+        if (kind == 1) pthread_cond_signal(&g_ih_cv);
+        if (kind == 2) ++g_ih_pending;
+    }
 }
 // A range for an image (under g_bk): the block's memory, the offset to bind it at, the bytes taken and the memory type through the pointers; 0 when the image takes the
 // spare list's path (too large, the driver wants its own memory, the heap off, or no block could be had)

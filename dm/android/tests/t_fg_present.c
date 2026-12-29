@@ -223,7 +223,8 @@ static void check_phase(void) {
     assert(h.count.phase_31==2 && h.latest==vs);
     assert(fg_phase_mid(&h,0,mid,vs,r)==mid-r);
     assert(fg_phase_mid(&h,0,mid,vs+r+1,r)==mid); // insufficient lead
-    assert(fg_phase_mid(&h,0,mid-r,vs,r)==mid-r); // already two slots
+    assert(fg_phase_mid(&h,0,mid-r,vs+r,r)==mid-r); // no room for the subslot hint
+    assert(fg_phase_mid(&h,0,mid-2*r,vs,r)==mid-2*r); // only one slot
     assert(fg_phase_mid(&h,1,mid,vs,r)==mid); // not adjacent
     assert(fg_phase_mid(&h,0,mid,vs,2*r)==mid);
     h.guarded=1;
@@ -266,7 +267,55 @@ static void check_phase(void) {
     puts("PASS: ordered 3/1 and 1/3 triples, phase guard, ID rollover and rollback");
 }
 
+static void check_phase_grid(void) {
+    const uint64_t r=8333332, t=1000000000;
+    fg_tracker h={.phase_on=1};
+    fg_grid g={0};
+    // Run the window's real order: choose the timestamp, submit both
+    // images, learn from the pair eight IDs behind on later submissions.
+    // A 2/2 schedule reaches the screen as 3/1 on three consecutive pairs.
+    const uint32_t start=UINT32_MAX-14u;
+    for (unsigned i=0;i<14;i++) {
+        uint32_t id=start+2*i;
+        uint64_t at=t+4*i*r, now=at-r;
+        uint64_t mid=fg_grid_mid(&g,at,now,r,2*r,30);
+        uint64_t hint=fg_phase_mid(&h,id,mid,now,r);
+        int moved=i==7 || i==8;
+        assert(mid==at && hint==(moved ? at-r/4 : at));
+        assert(hint>=now+r/2);
+        fg_track_mid(&h,id,hint,mid);
+        assert(fg_mid_clock(&h.slot[id%FG_RECORDS])==at);
+        fg_slot s=fg_plan(now,mid,2*r);
+        uint64_t real=fg_grid_real(&g,s.target,mid+r);
+        assert(s.target==at+2*r && real==s.target);
+        fg_track_submit(&h,id+1u,FG_REAL,real);
+        fg_real_times(&h,id+1u,real,mid,mid,mid,mid,r,1);
+        fg_track_report(&h,id,at+r/2+((i>=1 && i<=3) || i==8 ? r : 0),r);
+        fg_track_report(&h,id+1u,real+r/2,r);
+    }
+    assert(h.count.phase_mid==2 && h.count.phase_trim==2);
+    assert(h.count.phase_seen==2 && h.count.phase_even==1);
+    assert(h.count.tight_pairs==4 && h.count.phase_31==4);
+    assert(!h.count.moved && !h.count.phase_low && !h.count.phase_blocked);
+    // Already-late previous originals, a suspect pair, stale reports
+    // and a short lead must not consume an additional slot.
+    uint32_t id=start+28u;
+    uint64_t m=t+56*r;
+    h.phase_bias=2;
+    h.suspect=1;
+    assert(fg_phase_mid(&h,id,m,m-r,r)==m);
+    h.suspect=0;
+    assert(fg_phase_mid(&h,id,m,m-r/2,r)==m && h.count.phase_low==1);
+    h.slot[(id-1u)%FG_RECORDS].actual+=r;
+    assert(fg_phase_mid(&h,id,m,m-r,r)==m && h.count.phase_blocked==1);
+    h.slot[(id-1u)%FG_RECORDS].actual-=r;
+    h.latest-=17*r;
+    assert(fg_phase_mid(&h,id,m,m-r,r)==m && h.count.phase_mid==2);
+    puts("PASS: late 2/2 midpoint hints, preserved deadlines, matched feedback and safe fallback");
+}
+
 int main(void) {
+    check_phase_grid();
     check_phase();
     check_timing();
     check_slack(0);

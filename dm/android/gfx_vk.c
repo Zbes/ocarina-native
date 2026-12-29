@@ -2023,6 +2023,28 @@ void vkb_frame_forget(uint64_t serial);
 // g_vt_gen: bumped (under g_bk) whenever a vtex is freed or a serial stops resolving to the vtex it did (vt_destroy, the g_tex deletions): a draw's textures resolved in
 // stage_textures are used again in stage_set only while it has not moved (gfx_vk_draw.inc tex_once)
 static uint64_t g_vt_gen = 1;
+#include "texture_lookup.h"
+static vt_lookup_cache g_vt_lookup;
+static int vt_lookup_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_TEX_LOOKUP");
+        enabled = !vk_safe() && !(e && *e == '0');
+    }
+    return enabled;
+}
+// Reuse only the answer to the serial-table probe, never the result of
+// vt_get_. Every hit still checks storage, descriptor, CPU writes, sparse
+// mappings and dirty pages. Never retain an absent or failed texture.
+static vtex *vt_lookup_serial(uint64_t serial) {
+    if (!vt_lookup_on()) return nvn_hm_get(&g_tex, &serial);
+    vtex *v = vt_lookup_probe(&g_vt_lookup, serial, g_vt_gen);
+    if (!v) {
+        v = nvn_hm_get(&g_tex, &serial);
+        vt_lookup_store(&g_vt_lookup, serial, g_vt_gen, v);
+    }
+    return v;
+}
 static uint64_t g_im_live, g_im_n;   // the textures' image memory alive and their count (under g_bk; the periodic line reads them as they are)
 static void im_in(vtex *v, uint64_t b) { v->mem_bytes = b; g_im_live += b; g_im_n++; }
 static void im_out(vtex *v) { if (v->mem_bytes) { g_im_live -= v->mem_bytes; g_im_n--; v->mem_bytes = 0; } }
@@ -3091,12 +3113,10 @@ static vtex *vt_get_(const tex_t *ct, int rows) {
     if (tbuf && !rows) { RED_ONCE(198, "a buffer texture where an image is needed (a texture slot of another type, an image slot, a target, a copy or a texture pool read): it reads 0, and is not drawn into"); return NULL; }
     // a buffer texture's ID can outlive its pool (Unreal Engine 5.4 keeps them, nvn_mtl.m tbuf_as_2d): its rows are read from guest memory, which must still be mapped
     if (tbuf && (!t->mem || !mtl_addr((uint64_t)(uintptr_t)t->mem, t->L.size, NULL, NULL))) return NULL;
-    vtex *v = nvn_hm_get(&g_tex, &t->serial);
+    vtex *v = vt_lookup_serial(t->serial);
     if (v && (v->store != t->mem || !desc_same(&v->desc, &t->d))) {
         static int n; if (n++ < 8) LOG("[vk] texture ser=%llu met again with %s: made anew (storage %p, now %p)", (unsigned long long)t->serial, v->store != t->mem ? "other storage" : "another description", (const void *)v->store, (const void *)t->mem);
         nvn_hm_del(&g_tex, &t->serial); g_vt_gen++; vt_unref(v); v = NULL; }
-    int pkg = is_packaged(t) || tbuf || sparse_tex(t), took = 0;   // rows: from guest memory, again when its pages change, as a linear texture (vt_upload_); sparse: through the page table
-    if (!v && !pkg && (took = storage_first_use(t))) pkg = 1;
     if (v && v->pkg) {
         uint64_t now = nvn_dirty_now();
         int clean;
@@ -3111,6 +3131,10 @@ static vtex *vt_get_(const tex_t *ct, int rows) {
           if (sp0) { g_sp_reup++; g_sp_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; } }
         return v;
     }
+    // Packaged hits above already used the image's own tracking mode.
+    // Only a new image or GPU image needs CPU-write and pool classification.
+    int pkg = is_packaged(t) || tbuf || sparse_tex(t), took = 0;
+    if (!v && !pkg && (took = storage_first_use(t))) pkg = 1;
     if (v && !pkg) { v->used = atomic_load(&g_fence); return v; }
     if (v) { nvn_hm_del(&g_tex, &t->serial); g_vt_gen++; vt_unref(v); }   // written by the CPU since it was made as a GPU texture: made again from guest memory, its own
     share_key k = share_of(t);

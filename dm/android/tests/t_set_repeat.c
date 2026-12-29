@@ -80,6 +80,37 @@ int main(int argc, char **argv) {
     assert(atomic_load(&g_set_repeat_results[1]) == 4);
     set_repeat_stat(300);
     assert(!atomic_load(&g_set_repeat_results[1]) && !atomic_load(&g_set_repeat_results[0]));
+    // A/B/C/D on one layout. Vary a word outside the tag and verify that
+    // full comparison still distinguishes the sets after every rotation.
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    seq++;
+    for (unsigned i = 0; i < 4; ++i) {
+        ii[1].imageView = H(VkImageView, 100 + i);
+        entry = PROBE(vs); assert(entry && !entry->set);
+        entry->set = H(VkDescriptorSet, 400 + i);
+    }
+    if (set_history_on()) {
+        for (unsigned i = 0; i < 4; ++i) {
+            ii[1].imageView = H(VkImageView, 100 + i);
+            assert(PROBE(vs)->set == H(VkDescriptorSet, 400 + i));
+        }
+        assert(atomic_load(&g_set_history_hits) == 3);
+        ii[1].imageView = H(VkImageView, 110);
+        assert(!PROBE(vs)->set); // simulate descriptor allocation failure
+        ii[1].imageView = H(VkImageView, 102);
+        assert(PROBE(vs)->set == H(VkDescriptorSet, 402));
+        ii[1].imageView = H(VkImageView, 110);
+        assert(!PROBE(vs)->set);
+        ii[1].imageView = H(VkImageView, 103);
+        seq++;
+        assert(!PROBE(vs)->set);
+    } else {
+        ii[1].imageView = H(VkImageView, 102);
+        assert(!PROBE(vs)->set);
+        assert(!atomic_load(&g_set_history_hits));
+    }
+    set_repeat_stat(600);
+    assert(!atomic_load(&g_set_history_hits));
     puts(" PASS: static VS and PS set reuse is scoped to the chunk and full descriptor contents");
     return 0;
 }

@@ -520,10 +520,10 @@ static void test_multi_waits(void) {
                  : "PASS: original multi-queue polling and raw-store fallback");
 }
 
-// Exercise the same capture walk as nested command lists, with more
-// source addresses than slots. Reuse each source before the next job.
+// Exceed the entire index to force overflow for any ASLR layout. Read
+// snapshots in reverse order, then reuse every address in the next job.
 static void test_local_snapshots(void) {
-    enum { MANY = 49 };
+    enum { SLOTS = NQ_CAPTURE_SETS * NQ_CAPTURE_WAYS, MANY = SLOTS + 17 };
     static tex_t objects[MANY];
     uint64_t refs[MANY];
     const char *opt = getenv("DM_NVN_CAPTURE_FAST");
@@ -537,23 +537,30 @@ static void test_local_snapshots(void) {
         job->objects.klen=16;
         nq_capture capture = {.job=job};
         uint64_t hits=nq_cmd_current.local_hits, added=nq_cmd_current.local_new;
+        uint64_t spills=nq_cmd_current.overflow, slow_hits=nq_cmd_current.map_hits;
+        unsigned expected=0, counts[NQ_CAPTURE_SETS]={0};
         for (int i=0; i<MANY; ++i) {
             objects[i].serial=42;
-            objects[i].off=pass*100+i;
+            objects[i].off=pass*MANY+i;
             refs[i]=(uintptr_t)&objects[i];
+            unsigned set=nq_capture_index(refs[i], CAP_K_TEX);
+            if (enabled && ++counts[set]<=NQ_CAPTURE_WAYS) ++expected;
             assert(nq_snapshot_object(&capture, CAP_K_TEX, refs+i, NULL, 0));
             assert(refs[i] != (uintptr_t)&objects[i]);
             if (!i && enabled) assert(!job->objects.n && !job->objects.cap);
         }
         assert(pins == baseline + MANY);
         for (int i=MANY-1; i>=0; --i) {
-            objects[i].off=888;
+            objects[i].off=-1;
             uint64_t t=(uintptr_t)&objects[i];
             assert(nq_snapshot_object(&capture, CAP_K_TEX, &t, NULL, 0));
-            assert(t == refs[i] && ((tex_t *)(uintptr_t)t)->off == pass*100+i);
+            assert(t == refs[i] && ((tex_t *)(uintptr_t)t)->off == pass*MANY+i);
         }
         unsigned local = (unsigned)(nq_cmd_current.local_new - added);
-        assert((enabled && local && local<=16) || (!enabled && !local));
+        assert(local==expected && local<=SLOTS);
+        assert(!enabled || local > NQ_CAPTURE_SETS);
+        assert(nq_cmd_current.overflow-spills == (enabled ? 2u*(MANY-local) : 0));
+        assert(nq_cmd_current.map_hits-slow_hits == MANY-local);
         assert(job->objects.n == MANY-local && nq_cmd_current.local_hits-hits == local);
         assert(pins == baseline + MANY);
         nq_job_free(job);

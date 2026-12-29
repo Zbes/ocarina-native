@@ -5835,9 +5835,17 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
     }
     *s = (draw_phase_stats){0};
     if (frame - window >= 300) {
-        LOG("[perf] vertex_plan frame=%llu enabled=%d hits=%llu builds=%llu",
+        // Lookup counters cover this window. Heap counters are cumulative.
+        pthread_mutex_lock(&g_ih_mu);
+        uint64_t ahead = g_ih_ahead;
+        pthread_mutex_unlock(&g_ih_mu);
+        LOG("[perf] vertex_plan frame=%llu enabled=%d hits=%llu builds=%llu "
+            "tex_lookup=%d tex_hits=%llu tex_misses=%llu img_sync=%llu img_sync_ms=%.3f img_ahead=%llu img_pending=%llu",
             (unsigned long long)frame, draw_plan_on(), (unsigned long long)g_plan_hit,
-            (unsigned long long)g_plan_build);
+            (unsigned long long)g_plan_build, vt_lookup_on(), (unsigned long long)g_vt_lookup.hits,
+            (unsigned long long)g_vt_lookup.misses, (unsigned long long)g_ih_sync, g_ih_alloc_ns * 1e-6,
+            (unsigned long long)ahead, (unsigned long long)g_ih_pending);
+        g_vt_lookup.hits = g_vt_lookup.misses = 0;
         window = frame;
         g_plan_hit = g_plan_build = 0;
     }

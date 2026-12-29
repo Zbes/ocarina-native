@@ -43,7 +43,7 @@ static int nq_producer;  // published under nq_mu during pthread_once
 // Producer-only under g_nvn_capture_mu. The worker touches only the free slots.
 typedef struct {
     uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns, pooled, jumps;
-    uint64_t local_hits, local_new, overflow, recycled, recycled_bytes;
+    uint64_t local_hits, local_new, overflow, map_hits, recycled, recycled_bytes;
 } nq_cmd_perf;
 static nq_cmd_perf nq_cmd_current;
 static inline int nq_in_node(const nq_node *n) {
@@ -84,14 +84,23 @@ static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->objects.keys); free(j->objects.vals); free(j);
 }
-// A command submission owns its captured descriptors until replay retires
-// the job. Only the lookup index is temporary. Direct slots are write-once
-// within the submission: a collision always uses the original exact map,
-// so a given (address, kind) can never be pinned twice through both paths.
+// The job owns every snapshot until replay retires it. Only the producer
+// touches this scratch index, while holding g_nvn_capture_mu. Reset just the
+// per-capture occupancy bytes. Stale pointers outside each occupied prefix
+// are never read, even if a previous job has been freed during capture.
+#if DM_ANDROID
+enum { NQ_CAPTURE_BITS = 9, NQ_CAPTURE_SETS = 1 << NQ_CAPTURE_BITS, NQ_CAPTURE_WAYS = 4 };
+typedef struct { uint64_t address; nq_owned *copy; } nq_capture_entry;
+_Alignas(64) static nq_capture_entry nq_capture_sets[NQ_CAPTURE_SETS][NQ_CAPTURE_WAYS];
+static inline unsigned nq_capture_index(uint64_t address, unsigned kind) {
+    // Use high product bits so even page-aligned descriptors spread out.
+    return (unsigned)(((address ^ kind) * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - NQ_CAPTURE_BITS));
+}
+#endif
 typedef struct {
     nq_job *job;
 #if DM_ANDROID
-    struct { uint64_t address; nq_owned *copy; } slot[16];
+    uint8_t used[NQ_CAPTURE_SETS];
 #endif
 } nq_capture;
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
@@ -103,21 +112,30 @@ static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payloa
     uint64_t key[2] = {*field, (unsigned)kind};
     nq_owned *o = NULL;
 #if DM_ANDROID
-    unsigned slot = (unsigned)((*field >> 4) ^ (*field >> 10) ^ (unsigned)kind) & 15;
-    int local = nq_capture_fast;
-    if (local && capture->slot[slot].copy) {
-        nq_owned *cached = capture->slot[slot].copy;
-        if (capture->slot[slot].address == *field && cached->kind == (unsigned)kind) {
-            ++nq_cmd_current.local_hits;
-            *field = (uintptr_t)cached->data;
-            return 1;
+    unsigned set = 0;
+    nq_capture_entry *local = NULL;
+    if (nq_capture_fast) {
+        set = nq_capture_index(*field, (unsigned)kind);
+        unsigned used = capture->used[set];
+        nq_capture_entry *bucket = nq_capture_sets[set];
+        for (unsigned i=0; i<used; ++i) {
+            if (bucket[i].address == *field && bucket[i].copy->kind == (unsigned)kind) {
+                ++nq_cmd_current.local_hits;
+                *field = (uintptr_t)bucket[i].copy->data;
+                return 1;
+            }
         }
-        ++nq_cmd_current.overflow;
-        local = 0;
+        // Never evict. Once full, the set stays full, so every spilled
+        // key always goes through the exact map and can only be pinned once.
+        if (used < NQ_CAPTURE_WAYS) local = bucket + used;
+        else ++nq_cmd_current.overflow;
     }
     if (!local)
 #endif
         o = nvn_hm_get(&j->objects, key);
+#if DM_ANDROID
+    if (o) ++nq_cmd_current.map_hits;
+#endif
     if(!o) {
         size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=calloc(1,sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
         o->kind=kind; o->next=j->owned; j->owned=o;
@@ -125,8 +143,8 @@ static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payloa
         else { memcpy(o->data,(const void *)(uintptr_t)*field,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
 #if DM_ANDROID
         if (local) {
-            capture->slot[slot].address = *field;
-            capture->slot[slot].copy = o;
+            *local = (nq_capture_entry){*field, o};
+            ++capture->used[set];
             ++nq_cmd_current.local_new;
         } else
 #endif
@@ -810,6 +828,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     running.local_hits += nq_cmd_current.local_hits;
     running.local_new += nq_cmd_current.local_new;
     running.overflow += nq_cmd_current.overflow;
+    running.map_hits += nq_cmd_current.map_hits;
     running.recycled += nq_cmd_current.recycled;
     running.recycled_bytes += nq_cmd_current.recycled_bytes;
     running.bytes += nq_cmd_current.bytes;
@@ -836,10 +855,11 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
             commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
         LOG("[perf] capture_fast frame=%llu enabled=%d local_hits=%llu local_new=%llu overflow=%llu "
-            "recycled=%llu recycled_kib=%llu",
+            "recycled=%llu recycled_kib=%llu map_hits=%llu",
             (unsigned long long)frame, nq_capture_fast, (unsigned long long)commands.local_hits,
             (unsigned long long)commands.local_new, (unsigned long long)commands.overflow,
-            (unsigned long long)commands.recycled, (unsigned long long)(commands.recycled_bytes/1024));
+            (unsigned long long)commands.recycled, (unsigned long long)(commands.recycled_bytes/1024),
+            (unsigned long long)commands.map_hits);
         // Wait wall times across callers for nonzero nvn_sync_wait only.
         // They can overlap. Pooled is part of hits, jumps part of pooled.
         LOG("[perf] cmd_producer frame=%llu enabled=%d pooled=%llu jumps=%llu quiet=%llu receipt_ms=%.3f fence_ms=%.3f",
