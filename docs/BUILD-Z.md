@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.17 Frame preparation, array reloads, Vulkan uploads and ARM64 submission
+
+Version 1.17 uses versionCode 23 and the existing signing identity. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` with a software Vulkan device and `bash dm/android/tests/run_upload_stripes.sh`. Verify a signed upgrade over 1.16 and export the new counters. The host tests use synthetic data. Repeat the same scene, including a reload, on the Y700 Gen 4 at 720p with the system driver, GSR, light FXAA and 30 FPS adaptive generation on a 120 Hz display.
+
+- `DM_VK_FG_MARGIN=0` restores the 1.16 spacing policy. The wake and pre-submit cost estimates reduce only the optional delay added by spacing. The margin rises on missed targets and decays to 1.25 ms, capped at 2.5 ms. In `fg_margin`, shaved counts requests shortened or canceled. Compare shifted and budget_ms with real_adjusted, real_late, mid_seen, mid_sent and display gaps. Presentation reports can cross sampling windows.
+- `DM_VK_TEX_RELOAD=0` restores the shared ticket policy. Eligible arrays of at least 32 MiB get up to two attempts per present on each of the initialization and replay paths. Hints cover 256 KiB, 512 KiB in a fault burst or up to 1 MiB after a costly array fault. Pressure restores ordinary limits. In `tex_reload`, budget_skip includes ticket contention, span_skip includes mapping lock contention, and kib covers only accepted widened requests. Actual I/O completion is not measured.
+- `DM_VK_UPLOAD_GROUPS=0` restores the contiguous path. Packed 2D arrays over 16 MiB and up to 128 MiB can use up to three already idle 16 MiB blocks and a final slice. When no free block is available the existing allocator handles the full request. No extra worker or persistent pool is needed. `upload_groups` reports successful arrays, slice count, reused and total KiB, Vulkan regions and regions avoided. Compare with tex_slow, tex_stage and tex_uploads on a repeated load.
+- `DM_NVN_PRODUCER=0` disables both the spare cache and wake elision. Small retired command buffers add up to 996 KiB of idle capacity, keeping total command storage on the free lists below 3 MiB. In `cmd_producer`, pooled is part of cmd_cache hits, jumps is part of pooled and quiet counts broadcasts omitted under the queue mutex. Nonzero sync waits report queue receipt and physical fence times separately. Times can overlap across callers.
+
 ### 1.16 Display spacing, texture reads and buffer reuse
 
 Version 1.16 uses versionCode 22 and the existing signing identity. Upgrade over 1.15 and check the log export. Run `CHECK_ARM64=1 bash dm/android/tests/run_render_checks.sh` and the existing Vulkan and Android tests. Compare matching 720p scenes at 30 FPS with adaptive frame generation on a 120 Hz display, keeping the driver, upscaler, FXAA and power mode fixed.

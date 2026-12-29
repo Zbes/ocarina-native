@@ -39,6 +39,7 @@ DM_NVN_EVENT_HANDOFF=0 timeout 30 "$tmp/overlap"
 DM_NVN_MULTI_WAIT=0 timeout 30 "$tmp/overlap"
 DM_NVN_INLINE_COMMANDS=0 timeout 30 "$tmp/overlap"
 DM_NVN_CMD_CACHE=0 timeout 30 "$tmp/overlap"
+DM_NVN_PRODUCER=0 timeout 30 "$tmp/overlap"
 DM_NVN_EVENT_WAKE=0 timeout 30 "$tmp/overlap"
 if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     aarch64-linux-gnu-gcc -static "${overlap[@]}" -o "$tmp/arm-overlap"
@@ -47,5 +48,11 @@ if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     DM_NVN_MULTI_WAIT=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
     DM_NVN_INLINE_COMMANDS=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
     DM_NVN_CMD_CACHE=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
+    DM_NVN_PRODUCER=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
     DM_NVN_EVENT_WAKE=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
+fi
+
+if [[ ${CHECK_VULKAN:-0} == 1 ]]; then
+    cc "${flags[@]}" dm/android/tests/t_vk_layer_groups.c -lvulkan -o "$tmp/vk-layer-groups"
+    timeout 30 "$tmp/vk-layer-groups"
 fi

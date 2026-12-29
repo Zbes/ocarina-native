@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdatomic.h>
 
 // The 128 KiB file advice path stays the default for isolated faults.
 // Only while faults cluster, spend a second existing ticket to cover
@@ -35,17 +36,47 @@ static inline int up_cold_array(uint64_t size, uint64_t layer, uint32_t layers) 
            size == layer * layers;
 }
 
+// The big arrays that arrive in pairs can miss every normal ticket
+// during a burst of smaller uploads. Allow two attempts per present in
+// each path (init, replay). Bounded even on a failed file lookup. No
+// contention loop or reopening a frame from a late initializer.
+enum { UP_RELOAD_MIN = 32u << 20, UP_RELOAD_ATTEMPTS = 2 };
+static inline int up_reload_ticket(_Atomic uint64_t *next, uint64_t frame) {
+    if (frame >= UINT64_MAX / UP_RELOAD_ATTEMPTS) return 0;
+    uint64_t first = frame * UP_RELOAD_ATTEMPTS;
+    uint64_t old = atomic_load_explicit(next, memory_order_relaxed);
+    if (old >= first + UP_RELOAD_ATTEMPTS) return 0;
+    uint64_t ticket = (old < first ? first : old) + 1;
+    return atomic_compare_exchange_strong_explicit(next, &old, ticket,
+                                                   memory_order_relaxed, memory_order_relaxed);
+}
+
+// A fault cluster widens to 512 KiB. A costly array fault can briefly
+// widen following arrays to 1 MiB. Under pressure return to the ordinary
+// ticket path. No hint ever covers more than one validated file piece.
+static inline unsigned up_reload_width(uint64_t size, int enabled, int pressure,
+                                       int burst, uint64_t frame, uint64_t costly_until) {
+    if (!enabled || size < UP_RELOAD_MIN || pressure) return 0;
+    return frame < costly_until ? 8u : burst ? 4u : 2u;
+}
+
 // Called only after up_hint_span has validated the full texture and
 // aligned the first request. Never extend over a partial final page.
-static inline size_t up_lead_range(uint64_t size, uint64_t start, uint64_t aligned,
-                                   size_t page, size_t first) {
+static inline size_t up_lead_pages(uint64_t size, uint64_t start, uint64_t aligned,
+                                   size_t page, size_t first, unsigned units) {
+    if (units != 2 && units != 4 && units != 8) return first;
     if (first != UP_HINT_LIMIT || size <= first || size > (256u << 20) ||
         !page || (page & (page - 1)) || page > UP_HINT_MIN ||
         aligned < start || aligned - start >= page || (aligned & (page - 1))) return first;
     size_t available = (size_t)(size - (aligned - start)) & ~(page - 1);
-    size_t n = available > 2u * UP_HINT_LIMIT ? 2u * UP_HINT_LIMIT : available;
+    size_t n = available > units * UP_HINT_LIMIT ? units * UP_HINT_LIMIT : available;
     if (n <= first || aligned > (uint64_t)INT64_MAX - n) return first;
     return n;
+}
+
+static inline size_t up_lead_range(uint64_t size, uint64_t start, uint64_t aligned,
+                                   size_t page, size_t first) {
+    return up_lead_pages(size, start, aligned, page, first, 2);
 }
 
 // Limit the general fault-burst path to smaller textures as before.

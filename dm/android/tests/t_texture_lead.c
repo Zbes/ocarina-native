@@ -31,8 +31,46 @@ static void test_cold(void) {
     assert(up_lead_range(UINT64_MAX, 0, 0, 4096, n) == n);
 }
 
+static void test_reload(void) {
+    _Atomic uint64_t init = 0, replay = 0;
+    const uint64_t size = 90u * 0xa0a00u;
+    assert(up_reload_ticket(&init, 0) && up_reload_ticket(&init, 0));
+    assert(!up_reload_ticket(&init, 0));
+    for (uint64_t f = 1; f <= 256; ++f) {
+        assert(up_reload_ticket(&init, f));
+        assert(!up_reload_ticket(&init, f-1));
+        assert(up_reload_ticket(&init, f));
+        assert(!up_reload_ticket(&init, f));
+        assert(up_reload_ticket(&replay, f) && up_reload_ticket(&replay, f));
+        assert(!up_reload_ticket(&replay, f));
+    }
+    assert(!up_reload_ticket(&init, UINT64_MAX / 2));
+    assert(!up_reload_ticket(&replay, UINT64_MAX));
+    assert(!up_reload_width(UP_RELOAD_MIN-1, 1, 0, 1, 1, 2));
+    assert(!up_reload_width(size, 0, 0, 1, 1, 2));
+    assert(!up_reload_width(size, 1, 1, 1, 1, 2));
+    assert(up_reload_width(UP_RELOAD_MIN, 1, 0, 0, 1, 0) == 2);
+    assert(up_reload_width(size, 1, 0, 1, 1, 0) == 4);
+    assert(up_reload_width(size, 1, 0, 1, 1, 2) == 8);
+    assert(up_reload_width(size, 1, 0, 1, 2, 2) == 4);
+    assert(up_reload_width(size, 1, 0, 0, 3, 2) == 2);
+    size_t n = UP_HINT_LIMIT;
+    for (size_t page = 4096; page <= 16384; page *= 2) {
+        for (unsigned k = 2; k <= 8; k *= 2) {
+            assert(up_lead_pages(size, 3, page, page, n, k) == n*k);
+            assert(up_lead_pages(size, 0, 1, page, n, k) == n);
+            assert(up_lead_pages(n*k, 1, page, page, n, k) == n*k-page);
+            uint64_t end = (uint64_t)INT64_MAX + 1 - n*k;
+            assert(up_lead_pages(size, end, end, page, n, k) == n);
+        }
+        assert(up_lead_pages(size, 0, 0, page, n, 16) == n);
+    }
+    puts("PASS: large array reload slots, pressure fallback and bounded extension");
+}
+
 int main(void) {
     test_cold();
+    test_reload();
     up_lead_state s = {0};
     assert(!up_lead_early(0, 1, 5000000));
     assert(!up_lead_early(1, 0, 5000000));

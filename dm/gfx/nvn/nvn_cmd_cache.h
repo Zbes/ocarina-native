@@ -42,3 +42,46 @@ static inline uint8_t *nq_cmd_take(nq_cmd_cache *cache, size_t *capacity) {
     }
     return NULL;
 }
+
+// Android capture bursts contain many continuations of the same size.
+// Retain a few extra blocks in the smaller classes only. In addition to
+// the primary slot: 7*(4+8+16+32) + 3*(64+128) = 996 KiB at most.
+// Filled by the retiring worker, consumed under g_nvn_capture_mu. Do not
+// cache an allocation that still belongs to a live or growing command.
+enum { NQ_SPARE_CLASSES = 6, NQ_SPARES = 7 };
+typedef struct { _Atomic(uint8_t *) slot[NQ_SPARE_CLASSES][NQ_SPARES]; } nq_cmd_spares;
+
+static inline int nq_spare_count(int i) {
+    return i < 0 || i >= NQ_SPARE_CLASSES ? 0 : i < 4 ? NQ_SPARES : 3;
+}
+
+static inline int nq_spare_retire(nq_cmd_spares *s, uint8_t *p, size_t capacity) {
+    int i = nq_cmd_index(capacity), count = nq_spare_count(i);
+    if (!p) return 0;
+    for (int j = 0; j < count; ++j) {
+        if (atomic_load_explicit(&s->slot[i][j], memory_order_relaxed)) continue;
+        uint8_t *empty = NULL;
+        if (atomic_compare_exchange_strong_explicit(&s->slot[i][j], &empty, p,
+                                                     memory_order_release, memory_order_relaxed)) return 1;
+    }
+    return 0;
+}
+
+static inline uint8_t *nq_spare_take(nq_cmd_spares *s, size_t *capacity) {
+    int first = nq_cmd_index(*capacity);
+    if (!nq_spare_count(first)) return NULL;
+    // Never allocate extra or move a large block for speculation. A busy
+    // small class may borrow one size up from a surplus retired block.
+    int last = first < 3 ? first + 1 : first;
+    for (int i = first; i <= last; ++i) {
+        for (int j = 0; j < nq_spare_count(i); ++j) {
+            if (!atomic_load_explicit(&s->slot[i][j], memory_order_relaxed)) continue;
+            uint8_t *p = atomic_exchange_explicit(&s->slot[i][j], NULL, memory_order_acquire);
+            if (p) {
+                *capacity = (size_t)1 << (i + NQ_CMD_BASE);
+                return p;
+            }
+        }
+    }
+    return NULL;
+}

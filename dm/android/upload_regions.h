@@ -1,4 +1,4 @@
-// An upload uses a single staging slice and a single destination image.
+// A batch uses a single staging slice and a single destination image.
 // Each record describes a distinct (mip, layer), in the same order as the
 // bytes in staging. Flush before the barrier or before leaving this upload.
 // Include after gfx_vk_rec.inc so the normal recorder owns the payload.
@@ -26,6 +26,16 @@ static inline void up_regions_add(up_regions *q, VkCommandBuffer cb, VkBuffer bu
                                   const VkBufferImageCopy *region) {
     q->region[q->used++] = *region;
     if (q->used == q->limit) up_regions_flush(q, cb, buf, img);
+}
+
+// A packed mip across contiguous 2D layers. Zero strides use the extent,
+// including the rounded final block row of a compressed image.
+static inline VkBufferImageCopy up_layer_region(VkDeviceSize offset, uint32_t mip,
+                                              uint32_t first, uint32_t count,
+                                              uint32_t width, uint32_t height) {
+    return (VkBufferImageCopy){.bufferOffset = offset,
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, first, count},
+        .imageExtent = {width, height, 1}};
 }
 
 // Caller checks stride >= pitch. Do not read padding of the last row.

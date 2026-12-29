@@ -189,6 +189,68 @@ static void test_command_storage(void) {
     assert(end.op == OP_END && end.size == 8);
     nq_node_free(n);
     puts("PASS: retired command allocation, new payload and rollback");
+
+    setting=getenv("DM_NVN_PRODUCER");
+    enabled=enabled && !(setting && *setting=='0');
+    assert(enabled==nq_producer);
+    nq_node *burst[6];
+    for (int round=0; round<2; ++round) {
+        uint64_t pooled=nq_cmd_current.pooled;
+        for (unsigned k=0; k<6; ++k) {
+            nq_job job={0};
+            burst[k]=nq_append(&job,NQ_COMMANDS);
+            memset(data,(int)k+round*10,1024);
+            nq_bytes(burst[k],data,1024);
+            nq_end(&job);
+        }
+        if (round) assert(nq_cmd_current.pooled-pooled==(enabled ? 5u : 0u));
+        for (unsigned k=0; k<6; ++k) {
+            memset(data,(int)k+round*10,1024);
+            assert(burst[k]->length==1032 && !memcmp(data,burst[k]->bytes,1024));
+            nq_node_free(burst[k]);
+        }
+    }
+    puts("PASS: simultaneous command capture burst and disabled fallback");
+}
+
+static void *receipt_client(void *arg) {
+    sync_t s={0};
+    s.fenced=3;
+    s.fence=(uintptr_t)arg;
+    assert(nvn_sync_wait(&s,UINT64_MAX));
+    return NULL;
+}
+static void *present_client(void *arg) {
+    nvn_queue_present_wait((uintptr_t)arg);
+    return NULL;
+}
+static void test_client_notifications(void) {
+    nq_receipt idle={0},r={0};
+    pthread_mutex_lock(&nq_mu);
+    assert(!nq_clients);
+    uint64_t before=nq_quiet;
+    nq_publish(&idle,0);
+    assert(idle.published && nq_quiet-before==(unsigned)nq_producer);
+    pthread_mutex_unlock(&nq_mu);
+    pthread_t a,b;
+    assert(!pthread_create(&a,NULL,receipt_client,&r));
+    assert(!pthread_create(&b,NULL,present_client,&r));
+    for (;;) {
+        pthread_mutex_lock(&nq_mu);
+        if (nq_clients==2) break;
+        pthread_mutex_unlock(&nq_mu);
+        nanosleep(&(struct timespec){0,100000},NULL);
+    }
+    before=nq_quiet;
+    nq_publish(&r,0);
+    assert(nq_quiet==before);
+    pthread_mutex_unlock(&nq_mu);
+    assert(!pthread_join(a,NULL));
+    assert(!pthread_join(b,NULL));
+    pthread_mutex_lock(&nq_mu);
+    assert(!nq_clients && nq_receipt_ns>0);
+    pthread_mutex_unlock(&nq_mu);
+    puts("PASS: quiet empty receipt and concurrent sync and present clients");
 }
 
 static void wait_for_park(_Atomic unsigned *counter, unsigned before) {
@@ -273,7 +335,7 @@ static void test_queue_waits(queue_t *q) {
     nvn_queue_fence(q, &done);
     uint64_t physical = 0;
     pthread_mutex_lock(&nq_mu);
-    while (!nq_sync_encoded(&done, &physical)) pthread_cond_wait(&nq_cv, &nq_mu);
+    while (!nq_sync_encoded(&done, &physical)) nq_wait_client(UINT64_MAX);
     pthread_mutex_unlock(&nq_mu);
     assert(physical == next && !nvn_sync_wait(&done, 0));
     nvn_event_publish_gpu((volatile uint32_t *)&word, 0, 1, next);
@@ -328,7 +390,7 @@ static void test_handoff(queue_t *reader) {
     uint64_t a = 0, b = 0;
     pthread_mutex_lock(&nq_mu);
     while (!nq_sync_encoded(&explicit_fence, &a) || !nq_sync_encoded(&tail, &b))
-        pthread_cond_wait(&nq_cv, &nq_mu);
+        nq_wait_client(UINT64_MAX);
     pthread_mutex_unlock(&nq_mu);
     assert(a == next && b == next && submitted == next && word == 0);
     assert(!nvn_sync_wait(&explicit_fence, 0) && !nvn_sync_wait(&tail, 0));
@@ -478,6 +540,7 @@ int main(void) {
         }
     }
     test_command_storage();
+    test_client_notifications();
     assert(submit_calls == JOBS && pins == JOBS && !releases && !submitted);
     sync_t fence = {0};
     nvn_queue_fence(&q, &fence);

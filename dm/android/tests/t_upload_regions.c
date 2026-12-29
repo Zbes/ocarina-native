@@ -51,6 +51,26 @@ int main(void) {
         up_regions_flush(&q, cb, buf, img);
         assert(seen == count && !q.used && calls == q.calls && calls == (count + limit - 1) / limit);
     }
+    uint8_t filled[11][90] = {{0}};
+    for (unsigned first = 0; first < 90; first += 26) {
+        unsigned count = 90 - first < 26 ? 90 - first : 26;
+        VkDeviceSize offset = 0x100000080ull;
+        for (unsigned l = 0; l < 11; ++l) {
+            unsigned w = 1365u >> l, blocks = (w + 3) / 4;
+            VkBufferImageCopy r = up_layer_region(offset, l, first, count, w, w);
+            assert(r.bufferOffset == offset && !(offset % 16) && !r.bufferRowLength && !r.bufferImageHeight);
+            assert(r.imageExtent.width == w && r.imageExtent.height == w && r.imageExtent.depth == 1);
+            assert(r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && r.imageSubresource.mipLevel == l);
+            assert(r.imageSubresource.baseArrayLayer == first && r.imageSubresource.layerCount == count);
+            for (unsigned i = 0; i < count; ++i) {
+                assert(!filled[l][first+i]++);
+                offset += (VkDeviceSize)blocks * blocks * 16;
+            }
+        }
+    }
+    for (unsigned l = 0; l < 11; ++l)
+        for (unsigned i = 0; i < 90; ++i) assert(filled[l][i] == 1);
+    puts("PASS: 990 layered subresources, odd mip extents and 64-bit slice offsets");
     uint8_t src[4096], out[4096], ref[4096];
     for (unsigned i = 0; i < sizeof src; i++) src[i] = (uint8_t)(i * 139u + i / 7);
     for (unsigned stride = 1; stride <= 128; stride++) for (unsigned pitch = 1; pitch <= stride; pitch++) {

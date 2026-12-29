@@ -37,9 +37,11 @@ typedef struct nq_node {
 #include "nvn_cmd_cache.h"
 static int nq_inline_commands, nq_reuse_cmd;  // immutable after pthread_once
 static nq_cmd_cache nq_retired;
-// Producer-only under g_nvn_capture_mu. The worker touches only nq_retired.
+static nq_cmd_spares nq_spares;
+static int nq_producer;  // published under nq_mu during pthread_once
+// Producer-only under g_nvn_capture_mu. The worker touches only the free slots.
 typedef struct {
-    uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns;
+    uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns, pooled, jumps;
 } nq_cmd_perf;
 static nq_cmd_perf nq_cmd_current;
 static inline int nq_in_node(const nq_node *n) {
@@ -49,7 +51,8 @@ static inline int nq_in_node(const nq_node *n) {
 static void nq_node_free(nq_node *n) {
 #if DM_ANDROID
     if (!nq_in_node(n) && !(nq_reuse_cmd && n->kind == NQ_COMMANDS &&
-                            nq_cmd_retire(&nq_retired, n->bytes, n->capacity)))
+                            (nq_cmd_retire(&nq_retired, n->bytes, n->capacity) ||
+                             (nq_producer && nq_spare_retire(&nq_spares, n->bytes, n->capacity)))))
 #endif
         free(n->bytes);
     free(n);
@@ -106,6 +109,32 @@ static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
 // every enqueue, GPU progress notification and completed node just makes
 // the clients compete for nq_mu before their receipt can possibly be ready.
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;   // client receipts
+#if DM_ANDROID
+// Both client wait paths register with the same mutex as the predicate
+// and the broadcast. Count across the atomic unlock/sleep/relock only.
+static unsigned nq_clients;
+static uint64_t nq_quiet, nq_receipt_ns;
+static _Atomic uint64_t nq_fence_ns;
+#endif
+static void nq_wait_client(uint64_t left) {   // nq_mu held, predicate checked
+#if DM_ANDROID
+    ++nq_clients;
+#endif
+    if (left==UINT64_MAX) pthread_cond_wait(&nq_cv,&nq_mu);
+    else {
+        struct timespec ts={(time_t)(left/1000000000ull),(long)(left%1000000000ull)};
+        pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts);
+    }
+#if DM_ANDROID
+    --nq_clients;
+#endif
+}
+static void nq_wake_clients(void) {   // nq_mu held
+#if DM_ANDROID
+    if (nq_producer && !nq_clients) { ++nq_quiet; return; }
+#endif
+    pthread_cond_broadcast(&nq_cv);
+}
 static pthread_cond_t nq_ready_cv = PTHREAD_COND_INITIALIZER;   // single worker
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
@@ -185,7 +214,7 @@ static nq_queue *nq_get(queue_t *q) {
     if(!p) { p=calloc(1,sizeof *p); if(!p) die("queue state allocation failed"); p->serial=q->serial; p->origin=q->origin_ll; p->next=nq_queues; nq_queues=p; }
     return p;
 }
-static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; pthread_cond_broadcast(&nq_cv); }
+static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; nq_wake_clients(); }
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
@@ -559,6 +588,8 @@ static void nq_start(void) {
     nq_reuse_cmd=!(reuse && *reuse=='0') && !getenv("DM_VK_SAFE");
     const char *e=getenv("DM_NVN_EVENT_HANDOFF");
     pthread_mutex_lock(&nq_mu);
+    const char *producer=getenv("DM_NVN_PRODUCER");
+    nq_producer=nq_reuse_cmd && !(producer && *producer=='0');
     nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
     pthread_mutex_unlock(&nq_mu);
 #endif
@@ -589,6 +620,14 @@ static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
         // Keep realloc's in-place growth for small heap buffers. For larger
         // requests a retired block can avoid a mapping and later doublings.
         p = nq_reuse_cmd && (!heap || c >= 65536) ? nq_cmd_take(&nq_retired, &c) : NULL;
+        if (!p && nq_producer) {
+            size_t requested = c;
+            p = nq_spare_take(&nq_spares, &c);
+            if (p) {
+                nq_cmd_current.pooled++;
+                nq_cmd_current.jumps += c > requested;
+            }
+        }
         if (p) {
             if (n->length) memcpy(p, n->bytes, n->length);
             if (heap) free(n->bytes);
@@ -696,6 +735,13 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_mutex_lock(&nq_mu);
 #if DM_ANDROID
     nq_cmd_current.publish_wait_ns=now_ns()-publish_start;
+    uint64_t quiet=0, receipt=0, physical_wait=0;
+    if (report) {
+        quiet=nq_quiet;
+        receipt=nq_receipt_ns;
+        nq_quiet=nq_receipt_ns=0;
+        physical_wait=atomic_exchange_explicit(&nq_fence_ns, 0, memory_order_relaxed);
+    }
 #endif
     for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
         if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
@@ -712,6 +758,8 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     }
     running.bytes += nq_cmd_current.bytes;
     running.hits += nq_cmd_current.hits;
+    running.pooled += nq_cmd_current.pooled;
+    running.jumps += nq_cmd_current.jumps;
     running.fresh += nq_cmd_current.fresh;
     running.reallocs += nq_cmd_current.reallocs;
     running.reserve_ns += nq_cmd_current.reserve_ns;
@@ -731,6 +779,11 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             (unsigned long long)frame, nq_reuse_cmd, (unsigned long long)commands.hits,
             (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
             commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
+        // Wait wall times across callers for nonzero nvn_sync_wait only.
+        // They can overlap. Pooled is part of hits, jumps part of pooled.
+        LOG("[perf] cmd_producer frame=%llu enabled=%d pooled=%llu jumps=%llu quiet=%llu receipt_ms=%.3f fence_ms=%.3f",
+            (unsigned long long)frame, nq_producer, (unsigned long long)commands.pooled,
+            (unsigned long long)commands.jumps, (unsigned long long)quiet, receipt*1e-6, physical_wait*1e-6);
     }
 #endif
 }
@@ -753,7 +806,9 @@ void nvn_queue_present_release(uint64_t ticket) {
 }
 void nvn_queue_present_wait(uint64_t ticket) {
     if(!ticket) return; nq_receipt *r=(nq_receipt *)(uintptr_t)ticket;
-    pthread_mutex_lock(&nq_mu); while(!r->published) pthread_cond_wait(&nq_cv,&nq_mu); uint64_t physical=r->present; pthread_mutex_unlock(&nq_mu);
+    pthread_mutex_lock(&nq_mu);
+    while(!r->published) nq_wait_client(UINT64_MAX);
+    uint64_t physical=r->present; pthread_mutex_unlock(&nq_mu);
     if(physical) mtl_present_wait(physical);
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
@@ -761,18 +816,30 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
     if(p->tail) nq_set_sync(s,p->tail); else { if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence); s->fenced=1; s->fence=p->physical; }
     // Binding an already published tail (or an idle queue) can itself
     // satisfy a client waiting for this sync. No future publish is owed.
-    if(!p->tail || p->tail->published) pthread_cond_broadcast(&nq_cv);
+    if(!p->tail || p->tail->published) nq_wake_clients();
     pthread_mutex_unlock(&nq_mu);
 }
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
     while(!nq_sync_encoded(s,&fence)) {
-        uint64_t elapsed=now_ns()-start; if(timeout!=UINT64_MAX && elapsed>=timeout) { pthread_mutex_unlock(&nq_mu); return 0; }
-        if(timeout==UINT64_MAX) pthread_cond_wait(&nq_cv,&nq_mu);
-        else { uint64_t left=timeout-elapsed; struct timespec ts={(time_t)(left/1000000000ull),(long)(left%1000000000ull)}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts); }
+        uint64_t elapsed=now_ns()-start;
+        if(timeout!=UINT64_MAX && elapsed>=timeout) {
+#if DM_ANDROID
+            if (timeout) nq_receipt_ns+=elapsed;
+#endif
+            pthread_mutex_unlock(&nq_mu); return 0;
+        }
+        nq_wait_client(timeout==UINT64_MAX ? timeout : timeout-elapsed);
     }
+#if DM_ANDROID
+    if (timeout) nq_receipt_ns+=now_ns()-start;
+#endif
     pthread_mutex_unlock(&nq_mu); uint64_t elapsed=now_ns()-start;
-    return mtl_wait(fence,timeout==UINT64_MAX?timeout:elapsed>=timeout?0:timeout-elapsed);
+    int ok=mtl_wait(fence,timeout==UINT64_MAX?timeout:elapsed>=timeout?0:timeout-elapsed);
+#if DM_ANDROID
+    if (timeout) atomic_fetch_add_explicit(&nq_fence_ns, now_ns()-(start+elapsed), memory_order_relaxed);
+#endif
+    return ok;
 }
 void nvn_queue_wait_sync(queue_t *q,const sync_t *s) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue wait allocation failed"); j->receipt=nq_new();

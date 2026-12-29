@@ -18,10 +18,21 @@ typedef struct {
 } up_bc;
 enum { UP_MIP_LIMIT = 16, UP_SERIAL_BYTES = 512 * 1024,
        UP_CHAIN_MIN = 192 * 1024, UP_CHAIN_MAX = 768 * 1024 };
+// One group contains complete layers, packed mip-major, in its own slice.
+// The caller owns the mappings until the GPU finishes with all the groups.
+enum { UP_GROUP_MAX = 4 };
+typedef struct {
+    uint8_t *dst;
+    size_t bytes;
+    uint32_t first, count;
+} up_layer_group;
+
 typedef struct {
     nvn_row_layout rows[UP_MIP_LIMIT];
     size_t offset[UP_MIP_LIMIT], stride[UP_MIP_LIMIT];
     uint32_t levels, layers;
+    size_t src_stride;
+    const up_layer_group *group;
 } up_array_plan;
 
 typedef struct {
@@ -307,9 +318,16 @@ static int up_array_take(up_stripes *j, uint64_t *copied) {
         uint32_t end = p->layers - first > j->step ? first + j->step : p->layers;
         for (uint32_t y = first; y < end; y++) {
             const uint8_t *src = (const uint8_t *)j->src + y * j->src_stride;
+            const up_layer_group *g = p->group;
+            if (g) while (y >= g->first + g->count) ++g;
+            size_t base = 0;
             for (uint32_t l = 0; l < p->levels; l++) {
                 const nvn_row_layout *r = &p->rows[l];
-                uint8_t *dst = (uint8_t *)j->dst + p->offset[l] + y * p->stride[l];
+                uint8_t *dst;
+                if (g) {
+                    dst = g->dst + base + (y - g->first) * p->stride[l];
+                    base += g->count * p->stride[l];
+                } else dst = (uint8_t *)j->dst + p->offset[l] + y * p->stride[l];
                 if (nvn_deswizzle_rows(r, src, dst, r->row_bytes, 0, r->rows)) return -1;
                 if (copied) *copied += p->stride[l];
             }
@@ -420,8 +438,8 @@ static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *st
 // Compact arrays group adjacent layers. Bigger layers get a ticket each.
 // A single 2D chain splits rows. Validate every stride and destination before
 // publishing work. Unsupported layouts retain the existing per-mip path.
-static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
-                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats) {
+static int up_plan_array(const nvn_texdesc *d, uint32_t layers, size_t storage, size_t total,
+                         int enabled, int extend, up_strip_stats *stats, up_array_plan *out) {
     if (!enabled || !nvn_gob_switch2 || !d->width || !d->height || (d->flags & 0x50) ||
         d->levels < 2 || d->levels > UP_MIP_LIMIT)
         return 0;
@@ -446,11 +464,35 @@ static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src
         offset += p.stride[l] * layers;
     }
     if (offset != total) return 0;
-    up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)t.layer_size, .array=&p};
+    p.src_stride = (size_t)t.layer_size;
+    *out = p;
+    return 1;
+}
+
+// Validate the entire partition before a worker can access any of it.
+static int up_group_array(up_array_plan *p, const up_layer_group *g, unsigned count, size_t total) {
+    if (!g || !count || count > UP_GROUP_MAX || p->layers < 2 || !total || total % p->layers) return 0;
+    size_t per = total / p->layers;
+    uint32_t next = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!g[i].dst || !g[i].count || g[i].first != next || g[i].count > p->layers - next ||
+            g[i].bytes != per * g[i].count) return 0;
+        next += g[i].count;
+    }
+    if (next != p->layers || !p->levels || p->levels > UP_MIP_LIMIT) return 0;
+    unsigned last = p->levels - 1;
+    if (p->offset[last] > total || p->stride[last] * p->layers != total - p->offset[last]) return 0;
+    p->group = g;
+    return 1;
+}
+
+static int up_dispatch_array(const up_array_plan *plan, const void *src, void *dst, size_t total, up_strip_stats *stats) {
+    uint32_t layers = plan->layers;
+    up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)plan->src_stride, .array=plan};
     if (layers == 1) {
-        if (p.rows[0].row_bytes < 64 || p.stride[0] >= UP_SERIAL_BYTES) return 0;
-        job.step = 8 * (1 + (48 * 1024 - 1) / 8 / p.rows[0].row_bytes);
-        job.count = 2 + (p.rows[0].rows - 1) / job.step;
+        if (plan->rows[0].row_bytes < 64 || plan->stride[0] >= UP_SERIAL_BYTES) return 0;
+        job.step = 8 * (1 + (48 * 1024 - 1) / 8 / plan->rows[0].row_bytes);
+        job.count = 2 + (plan->rows[0].rows - 1) / job.step;
         if (job.count < 4) return 0;
         if (up_strip_dispatch(&job, total, stats)) return -1;
         stats->single_jobs++;
@@ -458,8 +500,8 @@ static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src
         stats->single_helper_bytes += job.helper_bytes;
         return 1;
     }
-    int wide = t.layer_size > (128u << 10);
-    job.step = wide ? 1 : (uint32_t)((128u << 10) / t.layer_size);
+    int wide = plan->src_stride > (128u << 10);
+    job.step = wide ? 1 : (uint32_t)((128u << 10) / plan->src_stride);
     job.count = 1 + (layers - 1) / job.step;
     if (job.count < 8) return 0;
     if (up_strip_dispatch(&job, total, stats)) return -1;
@@ -467,6 +509,13 @@ static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src
     stats->array_jobs++;
     stats->array_bytes += total;
     return 1;
+}
+
+static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
+                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats) {
+    up_array_plan plan;
+    if (!up_plan_array(d, layers, storage, total, enabled, extend, stats, &plan)) return 0;
+    return up_dispatch_array(&plan, src, dst, total, stats);
 }
 
 static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats) {

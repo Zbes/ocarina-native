@@ -815,7 +815,7 @@ static struct display_samples {
 } scan;
 static fg_tracker reports;
 static uint64_t fg_epoch;
-static int g_fg_guard, g_fg_relock, g_fg_spacing;
+static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -1230,6 +1230,7 @@ static void fg_reset(void) {
     fg_state.candidate_w=fg_state.candidate_h=0;
     fg_state.start=fg_state.resume_at=0;
     fg_state.spacing_mid=fg_state.mid_done=0;
+    reports.wake_at=reports.margin_ns=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
 // After the previous submission's fence, before taking the replay lock.
@@ -1356,6 +1357,7 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     fg_state.spacing_mid=g_fg_spacing && timed && fg_state.grid.refresh &&
                          !atomic_load(&g_vs_lead) ? fr.show_at : 0;
     fg_state.mid_done=0;
+    reports.wake_at=0;
     fr.show_at=timed ? fg_state.slot.target : 0;
     fg_state.real=fr;
     fg_state.refused=0;
@@ -1450,6 +1452,11 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         LOG("[perf] fg_spacing samples=%u late_ready=%u tight_pairs=%u spaced=%u capped=%u delay_ms=%.3f",
             c->samples,c->late_ready,c->tight_pairs,c->spaced,c->capped,
             c->spaced ? c->delay_ns*1e-6/c->spaced : 0.0);
+        LOG("[perf] fg_margin samples=%u shaved=%u shifted=%u wake_ms=%.3f prep_ms=%.3f budget_ms=%.3f",
+            c->margin_n,c->shaved,c->shifted,
+            c->margin_n ? c->wake_ns*1e-6/c->margin_n : 0.0,
+            c->margin_n ? c->prep_ns*1e-6/c->margin_n : 0.0,
+            g_fg_margin ? fg_margin_ns(&reports)*1e-6 : 0.0);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1503,7 +1510,7 @@ static int frame_draw(void) {
         if (fg_state.spacing_mid) {
             fg_state.slot.acquire=fg_space_real(&reports,fg_state.slot.acquire,
                 fg_state.mid_done ? fg_state.mid_done : ready,ready,
-                fg_state.spacing_mid,fg_state.slot.target,fg_state.grid.refresh);
+                fg_state.spacing_mid,fg_state.slot.target,fg_state.grid.refresh,g_fg_margin);
             fg_state.spacing_mid=0;
         }
         if (ready<fg_state.slot.acquire) return 1;
@@ -1612,7 +1619,11 @@ static int frame_draw(void) {
         reports.count.rebased+=requested!=fr.show_at;
     } else if (extra && vkb()->has_display_timing) {
         uint64_t requested=fr.show_at;
-        fr.show_at=fg_grid_real(&fg_state.grid,requested,mono_ns());
+        uint64_t prepared=mono_ns();
+        fr.show_at=fg_grid_real(&fg_state.grid,requested,prepared);
+        // A refused swap image is a retry, not a late looper wake.
+        if (reports.wake_at && !fg_state.refused)
+            fg_margin_sample(&reports,ready,prepared,requested!=fr.show_at);
         reports.count.adjusted+=requested!=fr.show_at;
     } else fg_state.grid=(fg_grid){0};
     uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
@@ -2065,6 +2076,8 @@ void android_main(struct android_app *app) {
     g_fg_relock=!getenv("DM_VK_SAFE") && (!relock_fg || strcmp(relock_fg,"0"));
     const char *spacing_fg=getenv("DM_VK_FG_SPACING");
     g_fg_spacing=g_fg_guard && (!spacing_fg || strcmp(spacing_fg,"0"));
+    const char *margin_fg=getenv("DM_VK_FG_MARGIN");
+    g_fg_margin=g_fg_spacing && (!margin_fg || strcmp(margin_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);

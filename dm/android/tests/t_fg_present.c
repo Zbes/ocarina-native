@@ -62,15 +62,15 @@ static void check_spacing(void) {
     const uint64_t vs=h.latest, mid=vs+r/2, target=mid+2*r;
     // Early finish, late finish, pressure capped at one refresh, delayed
     // wake, original already due, non-120 panel and no fresh feedback.
-    assert(fg_space_real(&h,mid,vs,vs,mid,target,r)==vs+r);
-    assert(fg_space_real(&h,mid,vs+r,vs+r,mid,target,r)==vs+2*r);
-    assert(fg_space_real(&h,mid,vs+7*r/8,vs+7*r/8,mid,target,r)==vs+7*r/8+r);
-    assert(fg_space_real(&h,mid,vs,vs+r+1,mid,target,r)==mid);
-    assert(fg_space_real(&h,mid,target,target,mid,target,r)==mid);
-    assert(fg_space_real(&h,mid,vs,vs,mid,target,2*r)==mid);
-    assert(fg_space_real(&h,mid,vs,vs,mid,target+1,r)==mid);
+    assert(fg_space_real(&h,mid,vs,vs,mid,target,r,0)==vs+r);
+    assert(fg_space_real(&h,mid,vs+r,vs+r,mid,target,r,0)==vs+2*r);
+    assert(fg_space_real(&h,mid,vs+7*r/8,vs+7*r/8,mid,target,r,0)==vs+7*r/8+r);
+    assert(fg_space_real(&h,mid,vs,vs+r+1,mid,target,r,0)==mid);
+    assert(fg_space_real(&h,mid,target,target,mid,target,r,0)==mid);
+    assert(fg_space_real(&h,mid,vs,vs,mid,target,2*r,0)==mid);
+    assert(fg_space_real(&h,mid,vs,vs,mid,target+1,r,0)==mid);
     assert(h.count.spaced==3 && h.count.capped==1 && h.count.late_ready==3);
-    assert(fg_space_real(&h,mid,vs+20*r,vs+20*r,mid+20*r,target+20*r,r)==mid);
+    assert(fg_space_real(&h,mid,vs+20*r,vs+20*r,mid+20*r,target+20*r,r,0)==mid);
     for (uint32_t n=16;n<40;n++) {
         uint64_t at=t+4*n*r;
         fg_track_submit(&h,2*n,FG_MID,at);
@@ -79,13 +79,63 @@ static void check_spacing(void) {
         fg_track_report(&h,2*n+1,at+2*r+r/2,r);
     }
     assert(!h.spacing && !h.count.mid_pending);
-    assert(fg_space_real(&h,h.latest,h.latest,h.latest,h.latest+r/2,h.latest+5*r/2,r)==h.latest);
+    assert(fg_space_real(&h,h.latest,h.latest,h.latest,h.latest+r/2,h.latest+5*r/2,r,0)==h.latest);
     fg_relock(&h);
     assert(!h.spacing && !h.latest && h.count.spaced==3);
     puts("PASS: GPU completion and scanout phase spacing, no unbounded delay");
 }
 
+static void check_margin(void) {
+    const uint64_t r=8333332, vs=1000000000, mid=vs+r/2, target=mid+2*r;
+    fg_tracker h={.latest=vs,.spacing=1};
+    fg_grid grid={.refresh=r};
+    uint64_t done=vs+r;
+    // A late midpoint's latch can coincide with the old acquisition cap.
+    // Even a small prepare cost then forced the original to the next latch.
+    uint64_t old=fg_space_real(&h,mid,done,done,mid,target,r,0);
+    assert(old==target-r/2 && !h.wake_at);
+    assert(fg_grid_real(&grid,target,old+1)==target+r);
+    uint64_t at=fg_space_real(&h,mid,done,done,mid,target,r,1);
+    assert(at==old-FG_MARGIN_MIN && h.wake_at==at && h.count.shaved==1);
+    assert(fg_grid_real(&grid,target,at+980000)==target);
+    fg_margin_sample(&h,at+670000,at+980000,0);
+    assert(h.count.margin_n==1 && h.count.wake_ns==670000 && h.count.prep_ns==310000);
+    assert(!h.wake_at && fg_margin_ns(&h)==FG_MARGIN_MIN);
+    fg_margin_sample(&h,at+670000,at+980000,1);
+    assert(h.count.margin_n==1); // No second sample from a retry.
+    at=fg_space_real(&h,mid,done,done,mid,target,r,1);
+    assert(fg_grid_real(&grid,target,at+1300000)==target+r);
+    fg_margin_sample(&h,at+950000,at+1300000,1);
+    assert(h.count.shifted==1 && fg_margin_ns(&h)==1500000);
+    at=fg_space_real(&h,mid,done,done,mid,target,r,1);
+    assert(at==old-1500000);
+    fg_margin_sample(&h,at+9000000,at+9800000,1);
+    assert(fg_margin_ns(&h)==FG_MARGIN_MAX);
+    // Never pull an early latch forward or delay a pair already out of room.
+    assert(fg_space_real(&h,mid,vs,vs,mid,target,r,1)==vs+r);
+    assert(fg_space_real(&h,mid,done,old-1,mid,target,r,1)==mid && !h.wake_at);
+    assert(fg_space_real(&h,mid,done,done,mid,target,2*r,1)==mid);
+    assert(fg_space_real(&h,mid,done,done,mid,target,r,0)==old && !h.wake_at);
+    for (unsigned i=0;i<6000;i++) {
+        uint64_t prev=fg_margin_ns(&h);
+        at=fg_space_real(&h,mid,done,done,mid,target,r,1);
+        assert(at==old-prev && at>done && at<=done+r);
+        uint64_t ready=at+(i%1001)*1000;
+        assert(fg_grid_real(&grid,target,ready+240000)==target);
+        fg_margin_sample(&h,ready,ready+240000,0);
+        assert(fg_margin_ns(&h)>=FG_MARGIN_MIN && fg_margin_ns(&h)<=FG_MARGIN_MAX);
+        if (!i) assert(fg_margin_ns(&h)<prev);
+    }
+    assert(h.count.margin_n==6003 && h.count.shifted==2);
+    assert(fg_margin_ns(&h)<1500000);
+    fg_space_real(&h,mid,done,done,mid,target,r,1);
+    fg_relock(&h);
+    assert(!h.wake_at && !h.margin_ns && h.count.margin_n==6003);
+    puts("PASS: adaptive original margin, wake and prepare costs, recovery and rollback");
+}
+
 int main(void) {
+    check_margin();
     check_spacing();
     check_delivery();
     const uint64_t r=8333333, t=1000000000;

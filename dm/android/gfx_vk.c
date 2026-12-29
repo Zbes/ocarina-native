@@ -834,7 +834,8 @@ static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full, g_sp_
 #include "staging_fit.h"
 static int g_sp_reuse;
 static unsigned g_sp_grace; // under g_sp_mu
-static int g_sp_reserve_on;
+static int g_sp_reserve_on, g_sp_wide_on;
+static struct { uint64_t arrays, parts, reused, bytes, regions, saved; } g_wide_uploads;
 static _Atomic int g_sp_pressure; // published by replay, sampled only at a trim
 static sp_reserve g_sp_reserve; // under g_sp_mu
 enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
@@ -847,6 +848,8 @@ static int stg_pool_on(void) {
         g_sp_reuse = g_sp_on && !getenv("DM_VK_SAFE") && !(e && *e == '0');
         e = getenv("DM_VK_STG_RESERVE");
         g_sp_reserve_on = g_sp_reuse && !(e && *e == '0');
+        e = getenv("DM_VK_UPLOAD_GROUPS");
+        g_sp_wide_on = g_sp_reuse && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
         else LOG("[vk] DM_VK_STG_POOL=0: a staging buffer per request"); }
     return g_sp_on;
@@ -858,7 +861,7 @@ static VkDeviceSize stg_align(int texel) {   // a slice's offset alignment: lcm 
     VkDeviceSize t = texel > 0 ? (VkDeviceSize)texel : 1;
     return base / sp_gcd(base, t) * t;   // base is a multiple of 4: lcm(base, t) is a multiple of lcm(t, 4)
 }
-static stg_t *sp_block(sp_trace *trace) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
+static stg_t *sp_block(sp_trace *trace, int idle_only) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
     stg_t b; int got = 0, make = 0;
     uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&g_sp_mu);
@@ -867,9 +870,9 @@ static stg_t *sp_block(sp_trace *trace) {   // a block for the current chunk: fr
         if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree;
         if (g_sp_reserve_on) sp_borrow(&g_sp_reserve, (unsigned)g_sp_nfree);
     }
-    else if (g_sp_nblk < SP_NBLK) { g_sp_nblk++; make = 1; }
+    else if (!idle_only && g_sp_nblk < SP_NBLK) { g_sp_nblk++; make = 1; }
     pthread_mutex_unlock(&g_sp_mu);
-    if (trace) trace->pool_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+    if (trace) trace->pool_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
     if (make) {
         t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         got = stg_new(&b, SP_BLOCK);
@@ -903,7 +906,7 @@ static stg_sl stg_take_traced(VkDeviceSize n, int texel, sp_trace *trace) {
         else {
             uint64_t o = 0;
             int slot = sp_pick_tail(C->sb, C->nsb, n, stg_align(texel), g_sp_reuse, &o);
-            stg_t *k = slot >= 0 ? &C->sb[slot] : sp_block(trace);
+            stg_t *k = slot >= 0 ? &C->sb[slot] : sp_block(trace, 0);
             if (trace && slot >= 0 && slot + 1 < C->nsb) trace->path = SP_TAIL;
             if (k) { k->used = o + n; g_sp_slices++; s.b = k->b; s.off = o; s.p = k->p + o; s.st = SP_ST + (int)(k - C->sb); return s; }
             g_sp_full++;
@@ -2236,7 +2239,10 @@ static _Atomic unsigned g_lead_wide_init;
 static unsigned g_lead_early, g_lead_bursts, g_lead_wide_replay;
 static _Atomic int g_cold_enabled;
 static _Atomic unsigned g_cold_init, g_cold_replay, g_cold_matches, g_cold_busy, g_cold_kib;
-static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, int cold);
+static _Atomic int g_reload_enabled, g_reload_pressure;
+static _Atomic uint64_t g_reload_init, g_reload_replay, g_reload_until;
+static _Atomic unsigned g_reload_eligible, g_reload_budget_skip, g_reload_span_skip, g_reload_widened, g_reload_kib;
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
 
 static int up_tex_cold(const tex_t *t) {
     return t && t->d.target == 4 && t->has_layout && t->d.samples <= 1 &&
@@ -2254,10 +2260,45 @@ static int up_replay_ticket(uint64_t frame, int cold) {
     g_hint_budget.attempts = b.attempts;
     return 1;
 }
+// Keep file advice on the existing nonblocking path. The two dedicated
+// counters cannot be exhausted by regular hints or by each other.
+static int up_prepare_file(const tex_t *t, up_file_hint *h, uint64_t frame,
+                           int cold, int init, uint64_t until) {
+    int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
+    unsigned priority = cold ? up_reload_width(t->L.size,
+        atomic_load_explicit(&g_reload_enabled, memory_order_relaxed),
+        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed), wide, frame,
+        atomic_load_explicit(&g_reload_until, memory_order_relaxed)) : 0;
+    if (priority) {
+        atomic_fetch_add(&g_reload_eligible, 1);
+        if (!up_reload_ticket(init ? &g_reload_init : &g_reload_replay, frame)) {
+            atomic_fetch_add(&g_reload_budget_skip, 1);
+            return 0;
+        }
+    } else if (!(init ? up_ahead_ticket(&g_ahead_next, frame, until) : up_replay_ticket(frame, cold))) {
+        return 0;
+    }
+    if (init) atomic_fetch_add(&g_ahead_attempts, 1);
+    else g_hint_attempts++;
+    if (!up_file_advice(t, h, wide, priority ? priority : (cold ? 2u : 0u))) {
+        if (priority) atomic_fetch_add(&g_reload_span_skip, 1);
+        return 0;
+    }
+    // Two ordinary tickets must belong to the same present. Priority
+    // ranges have their own size bound and charge just their own lane.
+    if (!priority && h->bytes > UP_HINT_LIMIT &&
+        !(init ? up_ahead_ticket(&g_ahead_next, frame, until) : up_replay_ticket(frame, cold)))
+        h->bytes = UP_HINT_LIMIT;
+    return 1;
+}
 static void up_cold_result(int result, int init, size_t bytes) {
     if (result == UP_HINT_SENT) {
         atomic_fetch_add(init ? &g_cold_init : &g_cold_replay, 1);
         atomic_fetch_add(&g_cold_kib, (unsigned)(bytes >> 10));
+        if (bytes > 2u * UP_HINT_LIMIT) {
+            atomic_fetch_add(&g_reload_widened, 1);
+            atomic_fetch_add(&g_reload_kib, (unsigned)(bytes >> 10));
+        }
     } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_cold_matches, 1);
     else atomic_fetch_add(&g_cold_busy, 1);
 }
@@ -2274,6 +2315,11 @@ static void upload_stat(void) {
         (unsigned long long)g_sp_uploads.count[SP_PRIVATE], g_sp_uploads.chunk_ns / 1e6,
         g_sp_uploads.pool_ns / 1e6, g_sp_uploads.alloc_ns / 1e6);
     memset(&g_sp_uploads, 0, sizeof g_sp_uploads);
+    LOG("[perf] upload_groups arrays=%llu parts=%llu reused_kib=%llu total_kib=%llu regions=%llu saved=%llu",
+        (unsigned long long)g_wide_uploads.arrays, (unsigned long long)g_wide_uploads.parts,
+        (unsigned long long)(g_wide_uploads.reused >> 10), (unsigned long long)(g_wide_uploads.bytes >> 10),
+        (unsigned long long)g_wide_uploads.regions, (unsigned long long)g_wide_uploads.saved);
+    memset(&g_wide_uploads, 0, sizeof g_wide_uploads);
     pthread_mutex_lock(&g_sp_mu);
     sp_reserve sr = g_sp_reserve;
     int blocks = g_sp_nblk, unused = g_sp_nfree;
@@ -2312,6 +2358,10 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_init, 0), atomic_exchange(&g_cold_replay, 0),
         atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
         atomic_exchange(&g_cold_kib, 0));
+    LOG("[perf] tex_reload eligible=%u budget_skip=%u span_skip=%u widened=%u kib=%u pressure=%d",
+        atomic_exchange(&g_reload_eligible, 0), atomic_exchange(&g_reload_budget_skip, 0),
+        atomic_exchange(&g_reload_span_skip, 0), atomic_exchange(&g_reload_widened, 0),
+        atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
     g_hint_faults = g_hint_attempts = g_hint_queued = 0;
@@ -2404,6 +2454,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                         if (until) {
                             if (now >= atomic_load_explicit(&g_lead_until, memory_order_relaxed)) g_lead_bursts++;
                             atomic_store_explicit(&g_lead_until, until, memory_order_relaxed);
+                            if (major >= 4 && t->L.size >= UP_RELOAD_MIN && up_tex_cold(t))
+                                atomic_store_explicit(&g_reload_until, until, memory_order_relaxed);
                         }
                     }
                     if (g_ahead_enabled) atomic_store(&g_ahead_until, now + 240);
@@ -2460,6 +2512,8 @@ static void tex_willneed(const tex_t *t) {
         const char *lead = getenv("DM_VK_TEX_LEAD");
         g_lead_enabled = mode == 2 && (!lead || strcmp(lead, "0"));
         const char *cold = getenv("DM_VK_TEX_COLD");
+        const char *reload = getenv("DM_VK_TEX_RELOAD");
+        atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
                               (!cold || strcmp(cold, "0")), memory_order_relaxed);
         if (mode == 1) LOG("[vk] DM_VK_TEX_WILLNEED=1: a texture's storage is read ahead before its first upload");
@@ -2473,12 +2527,8 @@ static void tex_willneed(const tex_t *t) {
         if (t->L.size < UP_HINT_MIN || !t->pool || is_linear(t) ||
             t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
         int cold = up_tex_cold(t);
-        if (!up_replay_ticket(frame, cold)) return;
         up_file_hint h = {0};
-        g_hint_attempts++;
-        int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
-        if (!up_file_advice(t, &h, wide, cold)) return;
-        if (h.bytes > UP_HINT_LIMIT && !up_replay_ticket(frame, cold)) h.bytes = UP_HINT_LIMIT;
+        if (!up_prepare_file(t, &h, frame, cold, 0, 0)) return;
         int result = g_ahead_enabled ? up_hint_submit(h, frame, 0) : up_hint_offer(h);
         if (cold) up_cold_result(result, 0, h.bytes);
         if (result == UP_HINT_SENT) {
@@ -2520,6 +2570,90 @@ static void up_view_(const vtex *v, const tex_t *t) {
     if (seq) { g_vsite[2][1]++; seq_wait(seq); return; }
     g_up_free++;
 }
+// Only completed, already mapped pool blocks may replace the front of a
+// large upload. Other slices in this chunk keep their indices. Reserve all
+// destinations before cb() can trigger a nested linear write-back.
+typedef struct {
+    up_array_plan plan;
+    up_layer_group group[UP_GROUP_MAX];
+    stg_sl slice[UP_GROUP_MAX];
+    unsigned count;
+    size_t reused;
+} up_wide;
+static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total,
+                         int bpb, int bw, int bh, up_timing *times) {
+    if (!g_sp_wide_on || !upload_batch_on() || !upload_array_on() || !upload_chain_on() ||
+        v->conv || v->rbx || v->sparse || is_linear(t) || v->type != VK_IMAGE_TYPE_2D ||
+        v->aspect != VK_IMAGE_ASPECT_COLOR_BIT || v->w != t->d.width || v->h != t->d.height ||
+        v->levels != t->d.levels || v->layers < 64 || bpb < 4 || bpb % 4 || bw <= 0 || bh <= 0 ||
+        !up_plan_array(&t->d, v->layers, t->L.size, total, 1, 1, &times->strips, &w->plan))
+        return 0;
+    // A packed Vulkan layer must have exactly the same size as the
+    // deswizzler's output. Keep conversions and unusual layouts unchanged.
+    for (unsigned l = 0; l < w->plan.levels; ++l) {
+        size_t width = v->w >> l ? v->w >> l : 1, height = v->h >> l ? v->h >> l : 1;
+        if (w->plan.rows[l].row_bytes != ((width + bw - 1) / bw) * bpb ||
+            w->plan.rows[l].rows != (height + bh - 1) / bh) return 0;
+    }
+    size_t per = total / v->layers;
+    if (!per || total % v->layers || per > SP_BLOCK || total > SP_KEEP) return 0;
+    if (!C && !cur()) return -1;
+    w->count = 0;
+    w->reused = 0;
+    uint32_t first = 0;
+    if (!atomic_load_explicit(&g_sp_pressure, memory_order_relaxed)) {
+        while (w->count + 1 < UP_GROUP_MAX && total - w->reused > SP_BLOCK) {
+            stg_t *k = sp_block(&times->stage, 1);
+            if (!k) break;
+            unsigned n = (unsigned)(SP_BLOCK / per);
+            k->used = n * per;
+            unsigned i = w->count++;
+            w->slice[i] = (stg_sl){.b=k->b, .p=k->p, .st=SP_ST+(int)(k-C->sb)};
+            w->group[i] = (up_layer_group){k->p, n*per, first, n};
+            w->reused += n*per;
+            first += n;
+            ++g_sp_slices;
+        }
+    }
+    // A single ordinary allocation covers any suffix, including the
+    // entire array when there was no free block. A small suffix fits in
+    // the usual pool, including the tail of an earlier slice.
+    unsigned i = w->count++;
+    size_t rem = total - w->reused;
+    w->slice[i] = stg_take_traced(rem, bpb, &times->stage);
+    if (!w->slice[i].p) return -1;
+    w->group[i] = (up_layer_group){w->slice[i].p, rem, first, v->layers-first};
+    if (w->slice[i].st >= SP_ST && times->stage.path != SP_NEW) w->reused += rem;
+    return up_group_array(&w->plan, w->group, w->count, total) ? 1 : -1;
+}
+
+// Existing workers consume one shared set of layer tickets. Each slice
+// is mip-major, so one region describes all its layers at a mip level.
+static int up_wide_copy(up_wide *w, const vtex *v, const uint8_t *src, size_t total,
+                        VkCommandBuffer c, up_regions *copies, up_timing *times) {
+    if (up_dispatch_array(&w->plan, src, NULL, total, &times->strips) != 1) return 0;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    for (unsigned i = 0; i < w->count; ++i) {
+        const up_layer_group *g = &w->group[i];
+        VkDeviceSize off = w->slice[i].off;
+        for (unsigned l = 0; l < w->plan.levels; ++l) {
+            uint32_t width = v->w >> l ? v->w >> l : 1, height = v->h >> l ? v->h >> l : 1;
+            VkBufferImageCopy r = up_layer_region(off, l, g->first, g->count, width, height);
+            up_regions_add(copies, c, w->slice[i].b, v->img, &r);
+            off += w->plan.stride[l] * g->count;
+            ++times->regions;
+        }
+        up_regions_flush(copies, c, w->slice[i].b, v->img);
+    }
+    times->record += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+    ++g_wide_uploads.arrays;
+    g_wide_uploads.parts += w->count;
+    g_wide_uploads.reused += w->reused;
+    g_wide_uploads.bytes += total;
+    g_wide_uploads.regions += times->regions;
+    g_wide_uploads.saved += (v->layers - w->count) * w->plan.levels;
+    return 1;
+}
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     up_view(v, t);
     times->view_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -2544,7 +2678,12 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         total += pitch * rows * z * v->layers;
     }
     uint64_t stage_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    stg_sl s = stg_take_traced(total, v->conv ? v->px : bpb, &times->stage); if (!s.p) { free(sp); return 0; }
+    up_wide wide;
+    int grouped = total > SP_MAXREQ && v->layers >= 64
+        ? up_wide_stage(&wide, v, t, total, bpb, bw, bh, times) : 0;
+    if (grouped < 0) { free(sp); return 0; }
+    stg_sl s = grouped ? wide.slice[wide.count-1] : stg_take_traced(total, v->conv ? v->px : bpb, &times->stage);
+    if (!s.p) { free(sp); return 0; }
     times->staging = clock_gettime_nsec_np(CLOCK_MONOTONIC) - stage_start;
     times->pooled = s.st >= SP_ST;
     VkCommandBuffer c = cb(); if (!c) { free(sp); return 0; }   // may end an open pass: lin_writeback takes staging too (s stays valid: stg_take)
@@ -2561,6 +2700,14 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     times->sampled = probe && !getrusage(RUSAGE_THREAD, &times->before_copy);
     if (!detail && times->sampled) g_watch_stats.probes++;
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (grouped) {
+        if (!up_wide_copy(&wide, v, src, total, c, &copies, times)) {
+            RED_ONCE(21, "grouped upload failed format %#x target %d", t->d.format, t->d.target);
+            free(sp); return 0;
+        }
+        s = wide.slice[0];   // diagnostics refer to the first bytes
+        goto upload_recorded;
+    }
     int array_batch = 0;
     if ((v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
         !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
@@ -2621,6 +2768,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
             off += out;
         }
     }
+upload_recorded:;
     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     up_regions_flush(&copies, c, s.b, v->img);
     times->calls = copies.calls;
@@ -2908,19 +3056,13 @@ void vt_drop_pool(const void *pool) {
 void mtl_tex_init(const tex_t *t) {
     uint64_t until = atomic_load_explicit(&g_ahead_until, memory_order_relaxed);
     int cold = up_tex_cold(t);
-    if (cold) until = UINT64_MAX;   // local only, still uses the shared present's tickets
+    if (cold) until = UINT64_MAX;   // local only, no general fault window
     if (!until || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_HINT_MIN ||
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
-    if (!up_ahead_ticket(&g_ahead_next, frame, until)) return;
-    atomic_fetch_add(&g_ahead_attempts, 1);
     up_file_hint h = {0};
-    int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
-    if (!up_file_advice(t, &h, wide, cold)) return;
-    // Both tickets must belong to the same present, even if the
-    // initializer races another upload. Otherwise keep the first range.
-    if (h.bytes > UP_HINT_LIMIT && !up_ahead_ticket(&g_ahead_next, frame, until)) h.bytes = UP_HINT_LIMIT;
+    if (!up_prepare_file(t, &h, frame, cold, 1, until)) return;
     int result = up_hint_submit(h, frame, 1);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
@@ -3271,15 +3413,15 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
     atomic_fetch_add(&g_hint_ok, 1);
 }
 
-static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, int cold) {
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
     if (g_fb_fd >= 0 && g_fb) {
         for (uint32_t i = 0; i < g_fb_n; i++) {
             if (!up_hint_span(&g_fb[i], (uintptr_t)t->mem, t->L.size, (size_t)page, h)) continue;
-            if (wide || cold) {
+            if (wide || units) {
                 uint64_t start = g_fb[i].off + ((uintptr_t)t->mem - g_fb[i].lo);
-                h->bytes = cold ? up_lead_range(t->L.size, start, h->offset, (size_t)page, h->bytes)
+                h->bytes = units ? up_lead_pages(t->L.size, start, h->offset, (size_t)page, h->bytes, units)
                                 : up_lead_bytes(t->L.size, t->L.layer_size, start, h->offset, (size_t)page, h->bytes);
             }
             h->fd = g_fb_fd;
@@ -4059,7 +4201,8 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
     draw_window(atomic_load(&g_presents) + 1);
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
-    if (g_sp_reserve_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
+    atomic_store_explicit(&g_reload_pressure, g_mp_level != 0, memory_order_relaxed);
+    if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass
     ph_sweep();   // pipelines with scratch blocks no draw has bound for a while (gfx_vk_pheavy.inc)

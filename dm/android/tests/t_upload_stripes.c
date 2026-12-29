@@ -146,6 +146,42 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     assert(stats.burst_bytes <= stats.helper_bytes && stats.helper_bytes <= stats.bytes);
     if (exclusive) assert(stats.jobs == (fail_start ? 0u : 2u));
     if (fail_start || fail_burst) assert(!stats.burst_bytes);
+    if (wide) {
+        up_array_plan plan;
+        assert(up_plan_array(&d, t.layers, t.size, n, 1, 1, &stats, &plan));
+        up_layer_group g[UP_GROUP_MAX];
+        for (unsigned parts = 1; parts <= UP_GROUP_MAX; parts += 3) {
+            size_t per = n / t.layers;
+            for (unsigned i = 0; i < parts; ++i) {
+                unsigned y = t.layers * i / parts, end = t.layers * (i + 1) / parts;
+                g[i] = (up_layer_group){got + 31 + y * per, (end-y) * per, y, end-y};
+            }
+            assert(!up_group_array(&plan, g, 0, n));
+            assert(!up_group_array(&plan, g, UP_GROUP_MAX + 1, n));
+            ++g[parts-1].first;
+            assert(!up_group_array(&plan, g, parts, n));
+            --g[parts-1].first;
+            --g[0].bytes;
+            assert(!up_group_array(&plan, g, parts, n));
+            ++g[0].bytes;
+            assert(up_group_array(&plan, g, parts, n));
+            // Use distinct layer bytes so swapping layers cannot pass.
+            for (unsigned y = 0; y < t.layers; ++y)
+                memset(src + y * t.layer_size, (int)(y + parts), t.layer_size);
+            memset(got, 0xcd, n + 64);
+            size_t out = 0;
+            for (unsigned i = 0; i < parts; ++i)
+                for (unsigned l = 0; l < d.levels; ++l)
+                    for (unsigned y = 0; y < g[i].count; ++y) {
+                        assert(!nvn_deswizzle(&d, l, g[i].first+y, src, ref + 31 + out, rows[l].row_bytes));
+                        out += (size_t)rows[l].row_bytes * rows[l].rows;
+                    }
+            assert(out == n);
+            assert(up_dispatch_array(&plan, src, NULL, n, &stats) == 1);
+            assert(!memcmp(ref, got, n+64));
+        }
+        puts("PASS: grouped large arrays match serial reference across every mip and layer");
+    }
     free(src); free(ref); free(got);
 }
 

@@ -76,6 +76,8 @@ typedef struct {
     unsigned missed[FG_KINDS], deferred, mid_pending, mid_returned, relocks, stale;
     unsigned samples, late_ready, tight_pairs, spaced, capped;
     uint64_t delay_ns;
+    unsigned margin_n, shaved, shifted;
+    uint64_t wake_ns, prep_ns;
 } fg_counts;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
@@ -83,6 +85,7 @@ typedef struct {
     uint64_t latest;
     unsigned pairs, suspect, guarded, quiet, idle;
     unsigned tight, spacing, clean;
+    uint64_t margin_ns, wake_at;
 } fg_tracker;
 
 // Look eight submissions back. The matching original MUST have a valid
@@ -97,6 +100,7 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         if (t->idle < FG_RECORDS && ++t->idle == FG_RECORDS) {
             t->pairs = t->suspect = t->quiet = t->guarded = 0;
             t->tight = t->spacing = t->clean = 0;
+            t->margin_ns = 0;
         }
         return;
     }
@@ -138,13 +142,43 @@ static inline uint64_t fg_guard_acquire(fg_tracker *t, uint64_t now,
     return mid-now > r ? now+r : mid;
 }
 
+// fg_grid_real needs half a refresh *after* acquisition and recording.
+// The looper rounds its timeout up to whole milliseconds. Reserve another
+// 1.25-2.5 ms only at the deadline edge. Follow increased wake/preparation
+// costs immediately and decay the high-water mark gradually on clean pairs.
+enum { FG_MARGIN_MIN = 1250000, FG_MARGIN_MAX = 2500000 };
+static inline uint64_t fg_margin_ns(const fg_tracker *t) {
+    return t->margin_ns ? t->margin_ns : FG_MARGIN_MIN;
+}
+
+static inline void fg_margin_sample(fg_tracker *t, uint64_t ready, uint64_t prepared,
+                                     int adjusted) {
+    uint64_t wake = t->wake_at;
+    t->wake_at = 0;
+    if (!wake || ready < wake || prepared < ready) return;
+    ++t->count.margin_n;
+    t->count.shifted += !!adjusted;
+    t->count.wake_ns += ready-wake;
+    t->count.prep_ns += prepared-ready;
+    uint64_t old = fg_margin_ns(t);
+    uint64_t need = prepared-wake;
+    if (need >= FG_MARGIN_MAX) need = FG_MARGIN_MAX;
+    else need += 150000;
+    if (adjusted && need < old+250000) need = old+250000;
+    uint64_t floor = old - (old-FG_MARGIN_MIN+31)/32;
+    if (need < floor) need = floor;
+    t->margin_ns = need < FG_MARGIN_MAX ? need : FG_MARGIN_MAX;
+}
+
 // Called once per timed midpoint, after its existing fence. A deferral
 // measured only from submission can already have elapsed by this point.
 // Estimate the first reachable latch from the most recent actual scanout.
 // Keep a quarter-refresh for latching and half a refresh for the original.
 // No deadline or simulation time changes. Never carry a delay to a retry.
 static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t done,
-                                     uint64_t now, uint64_t mid, uint64_t target, uint64_t r) {
+                                     uint64_t now, uint64_t mid, uint64_t target, uint64_t r,
+                                     int margin) {
+    t->wake_at = 0;
     if (!mid || !done || done > now || r < 8150000 || r > 8500000 ||
         target <= mid || target-mid != 2*r) return acquire;
     ++t->count.samples;
@@ -159,6 +193,15 @@ static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t d
     uint64_t next = latch < limit ? latch : limit;
     uint64_t before = acquire > now ? acquire : now;
     if (next <= before) return acquire;
+    if (margin) {
+        uint64_t deadline = target-r/2-fg_margin_ns(t);
+        if (next > deadline) {
+            ++t->count.shaved;
+            if (deadline <= before) return acquire;
+            next = deadline;
+        }
+        t->wake_at = next;
+    }
     ++t->count.spaced;
     t->count.capped += next < latch;
     t->count.delay_ns += next-before;
