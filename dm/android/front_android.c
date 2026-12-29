@@ -815,7 +815,7 @@ static struct display_samples {
 } scan;
 static fg_tracker reports;
 static uint64_t fg_epoch;
-static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin;
+static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -845,6 +845,7 @@ static void vs_read(void) {   // the main thread, before a present
         again |= vs_fit(at);
         if (scan.last) {
             uint64_t gap=at-scan.last;
+            fg_count_gap(&reports.count,gap,period);
             scan.total+=gap;
             if (gap>scan.longest) scan.longest=gap;
             scan.slow+=gap>50000000ull; scan.gaps++;
@@ -1231,6 +1232,7 @@ static void fg_reset(void) {
     fg_state.start=fg_state.resume_at=0;
     fg_state.spacing_mid=fg_state.mid_done=0;
     reports.wake_at=reports.margin_ns=0;
+    reports.pressure=reports.reserve_ns=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
 // After the previous submission's fence, before taking the replay lock.
@@ -1457,6 +1459,19 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             c->margin_n ? c->wake_ns*1e-6/c->margin_n : 0.0,
             c->margin_n ? c->prep_ns*1e-6/c->margin_n : 0.0,
             g_fg_margin ? fg_margin_ns(&reports)*1e-6 : 0.0);
+        if (c->timed) {
+            double ms=1e-6/c->timed;
+            LOG("[perf] fg_timing samples=%u original_late=%u final_late=%u moved=%u "
+                "lock_ms=%.3f submit_ms=%.3f present_ms=%.3f original_slack_ms=%.3f "
+                "final_slack_ms=%.3f to_display_ms=%.3f",
+                c->timed,c->original_late,c->final_late,c->moved,
+                c->lock_ns*ms,c->submit_ns*ms,c->present_ns*ms,c->original_slack_ns*ms,
+                c->final_slack_ns*ms,c->to_display_ns*ms);
+        }
+        LOG("[perf] fg_cadence gap_1=%u gap_2=%u gap_3=%u gap_4plus=%u "
+            "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f",
+            c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
+            c->tight_late,c->trimmed,reports.reserve_ns*1e-6);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1610,6 +1625,8 @@ static int frame_draw(void) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_acq, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &g_cb,
                        .signalSemaphoreCount = 1, .pSignalSemaphores = &g_done[idx]};
     vs_read();
+    uint64_t original_target=extra ? fr.show_at : 0;
+    int train_slack=extra && g_fg_slack && reports.wake_at && !fg_state.refused;
     if (generated && vkb()->has_display_timing) {
         int dm_fps_fixed(void);
         uint64_t requested=fr.show_at;
@@ -1663,7 +1680,15 @@ static int frame_draw(void) {
         vk_driver_lost(submit);
     } else {
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-            if (pi.pNext) fg_track_submit(&reports,vid,generated ? FG_MID : extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
+            if (pi.pNext) {
+                fg_track_submit(&reports,vid,generated ? FG_MID : extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
+                if (extra) {
+                    // The display fit can change by a few ns between the two presents.
+                    uint64_t period=fg_state.grid.refresh ? fg_state.grid.refresh : atomic_load(&g_vs_r);
+                    fg_real_times(&reports,vid,original_target,submit_start,locked,queued,
+                                  presented,period,train_slack);
+                }
+            }
             fg_submitted(generated,queued);
             if (generated) fg_schedule(fr,queued);
         } else {
@@ -2078,6 +2103,8 @@ void android_main(struct android_app *app) {
     g_fg_spacing=g_fg_guard && (!spacing_fg || strcmp(spacing_fg,"0"));
     const char *margin_fg=getenv("DM_VK_FG_MARGIN");
     g_fg_margin=g_fg_spacing && (!margin_fg || strcmp(margin_fg,"0"));
+    const char *slack_fg=getenv("DM_VK_FG_SLACK");
+    g_fg_slack=g_fg_margin && (!slack_fg || strcmp(slack_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);

@@ -68,7 +68,41 @@ static void test_reload(void) {
     puts("PASS: large array reload slots, pressure fallback and bounded extension");
 }
 
+static void test_small(void) {
+    const uint64_t start = 100, end = start + 720;
+    _Atomic uint64_t next = 0;
+    assert(up_small_range(32u << 10) && up_small_range(96u << 10));
+    assert(up_small_range(236u << 10) && up_small_range(256u << 10));
+    assert(!up_small_range((32u << 10)-1) && !up_small_range((256u << 10)+1));
+    assert(!up_small_range(UINT64_MAX));
+    assert(!up_small_window(start, 1, 1, 70000000, 0));
+    assert(!up_small_window(start, 0, 1, 7999999, 1));
+    assert(!up_small_window(start, 0, 0, 42000000, 1));
+    assert(up_small_window(start, 1, 0, 4000000, 1) == end);
+    assert(up_small_window(start, 0, 1, 8000000, 1) == end);
+    assert(up_small_window(UINT64_MAX-1, 0, 1, 88000000, 1) == UINT64_MAX);
+    assert(!up_small_ticket(&next, start, 0, 0));
+    for (uint64_t f = start; f < end; f++) {
+        assert(!up_small_ticket(&next, f, end, 1));
+        assert(up_small_ticket(&next, f, end, 0));
+        assert(!up_small_ticket(&next, f, end, 0));
+        assert(!up_small_ticket(&next, f-1, end, 0));
+    }
+    assert(!up_small_ticket(&next, end, end, 0));
+    assert(up_small_ticket(&next, UINT64_MAX-1, UINT64_MAX, 0));
+    assert(!up_small_ticket(&next, UINT64_MAX, UINT64_MAX, 0));
+    for (size_t page = 4096; page <= 16384; page *= 2) {
+        size_t a = 96u << 10, b = 236u << 10;
+        assert(up_lead_pages(a, 0, 0, page, a, 2) == a);
+        size_t n = up_lead_pages(b, 1, page, page, UP_HINT_LIMIT, 2);
+        assert(n > UP_HINT_LIMIT && !(n % page) && n + page - 1 <= b);
+        assert(n + 2 * page - 1 > b);
+    }
+    puts("PASS: fault-gated small texture range, shared ticket and pressure fallback");
+}
+
 int main(void) {
+    test_small();
     test_cold();
     test_reload();
     up_lead_state s = {0};

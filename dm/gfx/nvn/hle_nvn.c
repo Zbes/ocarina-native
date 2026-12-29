@@ -950,6 +950,36 @@ NVN(nvnCommandBufferSaveZCullData, void, NVNcommandBuffer *c, NVNbufferAddress a
 // depth-stencil state still does. The host does no ZCull, so there is nothing to set (Donkey Kong Bananza: EQUAL, 0xff)
 NVN_NOPROTO(nvnCommandBufferSetStencilCullCriteria, void, NVNcommandBuffer *c, int func, int ref) { (void)c; (void)func; (void)ref; }
 static _Atomic uint64_t g_sync_ns;
+#if DM_ANDROID
+static int nq_wait_phases(const sync_t *s, uint64_t timeout, uint64_t *physical_ns);
+// As with sync_ms, time belongs to the window where each call returns.
+// Concurrent callers can overlap and an exchange can straddle a sample.
+typedef struct { uint64_t receipt, physical, direct, acquire, peak, calls; } sync_breakdown;
+static _Atomic uint64_t sync_receipt, sync_physical, sync_direct, sync_acquire, sync_peak, sync_calls;
+static void sync_note(uint64_t elapsed, uint64_t physical, int kind) {
+    if (kind == 3) {
+        if (physical > elapsed) physical = elapsed;
+        atomic_fetch_add_explicit(&sync_receipt, elapsed - physical, memory_order_relaxed);
+        atomic_fetch_add_explicit(&sync_physical, physical, memory_order_relaxed);
+    } else {
+        _Atomic uint64_t *bucket = kind == 2 ? &sync_acquire : &sync_direct;
+        atomic_fetch_add_explicit(bucket, elapsed, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&sync_calls, 1, memory_order_relaxed);
+    uint64_t old = atomic_load_explicit(&sync_peak, memory_order_relaxed);
+    while (elapsed > old && !atomic_compare_exchange_weak_explicit(
+           &sync_peak, &old, elapsed, memory_order_relaxed, memory_order_relaxed)) {}
+}
+static sync_breakdown sync_take(void) {
+    return (sync_breakdown){
+        atomic_exchange_explicit(&sync_receipt, 0, memory_order_relaxed),
+        atomic_exchange_explicit(&sync_physical, 0, memory_order_relaxed),
+        atomic_exchange_explicit(&sync_direct, 0, memory_order_relaxed),
+        atomic_exchange_explicit(&sync_acquire, 0, memory_order_relaxed),
+        atomic_exchange_explicit(&sync_peak, 0, memory_order_relaxed),
+        atomic_exchange_explicit(&sync_calls, 0, memory_order_relaxed)};
+}
+#endif
 // The calling thread's waits on the host: its blocked SyncWaits, QueueFinish, the submission lock, a present still queued at the acquire. The unlocked pacer (ul_tick) leaves
 // them out of the frame's cost on the thread that starts its frames: what they wait for (the replay, the GPU) is a cost term of its own. Leaving out instead the replay thread's
 // sleep to its grid (mtl_present_slept_ns) took a sleep the game had not waited for out of its work: with 30 ms more work a frame the cost read 0.3-1.1 refreshes for 32 ms frames
@@ -1017,10 +1047,20 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     if (o->fenced == 3) {
         if (nvn_sync_wait(o, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
         CALLER_START();
-        uint64_t t0 = now_ns(); dm_host_work++; int ok = nvn_sync_wait(o, timeout); dm_host_work--;
+        uint64_t t0 = now_ns(); dm_host_work++;
+#if DM_ANDROID
+        uint64_t physical = 0;
+        int ok = nq_wait_phases(o, timeout, &physical);
+#else
+        int ok = nvn_sync_wait(o, timeout);
+#endif
+        dm_host_work--;
         uint64_t elapsed = now_ns() - t0;
         atomic_fetch_add(&g_sync_ns, elapsed); t_host_wait += elapsed;
         CALLER_END(NC_WAIT);
+#if DM_ANDROID
+        sync_note(elapsed, physical, 3);
+#endif
         return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
@@ -1031,6 +1071,9 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     uint64_t elapsed = now_ns() - t0;
     atomic_fetch_add(&g_sync_ns, elapsed); t_host_wait += elapsed;
     CALLER_END(NC_WAIT);
+#if DM_ANDROID
+    sync_note(elapsed, 0, w == mtl_wait_acq ? 2 : 1);
+#endif
     { static _Atomic uint64_t n, ns, acq, lag; uint64_t d = now_ns() - t0, k = atomic_fetch_add(&n, 1) + 1; atomic_fetch_add(&ns, d); if (o->fenced == 2) atomic_fetch_add(&acq, 1);
       atomic_fetch_add(&lag, mtl_last_fence() - o->fence);   // submissions made since the fence: 0 = waits for the newest
       if (!(k & 255)) LOG("[nvn] SyncWait blocked %llu times: mean %.2f ms, window acquires %llu, mean submissions behind the newest %.2f", (unsigned long long)k, (double)atomic_load(&ns) / 1e6 / (double)k,
@@ -1890,6 +1933,7 @@ typedef struct {
     double work_ms, acquire_ms, pq_ms, gpu_wait_ms, sync_ms;
 #if DM_ANDROID
     nc_sample caller;
+    sync_breakdown sync;
 #endif
 #endif
 } lf_rec;   // hy: draws with a hybrid (pulling) pipeline
@@ -2826,6 +2870,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv);
         double sync_ms = atomic_exchange(&g_sync_ns, 0) / 1e6;
+#if DM_ANDROID && defined(__ANDROID__)
+        sync_breakdown split = sync_take();
+#endif
         trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", sync_ms); trow(f, "@itv", (double)present_itv(o));
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
@@ -2878,6 +2925,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             r->gpu_wait_ms = gpu_wait_ms; r->sync_ms = sync_ms;
 #if DM_ANDROID
             r->caller = caller;
+            r->sync = split;
             static nc_window cw;
             nc_add(&cw, &caller);
             if (cw.n + cw.missed >= TWIN) {
@@ -2923,6 +2971,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                   r->fr > 100.0 ? (g > 100.0 ? "both" : "frame") : "gpu", skipped.count,
                   (unsigned long long)skipped.frame, skipped.peak_ms);
 #if DM_ANDROID
+              LOG("[perf] sync_hitch frame=%llu calls=%llu receipt_ms=%.3f physical_ms=%.3f "
+                  "direct_ms=%.3f acquire_ms=%.3f peak_ms=%.3f",
+                  (unsigned long long)r->f, (unsigned long long)r->sync.calls, r->sync.receipt*1e-6,
+                  r->sync.physical*1e-6, r->sync.direct*1e-6, r->sync.acquire*1e-6, r->sync.peak*1e-6);
               caller_log("caller_hitch", r->f, &r->caller, !!r->caller.wall, !r->caller.wall);
 #endif
           }

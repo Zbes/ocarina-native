@@ -279,9 +279,12 @@ static void test_queue_waits(queue_t *q) {
     nvn_queue_fence(q, &done);
     wait_for_park(&short_parks, 0);
     wait_for_park(&regular_parks, 0);
-    assert(!nvn_sync_wait(&done, 0));
+    uint64_t physical_ns = UINT64_MAX;
+    assert(!nq_wait_phases(&done, 0, &physical_ns) && physical_ns == 0);
     atomic_store_explicit(&word, 1, memory_order_release);
-    assert(nvn_sync_wait(&done, UINT64_MAX));
+    uint64_t started = now_ns();
+    assert(nq_wait_phases(&done, UINT64_MAX, &physical_ns));
+    assert(physical_ns <= now_ns() - started);
 
     // A matching signal must stay latched even if a second store overwrites
     // the word before the worker resumes. Learn the callback path, then
