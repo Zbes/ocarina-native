@@ -51,7 +51,7 @@ def uid():return shell('pm','list','packages','-U',pkg)
 previous=sys.argv[2] if len(sys.argv)>2 else None
 assert 'Success' in adb('install',previous or apk)
 identity=uid()
-if previous: assert 'versionName=0.9' in shell('dumpsys','package',pkg)
+if previous: assert 'versionName=1.17' in shell('dumpsys','package',pkg)
 start()
 d=wait('Choose game file','Export logs')
 for attempt in range(4):
@@ -68,8 +68,8 @@ assert uid()==identity
 start()
 shell('wm','user-rotation','lock','1')
 time.sleep(1.7)
-d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v1.0','Ocarina Android')
-assert 'versionName=1.0' in shell('dumpsys','package',pkg)
+d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v1.18','Ocarina Android')
+assert 'versionName=1.18' in shell('dumpsys','package',pkg)
 screen('home')
 print('PASS: Android install -r retains language and UID and shows the update button')
 touch(d['업데이트 확인'])
@@ -84,13 +84,76 @@ screen('update')
 touch(d['확인'])
 wait('게임 파일 선택','로그 내보내기')
 print('PASS: update dialog opens, responds and returns to launcher')
-touch(wait('로그 내보내기')['로그 내보내기'])
+def log_menu():
+    touch(wait('로그 내보내기')['로그 내보내기'])
+    return wait('Google Drive로 공유','텍스트 파일로 저장…')
+d=log_menu()
+assert '갱신할 로그 파일 연결…' in d
+touch(d['텍스트 파일로 저장…'])
 time.sleep(2)
 assert 'documentsui' in shell('dumpsys','activity','activities').lower()
 shell('input','keyevent','BACK')
 time.sleep(1)
 print('PASS: the upgraded launcher opens the Android document picker')
-
+# Use synthetic records and the Android DocumentsUI local Downloads provider.
+# No Google account, Play services identity or user data are used by this test.
+logdir='/sdcard/Android/data/'+pkg+'/files'
+shell('mkdir','-p',logdir)
+def putlog(data):
+    with open('/tmp/diag.txt','w') as f:f.write(data)
+    adb('push','/tmp/diag.txt',logdir+'/log.txt')
+putlog('[perf] fg_timing samples=129 original_late=23 final_late=20 moved=3 lock_ms=0.04 submit_ms=0.15 present_ms=0.23 original_slack_ms=-0.02 final_slack_ms=0.15 to_display_ms=12.2\n[perf] fg_cadence gap_1=10 gap_2=240 gap_3=12 gap_4plus=2 adaptive=1 tight_late=6 trimmed=3 reserve_ms=0.25\n[perf] tex_small faults=3 arms=1 init_sent=12 replay_sent=4 matched=2 busy=1 span_skip=1 kib=1600\n[perf] sync_hitch frame=389 calls=4 receipt_ms=210.01 physical_ms=15.23 direct_ms=0.00 acquire_ms=0.00 peak_ms=175.22\n[perf] fence_notify frame=600 idle=220 early=18 broadcasts=171 sleeping=1\n[perf] present_ids mid_sent=123 real_sent=123 mid_seen=120 real_seen=121\n[perf] replay_window frame=300 samples=299 queue_peak_ms=21.4 mapped_ms=1.18\n[perf] draw_window draws_peak=111 dynamic_reused=812\n[perf] tex_slow=256x256 small_chain=1 replay_offcpu_ms=7.22\n[perf] fg_fence instant=5 completed=50 worker_timeout=0\n[perf] mapped_events frame=300 mapped_fast=7\n[perf] tex_prefetch slow_faults=3 queued=4\n[perf] rec_feed_frames=120 feed_wakes=24\n[perf] fg_load reason=repeat_load\n[perf] event_handoff frame=300 signal_turns_saved=1800 api_park_ms=2.010 gpu_park_ms=0.020 ordered_park_ms=3.310 scan_park_ms=0.001 wake_count=175 wake_us=37.4\n[perf] tex_array jobs=2 mib=8.34 second_mib=2.72\n[perf] rec_pack_frames=300 enabled=1 packed_calls=432007 packed_writes=642043 pack_other=62\n[perf] tex_chain wide_jobs=2 single_jobs=19 single_mib=4.25 single_helper_mib=1.21\n[perf] tex_ahead init_attempts=8 init_queued=6 init_kib=768 init_duplicates=1 replay_matches=5\n[perf] mapped_multi frame=300 multi_ms=2.333 multi_parks=47 multi_heads=96 multi_timeouts=4 multi_relaxed=33 multi_wakes=28 multi_submits=2 multi_wake_us=47.1\n[perf] nvn_hitch frame=3516 upload_count=5 reuploads=0 hitch_slot=2 hitch_source=frame suppressed=1 suppressed_frame=3515 suppressed_peak_ms=180.00\n[perf] replay_phases frame=300 packets=1821 inline_packets=437 enter_ms=0.04 begin_ms=0.08 poll_ms=0.14 exec_ms=22.34 commit_ms=1.02 oldest_frame=270 oldest_ms=151.18\n[perf] replay_peak queued_frame=270 kind=stall interval_ms=176.980 age_ms=151.180 packets=18 cmd_cpu_ms=35.221 enter_ms=1.001 begin_ms=1.024 poll_ms=8.881 exec_ms=126.025 commit_ms=5.124 present_ms=1.52 pace_ms=0.01 empty_ms=0.1 blocked_ms=2.1\n[perf] rt_gap frame=300 gap_idle_cuts=14 gap_ahead_cuts=105 gap_capped=6\n[perf] mapped_wake frame=300 progress_wakes=253 extra_wakes=36 filtered_signals=713 merged_signals=55 lookup_skips=587\n[perf] tex_fault_watch late_probes=72 late_slow=5 late_faults=3 late_rearms=2\n[perf] exec_ops frame=300 lists=1673 ms=2147.003 gfx_ms=1826.124 transfer_ms=157.721 compute_ms=111.612 setup_ms=51.546 gfx_ops=532797 transfer_ops=3412 dispatches=601 runs=2218 reuse=1 checked=346728 reused=155754\n[perf] exec_slow frame=213 ms=163.022 gfx_ms=127.145 transfer_ms=30.221 compute_ms=2.001 setup_ms=3.655\n[perf] image_reuse fast=1 combined=316 existing_block=206 exact=179 blocks_skipped=1435 spare_hits=99 cumulative=1\n[perf] tex_stage reuse=1 current=287 tail=75 free=21 new=3 private=0 chunk_ms=0.12 pool_ms=0.24 alloc_ms=32.51\n[perf] tex_slow staging_ms=12.45 stage_path=new stage_chunk_ms=0.00 stage_pool_ms=0.22 stage_alloc_ms=12.23\n[fg] adaptive_hold=0 source_ms=37.05 gpu_ms=29.81 reason=gpu_room baseline_ms=36.76 bypass=0\n[fg] adaptive_hold=0 source_ms=33.50 gpu_ms=29.40 reason=gpu_recovered baseline_ms=37.00 bypass=1\n[perf] fg_delivery guarded=1 deferred=9 mid_pending=3 mid_expired=2 real_expired=0 solo_expired=0 relocks=1 stale_reports=1 mid_returned=1\n[perf] exec_ops frame=600 ms=6942.4 gfx_ms=6516.22 draw_run_ms=6428.10 target_run_ms=88.12 image_ms=44.51 upload_in_ms=213.45 wait_in_ms=11.05 fast_binds=312822 vertex_updates=41300\n[perf] tex_lead early_faults=7 bursts=3 wide_init=154 wide_replay=98\n[perf] fg_spacing samples=144 late_ready=56 tight_pairs=31 spaced=76 capped=12 delay_ms=2.350\n[perf] tex_cold init_sent=6 replay_sent=2 matched=3 busy=1 kib=2048\n[perf] cmd_cache frame=300 enabled=1 hits=172 fresh=84 reallocs=24 cmd_kib_per_frame=627.15 reserve_ms_per_frame=0.1721 publish_wait_ms_per_frame=0.0084\n[perf] stage_reserve enabled=1 blocks=6 unused=3 kept_total=27 hits_total=11 pressure=0\n[perf] fg_margin samples=128 shaved=37 shifted=2 wake_ms=0.534 prep_ms=0.283 budget_ms=1.427\n[perf] tex_reload eligible=12 budget_skip=3 span_skip=1 widened=4 kib=3072 pressure=0\n[perf] upload_groups arrays=1 parts=4 reused_kib=49104 total_kib=55040 regions=44 saved=946\n[perf] cmd_producer frame=600 enabled=1 pooled=2881 jumps=1028 quiet=7924 receipt_ms=15.410 fence_ms=11.326\n[perf] /private/path\n[perf] token=do-not-copy\n')
+d=log_menu()
+touch(d['갱신할 로그 파일 연결…'])
+touch(wait('위치 선택')['위치 선택'])
+time.sleep(2)
+for _ in range(5):
+    d=view()
+    btn=next((n for label,n in d.items() if label.casefold()=='save' or n.get('resource-id')=='android:id/button1'),None)
+    if btn is not None and btn.get('enabled')=='true':break
+    time.sleep(1)
+else: raise AssertionError(list(d)[:32])
+touch(btn)
+time.sleep(2)
+path='/sdcard/Download/Ocarina-Android-latest.txt'
+def checklog(value,absent):
+    for i in range(15):
+        try:
+            body=shell('cat',path)
+            if value in body:break
+        except sh.CalledProcessError:pass
+        time.sleep(1)
+    else:raise AssertionError('Missing test diagnostic')
+    assert 'Ocarina Android 1.18' in body and 'do-not-copy' not in body and '/private' not in body and absent not in body
+checklog('draws_peak=111','draws_peak=222')
+checklog('mid_seen=120','draws_peak=222')
+checklog('queue_peak_ms=21.4','draws_peak=222')
+for marker in ('fg_timing samples=129','fg_cadence gap_1=10','tex_small faults=3','sync_hitch frame=389','fence_notify frame=600','mapped_ms=1.18','dynamic_reused=812','replay_offcpu_ms=7.22','worker_timeout=0','mapped_fast=7','slow_faults=3','feed_wakes=24','reason=repeat_load','signal_turns_saved=1800','second_mib=2.72','packed_writes=642043','single_helper_mib=1.21','replay_matches=5','multi_parks=47','hitch_slot=2','inline_packets=437','queued_frame=270','gap_ahead_cuts=105','filtered_signals=713','late_rearms=2','reused=155754','exec_slow frame=213','blocks_skipped=1435','tail=75','stage_alloc_ms=12.23','reason=gpu_room','reason=gpu_recovered','deferred=9','stale_reports=1','draw_run_ms=6428.10','fast_binds=312822','early_faults=7','wide_init=154','tight_pairs=31','tex_cold init_sent=6','reserve_ms_per_frame=0.1721','kept_total=27','budget_ms=1.427','tex_reload eligible=12','regions=44 saved=946','quiet=7924'):
+    checklog(marker,'draws_peak=222')
+print('PASS: new presentation IDs, worker, upload, draw and FG stats reached the exported file')
+shell('am','force-stop',pkg)
+start('org.nxnative.android.RETURN_TO_LAUNCHER')
+putlog('[perf] draws_peak=222\n')
+d=log_menu()
+touch(d['연결한 로그 파일 갱신'])
+checklog('draws_peak=222','draws_peak=111')
+putlog('[perf] /private/path\n')
+touch(log_menu()['연결한 로그 파일 갱신'])
+time.sleep(2)
+checklog('draws_peak=222','draws_peak=111')
+touch(log_menu()['파일 연결 해제'])
+assert '갱신할 로그 파일 연결…' in log_menu()
+shell('input','keyevent','BACK')
+time.sleep(1)
+print('PASS: filtered diagnostics, persistent single-document writes, no overwrite on empty input, unlink')
+putlog('[perf] draws_peak=333\n')
+if 'package:com.google.android.apps.docs' not in shell('pm','list','packages','com.google.android.apps.docs').splitlines():
+    touch(log_menu()['Google Drive로 공유'])
+    time.sleep(3)
+    assert 'documentsui' in shell('dumpsys','window').lower(),list(view())[:16]
+    shell('input','keyevent','BACK')
+    time.sleep(1)
+    print('PASS: Drive missing on clean emulator, fallback to DocumentsUI succeeded')
 # One empty marker shows settings without preparing or starting a title.
 base='/sdcard/Android/data/'+pkg+'/files/games/0400486024DEC000'
 shell('mkdir','-p',base+'/code')
