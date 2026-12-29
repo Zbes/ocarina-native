@@ -1,0 +1,85 @@
+name: Publish Ocarina Android 1.19
+on:
+  push:
+    branches: [build-1.19]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.19
+          run-id: 52454288037
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo '9968762a4d6762534183575047cbf48c492e90ada0a6342e1ece1677ca51680c  ocarina-native-z-1.19.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.19.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.19.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='25' versionName='1.19'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '9cadbb5d27c4d4530f9612805814e7fca4d5ce3c'
+          test "$(gh api "$base/git/ref/heads/release/1.19" --jq .object.sha)" = '9cadbb5d27c4d4530f9612805814e7fca4d5ce3c'
+          test "$(gh api "$base/actions/runs/52455059586" --jq .head_sha)" = '9cadbb5d27c4d4530f9612805814e7fca4d5ce3c'
+          test "$(gh api "$base/actions/runs/52455059586" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/52454288037" --jq .head_sha)" = '02446543f6f78cf2f650e50b5f74eeb71ac998c1'
+          test "$(gh api "$base/actions/runs/52454288037" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18117980061" --jq .digest)" = 'sha256:29c18bd44c4bf370559e43d533baaf085bea1833972f47c566b02489afd65cfc'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.18'
+          if gh release view 1.19 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.19")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 1.19 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.19/ocarina-native-z-1.19.apk)** · [사용 가이드](https://github.com/Zbes/ocarina-native/blob/1.19/README.md)
+
+          게임을 저장하고 종료한 뒤 런처의 **업데이트**를 누르거나 기존 앱 위에 APK를 설치하세요. 기존 앱을 삭제하면 저장 데이터가 사라질 수 있습니다.
+
+          ### 변경 사항
+
+          - **그리기 처리**에서 같은 정점 구성과 셰이더 입력 형식이 반복될 때 형식 검사 결과를 재사용합니다. 긴 프레임은 그리기 과정을 일곱 단계로 나눠 시간을 기록합니다.
+          - **텍스처 업로드**에 쓸 버퍼를 가용 메모리가 3GiB 이상일 때 백그라운드에서 최대 48MiB까지 미리 준비합니다. 기존 풀 상한은 128MiB로 유지합니다.
+          - **게임 명령 처리**에서 같은 작업 안의 텍스처와 셰이더 정보를 빠르게 찾고, 크기를 늘리는 과정에서 복사를 마친 버퍼를 기존 풀에 돌려줍니다.
+          - **프레임 생성 2배**를 30 FPS·120Hz에서 사용할 때 짧은 표시 간격과 긴 표시 간격이 반복되면 중간 프레임 표시 시점이나 원본 프레임의 준비 시점을 앞당깁니다. 원본의 표시 목표 시각은 유지합니다.
+
+          기존 해상도, 계단 현상 완화, 업스케일러와 드라이버 설정을 유지합니다. 실제 FPS와 로딩 중 끊김이 얼마나 개선되는지는 Y700 4세대에서 같은 구간을 다시 플레이해 확인해야 합니다. 게임 데이터는 포함하지 않습니다.
+
+          ### English
+
+          Install over the existing app to keep your data. Version 1.19 reuses vertex format decisions, prepares up to 48 MiB of staging buffers inside the existing 128 MiB pool when memory permits and reduces descriptor lookup and command allocation work. Adaptive 2x generation can correct repeated short and long gaps on a 120 Hz display at 30 FPS. Rendering and driver settings are unchanged. Performance on the Y700 Gen 4 still needs a matched gameplay test. Game data is not included.
+          NOTES
+          gh release create 1.19 delivery/ocarina-native-z-1.19.apk --target 9cadbb5d27c4d4530f9612805814e7fca4d5ce3c --title 'Ocarina Android 1.19' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.19" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:9968762a4d6762534183575047cbf48c492e90ada0a6342e1ece1677ca51680c" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.19" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:9968762a4d6762534183575047cbf48c492e90ada0a6342e1ece1677ca51680c" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.19 --jq .object.sha)" = '9cadbb5d27c4d4530f9612805814e7fca4d5ce3c'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.19/ocarina-native-z-1.19.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.19/ocarina-native-z-1.19.apk' -o /tmp/public.apk
+          echo '9968762a4d6762534183575047cbf48c492e90ada0a6342e1ece1677ca51680c  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
