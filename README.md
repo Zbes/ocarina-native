@@ -1,8 +1,8 @@
-# Ocarina Android · 1.191
+# Ocarina Android · 1.192
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.191/ocarina-native-z-1.191.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.191) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.192/ocarina-native-z-1.192.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.192) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.19에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.191에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 확인 버튼을 누를 때만 GitHub에 접속하며 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -15,6 +15,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.192 변경 사항
+
+- **게임 스레드 측정**에 메인 스레드의 CPU 사용 시간과 CPU에서 실행되지 않은 시간, 잠금과 이벤트 대기를 따로 기록합니다.
+- **ARM64 명령 처리**에서 텍스처와 셰이더 정보를 16KiB 단위로 모아 저장하고, 동기화 잠금 안에서 확인하는 명령 수를 줄였습니다.
+- **텍스처 일괄 업로드**에서 크기와 형식이 같은 밉맵의 복사 계획을 재사용합니다. 작은 밉맵의 작업량이 크면 먼저 배정해 다른 작업과 병행합니다.
+- **프레임 생성 2배**에서 보정 전후의 표시 간격을 비교합니다. 균일한 간격이 충분히 늘지 않거나 오히려 줄면 중간 프레임을 앞당기는 보정을 8초간 쉽니다. 프레임 생성은 계속 작동합니다.
+
+기존 해상도와 화질, 드라이버 설정을 유지합니다. Y700 4세대의 실제 성능은 같은 장면에서 비교해 확인해야 합니다.
 
 ## 1.191 변경 사항
 
@@ -287,7 +296,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.191](https://github.com/Zbes/ocarina-native/releases/download/1.191/ocarina-native-z-1.191.apk). Install over versions 0.1 through 1.19 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.192](https://github.com/Zbes/ocarina-native/releases/download/1.192/ocarina-native-z-1.192.apk). Install over versions 0.1 through 1.191 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+Version 1.192 records guest main-thread CPU and wait times, batches command snapshots, reuses mip copy plans and checks whether earlier midpoint timing improves frame spacing. When the adjustment underperforms, the app pauses it for eight seconds while keeping adaptive frame generation available. Resolution and driver settings are unchanged. On-device performance still needs testing.
 
 Version 1.191 expands command lookup, reuses validated texture references and recent matching Vulkan descriptor sets, and adjusts the timing of generated frames at 30 FPS on 120 Hz displays. Rendering and driver settings are unchanged. In-game performance still needs testing on a physical device.
 

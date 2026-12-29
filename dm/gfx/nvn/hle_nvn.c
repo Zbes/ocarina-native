@@ -988,6 +988,30 @@ static __thread uint64_t t_host_wait;
 #include "nvn_caller.h"
 static __thread nc_caller t_caller;
 static _Atomic uint64_t g_caller_epoch;
+#if defined(__ANDROID__)
+#include "../../host/game_clock.h"
+// Graphics-only test binaries may link without the guest scheduler.
+extern int dm_guest_main_point(gc_point *) __attribute__((weak));
+static void gc_at_present(uint64_t f) {
+    static gc_window w;
+    gc_point p = {0};
+    if (dm_guest_main_point) dm_guest_main_point(&p);
+    gc_tick(&w, p, f, atomic_load_explicit(&g_caller_epoch, memory_order_relaxed));
+    gc_stats *s = &w.stats;
+    if (s->n + s->missed < 150) return;
+    double ms = s->n ? 1e-6 / s->n : 0.0;
+    double slow = s->slow ? 1e-6 / s->slow : 0.0;
+    // Service wait wall times include reacquisition and may overlap CPU.
+    // The off-CPU residual may include descheduling, pacing and sleep.
+    LOG("[perf] game_thread frame=%llu samples=%u missed=%u wall_ms=%.3f main_cpu_ms=%.3f "
+        "main_offcpu_ms=%.3f lock_wait_ms=%.3f cond_wait_ms=%.3f address_wait_ms=%.3f "
+        "event_wait_ms=%.3f cpu_over30=%u slow_n=%u slow_cpu_ms=%.3f slow_offcpu_ms=%.3f",
+        (unsigned long long)f, s->n, s->missed, s->wall*ms, s->cpu*ms, s->offcpu*ms,
+        s->wait[0]*ms, s->wait[1]*ms, s->wait[2]*ms, s->wait[3]*ms,
+        s->cpu_over, s->slow, s->slow_cpu*slow, s->slow_off*slow);
+    *s = (gc_stats){0};
+}
+#endif
 static nc_clock caller_clock(void) {
     return (nc_clock){now_ns(), clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)};
 }
@@ -2851,6 +2875,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
+#if DM_ANDROID && defined(__ANDROID__)
+    gc_at_present(f);
+#endif
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
         if (isub == ~0u) for (isub = 0; isub < NVN_NFUNC && strcmp(nvn_names[isub], "nvnQueueSubmitCommands"); isub++) {}

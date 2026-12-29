@@ -146,6 +146,28 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     assert(stats.burst_bytes <= stats.helper_bytes && stats.helper_bytes <= stats.bytes);
     if (exclusive) assert(stats.jobs == (fail_start ? 0u : 2u));
     if (fail_start || fail_burst) assert(!stats.burst_bytes);
+    if (single) {
+        const char *env = getenv("DM_VK_TEX_BURST");
+        int burst = !(env && *env == '0');
+        size_t base = (size_t)rows[0].rows * rows[0].row_bytes;
+        assert(stats.burst_plans == (burst ? 1u : 0u));
+        assert(stats.tail_first == (burst && n - base >= 48u * 1024 ? 2u : 0u));
+        assert(stats.burst_join_ns == stats.wait_ns);
+        // A cached geometry must never relax validation of either span.
+        assert(!up_strip_array(&d, 1, src, t.size - 1, got + 31, n, 1, 1, &stats));
+        assert(!up_strip_array(&d, 1, src, t.size, got + 31, n + 1, 1, 1, &stats));
+        assert(!memcmp(ref, got, n + 64));
+        up_strip_stats old = {0};
+        memset(got, 0xcd, n + 64);
+        assert(up_strip_array_mode(&d, 1, src, t.size, got + 31, n, 1, 1, 0, &old) == 1);
+        assert(!old.burst_plans && !old.tail_first && !memcmp(ref, got, n + 64));
+        // Same cache bucket, different number of levels, then original key.
+        nvn_texdesc alt = d;
+        alt.levels--;
+        assert(!up_rows_for(&alt)->plan.layers);
+        assert(!up_rows_for(&d)->plan.layers);
+        puts("PASS: burst plan spans, replacement, fresh source bytes and ordinary upload order");
+    }
     if (wide) {
         up_array_plan plan;
         assert(up_plan_array(&d, t.layers, t.size, n, 1, 1, &stats, &plan));
@@ -464,6 +486,17 @@ int main(int argc, char **argv) {
     nvn_gob_switch2 = 0;
     compare(rgba, 0, 1, 0);
     nvn_gob_switch2 = 1;
+    for (unsigned count = 4; count <= 24; ++count) {
+        unsigned covered = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            assert(up_mip_ticket(i, count, 0) == i);
+            unsigned ticket = up_mip_ticket(i, count, 1);
+            assert(ticket < count && !(covered & (1u << ticket)));
+            if (!i) assert(ticket == count - 1);
+            covered |= 1u << ticket;
+        }
+        assert(covered == (1u << count) - 1);
+    }
     compare_cached();
     compare_small_mips((nvn_texdesc){1, 0x49, 0, 0, 256, 256, 1, 9, 0});
     compare_small_mips((nvn_texdesc){1, 0x7d, 0, 0, 253, 129, 1, 8, 0});

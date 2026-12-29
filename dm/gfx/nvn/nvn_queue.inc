@@ -30,7 +30,7 @@ typedef struct nq_node {
     double period; int crop[4];
 #if DM_ANDROID
     union { uint64_t queued_ns; uintptr_t mapped_word; };  // NQ_PRESENT or NQ_EVENT
-    union { uint64_t queued_epoch; uint64_t mapped_wait_ns; };
+    union { uint64_t queued_epoch; uint64_t mapped_wait_ns; struct nq_node *sync_next; };
 #endif
 } nq_node;
 #if DM_ANDROID
@@ -39,11 +39,13 @@ static int nq_inline_commands, nq_reuse_cmd;  // immutable after pthread_once
 static nq_cmd_cache nq_retired;
 static nq_cmd_spares nq_spares;
 static int nq_capture_fast;
+static int nq_snapshot_pages;
 static int nq_producer;  // published under nq_mu during pthread_once
 // Producer-only under g_nvn_capture_mu. The worker touches only the free slots.
 typedef struct {
     uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns, pooled, jumps;
     uint64_t local_hits, local_new, overflow, map_hits, recycled, recycled_bytes;
+    uint64_t page_objs, page_blocks, page_reused, page_fallback, sync_visits;
 } nq_cmd_perf;
 static nq_cmd_perf nq_cmd_current;
 static inline int nq_in_node(const nq_node *n) {
@@ -59,12 +61,71 @@ static void nq_node_free(nq_node *n) {
         free(n->bytes);
     free(n);
 }
-typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
+typedef struct nq_owned { struct nq_owned *next; unsigned kind, in_page; uint64_t data[]; } nq_owned;
+#if DM_ANDROID
+// A submission owns its pages until all of its programs and textures have
+// been unpinned. Only then may capture take a detached page from the worker.
+// Limit idle storage to 256 KiB and never move a live snapshot.
+enum { NQ_PAGE_BYTES = 16384, NQ_PAGE_SLOTS = 16 };
+typedef struct nq_page {
+    struct nq_page *next;
+    size_t used;
+    _Alignas(16) unsigned char bytes[];
+} nq_page;
+static _Atomic(nq_page *) nq_pages_idle[NQ_PAGE_SLOTS];
+static nq_page *nq_page_take(void) {
+    nq_page *p = NULL;
+    for (unsigned i=0; i<NQ_PAGE_SLOTS; ++i) {
+        if (!atomic_load_explicit(&nq_pages_idle[i], memory_order_relaxed)) continue;
+        p=atomic_exchange_explicit(&nq_pages_idle[i], NULL, memory_order_acquire);
+        if (p) { ++nq_cmd_current.page_reused; break; }
+    }
+    if (!p) p=malloc(NQ_PAGE_BYTES);
+    if (p) ++nq_cmd_current.page_blocks;
+    return p;
+}
+static void nq_page_retire(nq_page *p) {
+    for (unsigned i=0; i<NQ_PAGE_SLOTS; ++i) {
+        if (atomic_load_explicit(&nq_pages_idle[i], memory_order_relaxed)) continue;
+        nq_page *empty=NULL;
+        if (atomic_compare_exchange_strong_explicit(&nq_pages_idle[i], &empty, p,
+                                                     memory_order_release, memory_order_relaxed)) return;
+    }
+    free(p);
+}
+#endif
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame; uint64_t seq; struct nq_job *live_prev, *live_next;
 #if DM_ANDROID
     int signal_turn;
+    nq_page *pages;
 #endif
 } nq_job;
+static nq_owned *nq_owned_alloc(nq_job *j, size_t bytes) {
+#if DM_ANDROID
+    const size_t capacity=NQ_PAGE_BYTES-sizeof(nq_page);
+    // bytes is sizeof(tex_t) or sizeof(prog_t). Both payloads are fully
+    // populated below. Keep the zero-initialized program copy contract.
+    if (nq_snapshot_pages && bytes<=capacity-sizeof(nq_owned)) {
+        size_t stride=(sizeof(nq_owned)+bytes+15u)&~(size_t)15;
+        nq_page *p=j->pages;
+        if (!p || stride>capacity-p->used) {
+            p=nq_page_take();
+            if (p) { p->next=j->pages; j->pages=p; p->used=0; }
+        }
+        if (p) {
+            nq_owned *o=(nq_owned *)(void *)(p->bytes+p->used);
+            p->used+=stride;
+            o->in_page=1;
+            ++nq_cmd_current.page_objs;
+            return o;
+        }
+    }
+    ++nq_cmd_current.page_fallback;
+#else
+    (void)j;
+#endif
+    return calloc(1,sizeof(nq_owned)+bytes);
+}
 // DroidPlay Core: every job from its creation to its end, in creation order, so the first-touch list (hle_nvn.c ft_del) knows when no job made before a texture's Finalize can
 // still name it. Queues are replayed round-robin and a parked one waits, so a job made later can end first: the oldest live job says it, not the one replaying. A job is
 // listed before its commands are flattened, where it copies the texture objects they name. nq_live_mu is a leaf lock: nothing else is taken while it is held
@@ -81,7 +142,10 @@ static void nq_job_free(nq_job *j) {
     if(j->live_prev) j->live_prev->live_next=j->live_next; else nq_live_first=j->live_next;
     if(j->live_next) j->live_next->live_prev=j->live_prev; else nq_live_last=j->live_prev;
     pthread_mutex_unlock(&nq_live_mu);
-    for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
+    for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); if(!o->in_page) free(o); }
+#if DM_ANDROID
+    for (nq_page *p=j->pages,*next; p; p=next) { next=p->next; nq_page_retire(p); }
+#endif
     free(j->objects.keys); free(j->objects.vals); free(j);
 }
 // The job owns every snapshot until replay retires it. Only the producer
@@ -101,6 +165,7 @@ typedef struct {
     nq_job *job;
 #if DM_ANDROID
     uint8_t used[NQ_CAPTURE_SETS];
+    nq_node *first_sync, *last_sync;
 #endif
 } nq_capture;
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
@@ -137,8 +202,9 @@ static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payloa
     if (o) ++nq_cmd_current.map_hits;
 #endif
     if(!o) {
-        size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=calloc(1,sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
+        size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=nq_owned_alloc(j,bytes); if(!o) die("queue descriptor allocation failed");
         o->kind=kind; o->next=j->owned; j->owned=o;
+        if(kind==CAP_K_PROG && o->in_page) memset(o->data,0,bytes);
         if(kind==CAP_K_PROG) mtl_prog_snapshot((prog_t *)o->data,(const prog_t *)(uintptr_t)*field);
         else { memcpy(o->data,(const void *)(uintptr_t)*field,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
 #if DM_ANDROID
@@ -641,6 +707,8 @@ static void nq_start(void) {
 #if DM_ANDROID
     const char *capture=getenv("DM_NVN_CAPTURE_FAST");
     nq_capture_fast=!(capture && *capture=='0') && !getenv("DM_VK_SAFE");
+    const char *pages=getenv("DM_NVN_SNAPSHOT_PAGES");
+    nq_snapshot_pages=!(pages && *pages=='0') && !getenv("DM_VK_SAFE");
     const char *small=getenv("DM_NVN_INLINE_COMMANDS");
     nq_inline_commands=!(small && *small=='0') && !getenv("DM_VK_SAFE");
     const char *reuse=getenv("DM_NVN_CMD_CACHE");
@@ -740,6 +808,15 @@ static void nq_flatten(nq_capture *capture,const uint8_t *p,unsigned depth) {
             nq_end(j); nq_node *n=nq_append(j,h.op==OP_WAIT_EVENT?NQ_EVENT:h.op==OP_WAIT_SYNC?NQ_SYNC:NQ_FENCE);
             if(h.op==OP_WAIT_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); }
             else { memcpy(&n->sync_source,a,8); if(h.op==OP_FENCE_SYNC) n->receipt=nq_new(); }
+#if DM_ANDROID
+            // Nested OP_CALLs share the capture. Preserve the order of explicit
+            // sync actions, excluding events and internal turn receipts.
+            if (nq_snapshot_pages && n->sync_source) {
+                if (capture->last_sync) capture->last_sync->sync_next=n;
+                else capture->first_sync=n;
+                capture->last_sync=n;
+            }
+#endif
         } else {
             nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) n=nq_append(j,NQ_COMMANDS);
             size_t run=cap_queue_run(p,h);
@@ -812,9 +889,23 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
         physical_wait=atomic_exchange_explicit(&nq_fence_ns, 0, memory_order_relaxed);
     }
 #endif
-    for(nq_node *node=j->first;node;node=node->next) if(node->sync_source) {
-        if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
-        node->sync_source=NULL;
+    // Read and publish sync objects only under nq_mu. Skip scanning ordinary
+    // commands there when capture has already indexed the relevant nodes.
+    nq_node *node=j->first;
+#if DM_ANDROID
+    if (nq_snapshot_pages) node=capture.first_sync;
+#endif
+    while(node) {
+        nq_node *next=node->next;
+#if DM_ANDROID
+        ++nq_cmd_current.sync_visits;
+        if (nq_snapshot_pages) { next=node->sync_next; node->sync_next=NULL; }
+#endif
+        if(node->sync_source) {
+            if(node->kind==NQ_FENCE) nq_set_sync((sync_t *)node->sync_source,node->receipt); else nq_snapshot_sync(node,node->sync_source);
+            node->sync_source=NULL;
+        }
+        node=next;
     }
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
 #if DM_ANDROID
@@ -829,6 +920,11 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     running.local_new += nq_cmd_current.local_new;
     running.overflow += nq_cmd_current.overflow;
     running.map_hits += nq_cmd_current.map_hits;
+    running.page_objs += nq_cmd_current.page_objs;
+    running.page_blocks += nq_cmd_current.page_blocks;
+    running.page_reused += nq_cmd_current.page_reused;
+    running.page_fallback += nq_cmd_current.page_fallback;
+    running.sync_visits += nq_cmd_current.sync_visits;
     running.recycled += nq_cmd_current.recycled;
     running.recycled_bytes += nq_cmd_current.recycled_bytes;
     running.bytes += nq_cmd_current.bytes;
@@ -855,11 +951,14 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
             commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
         LOG("[perf] capture_fast frame=%llu enabled=%d local_hits=%llu local_new=%llu overflow=%llu "
-            "recycled=%llu recycled_kib=%llu map_hits=%llu",
+            "recycled=%llu recycled_kib=%llu map_hits=%llu pages=%d page_objs=%llu page_blocks=%llu "
+            "page_reused=%llu page_fallback=%llu sync_visits=%llu",
             (unsigned long long)frame, nq_capture_fast, (unsigned long long)commands.local_hits,
             (unsigned long long)commands.local_new, (unsigned long long)commands.overflow,
             (unsigned long long)commands.recycled, (unsigned long long)(commands.recycled_bytes/1024),
-            (unsigned long long)commands.map_hits);
+            (unsigned long long)commands.map_hits, nq_snapshot_pages, (unsigned long long)commands.page_objs,
+            (unsigned long long)commands.page_blocks, (unsigned long long)commands.page_reused,
+            (unsigned long long)commands.page_fallback, (unsigned long long)commands.sync_visits);
         // Wait wall times across callers for nonzero nvn_sync_wait only.
         // They can overlap. Pooled is part of hits, jumps part of pooled.
         LOG("[perf] cmd_producer frame=%llu enabled=%d pooled=%llu jumps=%llu quiet=%llu receipt_ms=%.3f fence_ms=%.3f",

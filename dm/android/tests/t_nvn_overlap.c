@@ -529,6 +529,8 @@ static void test_local_snapshots(void) {
     const char *opt = getenv("DM_NVN_CAPTURE_FAST");
     int enabled = !(opt && *opt == '0') && !getenv("DM_VK_SAFE");
     assert(enabled == nq_capture_fast);
+    const char *pages = getenv("DM_NVN_SNAPSHOT_PAGES");
+    assert(nq_snapshot_pages == (!(pages && *pages == '0') && !getenv("DM_VK_SAFE")));
     pthread_mutex_lock(&g_nvn_capture_mu);
     unsigned baseline = pins;
     for (unsigned pass=0; pass<3; ++pass) {
@@ -538,6 +540,8 @@ static void test_local_snapshots(void) {
         nq_capture capture = {.job=job};
         uint64_t hits=nq_cmd_current.local_hits, added=nq_cmd_current.local_new;
         uint64_t spills=nq_cmd_current.overflow, slow_hits=nq_cmd_current.map_hits;
+        uint64_t blocks=nq_cmd_current.page_blocks, reused=nq_cmd_current.page_reused;
+        uint64_t fast=nq_cmd_current.page_objs, fallback=nq_cmd_current.page_fallback;
         unsigned expected=0, counts[NQ_CAPTURE_SETS]={0};
         for (int i=0; i<MANY; ++i) {
             objects[i].serial=42;
@@ -547,6 +551,7 @@ static void test_local_snapshots(void) {
             if (enabled && ++counts[set]<=NQ_CAPTURE_WAYS) ++expected;
             assert(nq_snapshot_object(&capture, CAP_K_TEX, refs+i, NULL, 0));
             assert(refs[i] != (uintptr_t)&objects[i]);
+            assert(!(refs[i] & 15u));
             if (!i && enabled) assert(!job->objects.n && !job->objects.cap);
         }
         assert(pins == baseline + MANY);
@@ -562,12 +567,66 @@ static void test_local_snapshots(void) {
         assert(nq_cmd_current.overflow-spills == (enabled ? 2u*(MANY-local) : 0));
         assert(nq_cmd_current.map_hits-slow_hits == MANY-local);
         assert(job->objects.n == MANY-local && nq_cmd_current.local_hits-hits == local);
+        if (nq_snapshot_pages) {
+            assert(job->pages && nq_cmd_current.page_objs-fast==MANY);
+            assert(nq_cmd_current.page_fallback==fallback);
+            assert(nq_cmd_current.page_blocks-blocks>1 && nq_cmd_current.page_blocks-blocks<MANY);
+            if (pass) assert(nq_cmd_current.page_reused>reused);
+        } else {
+            assert(!job->pages && nq_cmd_current.page_objs==fast && nq_cmd_current.page_blocks==blocks);
+            assert(nq_cmd_current.page_fallback-fallback==MANY);
+        }
+        // An individual allocation still works while other snapshots
+        // belong to pages. This synthetic oversized object owns no pin.
+        nq_owned *big=nq_owned_alloc(job,NQ_PAGE_BYTES);
+        assert(big && !big->in_page);
+        free(big);
         assert(pins == baseline + MANY);
         nq_job_free(job);
         assert(pins == baseline);
     }
     pthread_mutex_unlock(&g_nvn_capture_mu);
     puts("PASS: descriptor collisions, per-submit isolation and one pin per object");
+}
+
+// A nested list waits on a sync that is then fenced again. At publication
+// each wait must hold that point's receipt, including through an event.
+static void test_sync_index(queue_t *q) {
+    sync_t s={0};
+    _Atomic uint32_t word=1;
+    struct {
+        op_hdr wait; uintptr_t source;
+        op_hdr event; uintptr_t address; uint32_t mode, value;
+        op_hdr fence; uintptr_t dest;
+        op_hdr end;
+    } nested={{OP_WAIT_SYNC,16},(uintptr_t)&s,
+              {OP_WAIT_EVENT,24},(uintptr_t)&word,0,1,
+              {OP_FENCE_SYNC,16},(uintptr_t)&s,{OP_END,8}};
+    struct {
+        op_hdr fence; uintptr_t dest;
+        op_hdr call; uintptr_t list;
+        op_hdr wait; uintptr_t source;
+        op_hdr end;
+    } list={{OP_FENCE_SYNC,16},(uintptr_t)&s,
+            {OP_CALL,16},(uintptr_t)&nested,
+            {OP_WAIT_SYNC,16},(uintptr_t)&s,{OP_END,8}};
+    uint64_t handle=(uintptr_t)&list;
+    nvn_queue_test_hold(1);
+    nvn_queue_submit(q,1,&handle);
+    pthread_mutex_lock(&nq_mu);
+    nq_node *a=nq_get(q)->last->first;
+    assert(a->kind==NQ_FENCE && a->next->kind==NQ_SYNC && a->receipt==a->next->receipt);
+    assert(a->next->next->kind==NQ_EVENT);
+    nq_node *b=a->next->next->next;
+    assert(b->kind==NQ_FENCE && b->next->kind==NQ_SYNC && b->receipt==b->next->receipt);
+    assert(a->receipt!=b->receipt && s.fence==(uintptr_t)b->receipt);
+    assert(nq_cmd_current.sync_visits==(nq_snapshot_pages ? 4u : 5u));
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_test_hold(0);
+    nvn_queue_finish(q);
+    assert(nvn_sync_wait(&s,UINT64_MAX));
+    nvn_sync_release(&s);
+    puts("PASS: job-owned snapshot pages and nested fence publication order");
 }
 
 int main(void) {
@@ -614,6 +673,7 @@ int main(void) {
     assert(nvn_sync_wait(&fence, 0));
     nvn_sync_release(&fence);
     assert(seen == JOBS && submitted == JOBS && !pins && releases == JOBS);
+    test_sync_index(&q);
     test_queue_waits(&q);
     test_handoff(&q);
     test_multi_waits();

@@ -326,8 +326,15 @@ static void wake(thr_t *t, int64_t res) {
     note_runnable(t);
     defer_note(t);
 }
+#if defined(__ANDROID__)
+#include "game_clock.h"
+static gc_source g_guest_clock;
+static __thread int g_clock_owner;
+int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
+#endif
+
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
-static int64_t block(thr_t *t, int kind, int64_t ns) {
+static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t); gave_core(t, 0);
@@ -348,6 +355,18 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     }
     wake_defer(t);
     return t->wres;
+}
+
+static int64_t block(thr_t *t, int kind, int64_t ns) {
+#if defined(__ANDROID__)
+    if (g_clock_owner && ns != 0) {
+        gc_enter(&g_guest_clock, (unsigned)kind, gc_time_ns(CLOCK_MONOTONIC));
+        int64_t result = block_inner(t, kind, ns);
+        gc_leave(&g_guest_clock, gc_time_ns(CLOCK_MONOTONIC));
+        return result;
+    }
+#endif
+    return block_inner(t, kind, ns);
 }
 
 // ---------- Locks ----------
@@ -441,6 +460,9 @@ static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads cha
 static void wake_sync_waiters(const void *obj);
 static void exit_on_host(void) { pthread_exit(NULL); }
 static void thread_exit(thr_t *t) {
+#if defined(__ANDROID__)
+    if (g_clock_owner) { gc_close(&g_guest_clock); g_clock_owner = 0; }
+#endif
     uintptr_t hsp = t->host_sp;   // read before t may be freed below
     t->exit_ns = now_ns(); t->exit_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
     // No logging here: the exit happens on the guest thread's own stack (some are only a dozen or so KiB), and a printf with floating point would blow the stack (real-device smoke test: SIGBUS when LibcurlResolver exits, backtrace fprintf → __dtoa). Only the time is recorded, and it is printed later in the state dump
@@ -631,6 +653,15 @@ uint32_t svc_thread_main_init(void) {
     pthread_setspecific(g_keythr, t);
     guest_thread_set_id(t->id);   // main.c ran guest_thread_init before this, and no guest code has run yet
     pthread_setname_np("0x1001 main thread");
+#if defined(__ANDROID__)
+    const char *profile_main = getenv("DM_GAME_CLOCK");
+    clockid_t main_id;
+    if ((!profile_main || *profile_main != '0') &&
+        pthread_getcpuclockid(t->pt, &main_id) == 0 && main_id != CLOCK_THREAD_CPUTIME_ID) {
+        gc_open(&g_guest_clock, main_id);
+        g_clock_owner = 1;
+    }
+#endif
     dm_plat_guest_thread(t->prio, t->mask);
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
     return t->handle;

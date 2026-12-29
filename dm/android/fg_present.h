@@ -66,7 +66,7 @@ static inline int fg_poll_ms(int *prompt, int pending, uint64_t acquire, uint64_
 // with each slot so a stale report cannot consume a newer present on wrap.
 enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
-    uint32_t id;
+    uint32_t id, trial_epoch;
     uint8_t used, kind, seen, pending, train;
     uint64_t target, actual;
     uint64_t original, queued, refresh, lock_ns, submit_ns, present_ns;
@@ -83,9 +83,18 @@ typedef struct {
     unsigned gaps[4];
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
     unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
+    unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
+// Only eligible two-slot midpoints enter this trial. A block of withheld
+// hints is the baseline for a short block of adjusted presentations.
+enum { FG_TRIAL_N = 12, FG_TRIAL_LIMIT = 16 };
+typedef struct {
+    uint64_t start, until;
+    uint32_t epoch, pending;
+    unsigned controls, baseline, attempts, seen, even, short_first;
+} fg_trial;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
     fg_counts count;
@@ -95,6 +104,8 @@ typedef struct {
     uint64_t margin_ns, wake_at;
     unsigned pressure, reserve_ns;
     int phase_on, phase_bias;
+    int trial_on;
+    fg_trial trial;
 } fg_tracker;
 
 // The existing scanout stream skips repeated or out-of-order timestamps.
@@ -121,6 +132,65 @@ static inline int fg_tight_late(const fg_present_record *m, const fg_present_rec
            p->actual >= m->actual+3*r/2 && p->queued+5*r/8 >= p->original;
 }
 
+// Evaluate the optional quarter-refresh hint on the window thread.
+// Only previously eligible submissions are tagged. Delayed delivery
+// across a reset or decision cannot seed the next comparison.
+static inline void fg_trial_reset(fg_tracker *t, uint64_t until) {
+    uint32_t epoch = t->trial.epoch + 1u;
+    t->trial = (fg_trial){.epoch=epoch ? epoch : 1u, .until=until};
+}
+
+static inline void fg_trial_backoff(fg_tracker *t, uint64_t now) {
+    ++t->count.rollbacks;
+    fg_trial_reset(t, now + 8000000000ull);
+}
+
+static inline int fg_trial_hint(fg_tracker *t, uint64_t now) {
+    fg_trial *q = &t->trial;
+    if (q->start && now > q->start + 4000000000ull) {
+        if (q->attempts) fg_trial_backoff(t, now);
+        else fg_trial_reset(t, 0);
+    }
+    if (now < q->until || q->attempts >= FG_TRIAL_LIMIT) return 0;
+    if (!q->start) {
+        fg_trial_reset(t, 0);
+        q->start = now;
+    }
+    q->pending = q->epoch;
+    if (q->controls < FG_TRIAL_N) return 0;
+    ++q->attempts;
+    return 1;
+}
+
+static inline void fg_trial_score(fg_tracker *t, const fg_present_record *m,
+                                    uint64_t first, uint64_t second) {
+    fg_trial *q = &t->trial;
+    if (!t->trial_on || !t->phase_on || t->guarded || t->suspect ||
+        !m->trial_epoch || m->trial_epoch != q->epoch || !q->start ||
+        t->latest < q->start || t->latest > q->start + 4000000000ull) return;
+    unsigned even = first == 2 && second == 2;
+    if (!m->original) {
+        if (q->controls == FG_TRIAL_N) return;
+        ++q->controls;
+        q->baseline += even;
+        ++t->count.ctrl_n;
+        t->count.ctrl_even += even;
+        return;
+    }
+    ++q->seen;
+    q->even += even;
+    q->short_first += first <= 1;
+    ++t->count.trial_n;
+    t->count.trial_even += even;
+    // End clear failures early. Otherwise require at least half of the
+    // pairs to be evenly spaced and two more successes than the control.
+    if ((q->seen >= 6 && q->even <= 1) || q->short_first >= 3 ||
+        (q->seen == FG_TRIAL_N && (q->even < FG_TRIAL_N/2 || q->even < q->baseline+2)))
+        fg_trial_backoff(t, t->latest);
+    else if (q->seen == FG_TRIAL_N)
+        fg_trial_reset(t, 0); // refresh the baseline as the scene changes
+}
+
 // A histogram loses the ordering of a short and a long scanout. Match
 // the *previous original*, midpoint and original by consecutive IDs.
 // Ignore holes, delayed feedback across a stall, and non-120 Hz windows.
@@ -139,6 +209,7 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
     }
     uint64_t first = (m->actual-a->actual+r/2)/r;
     uint64_t second = (p->actual-m->actual+r/2)/r;
+    fg_trial_score(t, m, first, second);
     if (m->original && m->original > m->target) {
         ++t->count.phase_seen;
         t->count.phase_even += first == 2 && second == 2;
@@ -164,6 +235,7 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
 // slot. Keep at least half a refresh from now for the new request.
 static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
                                     uint64_t now, uint64_t r) {
+    t->trial.pending = 0;
     if (!t->phase_on || t->phase_bias != 2 || t->guarded || t->suspect ||
         r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
         now-t->latest > 16*r) return mid;
@@ -180,6 +252,10 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
     uint64_t advance = normal ? r/4 : r;
     if (mid <= now || mid-now < advance+r/2) {
         ++t->count.phase_low;
+        return mid;
+    }
+    if (normal && t->trial_on && !fg_trial_hint(t, now)) {
+        ++t->count.held;
         return mid;
     }
     t->count.phase_trim += normal;
@@ -363,7 +439,10 @@ static inline void fg_track_submit(fg_tracker *t, uint32_t id, unsigned kind, ui
 }
 
 static inline void fg_track_mid(fg_tracker *t, uint32_t id, uint64_t target, uint64_t nominal) {
+    uint32_t pending = t->trial.pending;
+    t->trial.pending = 0;
     fg_track_submit(t,id,FG_MID,target);
+    if (target && target <= nominal) t->slot[id % FG_RECORDS].trial_epoch = pending;
     if (target && target < nominal) t->slot[id % FG_RECORDS].original = nominal;
 }
 

@@ -314,7 +314,85 @@ static void check_phase_grid(void) {
     puts("PASS: late 2/2 midpoint hints, preserved deadlines, matched feedback and safe fallback");
 }
 
+// Supply a previously detected 3/1 pattern at each eligible opportunity.
+// Submit and report normally, including the eight-ID delay and rollover.
+static void check_phase_trial(unsigned baseline, unsigned treated, int early, int win) {
+    const uint64_t r=8333332, t=1000000000;
+    const uint32_t start=UINT32_MAX-21u;
+    fg_tracker h={.phase_on=1,.trial_on=1};
+    fg_track_submit(&h,start-1u,FG_REAL,t-r/2);
+    fg_real_times(&h,start-1u,t-r/2,t-r,t-r,t-r,t-r,r,0);
+    fg_track_report(&h,start-1u,t,r);
+    unsigned applied=0;
+    for (unsigned i=0;i<32;i++) {
+        uint32_t id=start+2*i;
+        uint64_t at=t+4*i*r, mid=at+3*r/2, real=mid+2*r;
+        h.phase_bias=2;
+        uint64_t hint=fg_phase_mid(&h,id,mid,at,r);
+        int adjusted=hint<mid;
+        if (i<16) assert(!adjusted);
+        if (i==16) assert(adjusted && h.count.ctrl_n==FG_TRIAL_N);
+        if (adjusted) {
+            assert(hint==mid-r/4);
+            ++applied;
+        }
+        fg_track_mid(&h,id,hint,mid);
+        assert(fg_mid_clock(&h.slot[id%FG_RECORDS])==mid);
+        fg_track_submit(&h,id+1,FG_REAL,real);
+        fg_real_times(&h,id+1,real,mid,mid,mid,mid,r,1);
+        int even=adjusted ? applied<=treated : i<baseline;
+        fg_track_report(&h,id,at+(even ? 2 : 3)*r,r);
+        fg_track_report(&h,id+1,at+4*r,r);
+    }
+    assert(h.count.ctrl_n==12 && h.count.ctrl_even==baseline);
+    assert(h.count.trial_n==(early ? 6u : 12u) && h.count.trial_even==treated);
+    assert(h.count.rollbacks==(unsigned)!win);
+    assert(applied==(early ? 10u : 16u)); // four reports still in flight
+    assert(h.count.held==32-applied);
+    assert(!h.trial.start && !h.trial.controls && !h.trial.attempts);
+    if (!win) {
+        uint64_t until=h.trial.until;
+        // Decisions survive the next stats window. Unchanged controls
+        // start afresh after the cooldown, with no immediate correction.
+        h.count=(fg_counts){0};
+        assert(!fg_trial_hint(&h,until-1) && !h.trial.pending);
+        assert(!fg_trial_hint(&h,until) && h.trial.pending);
+    } else assert(!h.trial.until);
+}
+
+static void check_trial_limits(void) {
+    const uint64_t t=1000000000;
+    fg_tracker h={.phase_on=1,.trial_on=1,.latest=t};
+    assert(!fg_trial_hint(&h,t));
+    fg_present_record m={.trial_epoch=h.trial.pending};
+    h.guarded=1;
+    fg_trial_score(&h,&m,2,2);
+    h.guarded=0;
+    h.suspect=1;
+    fg_trial_score(&h,&m,2,2);
+    h.suspect=0;
+    assert(!h.trial.controls);
+    // An incomplete baseline must be repeated after a long gap.
+    assert(!fg_trial_hint(&h,t+4000000001ull));
+    h.latest=t+4000000001ull;
+    fg_trial_score(&h,&m,2,2);
+    assert(!h.trial.controls && !h.count.rollbacks);
+    h.trial.controls=FG_TRIAL_N;
+    for (unsigned i=0;i<FG_TRIAL_LIMIT;i++) assert(fg_trial_hint(&h,h.latest+i));
+    assert(!fg_trial_hint(&h,h.latest+100));
+    // Missing reports cannot leave the experiment permanently on.
+    assert(!fg_trial_hint(&h,h.latest+4000000001ull));
+    assert(h.count.rollbacks==1 && !h.trial.pending);
+    fg_relock(&h);
+    assert(!h.trial.until && !h.trial.start);
+    puts("PASS: matched 120 Hz control and adjusted observations, cooldown, sparse reports and rollback");
+}
+
 int main(void) {
+    check_phase_trial(5,0,1,0);
+    check_phase_trial(8,8,0,0);
+    check_phase_trial(4,9,0,1);
+    check_trial_limits();
     check_phase_grid();
     check_phase();
     check_timing();

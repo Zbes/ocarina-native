@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.192 CPU timing, snapshot pages, mip uploads and cadence feedback
+
+The package uses versionCode 27. Install the signed update over 1.191. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` and `bash dm/android/tests/run_upload_stripes.sh` with the launcher tests.
+
+- `game_thread` reports CPU and elapsed time for the guest main pthread over consecutive presents. Off-CPU includes scheduling, pacing, sleeping and blocking. The four service wait times include lock reacquisition and overlap the other totals. Do not sum them. A missing clock, epoch change or discontinuity produces a missed sample. Slow averages cover intervals over 37.5 ms. `DM_GAME_CLOCK=0` disables main clock registration.
+- `DM_NVN_SNAPSHOT_PAGES=0` restores individual snapshot allocations and the full command scan. Release pins before returning any of the 16 KiB pages. Up to 16 retired pages are kept. Compare page reuse, fallback and sync visits in `capture_fast`.
+- `DM_VK_TEX_BURST=0` restores ordinary single-chain dispatch. Reuse layout data only after validating the descriptor and both spans. Track plan hits, tail-first dispatches and helper join time in `tex_chain`.
+- `DM_VK_FG_TRIAL=0` restores 1.191 midpoint hint behavior. `DM_VK_FG_PHASE=0` disables feedback. At 30 FPS on 120 Hz adaptive mode, compare 12 qualifying controls and 12 matched adjusted triples. Require at least six even triples and two more than control. Poor or missing feedback triggers a cooldown. Sum `ctrl_n`, `ctrl_even`, `trial_n`, `trial_even`, `rollbacks` and `held` over comparable gameplay.
+
 ### 1.191 Command capture, textures, descriptors and frame timing
 
 The package uses versionCode 26. Verify the signed upgrade over 1.19. The updater compares the 1.191 tag as 1.19.1 and the planned 1.2 milestone as 1.20. Keep tag and asset strings literal. Use `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` to exercise the production cache and cadence helpers.

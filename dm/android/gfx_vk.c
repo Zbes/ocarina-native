@@ -2454,9 +2454,12 @@ static void upload_stat(void) {
     LOG("[perf] tex_array jobs=%llu mib=%.2f second_mib=%.2f",
         (unsigned long long)g_up_window.strips.array_jobs,
         g_up_window.strips.array_bytes / 1048576.0, g_up_window.strips.burst_bytes / 1048576.0);
-    LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f",
+    LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f "
+        "burst_plans=%llu tail_first=%llu burst_join_ms=%.3f",
         (unsigned long long)g_up_window.strips.wide_jobs, (unsigned long long)g_up_window.strips.single_jobs,
-        g_up_window.strips.single_bytes / 1048576.0, g_up_window.strips.single_helper_bytes / 1048576.0);
+        g_up_window.strips.single_bytes / 1048576.0, g_up_window.strips.single_helper_bytes / 1048576.0,
+        (unsigned long long)g_up_window.strips.burst_plans, (unsigned long long)g_up_window.strips.tail_first,
+        g_up_window.strips.burst_join_ns / 1e6);
     // A successful advice call only means the kernel accepted the request.
     // A completion can land in the following reporting window.
     unsigned hinted = atomic_exchange(&g_hint_ok, 0);
@@ -2549,6 +2552,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.single_jobs += times.strips.single_jobs;
         g_up_window.strips.single_bytes += times.strips.single_bytes;
         g_up_window.strips.single_helper_bytes += times.strips.single_helper_bytes;
+        g_up_window.strips.burst_plans += times.strips.burst_plans;
+        g_up_window.strips.tail_first += times.strips.tail_first;
+        g_up_window.strips.burst_join_ns += times.strips.burst_join_ns;
         g_up_window.strips.burst_bytes += times.strips.burst_bytes;
         g_up_window.strips.wait_ns += times.strips.wait_ns;
         g_up_window.strips.bc_jobs += times.strips.bc_jobs;

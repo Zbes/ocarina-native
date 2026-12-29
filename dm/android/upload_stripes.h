@@ -5,6 +5,7 @@
 #pragma once
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "../gfx/tex/nvn_deswizzle.h"
@@ -33,6 +34,7 @@ typedef struct {
     uint32_t levels, layers;
     size_t src_stride;
     const up_layer_group *group;
+    int tail_first;
 } up_array_plan;
 
 typedef struct {
@@ -53,6 +55,7 @@ typedef struct {
     uint64_t jobs, bytes, helper_bytes, wait_ns, bc_jobs, layout_hits;
     uint64_t array_jobs, array_bytes, burst_bytes;
     uint64_t wide_jobs, single_jobs, single_bytes, single_helper_bytes;
+    uint64_t burst_plans, tail_first, burst_join_ns;
 } up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
@@ -61,7 +64,7 @@ typedef struct {
 // Reuse requires a full descriptor match, including sparse and packaged layout.
 typedef struct {
     nvn_texdesc key;
-    nvn_row_layout rows[UP_MIP_LIMIT];
+    up_array_plan plan;  // row geometry shared with the validated single-chain plan
     unsigned valid;
     size_t total;
 } up_row_cache;
@@ -73,7 +76,8 @@ static up_row_cache *up_rows_for(const nvn_texdesc *d) {
     if (!c->valid || memcmp(&c->key, d, sizeof *d)) {
         c->valid = 0;
         c->total = 0;
-        c->key = *d;
+        c->plan.layers = 0;
+        memcpy(&c->key, d, sizeof *d);
     }
     return c;
 }
@@ -84,12 +88,12 @@ static int up_strip_prepare(const nvn_texdesc *d, unsigned l, unsigned layer,
     up_row_cache *c = up_rows_for(d);
     unsigned bit = 1u << l;
     if (c->valid & bit) {
-        *out = c->rows[l];
+        *out = c->plan.rows[l];
         stats->layout_hits++;
         return 0;
     }
     if (nvn_prepare_rows(d, l, layer, out)) return -1;
-    c->rows[l] = *out;
+    c->plan.rows[l] = *out;
     c->valid |= bit;
     return 0;
 }
@@ -108,7 +112,7 @@ static size_t up_small_mips(const nvn_texdesc *d, nvn_row_layout *rows,
         size_t total = 0;
         unsigned hits = 0;
         for (unsigned l = 0; l < d->levels; l++) {
-            nvn_row_layout *r = &c->rows[l];
+            nvn_row_layout *r = &c->plan.rows[l];
             if (c->valid & (1u << l)) hits++;
             else {
                 if (nvn_prepare_rows(d, l, 0, r)) return 0;
@@ -121,7 +125,7 @@ static size_t up_small_mips(const nvn_texdesc *d, nvn_row_layout *rows,
         c->total = total;
         stats->layout_hits += hits;
     }
-    memcpy(rows, c->rows, d->levels * sizeof *rows);
+    memcpy(rows, c->plan.rows, d->levels * sizeof *rows);
     return c->total;
 }
 
@@ -281,13 +285,18 @@ static int up_strip_copy(up_stripes *j, uint32_t layer, uint32_t first, uint32_t
     return 0;
 }
 
-// Split a medium 2D texture's main mip on complete GOB rows. The smaller
-// levels share a final ticket, so even a long chain only wakes one helper once.
+// Split a medium 2D texture's main mip on complete GOB rows. Start
+// a heavy tail early so the other thread can still take main-mip rows
+// during the tail copy. Only the ticket order changes.
+static inline uint32_t up_mip_ticket(uint32_t ticket, uint32_t count, int tail_first) {
+    return tail_first ? (ticket ? ticket - 1 : count - 1) : ticket;
+}
 static int up_single_take(up_stripes *j, uint64_t *copied) {
     const up_array_plan *p = j->array;
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
         if (ticket >= j->count) return 0;
+        ticket = up_mip_ticket(ticket, j->count, p->tail_first);
         if (ticket == j->count - 1) {
             for (unsigned l = 1; l < p->levels; l++) {
                 const nvn_row_layout *r = &p->rows[l];
@@ -494,7 +503,10 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
         job.step = 8 * (1 + (48 * 1024 - 1) / 8 / plan->rows[0].row_bytes);
         job.count = 2 + (plan->rows[0].rows - 1) / job.step;
         if (job.count < 4) return 0;
+        uint64_t before = stats->wait_ns;
         if (up_strip_dispatch(&job, total, stats)) return -1;
+        stats->tail_first += plan->tail_first;
+        stats->burst_join_ns += stats->wait_ns - before;
         stats->single_jobs++;
         stats->single_bytes += total;
         stats->single_helper_bytes += job.helper_bytes;
@@ -511,11 +523,38 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
     return 1;
 }
 
-static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
-                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats) {
+static int up_strip_array_mode(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
+                               void *dst, size_t total, int enabled, int extend, int burst, up_strip_stats *stats) {
+    if (burst && enabled && extend && layers == 1 && d->target == 1 && nvn_gob_switch2 &&
+        total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX) {
+        // Obtain the entry only after staging and any nested replay.
+        // up_dispatch_array waits for every owner before returning.
+        // No texture data, storage pointers or job counters are cached.
+        up_row_cache *c = up_rows_for(d);
+        up_array_plan *p = &c->plan;
+        if (p->layers == 1) {
+            unsigned last = p->levels - 1;
+            if (storage != p->src_stride || total != p->offset[last] + p->stride[last]) return 0;
+            ++stats->burst_plans;
+        } else {
+            if (!up_plan_array(d, layers, storage, total, enabled, extend, stats, p)) return 0;
+            p->tail_first = total - p->stride[0] >= 48u * 1024;
+        }
+        return up_dispatch_array(p, src, dst, total, stats);
+    }
     up_array_plan plan;
     if (!up_plan_array(d, layers, storage, total, enabled, extend, stats, &plan)) return 0;
     return up_dispatch_array(&plan, src, dst, total, stats);
+}
+
+static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
+                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats) {
+    static _Thread_local int burst = -1;
+    if (burst < 0) {
+        const char *e = getenv("DM_VK_TEX_BURST");
+        burst = !(e && *e == '0');
+    }
+    return up_strip_array_mode(d, layers, src, storage, dst, total, enabled, extend, burst, stats);
 }
 
 static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats) {

@@ -816,6 +816,7 @@ static struct display_samples {
 static fg_tracker reports;
 static uint64_t fg_epoch;
 static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
+static int g_fg_trial;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -1234,6 +1235,7 @@ static void fg_reset(void) {
     reports.wake_at=reports.margin_ns=0;
     reports.pressure=reports.reserve_ns=0;
     reports.phase_on=reports.phase_bias=0;
+    fg_trial_reset(&reports,0);
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
 // After the previous submission's fence, before taking the replay lock.
@@ -1475,10 +1477,12 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             c->tight_late,c->trimmed,reports.reserve_ns*1e-6);
         LOG("[perf] fg_phase enabled=%d gap_13=%u gap_22=%u gap_31=%u other=%u "
             "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
-            "blocked=%u adjusted_seen=%u adjusted_even=%u",
+            "blocked=%u adjusted_seen=%u adjusted_even=%u "
+            "trial=%d ctrl_n=%u ctrl_even=%u trial_n=%u trial_even=%u rollbacks=%u held=%u",
             g_fg_phase,c->phase_13,c->phase_22,c->phase_31,c->phase_other,
             c->phase_mid,c->phase_real,reports.phase_bias,c->phase_trim,c->phase_low,
-            c->phase_blocked,c->phase_seen,c->phase_even);
+            c->phase_blocked,c->phase_seen,c->phase_even,g_fg_trial,
+            c->ctrl_n,c->ctrl_even,c->trial_n,c->trial_even,c->rollbacks,c->held);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1644,6 +1648,7 @@ static int frame_draw(void) {
         if (fg_state.grid.refresh) fg_state.half=2*fg_state.grid.refresh;
         reports.count.rebased+=requested!=fr.show_at;
         reports.phase_on=g_fg_phase && fg_state.grid.refresh && vs_lead_fixed()==0;
+        reports.trial_on=g_fg_trial;
         if (!reports.phase_on) reports.phase_bias=0;
         // fg_schedule uses fr.show_at to plan the original. Only this
         // midpoint's Vulkan presentation timestamp may advance one slot.
@@ -2126,6 +2131,8 @@ void android_main(struct android_app *app) {
     g_fg_slack=g_fg_margin && (!slack_fg || strcmp(slack_fg,"0"));
     const char *phase_fg=getenv("DM_VK_FG_PHASE");
     g_fg_phase=g_fg_slack && (!phase_fg || strcmp(phase_fg,"0"));
+    const char *trial_fg=getenv("DM_VK_FG_TRIAL");
+    g_fg_trial=g_fg_adaptive && g_fg_phase && (!trial_fg || strcmp(trial_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);
