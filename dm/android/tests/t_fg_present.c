@@ -134,7 +134,77 @@ static void check_margin(void) {
     puts("PASS: adaptive original margin, wake and prepare costs, recovery and rollback");
 }
 
+static void check_timing(void) {
+    const uint64_t r=8333332, goal=1000000000, queued=goal+500000;
+    fg_tracker h={0};
+    fg_track_submit(&h,UINT32_MAX,FG_REAL,goal+r);
+    fg_real_times(&h,UINT32_MAX,goal,queued-400000,queued-300000,queued,queued+200000,r,1);
+    h.count=(fg_counts){0}; // Report arrives in the next logging interval.
+    fg_track_report(&h,UINT32_MAX,goal+r+r/2,r);
+    fg_counts *c=&h.count;
+    assert(c->timed==1 && c->moved==1 && c->original_late==1 && !c->final_late);
+    assert(c->lock_ns==100000 && c->submit_ns==300000 && c->present_ns==200000);
+    assert(c->original_slack_ns==-500000 && c->final_slack_ns==(int64_t)r-500000);
+    assert(c->to_display_ns==r+r/2-500000);
+    fg_track_report(&h,UINT32_MAX,goal+2*r,r);
+    fg_track_submit(&h,0,FG_REAL,goal);
+    fg_real_times(&h,0,goal,goal,goal,goal,goal,r,1);
+    fg_track_submit(&h,64,FG_REAL,goal);
+    fg_real_times(&h,0,goal,goal,goal,goal,goal,r,1);
+    fg_track_report(&h,0,goal+r,r);
+    fg_track_report(&h,64,goal+r,r);
+    assert(c->timed==1 && c->unknown==2 && c->expired==1);
+    fg_count_gap(c,r,0);
+    fg_count_gap(c,0,r);
+    fg_count_gap(c,r+500,r);
+    fg_count_gap(c,2*r-500,r);
+    fg_count_gap(c,3*r,r);
+    fg_count_gap(c,4*r,r);
+    fg_count_gap(c,51*r,r);
+    assert(c->gaps[0]==1 && c->gaps[1]==1 && c->gaps[2]==1 && c->gaps[3]==2);
+    puts("PASS: matched original and final deadlines, signed submission slack and display gaps");
+}
+
+static void check_slack(int enabled) {
+    const uint64_t r=8333332, t=1000000000;
+    fg_tracker h={.spacing=1};
+    for (uint32_t n=0;n<78;n++) {
+        uint32_t id=n*2;
+        uint64_t mid=t+4*n*r, goal=mid+2*r;
+        // Every twelve pairs: four tight midpoints keep spacing active.
+        // The next eight originals miss with limited submission slack.
+        int tight=n%12<4;
+        uint64_t queued=goal-(n<60 ? r/2 : r);
+        fg_track_submit(&h,id,FG_MID,mid);
+        if (n==15) assert(h.reserve_ns==(enabled ? 250000u : 0u));
+        if (n==63) {
+            assert(h.reserve_ns==(enabled ? 1000000u : 0u));
+            uint64_t vs=h.latest, m=vs+r/2, target=m+2*r, done=vs+r;
+            uint64_t next=fg_space_real(&h,m,done,done,m,target,r,1);
+            assert(next==target-r/2-FG_MARGIN_MIN-h.reserve_ns);
+            assert(h.count.trimmed==(unsigned)enabled && next>done);
+            assert(fg_space_real(&h,m,vs,vs,m,target,r,1)==vs+r);
+            assert(fg_space_real(&h,m,done,done,m,target,r,0)==target-r/2);
+        }
+        if (n==75) assert(h.reserve_ns==(enabled ? 875000u : 0u));
+        if (n==76) assert(!h.reserve_ns && h.count.mid_pending==1);
+        fg_track_submit(&h,id+1,FG_REAL,goal);
+        fg_real_times(&h,id+1,goal,queued,queued,queued,queued,r,enabled);
+        if (n!=72) fg_track_report(&h,id,mid+r/2+(tight ? r : 0),r);
+        fg_track_report(&h,id+1,goal+r/2+(tight ? 0 : r),r);
+    }
+    assert(h.count.tight_late==(enabled ? 40u : 0u));
+    assert(h.count.timed==78 && h.count.final_late==50);
+    h.reserve_ns=1000000;
+    fg_relock(&h);
+    assert(!h.reserve_ns && !h.pressure);
+    puts("PASS: bounded slack feedback, protection on missing midpoints and rollback");
+}
+
 int main(void) {
+    check_timing();
+    check_slack(0);
+    check_slack(1);
     check_margin();
     check_spacing();
     check_delivery();

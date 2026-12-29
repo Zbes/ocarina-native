@@ -67,8 +67,9 @@ static inline int fg_poll_ms(int *prompt, int pending, uint64_t acquire, uint64_
 enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
     uint32_t id;
-    uint8_t used, kind, seen, pending;
+    uint8_t used, kind, seen, pending, train;
     uint64_t target, actual;
+    uint64_t original, queued, refresh, lock_ns, submit_ns, present_ns;
 } fg_present_record;
 typedef struct {
     unsigned sent[FG_KINDS], seen[FG_KINDS], late[FG_KINDS];
@@ -78,6 +79,10 @@ typedef struct {
     uint64_t delay_ns;
     unsigned margin_n, shaved, shifted;
     uint64_t wake_ns, prep_ns;
+    unsigned timed, original_late, final_late, moved, tight_late, trimmed;
+    unsigned gaps[4];
+    uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
+    int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
@@ -86,7 +91,26 @@ typedef struct {
     unsigned pairs, suspect, guarded, quiet, idle;
     unsigned tight, spacing, clean;
     uint64_t margin_ns, wake_at;
+    unsigned pressure, reserve_ns;
 } fg_tracker;
+
+// The existing scanout stream skips repeated or out-of-order timestamps.
+static inline void fg_count_gap(fg_counts *c, uint64_t gap, uint64_t period) {
+    if (!period || !gap) return;
+    uint64_t n = (gap + period/2) / period;
+    ++c->gaps[n < 2 ? 0 : n < 4 ? n-1 : 3];
+}
+
+// Learn only from spaced originals that missed the *final* target.
+// A late midpoint shown for one refresh needs more protection, not less.
+// Use the actual slack after vkQueueSubmit, including any queue contention.
+static inline int fg_tight_late(const fg_present_record *m, const fg_present_record *p) {
+    uint64_t r = p->refresh;
+    return p->train && r >= 8150000 && r <= 8500000 && m->seen &&
+           p->target == p->original && p->original == m->target+2*r &&
+           p->actual >= p->queued && p->actual > p->target+r &&
+           p->actual >= m->actual+3*r/2 && p->queued+5*r/8 >= p->original;
+}
 
 // Look eight submissions back. The matching original MUST have a valid
 // timestamp. Missing both IDs says nothing about midpoint contention.
@@ -101,6 +125,7 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
             t->pairs = t->suspect = t->quiet = t->guarded = 0;
             t->tight = t->spacing = t->clean = 0;
             t->margin_ns = 0;
+            t->pressure = t->reserve_ns = 0;
         }
         return;
     }
@@ -109,6 +134,7 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         m->pending = 1;
         ++t->count.mid_pending;
         ++t->suspect;
+        t->reserve_ns = 0;
     } else if (r->target > m->target && r->actual > m->actual && m->actual > m->target) {
         // On a timed 30/120 pair, a late midpoint shown for one refresh
         // gives warning before a whole midpoint report goes missing.
@@ -118,6 +144,10 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
             ++t->tight;
             ++t->count.tight_pairs;
         }
+    }
+    if (fg_tight_late(m,r)) {
+        ++t->pressure;
+        ++t->count.tight_late;
     }
     if (++t->pairs < 12) return;
     if (t->suspect >= 2 || t->tight >= 4) t->spacing = 1;
@@ -129,6 +159,14 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
     if (!t->suspect && t->guarded) {
         if (++t->quiet >= 2) t->guarded = t->quiet = 0;
     } else t->quiet = 0;
+    if (t->suspect || t->guarded || !t->spacing) t->reserve_ns = 0;
+    else if (t->pressure >= 2) {
+        t->reserve_ns += 250000;
+        if (t->reserve_ns > 1000000) t->reserve_ns = 1000000;
+    } else if (!t->pressure) {
+        t->reserve_ns = t->reserve_ns > 125000 ? t->reserve_ns-125000 : 0;
+    }
+    t->pressure = 0;
     t->pairs = t->suspect = 0;
 }
 
@@ -200,6 +238,12 @@ static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t d
             if (deadline <= before) return acquire;
             next = deadline;
         }
+        // Preserve the guard, the original target and any earlier latch.
+        if (t->reserve_ns && !t->guarded && !t->suspect && next > deadline-t->reserve_ns) {
+            ++t->count.trimmed;
+            next = deadline-t->reserve_ns;
+            if (next <= before) return acquire;
+        }
         t->wake_at = next;
     }
     ++t->count.spaced;
@@ -232,6 +276,24 @@ static inline void fg_track_submit(fg_tracker *t, uint32_t id, unsigned kind, ui
     *p = (fg_present_record){.id=id,.used=1,.kind=(uint8_t)kind,.target=target};
     ++t->count.sent[kind];
 }
+
+// Attach the already sampled CPU timestamps only to an accepted original.
+// Keep them with its ID across logging windows, until a display report arrives.
+static inline void fg_real_times(fg_tracker *t, uint32_t id, uint64_t original,
+                                 uint64_t start, uint64_t locked, uint64_t queued,
+                                 uint64_t presented, uint64_t refresh, int train) {
+    fg_present_record *p = &t->slot[id % FG_RECORDS];
+    if (!p->used || p->id != id || p->kind != FG_REAL || !p->target ||
+        !original || !refresh || !queued || locked < start || queued < locked || presented < queued) return;
+    p->original = original;
+    p->queued = queued;
+    p->refresh = refresh;
+    p->lock_ns = locked-start;
+    p->submit_ns = queued-locked;
+    p->present_ns = presented-queued;
+    p->train = !!train;
+}
+
 static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, uint64_t r) {
     fg_present_record *p = &t->slot[id % FG_RECORDS];
     if (!p->used || p->id != id) { ++t->count.unknown; return; }
@@ -241,6 +303,19 @@ static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, 
     p->actual = actual;
     if (p->pending) ++t->count.mid_returned;
     ++t->count.seen[p->kind];
+    if (p->queued && actual >= p->queued) {
+        fg_counts *c = &t->count;
+        ++c->timed;
+        c->original_late += actual > p->original+p->refresh;
+        c->final_late += actual > p->target+p->refresh;
+        c->moved += p->target != p->original;
+        c->lock_ns += p->lock_ns;
+        c->submit_ns += p->submit_ns;
+        c->present_ns += p->present_ns;
+        c->original_slack_ns += (int64_t)p->original-(int64_t)p->queued;
+        c->final_slack_ns += (int64_t)p->target-(int64_t)p->queued;
+        c->to_display_ns += actual-p->queued;
+    }
     if (p->target && r && actual > p->target && actual-p->target > r)
         ++t->count.late[p->kind];
     if (actual == t->latest) ++t->count.same;

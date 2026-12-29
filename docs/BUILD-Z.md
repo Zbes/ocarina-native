@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.18 Display timing, small texture hints and fence notifications
+
+Version 1.18 uses versionCode 24 and the same Android signer. Check a signed upgrade over 1.17. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh`, the ARM replay and upload stripe checks and the Java log and update tests. The new fence test covers two sleepers, an early publication, a timeout, spurious wakes, rearming and the fallback.
+
+- `fg_timing` joins the original and final target with a returned display timestamp by present ID. Slack is target minus time after queue submission. The CPU times measure lock acquisition, submission and presentation calls. The submit-to-display interval also includes GPU and compositor work. Reports may cross windows. Compare late counts at both targets against timed samples. `fg_cadence` counts gaps in refresh periods. These counters require display timing support.
+- `DM_VK_FG_SLACK=0` disables the extra adjustment. At 30 FPS and 120 Hz two qualifying late originals in a group of twelve raise the reserve by 0.25 ms to at most 1 ms. A quiet group releases 0.125 ms. Check tight_late, trimmed, reserve_ms and midpoint confirmations. No simulation or presentation deadline changes.
+- `DM_VK_TEX_SMALL=0` disables the extra read opportunity. A fault burst or a small mip chain with a major fault taking at least 8 ms opens a 720-present window. Initialization and replay share one extra attempt per present for eligible 32–256 KiB mip chains, subject to memory pressure. In `tex_small`, sent counts are accepted requests. Compare actual faults and slow copies separately.
+- `DM_VK_FENCE_NOTIFY=0` restores unconditional broadcasts. The completed timeline, write-backs and queue progress calls remain unconditional. In `fence_notify`, idle counts publications without an armed request, early those below the earliest recorded target. In `sync_hitch`, receipt and physical partition logical sync waits. Direct and acquire cover the other two wait paths. Peak is the longest single call. Totals include overlapping threads and counters can straddle a sampling boundary.
+
+Repeat the same area twice on Y700 Gen 4 at 720p, game AA, GSR direct, system driver, 30 FPS with adaptive 2x generation and 120 Hz. Hold the power mode fixed. Compare startup separately from gameplay. The synthetic tests do not measure frame rate or storage latency on the tablet.
+
 ### 1.17 Frame preparation, array reloads, Vulkan uploads and ARM64 submission
 
 Version 1.17 uses versionCode 23 and the existing signing identity. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh` with a software Vulkan device and `bash dm/android/tests/run_upload_stripes.sh`. Verify a signed upgrade over 1.16 and export the new counters. The host tests use synthetic data. Repeat the same scene, including a reload, on the Y700 Gen 4 at 720p with the system driver, GSR, light FXAA and 30 FPS adaptive generation on a 120 Hz display.

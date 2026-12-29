@@ -1517,6 +1517,8 @@ static void chunk_done(chunk *c) {
 }
 static _Atomic uint64_t g_fence, g_done;   // (g_presents: above cur)
 static pthread_mutex_t g_fmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_fcv = PTHREAD_COND_INITIALIZER;
+#include "fence_notify.h"
+static fence_notify g_notify;
 static void pres_done(uint64_t done, uint64_t ns);   // the presents whose commits completed (below, mtl_present_wait): chunk_thread
 // The sampling profiler's tag for each sample (sprof.c, DM_SPROF): 1 while every chunk handed to the queue has completed, so the GPU has nothing of the replay's to run
 // (it waits for the replay or the recorder); 0 otherwise. Called in a signal handler: atomic loads only
@@ -1623,6 +1625,13 @@ static void fault_watch(const chunk *c, uint64_t now) {   // chunk_thread, after
 static uint64_t g_cg_in[6], g_cg_in_ns, g_cg_out_ns, g_cg_nout, g_cp_h[6], g_cp_ns, g_cp_n;   // gaps in a frame by size: < 0.1, 0.5, 1, 2, 4 ms, more; publish delays by the same
 static int cg_bin(uint64_t ns) { return ns < 100000 ? 0 : ns < 500000 ? 1 : ns < 1000000 ? 2 : ns < 2000000 ? 3 : ns < 4000000 ? 4 : 5; }
 static void cg_stat(unsigned long long frame) {
+    pthread_mutex_lock(&g_fmu);
+    fence_notify notify = g_notify;
+    g_notify.idle = g_notify.early = g_notify.broadcasts = 0;
+    pthread_mutex_unlock(&g_fmu);
+    LOG("[perf] fence_notify frame=%llu idle=%llu early=%llu broadcasts=%llu sleeping=%u",
+        frame, (unsigned long long)notify.idle, (unsigned long long)notify.early,
+        (unsigned long long)notify.broadcasts, notify.sleeping);
     static unsigned long long f0; static uint64_t in0[6], cp0[6], inns0, outns0, nout0, cpns0, cpn0;
     if (frame <= f0) return; double nf = (double)(frame - f0); uint64_t nin = 0; for (int i = 1; i < 6; i++) nin += g_cg_in[i] - in0[i];
     LOG("[vk] the GPU idle between chunks: in a frame %.2f ms a frame (gaps of 0.1-0.5 ms %.1f a frame, 0.5-1 %.1f, 1-2 %.2f, 2-4 %.2f, 4 or more %.2f), between frames %.2f ms; NVN fences published %.0f us after their chunk completed on average (over 0.5 ms %llu, 1 ms %llu, 2 ms %llu, 4 ms %llu of %llu) (since the last line; gfx_vk.c cg_stat)",
@@ -1634,6 +1643,8 @@ static void cg_stat(unsigned long long frame) {
 }
 #include "rt_gap.h"
 static void *chunk_thread(void *arg) {
+    const char *filter = getenv("DM_VK_FENCE_NOTIFY");
+    const int notify_ready = !(filter && *filter == '0');
     rt_gap_sample gap_sample = {0};
     int last_tagged = 0;
     (void)arg; pthread_setname_np(pthread_self(), "vk-done");
@@ -1666,7 +1677,10 @@ static void *chunk_thread(void *arg) {
         int had_wb = c->nwb != 0 || (c->gm_st && gm_store_wait()), had_cop = c->ncop != 0, had_fwd = c->nfwd != 0, had_ipw = c->nipw != 0;   // (gm_st: chunk_done clears it)
         uint64_t cp0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         chunk_done(c); c->nwb = c->ncop = c->nfwd = c->nipw = 0;
-        if (c->nvn_fence) { pthread_mutex_lock(&g_fmu); if (atomic_load(&g_done) < c->nvn_fence) atomic_store(&g_done, c->nvn_fence); pthread_cond_broadcast(&g_fcv); pthread_mutex_unlock(&g_fmu);
+        if (c->nvn_fence) { pthread_mutex_lock(&g_fmu);
+                            if (atomic_load(&g_done) < c->nvn_fence) atomic_store(&g_done, c->nvn_fence);
+                            if (fence_publish(&g_notify, atomic_load(&g_done), notify_ready)) pthread_cond_broadcast(&g_fcv);
+                            pthread_mutex_unlock(&g_fmu);
                             nvn_queue_gpu_progress(); g_tl[c->seq & 1023].t_pub = tl_now();   // the queue scheduler's waits on GPU progress (nvn_queue.inc), as nvn_mtl.m post_complete
                             { uint64_t d = clock_gettime_nsec_np(CLOCK_MONOTONIC) - cp0; g_cp_h[cg_bin(d)]++; g_cp_ns += d; g_cp_n++; }   // (cg_stat)   // the queue scheduler's waits on GPU progress (nvn_queue.inc), as nvn_mtl.m post_complete
                             pres_done(atomic_load(&g_done), w0 + waited); }   // the frames it completed, when its fence wait returned (the performance hint's frame, hint_frame)
@@ -2242,6 +2256,10 @@ static _Atomic unsigned g_cold_init, g_cold_replay, g_cold_matches, g_cold_busy,
 static _Atomic int g_reload_enabled, g_reload_pressure;
 static _Atomic uint64_t g_reload_init, g_reload_replay, g_reload_until;
 static _Atomic unsigned g_reload_eligible, g_reload_budget_skip, g_reload_span_skip, g_reload_widened, g_reload_kib;
+static int g_small_enabled;   // replay only
+static unsigned g_small_faults, g_small_arms;
+static _Atomic uint64_t g_small_next, g_small_until;
+static _Atomic unsigned g_small_init, g_small_replay, g_small_kib, g_small_span_skip, g_small_matches, g_small_busy;
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
 
 static int up_tex_cold(const tex_t *t) {
@@ -2260,8 +2278,10 @@ static int up_replay_ticket(uint64_t frame, int cold) {
     g_hint_budget.attempts = b.attempts;
     return 1;
 }
-// Keep file advice on the existing nonblocking path. The two dedicated
-// counters cannot be exhausted by regular hints or by each other.
+// Keep file advice on the existing nonblocking path. A small mip chain
+// can use one shared slot before falling back to the ordinary policy.
+// It never takes one of the dedicated large array slots.
+enum { UP_PREP_REGULAR = 1, UP_PREP_SMALL };
 static int up_prepare_file(const tex_t *t, up_file_hint *h, uint64_t frame,
                            int cold, int init, uint64_t until) {
     int wide = frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed);
@@ -2269,7 +2289,14 @@ static int up_prepare_file(const tex_t *t, up_file_hint *h, uint64_t frame,
         atomic_load_explicit(&g_reload_enabled, memory_order_relaxed),
         atomic_load_explicit(&g_reload_pressure, memory_order_relaxed), wide, frame,
         atomic_load_explicit(&g_reload_until, memory_order_relaxed)) : 0;
-    if (priority) {
+    int small = up_small_range(t->L.size) && t->has_layout && t->d.target == 1 &&
+        t->d.samples <= 1 && t->d.levels >= 2 && t->d.levels <= UP_MIP_LIMIT &&
+        up_small_ticket(&g_small_next, frame,
+                        atomic_load_explicit(&g_small_until, memory_order_relaxed),
+                        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
+    if (small) {
+        priority = 2;   // full aligned pages, up to 256 KiB
+    } else if (priority) {
         atomic_fetch_add(&g_reload_eligible, 1);
         if (!up_reload_ticket(init ? &g_reload_init : &g_reload_replay, frame)) {
             atomic_fetch_add(&g_reload_budget_skip, 1);
@@ -2281,7 +2308,8 @@ static int up_prepare_file(const tex_t *t, up_file_hint *h, uint64_t frame,
     if (init) atomic_fetch_add(&g_ahead_attempts, 1);
     else g_hint_attempts++;
     if (!up_file_advice(t, h, wide, priority ? priority : (cold ? 2u : 0u))) {
-        if (priority) atomic_fetch_add(&g_reload_span_skip, 1);
+        if (small) atomic_fetch_add(&g_small_span_skip, 1);
+        else if (priority) atomic_fetch_add(&g_reload_span_skip, 1);
         return 0;
     }
     // Two ordinary tickets must belong to the same present. Priority
@@ -2289,7 +2317,14 @@ static int up_prepare_file(const tex_t *t, up_file_hint *h, uint64_t frame,
     if (!priority && h->bytes > UP_HINT_LIMIT &&
         !(init ? up_ahead_ticket(&g_ahead_next, frame, until) : up_replay_ticket(frame, cold)))
         h->bytes = UP_HINT_LIMIT;
-    return 1;
+    return small ? UP_PREP_SMALL : UP_PREP_REGULAR;
+}
+static void up_small_result(int result, int init, size_t bytes) {
+    if (result == UP_HINT_SENT) {
+        atomic_fetch_add(init ? &g_small_init : &g_small_replay, 1);
+        atomic_fetch_add(&g_small_kib, (unsigned)(bytes >> 10));
+    } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_small_matches, 1);
+    else atomic_fetch_add(&g_small_busy, 1);
 }
 static void up_cold_result(int result, int init, size_t bytes) {
     if (result == UP_HINT_SENT) {
@@ -2362,6 +2397,11 @@ static void upload_stat(void) {
         atomic_exchange(&g_reload_eligible, 0), atomic_exchange(&g_reload_budget_skip, 0),
         atomic_exchange(&g_reload_span_skip, 0), atomic_exchange(&g_reload_widened, 0),
         atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
+    LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u",
+        g_small_faults, g_small_arms, atomic_exchange(&g_small_init, 0), atomic_exchange(&g_small_replay, 0),
+        atomic_exchange(&g_small_matches, 0), atomic_exchange(&g_small_busy, 0),
+        atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0));
+    g_small_faults = g_small_arms = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
     g_hint_faults = g_hint_attempts = g_hint_queued = 0;
@@ -2451,6 +2491,15 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     else g_hint_faults++;
                     if (g_lead_enabled) {
                         uint64_t until = up_lead_fault(&g_lead_state, now, major);
+                        int small = times.small_chain && up_small_range(t->L.size);
+                        if (small) g_small_faults++;
+                        if (g_small_enabled) {
+                            uint64_t expiry = up_small_window(now, until != 0, small, dt, major);
+                            if (expiry) {
+                                if (now >= atomic_load_explicit(&g_small_until, memory_order_relaxed)) g_small_arms++;
+                                atomic_store_explicit(&g_small_until, expiry, memory_order_relaxed);
+                            }
+                        }
                         if (until) {
                             if (now >= atomic_load_explicit(&g_lead_until, memory_order_relaxed)) g_lead_bursts++;
                             atomic_store_explicit(&g_lead_until, until, memory_order_relaxed);
@@ -2513,6 +2562,8 @@ static void tex_willneed(const tex_t *t) {
         g_lead_enabled = mode == 2 && (!lead || strcmp(lead, "0"));
         const char *cold = getenv("DM_VK_TEX_COLD");
         const char *reload = getenv("DM_VK_TEX_RELOAD");
+        const char *small = getenv("DM_VK_TEX_SMALL");
+        g_small_enabled = g_ahead_enabled && g_lead_enabled && (!small || strcmp(small, "0"));
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
                               (!cold || strcmp(cold, "0")), memory_order_relaxed);
@@ -2528,11 +2579,13 @@ static void tex_willneed(const tex_t *t) {
             t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
         int cold = up_tex_cold(t);
         up_file_hint h = {0};
-        if (!up_prepare_file(t, &h, frame, cold, 0, 0)) return;
+        int prep = up_prepare_file(t, &h, frame, cold, 0, 0);
+        if (!prep) return;
         int result = g_ahead_enabled ? up_hint_submit(h, frame, 0) : up_hint_offer(h);
+        if (prep == UP_PREP_SMALL) up_small_result(result, 0, h.bytes);
         if (cold) up_cold_result(result, 0, h.bytes);
         if (result == UP_HINT_SENT) {
-            g_lead_wide_replay += !cold && h.bytes > UP_HINT_LIMIT;
+            g_lead_wide_replay += !cold && prep != UP_PREP_SMALL && h.bytes > UP_HINT_LIMIT;
             g_hint_queued++;
             g_hint_bytes += h.bytes;
         } else if (result == UP_HINT_RECENT) g_ahead_matched++;
@@ -3062,11 +3115,13 @@ void mtl_tex_init(const tex_t *t) {
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
     up_file_hint h = {0};
-    if (!up_prepare_file(t, &h, frame, cold, 1, until)) return;
+    int prep = up_prepare_file(t, &h, frame, cold, 1, until);
+    if (!prep) return;
     int result = up_hint_submit(h, frame, 1);
+    if (prep == UP_PREP_SMALL) up_small_result(result, 1, h.bytes);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
-        if (!cold && h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
+        if (!cold && prep != UP_PREP_SMALL && h.bytes > UP_HINT_LIMIT) atomic_fetch_add(&g_lead_wide_init, 1);
         atomic_fetch_add(&g_ahead_queued, 1);
         atomic_fetch_add(&g_ahead_kib, (unsigned)(h.bytes >> 10));
     } else if (result == UP_HINT_RECENT) atomic_fetch_add(&g_ahead_recent, 1);
@@ -4007,7 +4062,12 @@ int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
     uint64_t t = (uint64_t)ts.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     ts.tv_sec += (time_t)(t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
     pthread_mutex_lock(&g_fmu);
-    while (atomic_load(&g_done) < fence) if (pthread_cond_timedwait(&g_fcv, &g_fmu, &ts)) break;
+    while (atomic_load(&g_done) < fence) {
+        fence_arm(&g_notify, fence);
+        int status = pthread_cond_timedwait(&g_fcv, &g_fmu, &ts);
+        fence_return(&g_notify);
+        if (status) break;
+    }
     pthread_mutex_unlock(&g_fmu);
     { unsigned k = atomic_fetch_add_explicit(&g_tl_nw, 1, memory_order_relaxed) & 63; g_tl_w[k].fence = fence; g_tl_w[k].t0 = tw0; g_tl_w[k].t1 = tl_now(); }
     return atomic_load(&g_done) >= fence;

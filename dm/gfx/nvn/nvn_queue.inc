@@ -819,7 +819,8 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
     if(!p->tail || p->tail->published) nq_wake_clients();
     pthread_mutex_unlock(&nq_mu);
 }
-int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
+static int nq_wait_phases(const sync_t *s,uint64_t timeout,uint64_t *physical_ns) {
+    if (physical_ns) *physical_ns = 0;
     uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
     while(!nq_sync_encoded(s,&fence)) {
         uint64_t elapsed=now_ns()-start;
@@ -837,9 +838,16 @@ int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     pthread_mutex_unlock(&nq_mu); uint64_t elapsed=now_ns()-start;
     int ok=mtl_wait(fence,timeout==UINT64_MAX?timeout:elapsed>=timeout?0:timeout-elapsed);
 #if DM_ANDROID
-    if (timeout) atomic_fetch_add_explicit(&nq_fence_ns, now_ns()-(start+elapsed), memory_order_relaxed);
+    if (timeout || physical_ns) {
+        uint64_t physical = now_ns() - (start + elapsed);
+        if (timeout) atomic_fetch_add_explicit(&nq_fence_ns, physical, memory_order_relaxed);
+        if (physical_ns) *physical_ns = physical;
+    }
 #endif
     return ok;
+}
+int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
+    return nq_wait_phases(s, timeout, NULL);
 }
 void nvn_queue_wait_sync(queue_t *q,const sync_t *s) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_new(); if(!j) die("queue wait allocation failed"); j->receipt=nq_new();

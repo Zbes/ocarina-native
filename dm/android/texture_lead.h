@@ -3,9 +3,8 @@
 #include <stddef.h>
 #include <stdatomic.h>
 
-// The 128 KiB file advice path stays the default for isolated faults.
-// Only while faults cluster, spend a second existing ticket to cover
-// another complete group of pages, inside the same live file piece.
+// The general path spends a second existing 128 KiB ticket during
+// fault clusters, never extending outside the live file piece.
 enum { UP_LEAD_PAIR = 45, UP_LEAD_DURATION = 60 };
 
 typedef struct {
@@ -25,6 +24,28 @@ static inline uint64_t up_lead_fault(up_lead_state *s, uint64_t frame, long faul
     s->valid = 1;
     if (!paired && faults == 1) return 0;
     return frame > UINT64_MAX - UP_LEAD_DURATION ? UINT64_MAX : frame + UP_LEAD_DURATION;
+}
+
+// A wave of small mip chains may arrive after both general advice
+// windows have closed. Keep only this narrow class eligible for longer,
+// on a cluster or a slow, faulting small copy. Replay arms the window.
+enum { UP_SMALL_DURATION = 720, UP_SMALL_MAX = 2u * UP_HINT_LIMIT };
+static inline uint64_t up_small_window(uint64_t frame, int cluster, int small,
+                                       uint64_t elapsed, long major) {
+    if (major < 1 || (!cluster && (!small || elapsed < 8000000))) return 0;
+    return frame > UINT64_MAX - UP_SMALL_DURATION ? UINT64_MAX : frame + UP_SMALL_DURATION;
+}
+static inline int up_small_range(uint64_t size) {
+    return size >= UP_HINT_MIN && size <= UP_SMALL_MAX;
+}
+// Init and replay share one extra attempt per present, including failed
+// lookups. Never spin, or let a delayed worker reopen an older frame.
+static inline int up_small_ticket(_Atomic uint64_t *next, uint64_t frame,
+                                  uint64_t until, int pressure) {
+    if (pressure || frame >= until) return 0;
+    uint64_t old = atomic_load_explicit(next, memory_order_relaxed);
+    return old <= frame && atomic_compare_exchange_strong_explicit(
+        next, &old, frame + 1, memory_order_relaxed, memory_order_relaxed);
 }
 
 // Initial coverage for large block-linear 2D arrays, before any fault
