@@ -1,7 +1,8 @@
-name: Verify Ocarina Android 1.2
+name: Ocarina Android signed 1.2 upgrade checks
+run-name: Verify Android 14 update from 1.194 to 1.2
 on:
   push:
-    branches: [ci-1.2]
+    branches: ['ci-1.2']
 permissions:
   contents: read
 jobs:
@@ -103,7 +104,7 @@ jobs:
           print('PASS: every packaged file matches the tested unsigned input')
           PY
           (cd delivery && sha256sum ocarina-native-z-1.2.apk | tee SHA256SUMS)
-      - name: Test the signed release on Android 14
+      - name: Test 1.194 to 1.2 installation and settings on Android 14
         run: |
           set -eu
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
