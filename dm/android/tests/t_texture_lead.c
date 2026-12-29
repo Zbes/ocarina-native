@@ -195,6 +195,44 @@ static void test_feedback(void) {
     puts("PASS: bounded medium texture feedback, first use, throttling and recovery");
 }
 
+static void test_fine(void) {
+    assert(up_fine_chain(UP_PAGES_FINE, 96u << 10, 1, 9, 1));
+    assert(up_fine_chain(UP_PAGES_FINE, 12u << 10, 1, 8, 0));
+    assert(!up_fine_chain(UP_PAGES_LEGACY, 96u << 10, 1, 9, 1));
+    assert(!up_fine_chain(0, 96u << 10, 1, 9, 1));
+    assert(!up_fine_chain(UP_PAGES_FINE, UP_HINT_LIMIT, 1, 9, 1));
+    assert(!up_fine_chain(UP_PAGES_FINE, 4095, 1, 9, 1));
+    assert(!up_fine_chain(UP_PAGES_FINE, 4096, 1, 7, 1));
+    assert(!up_fine_chain(UP_PAGES_FINE, 4096, 1, 17, 1));
+    assert(!up_fine_chain(UP_PAGES_FINE, 8192, 4, 9, 1));
+    assert(!up_fine_chain(UP_PAGES_FINE, 8192, 1, 9, 2));
+    uint64_t off = 0;
+    size_t n = 0;
+    assert(up_fine_span(100, 40000, 0, 101, 12288, 4096, &off, &n));
+    assert(off == 4096 && n == 8192);
+    assert(!up_fine_span(100, 40000, 0, 101, 12288, 16384, &off, &n));
+    assert(!up_fine_span(100, 40000, 0, 99, 12288, 4096, &off, &n));
+    assert(!up_fine_span(100, 12000, 0, 101, 12288, 4096, &off, &n));
+    assert(!up_fine_span(100, 40000, 0, 101, 12288, 0, &off, &n));
+    assert(!up_fine_span(100, 40000, 0, 101, 12288, 6144, &off, &n));
+    assert(!up_fine_span(100, 40000, INT64_MAX, 101, 12288, 4096, &off, &n));
+    assert(!up_fine_span(100, 40000, INT64_MAX - 8192, 101, 12288, 4096, &off, &n));
+    for (size_t p = 4096; p <= 16384; p *= 2) {
+        for (size_t start = 0; start < p; start += 37) {
+            for (size_t len = 4096; len < UP_HINT_MIN; len += 113) {
+                int ok = up_fine_span(16, 65536, 0, start + 16, len, p, &off, &n);
+                size_t skip = (p - start) % p;
+                assert(ok == (skip + p <= len));
+                if (ok) {
+                    assert(off == start + skip && !(off % p) && !(n % p));
+                    assert(n && n + skip <= len && n + skip + p > len);
+                }
+            }
+        }
+    }
+    puts("PASS: fault-window small mip chains, aligned file spans and legacy mode");
+}
+
 static void test_pages(void) {
     const size_t size = 544u << 10, min = UP_HINT_MIN, limit = UP_HINT_LIMIT;
     assert(up_page_kind(min, 1, 1, 1, 8, 9, 0, 0) == UP_PAGE_SINGLE);
@@ -221,6 +259,7 @@ static void test_pages(void) {
     puts("PASS: fault-window single-level and medium tail coverage, page and pressure limits");
 }
 int main(void) {
+    test_fine();
     test_pages();
     test_feedback();
     test_prime();

@@ -312,7 +312,7 @@ public class Launcher extends Activity {
         word.setMaxWidth(px(Math.max(110, widthDp() - 486)));
         if (widthDp() >= 620) bar.addView(word, label);
         if (version != null && !version.isEmpty()) {
-            TextView badge = text("v" + version, 11, READY, 700);
+            TextView badge = text("v" + UpdateRelease.label(version), 11, READY, 700);
             badge.setBackground(round(INK, 4, LINE));
             badge.setPadding(px(5), px(4), px(5), px(4));
             LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(-2, -2); vp.leftMargin = px(6); bar.addView(badge, vp);
@@ -461,6 +461,11 @@ public class Launcher extends Activity {
         settings.clear(); chosen.clear();
         define(g.nacp);
         mergePanel(g);
+        // Include legacy panel.txt and quick launches in the one-time change.
+        if ("540".equals(prefs.getString("DM_RENDER_ROWS", null)))
+            for (Setting row : settings) if ("DM_RENDER_ROWS".equals(row.key)
+                    && "648".equals(nearest(row, "540")))
+                prefs.edit().putString(row.key, "648").apply();
         for (Setting s : settings) chosen.put(s.key, LauncherDriver.kept(s, nearest(s, prefs.getString(s.key, s.def))));
         setContentView(build(g));
     }
@@ -527,7 +532,7 @@ public class Launcher extends Activity {
         if (sz != null) {
             // The game's 3D sizes at its output, from its android_defaults.txt (renderSizes): each in pixels and as a share of the output's rows, the game's own marked
             // Original and the default. The choice is the size's rows (DM_RENDER_ROWS; loader.c takes it over the game's own rows).
-            // Ocarina of Time on the Odin 3: 1707 x 960 (89 %), 1440 x 810 (75 %) the Original, 1280 x 720 and 960 x 540 (not 1920 x 1080: its android_defaults.txt says why)
+            // Ocarina of Time on the Odin 3: 1707 x 960 (89 %), 1440 x 810 (75 %) the Original, 1280 x 720 and 1152 x 648 (not 1920 x 1080: its android_defaults.txt says why)
             boolean dyn = indexOf(sz[0], "dynamic") >= 0;
             s = new Setting("DM_RENDER_ROWS", "choice", "Game", t("3D resolution", "3D 해상도"),
                 UiLang.ko() ? "게임 화면을 " + out + "p로 확대하기 전의 해상도입니다. 낮추면 성능이 좋아지지만 화면이 흐려질 수 있습니다. HUD 해상도는 유지됩니다."
@@ -553,6 +558,10 @@ public class Launcher extends Activity {
         s = new Setting("DM_VK_FG_ADAPTIVE", "toggle", "Game", t("Prioritize 30 game FPS", "원본 30 FPS 우선"),
             t("With 2× and the 30 FPS limit, briefly pause interpolation under sustained GPU load. Keep it paused only while game FPS improves enough. Applies at game start.",
               "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
+        s.def = "0"; settings.add(s);
+        s = new Setting("DM_13_BASELINE", "toggle", "Game", t("Compare performance · 1.2.1 baseline", "성능 비교 · 1.2.1 기준"),
+            t("Off uses 1.3. Turn on to use the previous rendering paths on the next game start. Repeat the same scene with identical settings in both modes and export logs.",
+              "끄면 1.3 최적화를 사용합니다. 켜면 다음 게임 시작부터 이전 처리 방식을 씁니다. 두 모드에서 같은 설정과 같은 구간으로 플레이한 뒤 로그를 내보내세요."));
         s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest

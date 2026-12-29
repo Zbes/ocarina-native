@@ -2366,15 +2366,16 @@ static up_medium_feedback g_medium_feedback;
 static _Atomic unsigned g_medium_used, g_medium_expired, g_medium_skip;
 static _Atomic int g_pages_enabled;
 static _Atomic uint64_t g_page_next;
-static _Atomic unsigned g_page_tail, g_page_single;
+static _Atomic unsigned g_page_tail, g_page_single, g_fine_sent, g_fine_attempts, g_fine_kib;
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
 
 static int up_pages_for(const tex_t *t, uint64_t frame, uint64_t until) {
-    if (frame >= until || !t->has_layout || !atomic_load_explicit(&g_pages_enabled, memory_order_relaxed) ||
+    int pages = atomic_load_explicit(&g_pages_enabled, memory_order_relaxed);
+    if (frame >= until || !t->has_layout || !pages ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return 0;
     return up_page_kind(t->L.size, t->d.target, t->d.levels, t->d.samples, frame, until,
                         atomic_load_explicit(&g_reload_pressure, memory_order_relaxed),
-                        atomic_load_explicit(&g_medium_enabled, memory_order_relaxed));
+                        pages == UP_PAGES_LEGACY && atomic_load_explicit(&g_medium_enabled, memory_order_relaxed));
 }
 static void up_page_sent(int kind, size_t bytes) {
     if (kind == UP_PAGE_TAIL && bytes > UP_MEDIUM_UNITS * UP_HINT_LIMIT) atomic_fetch_add(&g_page_tail, 1);
@@ -2531,7 +2532,8 @@ static void upload_stat(void) {
         atomic_exchange(&g_reload_kib, 0), atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
     LOG("[perf] tex_small faults=%u arms=%u init_sent=%u replay_sent=%u matched=%u busy=%u span_skip=%u kib=%u prime_attempts=%u prime_sent=%u "
         "medium_attempts=%u medium_sent=%u medium_arrays=%u medium_kib=%u "
-        "medium_used=%u medium_expired=%u medium_skip=%u page_tail=%u page_single=%u",
+        "medium_used=%u medium_expired=%u medium_skip=%u page_tail=%u page_single=%u "
+        "fine_attempts=%u fine_sent=%u fine_kib=%u",
         g_small_faults, g_small_arms, atomic_exchange(&g_small_init, 0), atomic_exchange(&g_small_replay, 0),
         atomic_exchange(&g_small_matches, 0), atomic_exchange(&g_small_busy, 0),
         atomic_exchange(&g_small_span_skip, 0), atomic_exchange(&g_small_kib, 0),
@@ -2539,7 +2541,8 @@ static void upload_stat(void) {
         atomic_exchange(&g_medium_attempts, 0), atomic_exchange(&g_medium_sent, 0),
         atomic_exchange(&g_medium_arrays, 0), atomic_exchange(&g_medium_kib, 0),
         atomic_exchange(&g_medium_used, 0), atomic_exchange(&g_medium_expired, 0),
-        atomic_exchange(&g_medium_skip, 0), atomic_exchange(&g_page_tail, 0), atomic_exchange(&g_page_single, 0));
+        atomic_exchange(&g_medium_skip, 0), atomic_exchange(&g_page_tail, 0), atomic_exchange(&g_page_single, 0),
+        atomic_exchange(&g_fine_attempts, 0), atomic_exchange(&g_fine_sent, 0), atomic_exchange(&g_fine_kib, 0));
     g_small_faults = g_small_arms = 0;
     g_watch_stats = (up_watch_stats){0};
     g_ahead_matched = 0;
@@ -2723,7 +2726,9 @@ static void tex_willneed(const tex_t *t) {
                               (!feedback || strcmp(feedback, "0")), memory_order_relaxed);
         atomic_store_explicit(&g_medium_enabled, medium_on, memory_order_relaxed);
         const char *pages = getenv("DM_VK_TEX_PAGES");
-        atomic_store_explicit(&g_pages_enabled, g_small_enabled && (!pages || strcmp(pages, "0")),
+        const char *base = getenv("DM_13_BASELINE"), *fine = getenv("DM_VK_TEX_FINE");
+        int policy = (base && *base == '1') || (fine && *fine == '0') ? UP_PAGES_LEGACY : UP_PAGES_FINE;
+        atomic_store_explicit(&g_pages_enabled, g_small_enabled && (!pages || strcmp(pages, "0")) ? policy : 0,
                               memory_order_relaxed);
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
         atomic_store_explicit(&g_cold_enabled, g_ahead_enabled && g_lead_enabled &&
@@ -3280,10 +3285,16 @@ void mtl_tex_init(const tex_t *t) {
     int cold = up_tex_cold(t);
     if (cold) until = UINT64_MAX;   // local only, no general fault window
     int prime_on = atomic_load_explicit(&g_prime_enabled, memory_order_relaxed);
-    if ((!until && !prime_on) || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_HINT_MIN ||
+    if ((!until && !prime_on) || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_FINE_MIN ||
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
+    int fine = frame < until && t->L.size < UP_HINT_LIMIT &&
+        up_fine_chain(atomic_load_explicit(&g_pages_enabled, memory_order_relaxed),
+                      t->L.size, t->d.target, t->d.levels, t->d.samples) &&
+        up_small_ticket(&g_page_next, frame, until,
+                        atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
+    if (!fine && t->L.size < UP_HINT_MIN) return;
     // Limit cold advice to the long, single-sample 2D mip chains that
     // can miss a page on first use. Preserve the existing shared budget.
     int prime = prime_on && t->d.target == 1 && t->d.samples <= 1 &&
@@ -3305,7 +3316,13 @@ void mtl_tex_init(const tex_t *t) {
     if (prime) atomic_fetch_add(&g_prime_attempts, 1);
     up_file_hint h = {0};
     int prep = 0;
-    if (medium) {
+    if (fine) {
+        // Reuse the page ticket including failures; no extra helper or
+        // replay attempt. Shorter chains must not steal the prime slot.
+        atomic_fetch_add(&g_fine_attempts, 1);
+        atomic_fetch_add(&g_ahead_attempts, 1);
+        if (!up_file_advice(t, &h, 0, 0)) return;
+    } else if (medium) {
         // Charge misses too. Validate the full texture against a single
         // file piece. A fault window can cover up to 768 KiB instead of
         // the ordinary 512 KiB for a narrow class of medium chains.
@@ -3327,6 +3344,10 @@ void mtl_tex_init(const tex_t *t) {
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
         up_page_sent(page, h.bytes);
+        if (fine) {
+            atomic_fetch_add(&g_fine_sent, 1);
+            atomic_fetch_add(&g_fine_kib, (unsigned)(h.bytes >> 10));
+        }
         if (prime) atomic_fetch_add(&g_prime_sent, 1);
         if (medium) {
             if (feedback && up_medium_queued(&g_medium_feedback, frame, t->serial))
@@ -3686,7 +3707,10 @@ static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned un
     if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
     if (g_fb_fd >= 0 && g_fb) {
         for (uint32_t i = 0; i < g_fb_n; i++) {
-            if (!up_hint_span(&g_fb[i], (uintptr_t)t->mem, t->L.size, (size_t)page, h)) continue;
+            if (t->L.size < UP_HINT_MIN) {
+                if (!up_fine_span(g_fb[i].lo, g_fb[i].hi, g_fb[i].off, (uintptr_t)t->mem, t->L.size,
+                                  (size_t)page, &h->offset, &h->bytes)) continue;
+            } else if (!up_hint_span(&g_fb[i], (uintptr_t)t->mem, t->L.size, (size_t)page, h)) continue;
             if (wide || units) {
                 uint64_t start = g_fb[i].off + ((uintptr_t)t->mem - g_fb[i].lo);
                 h->bytes = units ? up_lead_pages(t->L.size, start, h->offset, (size_t)page, h->bytes, units)
@@ -4463,6 +4487,10 @@ static void draw_window(uint64_t present) {
         (double)(g_passes - passes0) / (present - start),
         (unsigned long long)(g_layout_skips - skips0), (unsigned long long)(g_vin_reused - vin0), (unsigned long long)(g_dyn_reused - dyn0),
         (unsigned long long)(waits - waits0), (unsigned long long)(builds - builds0), (double)(ns - ns0) / 1e6);
+    LOG("[perf] draw_batch enabled=%d stencil_saved=%llu pair_dynamic=%llu pair_reused=%llu",
+        draw_batch_on(), (unsigned long long)g_stencil_saved, (unsigned long long)g_pair_dynamic,
+        (unsigned long long)g_pair_reused);
+    g_stencil_saved = g_pair_dynamic = g_pair_reused = 0;
     peak = 0; start = present; draws0 = g_draws; passes0 = g_passes; skips0 = g_layout_skips;
     vin0 = g_vin_reused; dyn0 = g_dyn_reused; waits0 = waits; builds0 = builds; ns0 = ns;
 }

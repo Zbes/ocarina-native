@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3 performance comparison
+
+Use versionCode 32, manifest versionName and tag `1.30`, APK `ocarina-native-z-1.30.apk` and the same signing certificate as 1.2.1. The previous updater maps 1.2.1 to 1.20.1, requires the archive version to equal the tag and rejects a literal 1.3. The new launcher shortens 1.30 for display. Check a signed upgrade, old panel.txt migration, English and Korean settings, both log export paths and an update check from the old parser.
+
+- Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh`, the Android Java tests and the existing shader regressions. The hot replay, texture and NVN units keep -O2, ARMv8.2-A+LSE, x18 reservation and existing floating-point flags. The fast command path copies bounded spans without assuming alignment. Only known, unchanged mapped waits can suppress redundant progress notifications. Fence and unknown cases retain their wake path.
+- Compare `queue_opt`, `draw_batch`, `tex_small`, `prewarm_priority` and `pipeline_priority`. Queue time and build time are worker totals, not a guaranteed saving on the critical path. A .wait4 sidecar stores at most 64 hashes of costly successful builds. Only validated local pipeline keys are reordered. Recheck process restart and driver changes.
+- The launcher writes `DM_13_BASELINE=1` for the previous paths. A/B excludes the first sample after start or resume, panels and windows after changing live settings. Each five-second record counts source presents and gaps between real input submissions independently of interpolation. The export summarizes only the bounded head and tail of each of the two logs. Compare identical fixed settings with warm caches, reverse run order and check the same route on hardware. A delta is observational. Dynamic resolution and custom drivers have no automatic delta.
+- Reviewed [Elden Native's Vulkan changes](https://github.com/0xm3trix/elden-native/commit/4b27fa280a5610ec08bc937db817cd44bc2e2103) and [Ocarina Native 0.3.0](https://github.com/steinpdh/ocarina-native/commit/95706cbc582e37916d66278c8a5798ee7b042195). Adapted the redundant state filtering and per-window measurement ideas to this recorder. Bind reuse is bounded by pipeline, command buffer, layout and set identity. Terrain writeback, pending texture registration and game-specific render passes are outside this change.
+
 ### 1.2.1 texture stalls and presentation timing
 
 The package uses versionCode 31 with the existing signing identity. Test the upgrade from 1.2, including language retention and log export. Compare the same route and cold/warm cache state with the system Qualcomm driver, 720p, low shadows, the same GSR strength and a 30 FPS cap. Compare source FPS separately from display timing. Do not combine the current and previous sessions.

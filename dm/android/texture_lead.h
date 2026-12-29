@@ -67,6 +67,33 @@ enum { UP_MEDIUM_MAX = 1536u << 10, UP_MEDIUM_UNITS = 4 };
 // just over 512 KiB, plus single-level surfaces too small for prime.
 // Only full pages validated against one file piece are ever requested.
 enum { UP_PAGE_SINGLE = 1, UP_PAGE_TAIL = 2, UP_PAGE_CAP = 6u * UP_HINT_LIMIT };
+enum { UP_PAGES_LEGACY = 1, UP_PAGES_FINE = 2, UP_FINE_MIN = 4096 };
+// In the new policy the extra page ticket looks for long *small* chains
+// at init instead of extending 512 KiB requests. Only after a fault and
+// never under memory pressure, for virtual pools, arrays or MSAA.
+static inline int up_fine_chain(int policy, uint64_t bytes, unsigned target,
+                                unsigned levels, unsigned samples) {
+    return policy == UP_PAGES_FINE && bytes >= UP_FINE_MIN && bytes < UP_HINT_LIMIT &&
+           target == 1 && levels >= 8 && levels <= UP_MIP_LIMIT && samples <= 1;
+}
+// up_hint_span rejects chains smaller than 32 KiB. Keep that lower bound
+// for every other caller. In this class, accept only whole pages inside
+// both the live file piece and the texture itself, even for 16 KiB pages.
+static inline int up_fine_span(uintptr_t lo, uintptr_t hi, uint64_t off,
+                               uintptr_t addr, uint64_t size, size_t page,
+                               uint64_t *offset, size_t *bytes) {
+    if (size < UP_FINE_MIN || size >= UP_HINT_MIN || !addr || addr < lo || addr >= hi ||
+        size > hi - addr || page < UP_FINE_MIN || page > UP_HINT_MIN || (page & (page - 1)) ||
+        off > INT64_MAX || addr - lo > INT64_MAX - off) return 0;
+    uint64_t start = off + (addr - lo);
+    size_t skip = (size_t)(0 - start) & (page - 1);
+    if (skip >= size || size > INT64_MAX - start) return 0;
+    size_t n = ((size_t)size - skip) & ~(page - 1);
+    if (!n) return 0;
+    *offset = start + skip;
+    *bytes = n;
+    return 1;
+}
 static inline int up_page_kind(uint64_t bytes, unsigned target, unsigned levels,
                                unsigned samples, uint64_t frame, uint64_t until,
                                int pressure, int medium) {

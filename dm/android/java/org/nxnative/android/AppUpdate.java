@@ -80,11 +80,11 @@ final class AppUpdate {
                         if (!active(id)) return;
                         dialog.dismiss();
                         if (latest == null) {
-                            message(t("You're up to date.", "최신 버전입니다.") + "  v" + installed.versionName);
+                            message(t("You're up to date.", "최신 버전입니다.") + "  v" + UpdateRelease.label(installed.versionName));
                             return;
                         }
                         dialog = new AlertDialog.Builder(a).setTitle(t("Update available", "새 버전이 있습니다"))
-                            .setMessage("Ocarina Android\nv" + installed.versionName + "  →  v" + latest.version
+                            .setMessage("Ocarina Android\nv" + UpdateRelease.label(installed.versionName) + "  →  v" + UpdateRelease.label(latest.version)
                                 + String.format(Locale.ROOT, "   (%.1f MB)", latest.bytes / 1000000.0)
                                 + "\n\n" + t("Android will ask you to confirm installation.", "다운로드 후 Android 설치 화면에서 업데이트를 확인해 주세요."))
                             .setPositiveButton(t("Download", "다운로드"), (d, w) -> run(latest))
@@ -96,7 +96,7 @@ final class AppUpdate {
                         if (!active(id)) return;
                         dialog.dismiss();
                         dialog = new AlertDialog.Builder(a).setTitle(t("Ready to install", "설치 준비 완료"))
-                            .setMessage("Ocarina Android  v" + release.version + "\n\n" +
+                            .setMessage("Ocarina Android  v" + UpdateRelease.label(release.version) + "\n\n" +
                                 t("If asked, allow installs from this app and come back.",
                                   "권한을 요청하면 ‘이 출처 허용’을 켜고 돌아와 주세요."))
                             .setPositiveButton(t("Install", "설치"), (d, w) -> install(apk, true))

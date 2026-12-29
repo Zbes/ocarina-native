@@ -60,8 +60,15 @@ public class LauncherHomeTest {
         check(Launcher.scaleFromText("ignore # RENDER_SCALE\t2\n") == 0, "inline value");
         check(Launcher.scaleFromText("# RENDER_SCALE\t1") == 1, "no newline");
         String[][] sizes = Launcher.withDynamic(
-            Launcher.renderSizes("1440x810:1,960x540:0.6667", 1080, 1), "810,720,540");
-        check("810".equals(sizes[0][0]) && "dynamic".equals(sizes[0][2]), "preserve render choices");
+            Launcher.renderSizes("1440x810:1,1280x720:0.88889,1152x648:0.8", 1080, 1), "810,720,540");
+        check("810".equals(sizes[0][0]) && "dynamic".equals(sizes[0][3]), "preserve render choices");
+        check("1152 × 648 (60 %)".equals(sizes[1][2]), "648p label");
+        Launcher.Setting rows = new Launcher.Setting("DM_RENDER_ROWS", "choice", "Game", "", "");
+        rows.values = sizes[0];
+        check("648".equals(Launcher.nearest(rows, "540")), "migrate fixed 540p");
+        check("720".equals(Launcher.nearest(rows, "720")), "keep 720p");
+        check("648".equals(Launcher.rowsOfScale(sizes, "0.66667")), "legacy scale");
+        check("dynamic".equals(Launcher.nearest(rows, "dynamic")), "keep dynamic");
         check(sizes[1][0].endsWith(ko ? "기본)" : "Original)"), "localized resolution");
         String[] limits = {"0", "60", "40", "30", "24", "20"};
         check(Launcher.fpsChoices()[1][0].equals(ko ? "제한 해제" : "Unlocked"), "localized frame rate");

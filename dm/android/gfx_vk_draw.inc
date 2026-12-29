@@ -3440,6 +3440,32 @@ static void pk_vin_norm(uint8_t *r) {   // the vertex input is set per draw: a r
     memset(r + t + offsetof(pipe_key, attr), 0, sizeof(((pipe_key *)0)->attr)); memset(r + t + offsetof(pipe_key, stream), 0, sizeof(((pipe_key *)0)->stream));
 }
 #include "pw_recent.h"
+#include "pipe_priority.h"
+static int pp_active(void) {
+    static _Atomic int mode;
+    int value = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (!value) {
+        const char *base = getenv("DM_13_BASELINE");
+        value = base && *base == '1' ? -1 : 1;
+        atomic_store_explicit(&mode, value, memory_order_relaxed);
+    }
+    return value > 0;
+}
+static pthread_mutex_t g_pp_lock = PTHREAD_MUTEX_INITIALIZER;
+static pp_history g_pp_history;
+static char g_pp_path[700];
+static _Atomic uint64_t g_pp_issued, g_pp_queue_ns, g_pp_work_ns, g_pp_saved, g_pp_bypass;
+// Called by a builder after publishing the completed pipeline and releasing
+// the queue lock. Neither the recorder nor the replay performs hint I/O.
+static void pp_remember(const pipe_key *k) {
+    if (k->tf) return;
+    uint8_t r[PK_REC]; pk_rec(k, r); pk_vin_norm(r);
+    uint64_t hash = nvn_hm_hash(r, PK_REC);
+    pthread_mutex_lock(&g_pp_lock);
+    if (g_pp_path[0] && pp_note(&g_pp_history, hash) && pc_replace(g_pp_path, &g_pp_history, sizeof g_pp_history))
+        atomic_fetch_add(&g_pp_saved, 1);
+    pthread_mutex_unlock(&g_pp_lock);
+}
 static int pk_header_valid(const uint8_t *r) {
     pk_head h;
     memcpy(&h, r, sizeof h);
@@ -3518,7 +3544,8 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
             if (prior) fclose(prior);
             if (latest) fclose(latest);
             int record = 1;
-            if (h.latest) {
+            int rotate = pp_active() ? pp_rotate(h.latest, h.prior) : h.latest != 0;
+            if (rotate) {
                 snprintf(a, sizeof a, "%s.met4.new", c);
                 snprintf(b, sizeof b, "%s.met4", c);
                 if (rename(a, b)) {
@@ -3532,6 +3559,17 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
                 pthread_mutex_unlock(&g_bk);
             }
             LOG("[perf] prewarm_history local=%zu latest=%zu prior=%zu repeated=%zu", own, h.latest, h.prior, h.repeated);
+            if (pp_active()) {
+                pthread_mutex_lock(&g_pp_lock);
+                snprintf(g_pp_path, sizeof g_pp_path, "%s.wait4", c);
+                FILE *hints = fopen(g_pp_path, "rb");
+                pp_load(&g_pp_history, hints);
+                if (hints) fclose(hints);
+                pp_history snapshot = g_pp_history;
+                pthread_mutex_unlock(&g_pp_lock);
+                size_t promoted = pp_promote(&snapshot, all, own, PK_REC);
+                LOG("[perf] prewarm_priority=%zu history_rotated=%d", promoted, rotate && record);
+            }
         }
     }
     const char *sd = getenv("DM_VK_PREWARM_SEED");
@@ -3874,7 +3912,7 @@ static void pipe_prep(const pipe_key *k) {   // under the lock: what pipe_make w
 // (prewarm_thread). DM_VK_ASYNC_PIPE=0 (env.txt): every pipeline built at once, on the replay thread. A draw that re-draws geometry whose depth an earlier pass laid down
 // (depth EQUAL, not written) builds at once too: left out, the target's clear colour shows through that depth (apipe_rule.h; DM_VK_ASYNC_EQUAL=1 leaves it out, as before).
 // DM_VK_ASYNC_DELAY_MS=<n> (diagnostic): each background build waits that long first, which shows what a slow driver leaves out
-enum { APQ = 256 };
+enum { APQ = PP_CAP };
 #define APQ_PENDING ((uintptr_t)1)   // a queued pipeline's pl until its thread fills it in (or, the build failed, clears it): never a layout of its own
 // A depth-equal re-draw on targets the game draws every frame (apipe_ok's other case): built in the background too, and the replay waits for it, but for all such builds
 // together at most APW_BUDGET_NS a present (DM_VK_REDRAW_WAIT_MS); one not built by then has its draw left out until it is, as a background build's. Built at once on the
@@ -3883,12 +3921,13 @@ enum { APQ = 256 };
 // frames late (its target's clear colour through the laid-down depth meanwhile, droidplay-core#444's look) instead of stopping the game. Its result is handed over through
 // g_apq_mu, not the replay's lock, which the replay holds while it waits (as gfx_vk_meshemu.inc memu_cpipe_wait does)
 typedef struct { pipe_t res; VkResult pr; int done, need, restore; _Atomic int refs; } apw_t;   // need: a build a frame needs (below); refs: its holders (the pipe_t, each bind record queued)
-typedef struct { pipe_key k; pipe_t *pp; vshader *kern; apw_t *w; } apq_t;   // kern: a task / mesh kernel's compute pipeline instead (gfx_vk_meshemu.inc memu_cpipe_bg); w: a waited build's hand-over
+typedef struct { pipe_key k; pipe_t *pp; vshader *kern; apw_t *w; uint64_t queued_ns; } apq_t;   // kern: a task / mesh kernel's compute pipeline instead (gfx_vk_meshemu.inc memu_cpipe_bg); w: a waited build's hand-over
 static void memu_cpipe_bg(vshader *s);
 typedef struct { apq_t q[APQ]; unsigned h, t; int on; pthread_cond_t cv; } apq_ring;
 // under g_apq_mu: [0] builds whose draws are left out meanwhile, and kernels; [1] builds a draw waits for (waited and needed builds). [1]'s threads never take g_bk, which
 // the replay holds while it waits for them (apw_wait), or for the recorder that waits for them (apw_rec_wait): [0]'s take it to hand their result over (bk_lock_bg)
 static apq_ring g_apr[2] = {{.cv = PTHREAD_COND_INITIALIZER}, {.cv = PTHREAD_COND_INITIALIZER}};   // under g_apq_mu: the queue (head, tail), its threads started
+static pipe_priority g_pp_ready;   // only ring [1], under g_apq_mu
 static pthread_mutex_t g_apq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_apw_cv = PTHREAD_COND_INITIALIZER;
 // Waited and needed builds done, for the device's list and the cache file's turn. The replay took those in at the take (apw_take), which comes only when the draw is
 // met again: on the Portal's first visit to Castle Town's market 17 of 39 depth-equal re-draws' builds were done after the player had walked on, never taken, so the
@@ -3908,19 +3947,28 @@ static void *apipe_thread(void *arg) {
     for (;;) {   // [0]'s threads take [1]'s builds first: a present waits for those (a thread of [0] that waits for g_bk meanwhile only leaves them to the others)
         pthread_mutex_lock(&g_apq_mu); apq_ring *r;
         for (;;) { if (need->h != need->t) { r = need; break; } if (own->h != own->t) { r = own; break; } pthread_cond_wait(&own->cv, &g_apq_mu); }
-        apq_t q = r->q[r->t % APQ]; r->t++; pthread_mutex_unlock(&g_apq_mu);
+        unsigned slot = r == need && pp_active() ? pp_pop(&g_pp_ready, r->t, r->h) : r->t % APQ;
+        apq_t q = r->q[slot]; r->t++; pthread_mutex_unlock(&g_apq_mu);
         if (q.kern) { memu_cpipe_bg(q.kern); continue; }
         { static int d = -1; if (d < 0) { const char *e = getenv("DM_VK_ASYNC_DELAY_MS"); d = e && atoi(e) > 0 ? atoi(e) : 0; if (d) LOG("[vk] DM_VK_ASYNC_DELAY_MS=%d: each background pipeline build waits that long first (diagnostic)", d); }
           if (d) usleep((useconds_t)d * 1000); }
         pipe_t tmp; memset(&tmp, 0, sizeof tmp); if (q.w) tmp = q.w->res;   // (a needed build: its layout made by the replay)
         uint32_t ns = 0, nva = 0; VkPrimitiveTopology tp = 0; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         VkResult pr = pipe_make(&q.k, &tmp, &ns, &nva, &tp);
-        double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1e6;
+        uint64_t work_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        double ms = work_ns / 1e6;
         if (q.w) {   // a waited or needed build: handed over, the replay takes it in (apw_take) with what a build's result brings (the list record, the cache file's turn)
+            int required = q.w->need && pp_active();
             const char *what = q.w->need ? "a pipeline a frame needs" : "a depth-equal re-draw's pipeline";   // (read before the hand-over, after which the replay may free it)
             pthread_mutex_lock(&g_apq_mu); q.w->res = tmp; q.w->pr = pr; q.w->done = 1; pthread_cond_broadcast(&g_apw_cv);
-            if (pr == VK_SUCCESS) apw_rec_add(&q.k, t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1, q.w->restore ? q.pp : NULL);   // listed by the next present (apw_rec_drain), not at the take
+            if (pr == VK_SUCCESS) apw_rec_add(&q.k, t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1, (q.w->restore || required) ? q.pp : NULL);   // listed by the next present (apw_rec_drain), not at the take
             pthread_mutex_unlock(&g_apq_mu);
+            if (required) {
+                atomic_fetch_add(&g_pp_issued, 1);
+                atomic_fetch_add(&g_pp_queue_ns, t0 - q.queued_ns);
+                atomic_fetch_add(&g_pp_work_ns, work_ns);
+                if (pr == VK_SUCCESS && work_ns >= 33000000ull) pp_remember(&q.k);
+            }
             if (pr != VK_SUCCESS) { static int n; if (n++ < 16) LOG("[RED] [vk] pipeline creation failed in the background (%s): VkResult %d (shaders %s %s)", what, pr, q.k.sh[0] ? q.k.sh[0]->key : "-", q.k.sh[1] ? q.k.sh[1]->key : "-"); }
             else if (ms > 250) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 64) LOG("[vk] %s built in the background in %.1f ms (shaders %s %s)", what, ms, q.k.sh[0] ? q.k.sh[0]->key : "-", q.k.sh[1] ? q.k.sh[1]->key : "-"); }
             continue; }
@@ -3973,7 +4021,20 @@ static int apipe_queue_w(const pipe_key *k, pipe_t *pp, vshader *kern, apw_t *w)
     // Never send work to a ring without a consumer. In particular, the recorder
     // must be able to wait for [1] while the replay holds g_bk.
     if (!r->on) { for (int i = 0; i < apipe_threads(); i++) { pthread_t th; if (!pthread_create(&th, NULL, apipe_thread, (void *)(intptr_t)(w != NULL))) { r->on = 1; pthread_detach(th); } } }
-    int ok = r->on && r->h - r->t < APQ; if (ok) { apq_t *q = &r->q[r->h % APQ]; memset(q, 0, sizeof *q); if (kern) q->kern = kern; else { q->k = *k; q->pp = pp; q->w = w; } r->h++; pthread_cond_signal(&r->cv);
+    int ok = r->on && r->h - r->t < APQ;
+    if (ok) {
+        unsigned slot = r->h % APQ;
+        if (w && pp_active()) {
+            if (r->h == r->t) pp_init(&g_pp_ready);
+            if (w->need && g_pp_ready.urgent < r->h - r->t) atomic_fetch_add(&g_pp_bypass, 1);
+            slot = pp_push(&g_pp_ready, r->t, r->h, w->need);
+        }
+        apq_t *q = &r->q[slot];
+        memset(q, 0, sizeof *q);
+        if (kern) q->kern = kern;
+        else { q->k = *k; q->pp = pp; q->w = w; }
+        if (w && w->need && pp_active()) q->queued_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        r->h++; pthread_cond_signal(&r->cv);
         if (w && g_apr[0].on) pthread_cond_signal(&g_apr[0].cv); }   // (an idle thread of [0] takes it too)
     pthread_mutex_unlock(&g_apq_mu);
     if (ok && !kern) g_apq_queued++;
@@ -3998,10 +4059,10 @@ static void apw_rec_drain(void) {   // the present, under g_bk: the waited and n
     pthread_mutex_lock(&g_apq_mu); apw_rec *a = g_awr; size_t n = g_awr_n; g_awr = NULL; g_awr_n = g_awr_cap = 0; pthread_mutex_unlock(&g_apq_mu);
     for (size_t i = 0; i < n; i++) {
         pk_record(&a[i].k); pcache_made_n(a[i].n);
-        // An evicted pipeline may be used only once. Adopt it even if there is
-        // no second draw, so it still gets last-session priority and can age.
+        // A required pipeline may be used only once. Adopt it even if there
+        // is no second draw, so it still gets last-session priority and can age.
         pipe_t *pp = a[i].restore;
-        if (pp && pp->apw && ((apw_t *)pp->apw)->restore && apw_take(&a[i].k, pp) && pp->p && !pp->met)
+        if (pp && pp->apw && ((apw_t *)pp->apw)->need && apw_take(&a[i].k, pp) && pp->p && !pp->met)
             pk_met(&a[i].k, pp);
     }
     free(a);
@@ -4030,6 +4091,12 @@ static int g_pg_need;   // under g_bk: the caller of pipe_get binds a pipeline s
 static uint64_t g_apn_queued, g_apn_binds; static _Atomic uint64_t g_apn_wait_ns, g_apn_waits;   // needed builds queued, their binds recorded; the recorder's waits for them
 static _Atomic uint64_t g_restore_queued, g_restore_sync, g_restore_waits, g_restore_ns;
 static void restore_stat(void) {   // since the last line
+    uint64_t done = atomic_exchange(&g_pp_issued, 0), saved = atomic_exchange(&g_pp_saved, 0);
+    uint64_t queue_ns = atomic_exchange(&g_pp_queue_ns, 0), work_ns = atomic_exchange(&g_pp_work_ns, 0);
+    uint64_t bypass = atomic_exchange(&g_pp_bypass, 0);
+    if (done || saved || queue_ns || work_ns || bypass)
+        LOG("[perf] pipeline_priority=%llu ahead=%llu queue_ms=%.3f build_ms=%.3f saved=%llu",
+            (unsigned long long)done, (unsigned long long)bypass, queue_ns / 1e6, work_ns / 1e6, (unsigned long long)saved);
     uint64_t q = atomic_exchange(&g_restore_queued, 0), sync = atomic_exchange(&g_restore_sync, 0);
     uint64_t waits = atomic_exchange(&g_restore_waits, 0), ns = atomic_exchange(&g_restore_ns, 0);
     if (q || sync || waits || ns)
@@ -5506,12 +5573,23 @@ static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) { 
 // differs (values compared bitwise). It is emptied wherever state is set behind it or may be lost: a command buffer's begin (cb), a render pass's begin (rp_start, and
 // tf_capture's own pass: Vulkan keeps the state across passes, the shadow does not rely on it), tf_capture (its own pipeline, viewport and scissor), and the clears drawn in
 // a pass (clear_color_pass, clear_ds_pass: their pipeline makes only viewport, scissor and stencil reference dynamic, so binding it leaves blend constants, stencil masks and
-// depth bias undefined for the next draw). Compute binds have a bind point of their own. Descriptor sets are bound for every draw still (each draw allocates its own).
+// depth bias undefined for the next draw). Compute binds have a bind point of their own. Only a consecutive, identical ordinary set pair can keep its binding.
 // Vertex bindings repeat only when the draw before bound the same buffer at the same offset (bindings start at each draw's first vertex: bind_vbufs).
 // DM_VK_BIND_FILTER=0 (env.txt): every draw records every bind, as before
 static int bind_filter(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_BIND_FILTER"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_BIND_FILTER=0: every draw records every bind"); } return v; }
 #include "draw_dynamic.h"
-enum { BF_PIPE = 1, BF_IB = 2048, BF_VI = 4096 };
+#include "draw_batch.h"
+enum { BF_PIPE = 1, BF_IB = 2048, BF_VI = 4096, BF_SETS = 8192 };
+static int draw_batch_on(void) {
+    static int on = -1;   // replay under g_bk
+    if (on < 0) {
+        const char *base = getenv("DM_13_BASELINE"), *e = getenv("DM_VK_DRAW_BATCH");
+        on = !(base && *base == '1') && !(e && *e == '0') && bind_filter() && !vk_safe();
+    }
+    return on;
+}
+static draw_set_pair g_bound_pair;
+static uint64_t g_pair_reused, g_pair_dynamic, g_stencil_saved;
 static struct { VkCommandBuffer cb; uint32_t ok, vbok; VkPipeline pipe; dyn_v dyn;
                 VkBuffer ib; VkDeviceSize io; VkIndexType it; VkBuffer vb[32]; VkDeviceSize vo[32];
                 uint32_t vnb, vna; VkVertexInputBindingDescription2EXT vib[32]; VkVertexInputAttributeDescription2EXT via[16]; } g_bf;   // ok / vbok: what is known (BF_*; vertex binding i); vib / via: the vertex input (vin_set)
@@ -5522,11 +5600,11 @@ static void rec_bind_need(VkCommandBuffer cb, void *w);   // gfx_vk_rec.inc
 static void bf_pipeline_need(VkCommandBuffer c, void *w) {   // a pipeline still building (pipe_get's needed builds): bound by the recorder once it is built
     VkPipeline f = (VkPipeline)(uintptr_t)w;   // (the shadow's stand-in: no handle the driver gives)
     if (bf_cb(c) && (g_bf.ok & BF_PIPE) && g_bf.pipe == f) { g_bf_skip[0]++; return; }
-    atomic_fetch_add(&((apw_t *)w)->refs, 1); rec_bind_need(c, w); g_apn_binds++; g_bf.pipe = f; g_bf.ok = (g_bf.ok | BF_PIPE) & ~(uint32_t)BF_VI; g_bf_made[0]++;
+    atomic_fetch_add(&((apw_t *)w)->refs, 1); rec_bind_need(c, w); g_apn_binds++; g_bf.pipe = f; g_bf.ok = (g_bf.ok | BF_PIPE) & ~(uint32_t)(BF_VI | BF_SETS); g_bf_made[0]++;
 }
 static void bf_pipeline(VkCommandBuffer c, VkPipeline p) {
     if (bf_cb(c) && (g_bf.ok & BF_PIPE) && g_bf.pipe == p) { g_bf_skip[0]++; return; }
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p); g_bf.pipe = p; g_bf.ok = (g_bf.ok | BF_PIPE) & ~(uint32_t)BF_VI; g_bf_made[0]++;   // the vertex input set again after
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p); g_bf.pipe = p; g_bf.ok = (g_bf.ok | BF_PIPE) & ~(uint32_t)(BF_VI | BF_SETS); g_bf_made[0]++;   // the vertex input set again after
 }   // a new pipeline (Vulkan keeps it across binds of pipelines that take it per draw; drivers have lost it there before: BananaNative's hardening)
 static int bf_same(int filter, uint32_t bit, void *sh, const void *v, size_t n) {   // 1: dynamic state bit already holds v (the call is left out); else it is noted
     if (!filter) return 0;
@@ -6189,12 +6267,16 @@ static void draw_dyn_put(VkCommandBuffer c, const dyn_v *d) {
     if (!bf_same(filter, BF_VP, &prev->v, &d->v, sizeof d->v)) vkCmdSetViewport(c, 0, 1, &d->v);
     if (!bf_same(filter, BF_SC, &prev->sc, &d->sc, sizeof d->sc)) vkCmdSetScissor(c, 0, 1, &d->sc);
     if (!bf_same(filter, BF_BC, prev->bc, d->bc, sizeof prev->bc)) vkCmdSetBlendConstants(c, d->bc);
-    if (!bf_same(filter, BF_CM0, &prev->cm[0], &d->cm[0], 4)) vkCmdSetStencilCompareMask(c, VK_STENCIL_FACE_FRONT_BIT, d->cm[0]);
-    if (!bf_same(filter, BF_CM1, &prev->cm[1], &d->cm[1], 4)) vkCmdSetStencilCompareMask(c, VK_STENCIL_FACE_BACK_BIT, d->cm[1]);
-    if (!bf_same(filter, BF_WM0, &prev->wm[0], &d->wm[0], 4)) vkCmdSetStencilWriteMask(c, VK_STENCIL_FACE_FRONT_BIT, d->wm[0]);
-    if (!bf_same(filter, BF_WM1, &prev->wm[1], &d->wm[1], 4)) vkCmdSetStencilWriteMask(c, VK_STENCIL_FACE_BACK_BIT, d->wm[1]);
-    if (!bf_same(filter, BF_REF0, &prev->ref[0], &d->ref[0], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_BIT, d->ref[0]);
-    if (!bf_same(filter, BF_REF1, &prev->ref[1], &d->ref[1], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_BACK_BIT, d->ref[1]);
+    int merge = draw_batch_on();
+    DRAW_STENCIL_PAIR(vkCmdSetStencilCompareMask, c, d->cm,
+        !bf_same(filter, BF_CM0, &prev->cm[0], &d->cm[0], 4),
+        !bf_same(filter, BF_CM1, &prev->cm[1], &d->cm[1], 4), merge, g_stencil_saved);
+    DRAW_STENCIL_PAIR(vkCmdSetStencilWriteMask, c, d->wm,
+        !bf_same(filter, BF_WM0, &prev->wm[0], &d->wm[0], 4),
+        !bf_same(filter, BF_WM1, &prev->wm[1], &d->wm[1], 4), merge, g_stencil_saved);
+    DRAW_STENCIL_PAIR(vkCmdSetStencilReference, c, d->ref,
+        !bf_same(filter, BF_REF0, &prev->ref[0], &d->ref[0], 4),
+        !bf_same(filter, BF_REF1, &prev->ref[1], &d->ref[1], 4), merge, g_stencil_saved);
     if (!bf_same(filter, BF_DB, prev->db, d->db, sizeof d->db)) vkCmdSetDepthBias(c, d->db[0], d->db[1], d->db[2]);
 }
 static void draw_dyn_get(dyn_v *d, int rd) {
@@ -6398,7 +6480,16 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
     vin_set(c, k.sh[0]);   // its vertex input (g_vin_dyn)
     if (pp->alpha) vkCmdPushConstants(c, pp->pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof D.alpha_ref, &D.alpha_ref);   // the alpha test's reference, data rather than a key (spv_alpha.h)
     if (pp->lbpc) { int32_t b0 = 0; vkCmdPushConstants(c, pp->pl, pp->lbpc, SPV_LBASE_PC, 4, &b0); }   // the layer base: none (spv_fit_lbase)
-    int paired = gfx_bind_stages(c, pp->pl, k.sh, sets, dyn, gfx_bind_pair_on());
+    int paired = 0;
+    int batch_sets = gfx_bind_pair_on() && draw_batch_on();
+    if (batch_sets && draw_same_static_pair(&g_bound_pair, &g_bf.ok, BF_SETS,
+            !pool && !g_gm_np && pp->p && g_bf.cb == c && (g_bf.ok & BF_PIPE) && g_bf.pipe == pp->p,
+            pp->pl, k.sh, sets)) {
+        ++g_pair_reused;
+    } else if (batch_sets && draw_bind_dynamic_pair(c, pp->pl, k.sh, sets, dyn)) {
+        ++g_pair_dynamic;
+        paired = 1;
+    } else paired = gfx_bind_stages(c, pp->pl, k.sh, sets, dyn, gfx_bind_pair_on());
     atomic_fetch_add_explicit(&g_bind_draw_count[paired], 1, memory_order_relaxed);
     if (pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { g_drop[3]++; return 0; }
     if (g_gm_np) { int gm = 0; for (int i = 0; i < 4; i++) gm |= k.sh[i] && k.sh[i]->gm; if (gm) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl); }   // (gfx_vk_gmem_noptr.inc)

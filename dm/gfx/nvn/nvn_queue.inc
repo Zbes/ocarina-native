@@ -40,12 +40,13 @@ static nq_cmd_cache nq_retired;
 static nq_cmd_spares nq_spares;
 static int nq_capture_fast;
 static int nq_snapshot_pages;
+static int nq_short_copy, nq_check_progress;  // set once before starting replay
 static int nq_producer;  // published under nq_mu during pthread_once
 // Producer-only under g_nvn_capture_mu. The worker touches only the free slots.
 typedef struct {
     uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns, pooled, jumps;
     uint64_t local_hits, local_new, overflow, map_hits, recycled, recycled_bytes;
-    uint64_t page_objs, page_blocks, page_reused, page_fallback, sync_visits;
+    uint64_t page_objs, page_blocks, page_reused, page_fallback, sync_visits, short_copies;
 } nq_cmd_perf;
 static nq_cmd_perf nq_cmd_current;
 static inline int nq_in_node(const nq_node *n) {
@@ -318,7 +319,7 @@ enum { NQ_EVENT_SLOTS=64 };
 static int nq_retire;
 static nq_event_write *nq_event_tail, *nq_event_free, *nq_buckets[NQ_EVENT_SLOTS];
 static unsigned nq_event_spares;
-typedef struct { uint64_t fresh, reused, retired, stopped; } nq_event_counts;
+typedef struct { uint64_t fresh, reused, retired, stopped, progress_quiet; } nq_event_counts;
 static nq_event_counts nq_events;
 static nq_event_write **nq_event_slot(volatile uint32_t *word) {
     uintptr_t x=(uintptr_t)word>>2;
@@ -435,6 +436,32 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
     if(!s->fenced) return 0; *fence=s->fence; return 1;
 }
+#if DM_ANDROID
+// A trained multi-queue park has no runnable work. Under nq_mu, only the
+// parked worker could dequeue a head or issue another GPU writer. A progress
+// callback may still expose a plain store: check each actual word, never just
+// its callback history. Bail out on any uncertainty or a long queue list.
+// This is only a wake filter. Replay alone consumes waits and orders fences.
+static int nq_still_mapped(const nq_queue *q) {
+    unsigned heads=0, seen=0;
+    for (; q; q=q->next) {
+        if (++seen>8) return 0;
+        if (!q->first) continue;
+        const nq_node *n=q->first->first;
+        if (!n || n->kind!=NQ_EVENT || !n->waiting || !n->event ||
+            n->mapped_word!=(uintptr_t)n->event || q->checked_issue!=nq_issue ||
+            nq_issue==UINT64_MAX) return 0;
+        uint32_t word=atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire);
+        if (nq_predicate(word,n->mode,n->value)) return 0;
+        ++heads;
+    }
+    return heads>1;
+}
+static int nq_quiet_progress(void) {
+    return nq_check_progress && nq_multi_parked && nq_wake.trained && !nq_wake.first &&
+           !nq_multi_published && nq_still_mapped(nq_queues);
+}
+#endif
 void nvn_queue_gpu_progress(void) {
     pthread_mutex_lock(&nq_mu); uint64_t done=mtl_completed_fence(); nq_event_write **p=&nq_event_writes;
 #if DM_ANDROID
@@ -442,10 +469,11 @@ void nvn_queue_gpu_progress(void) {
     else
 #endif
     while(*p) { nq_event_write *w=*p; if(w->fence<=done) { *p=w->next; free(w); } else p=&w->next; }
-    // A plain mapped write can still need a progress wake even if no
-    // explicit event callback ran. Preserve it for every mapped sleeper.
+    // Never silence an eligible plain write or a mixed/GPU wait. Keep the
+    // bounded timed rescan even when this particular notification is quiet.
 #if DM_ANDROID
-    if (!nq_handoff || (nq_park_reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT)))
+    if (nq_quiet_progress()) ++nq_events.progress_quiet;
+    else if (!nq_handoff || (nq_park_reasons & (NQ_WAIT_MAPPED | NQ_WAIT_GPU_EVENT)))
         nq_ready_signal(1);
 #else
     pthread_cond_signal(&nq_ready_cv);
@@ -811,11 +839,15 @@ static void nq_start(void) {
     nq_reuse_cmd=!(reuse && *reuse=='0') && !getenv("DM_VK_SAFE");
     const char *e=getenv("DM_NVN_EVENT_HANDOFF");
     const char *retire=getenv("DM_NVN_EVENT_RETIRE");
+    const char *baseline=getenv("DM_13_BASELINE");
+    int optimized=!(baseline && *baseline=='1') && !getenv("DM_VK_SAFE");
+    nq_short_copy=optimized && nq_capture_fast;
     pthread_mutex_lock(&nq_mu);
     nq_retire=!(retire && *retire=='0') && !getenv("DM_VK_SAFE");
     const char *producer=getenv("DM_NVN_PRODUCER");
     nq_producer=nq_reuse_cmd && !(producer && *producer=='0');
     nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
+    nq_check_progress=optimized && nq_handoff;
     pthread_mutex_unlock(&nq_mu);
 #endif
     pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t);
@@ -823,7 +855,11 @@ static void nq_start(void) {
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed"); n->kind=kind; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
 // DroidPlay Core: a continuation's commands grow by doubling. Grown to the next page, a submission was copied again at every page it grew by, and on Android each copy
 // went to a new mapping (scudo's realloc of a large block maps, copies and unmaps): 46% of Pokémon Brilliant Diamond's render thread on a Retroid Pocket 5
+#if DM_ANDROID
+static void nq_bytes_general(nq_node *n,const void *bytes,size_t length) {
+#else
 static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
+#endif
     if (length > SIZE_MAX - n->length) die("queue commands length overflow");
     size_t need = n->length + length;
 #if DM_ANDROID
@@ -884,6 +920,40 @@ static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
     memcpy(n->bytes + n->length, bytes, length);
     n->length = need;
 }
+#if DM_ANDROID
+// Let ARM64 capture common records as constant-sized register transfers
+// without calling the general growth/copy routine for every append. The
+// source is guest storage or a local terminator, never the destination.
+// No wider reads at a segment boundary, including short and unaligned spans.
+static inline void nq_bytes(nq_node *n,const void *bytes,size_t length) {
+    if (nq_short_copy && length && length<=64 && !(length&7)) {
+        if (n->length>n->capacity) die("queue commands invalid size");
+        if (!n->capacity && nq_inline_commands) {
+            n->bytes=n->inline_bytes;
+            n->capacity=sizeof n->inline_bytes;
+        }
+        if (length>n->capacity-n->length) {
+            nq_bytes_general(n,bytes,length);
+            return;
+        }
+        uint8_t *dst=n->bytes+n->length;
+        switch (length) {
+            case 8:  __builtin_memcpy(dst,bytes,8);  break;
+            case 16: __builtin_memcpy(dst,bytes,16); break;
+            case 24: __builtin_memcpy(dst,bytes,24); break;
+            case 32: __builtin_memcpy(dst,bytes,32); break;
+            case 40: __builtin_memcpy(dst,bytes,40); break;
+            case 48: __builtin_memcpy(dst,bytes,48); break;
+            case 56: __builtin_memcpy(dst,bytes,56); break;
+            case 64: __builtin_memcpy(dst,bytes,64); break;
+        }
+        n->length+=length;
+        ++nq_cmd_current.short_copies;
+        return;
+    }
+    nq_bytes_general(n,bytes,length);
+}
+#endif
 static void nq_end(nq_job *j) {
     nq_node *n = j->last;
     if (!n || n->kind != NQ_COMMANDS || n->closed) return;
@@ -1026,6 +1096,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     running.page_reused += nq_cmd_current.page_reused;
     running.page_fallback += nq_cmd_current.page_fallback;
     running.sync_visits += nq_cmd_current.sync_visits;
+    running.short_copies += nq_cmd_current.short_copies;
     running.recycled += nq_cmd_current.recycled;
     running.recycled_bytes += nq_cmd_current.recycled_bytes;
     running.bytes += nq_cmd_current.bytes;
@@ -1051,6 +1122,9 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             (unsigned long long)frame, nq_reuse_cmd, (unsigned long long)commands.hits,
             (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
             commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
+        LOG("[perf] queue_opt frame=%llu short_copy=%d short_copies=%llu check_progress=%d progress_quiet=%llu",
+            (unsigned long long)frame, nq_short_copy, (unsigned long long)commands.short_copies,
+            nq_check_progress, (unsigned long long)events.progress_quiet);
         LOG("[perf] capture_fast frame=%llu enabled=%d local_hits=%llu local_new=%llu overflow=%llu "
             "recycled=%llu recycled_kib=%llu map_hits=%llu pages=%d page_objs=%llu page_blocks=%llu "
             "page_reused=%llu page_fallback=%llu sync_visits=%llu",

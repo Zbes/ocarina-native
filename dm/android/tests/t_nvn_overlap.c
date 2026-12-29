@@ -131,6 +131,31 @@ void mtl_exec(const uint8_t *handle) {
     assert(r->ct.mask == (int)seen);
 }
 
+// The guest command can end at an allocation boundary. For each short
+// width, use unaligned addresses and an exact-fit destination with guards.
+static void test_short_copies(void) {
+    const char *base=getenv("DM_13_BASELINE");
+    int optimized=!(base && *base=='1') && !getenv("DM_VK_SAFE");
+    assert(nq_short_copy==(optimized && nq_capture_fast));
+    assert(nq_check_progress==(optimized && nq_handoff));
+    uint64_t before=nq_cmd_current.short_copies;
+    for (size_t len=1; len<=128; ++len) {
+        uint8_t *src=malloc(len+1);
+        assert(src);
+        for (size_t i=0; i<len; ++i) src[i+1]=(uint8_t)(len+i*11);
+        uint8_t dst[132];
+        memset(dst,0xe3,sizeof dst);
+        nq_node n={.kind=NQ_COMMANDS,.bytes=dst,.length=3,.capacity=3+len};
+        nq_bytes(&n,src+1,len);
+        assert(n.bytes==dst && n.length==n.capacity && !memcmp(dst+3,src+1,len));
+        assert(dst[0]==0xe3 && dst[1]==0xe3 && dst[2]==0xe3 && dst[len+3]==0xe3);
+        free(src);
+    }
+    assert(nq_cmd_current.short_copies-before==(nq_short_copy ? 8u : 0u));
+    puts(nq_short_copy ? "PASS: bounded short command copies and exact tails"
+                       : "PASS: original command copy fallback");
+}
+
 // Run after nq_start, with the same capture policy as the worker. Check
 // literal byte preservation through inline spill and normal heap growth.
 static void test_command_storage(void) {
@@ -466,6 +491,41 @@ static void test_wake_policy(void) {
     puts("PASS: mapped wake filtering, progress coalescing and pending writer invalidation");
 }
 
+static void test_progress_probe(void) {
+    _Atomic uint32_t words[2]={0,UINT32_MAX};
+    nq_queue q[9]={0};
+    nq_node n[2]={0};
+    nq_job j[2]={0};
+    pthread_mutex_lock(&nq_mu);
+    for (unsigned k=0; k<2; ++k) {
+        n[k]=(nq_node){.kind=NQ_EVENT,.event=(volatile uint32_t *)&words[k],.value=1,
+            .mode=k,.waiting=1,.mapped_word=(uintptr_t)&words[k]};
+        j[k].first=&n[k];
+        q[k].first=&j[k];
+        q[k].checked_issue=nq_issue;
+    }
+    assert(!nq_still_mapped(q));    // no suppression for one head
+    q[0].next=q+1;
+    assert(nq_still_mapped(q));
+    atomic_store_explicit(&words[1],2,memory_order_release);
+    assert(!nq_still_mapped(q));    // >= with wraparound
+    atomic_store_explicit(&words[1],0,memory_order_release);
+    atomic_store_explicit(&words[0],1,memory_order_release);
+    assert(!nq_still_mapped(q));    // equal
+    atomic_store_explicit(&words[0],2,memory_order_release);
+    assert(nq_still_mapped(q));
+    q[0].checked_issue=UINT64_MAX;
+    assert(!nq_still_mapped(q));    // possible GPU writer
+    q[0].checked_issue=nq_issue;
+    for (unsigned i=1; i<8; ++i) q[i].next=&q[i+1];
+    assert(!nq_still_mapped(q));    // fixed callback work limit
+    q[1].next=NULL;
+    n[1].event=NULL;
+    assert(!nq_still_mapped(q));    // latched callback
+    pthread_mutex_unlock(&nq_mu);
+    puts("PASS: guarded progress probes preserve stores, latches and writer changes");
+}
+
 static void test_multi_waits(void) {
     queue_t readers[2] = {{.serial=80}, {.serial=81}};
     sync_t done[2] = {0};
@@ -499,6 +559,7 @@ static void test_multi_waits(void) {
         int filter = enabled && trained && nq_handoff && !(wake && *wake=='0');
         pthread_mutex_lock(&nq_mu);
         assert(nq_multi_parked && !nq_multi_published && nq_wake.trained==(unsigned)filter);
+        assert(nq_quiet_progress()==(filter && nq_check_progress));
         if (filter) {
             // An append behind this blocked head must not wake replay.
             // Still release it by a raw store below without a callback.
@@ -709,6 +770,7 @@ int main(void) {
             assert(pthread_mutex_trylock(&g_sub_mu) == EBUSY);
         }
     }
+    test_short_copies();
     test_command_storage();
     test_local_snapshots();
     test_client_notifications();
@@ -732,6 +794,7 @@ int main(void) {
     test_sync_index(&q);
     test_queue_waits(&q);
     test_handoff(&q);
+    test_progress_probe();
     test_multi_waits();
     test_wake_policy();
     test_event_retirement();
