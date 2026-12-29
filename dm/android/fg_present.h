@@ -81,6 +81,7 @@ typedef struct {
     uint64_t wake_ns, prep_ns;
     unsigned timed, original_late, final_late, moved, tight_late, trimmed;
     unsigned gaps[4];
+    unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
     uint64_t lock_ns, submit_ns, present_ns, to_display_ns;
     int64_t original_slack_ns, final_slack_ns;
 } fg_counts;
@@ -92,6 +93,7 @@ typedef struct {
     unsigned tight, spacing, clean;
     uint64_t margin_ns, wake_at;
     unsigned pressure, reserve_ns;
+    int phase_on, phase_bias;
 } fg_tracker;
 
 // The existing scanout stream skips repeated or out-of-order timestamps.
@@ -112,6 +114,56 @@ static inline int fg_tight_late(const fg_present_record *m, const fg_present_rec
            p->actual >= m->actual+3*r/2 && p->queued+5*r/8 >= p->original;
 }
 
+// A histogram loses the ordering of a short and a long scanout. Match
+// the *previous original*, midpoint and original by consecutive IDs.
+// Ignore holes, delayed feedback across a stall, and non-120 Hz windows.
+// A signed two-sample filter prevents a single jittery pair changing pace.
+static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
+                                  const fg_present_record *p) {
+    const fg_present_record *a = &t->slot[(m->id-1u) % FG_RECORDS];
+    uint64_t r = p->refresh;
+    int vote = 0;
+    if (r < 8150000 || r > 8500000 || !m->seen || !a->seen ||
+        a->kind != FG_REAL || a->id != m->id-1u || !a->target ||
+        a->actual >= m->actual || m->actual >= p->actual ||
+        p->actual-a->actual > 6*r) {
+        t->phase_bias = 0;
+        return;
+    }
+    uint64_t first = (m->actual-a->actual+r/2)/r;
+    uint64_t second = (p->actual-m->actual+r/2)/r;
+    if (first == 1 && second == 3) {
+        ++t->count.phase_13;
+        // A late original previously deferred by the spacing policy.
+        if (p->train && p->actual > p->target+r) vote = -1;
+    } else if (first == 3 && second == 1) {
+        ++t->count.phase_31;
+        vote = 1;
+    } else if (first == 2 && second == 2) ++t->count.phase_22;
+    else ++t->count.phase_other;
+    if (!t->phase_on || t->guarded || t->suspect) t->phase_bias = 0;
+    else if (!vote) t->phase_bias -= (t->phase_bias > 0) - (t->phase_bias < 0);
+    else if (t->phase_bias*vote <= 0) t->phase_bias = vote;
+    else t->phase_bias = 2*vote;
+}
+
+// Reclaim a slot only when the previous original and the new midpoint
+// were scheduled three refreshes apart. Two periods must remain from
+// the previous target. Leave the real target and the guard untouched.
+static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
+                                    uint64_t now, uint64_t r) {
+    if (!t->phase_on || t->phase_bias != 2 || t->guarded || t->suspect ||
+        r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
+        now-t->latest > 16*r || mid <= now || mid-now < r+r/2) return mid;
+    const fg_present_record *a = &t->slot[(id-1u) % FG_RECORDS];
+    if (a->id != id-1u || a->kind != FG_REAL || (!a->used && !a->seen) ||
+        !a->target || a->original != a->target || (a->seen && mid < a->actual+5*r/2) ||
+        mid <= a->target || mid-a->target < 3*r-r/64 || mid-a->target > 3*r+r/64)
+        return mid;
+    ++t->count.phase_mid;
+    return mid-r;
+}
+
 // Look eight submissions back. The matching original MUST have a valid
 // timestamp. Missing both IDs says nothing about midpoint contention.
 // The old slot stays live for a late report until normal 64-ID eviction.
@@ -121,6 +173,7 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
     const fg_present_record *r = &t->slot[(key+1u) % FG_RECORDS];
     if (m->id != key || m->kind != FG_MID || !m->target || (!m->used && !m->seen) ||
         r->id != key+1u || r->kind != FG_REAL || !r->seen || !r->target) {
+        if (m->id == key && m->kind != FG_REAL) t->phase_bias = 0;
         if (t->idle < FG_RECORDS && ++t->idle == FG_RECORDS) {
             t->pairs = t->suspect = t->quiet = t->guarded = 0;
             t->tight = t->spacing = t->clean = 0;
@@ -130,6 +183,7 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         return;
     }
     t->idle = 0;
+    fg_phase_learn(t,m,r);
     if (m->used) {
         m->pending = 1;
         ++t->count.mid_pending;
@@ -243,6 +297,14 @@ static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t d
             ++t->count.trimmed;
             next = deadline-t->reserve_ns;
             if (next <= before) return acquire;
+        }
+        // Repeated 1/3 gaps with a late original. Pull only a voluntary
+        // wake, by at most 1/8 refresh, while the midpoint still has its
+        // own latch. Never touch a retry, target, guard or late GPU pair.
+        if (t->phase_on && t->phase_bias == -2 && !t->guarded && !t->suspect &&
+            done <= mid+r/4 && latch <= mid+r && next-before > r/8) {
+            next -= r/8;
+            ++t->count.phase_real;
         }
         t->wake_at = next;
     }

@@ -3481,6 +3481,7 @@ static int g_pw_compile;        // the plan holds a seed this cache lacks, not o
 static _Atomic int g_pw_started;
 static void *prewarm_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-prewarm"); setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    sp_warm_start();   // stage pool, once on the background thread
     int nw = g_pw_nw ? g_pw_nw : pw_plan();
     return nw ? pw_go(nw) : NULL;
 }
@@ -5622,17 +5623,36 @@ static uint32_t inst_shift(uint32_t base_inst) {
         return base_inst; }
     return 0;
 }
+#include "draw_plan.h"
+static uint64_t g_plan_hit, g_plan_build;
+static int draw_plan_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_VERTEX_PLAN");
+        enabled = draw_layout_on() && !(e && *e == '0');
+    }
+    return enabled;
+}
 static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t vhi, uint32_t base_inst, uint32_t inst) {
     if (lo < 0) lo = 0;
     uint32_t ish = inst_shift(base_inst);
-    uint32_t used = 0; for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (a.fmt) used |= 1u << a.stream; }
+    static draw_vertex_plan memo;   // replay only, under g_bk
+    const draw_vertex_plan *plan = NULL;
+    uint32_t used = 0;
+    if (vs && draw_plan_on()) {
+        if (draw_plan_prepare(&memo, D.attr, vs->vin, (uintptr_t)g_vk.pd)) ++g_plan_hit;
+        else ++g_plan_build;
+        plan = &memo;
+        used = plan->streams;
+    } else for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (a.fmt) used |= 1u << a.stream; }
     if (dump_on()) for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (!a.fmt) continue;
         const NVNbufferRange *r = &D.vbuf[a.stream]; uint32_t st = D.stream[a.stream].stride; char hx[200] = "";
         for (int v = 0; v < 4; v++) { size_t l = strlen(hx); uint64_t at = (uint64_t)v * st + a.offset; float f[2] = {0, 0};
             if (r->address && at + 8 <= r->size) memcpy(f, (const void *)(uintptr_t)(r->address + at), 8); snprintf(hx + l, sizeof hx - l, " (%g %g)", f[0], f[1]); }
         LOG("[dump]   attr %d fmt %#x stream %d offset %d stride %u divisor %u vin %c direct %d size %llu as f32:%s", i, a.fmt, a.stream, a.offset, st, D.stream[a.stream].divisor,
             vs ? vs->vin[i] : '?', vfmt_direct(a.fmt, vs ? vs->vin[i] : 'f'), (unsigned long long)r->size, hx); }
-    for (int s = 0; s < 16; s++) if (used >> s & 1) {
+    for (uint32_t todo = used & 0xffffu; todo; todo &= todo - 1) {
+        int s = __builtin_ctz(todo);   // retain ascending binding order
         const NVNbufferRange *r = &D.vbuf[s]; uint32_t stride = D.stream[s].stride; uint64_t need = r->size;
         if (stride) { uint32_t dv = D.stream[s].divisor; int64_t last = dv ? (int64_t)base_inst + (dv > 1 && g_divisor ? (inst + dv - 1) / dv : inst) : vhi; uint64_t want = (uint64_t)(last > 0 ? last : 0) * stride + 64; if (want < need) need = want; }
         uint64_t from = (uint64_t)(D.stream[s].divisor ? ish : lo) * stride; if (from > need) from = need;   // instanced streams count from base_inst (from ish when the draw starts there: inst_shift), not lo
@@ -5649,7 +5669,8 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
         if (r->address && n) memcpy(d, (const void *)(uintptr_t)(r->address + from), n); else memset(d, 0, 16);
         bf_vbuf(c, (uint32_t)s, vb, vo);
     }
-    for (int i = 0; i < 16; i++) {   // attributes as register bits (vfmt_desc): each vertex (or instance) of the range, from its stream
+    for (uint32_t todo = plan ? plan->convert : 0xffffu; todo; todo &= todo - 1) {
+        int i = __builtin_ctz(todo);   // attributes as register bits (vfmt_desc)
         va_st a; memcpy(&a, &D.attr[i], 4); int kind, bits, cn = a.fmt ? vfmt_desc(a.fmt, &kind, &bits) : 0;
         if (!cn || vfmt_direct(a.fmt, vs ? vs->vin[i] : 'f')) continue;
         const NVNbufferRange *r = &D.vbuf[a.stream]; uint32_t stride = D.stream[a.stream].stride, dv = D.stream[a.stream].divisor;
@@ -5676,7 +5697,10 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
         bf_vbuf(c, 16u + (uint32_t)i, vb, vo);
     }
     uint32_t zread = 0;   // attributes the vertex shader reads without a format (vin_zero_on): their bindings on 16 zero bytes of the chunk's arena
-    if (vs && vin_zero_on()) for (int i = 0; i < 16; i++) if (vs->io_in >> i & 1) { va_st a; memcpy(&a, &D.attr[i], 4); if (!a.fmt) zread |= 1u << i; }
+    if (vs && vin_zero_on()) {
+        if (plan) zread = draw_plan_zero(plan, vs->io_in);
+        else for (int i = 0; i < 16; i++) if (vs->io_in >> i & 1) { va_st a; memcpy(&a, &D.attr[i], 4); if (!a.fmt) zread |= 1u << i; }
+    }
     if (zread) {
         static VkBuffer zb; static VkDeviceSize zo; static uint64_t zseq;
         if (zseq != C->seq) { uint8_t *z = ar_alloc(16, &zb, &zo); if (!z) return 0; memset(z, 0, 16); zseq = C->seq; }
@@ -5783,7 +5807,41 @@ static void gfx_bind_stat(unsigned long long frame) {
     last = frame;
 }
 static uint64_t g_draws, g_draws_dropped;
-static int vk_draw_(const p_draw *dw, const p_draw_idx *di);
+static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp);
+// Replay under g_bk. A sample includes all nested calls in that phase,
+// including any texture creation and waits. No timings on ordinary
+// unsampled draws. Recursion belongs to the outer draw's program phase.
+static draw_phase_stats g_draw_phase;
+static int draw_phase_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_DRAW_PHASES");
+        enabled = !(e && *e == '0');
+    }
+    return enabled;
+}
+static inline void draw_phase_mark(uint64_t *stamp, uint64_t *bucket) {
+    if (stamp) draw_phase_add(bucket, stamp, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+}
+static void draw_phase_finish(uint64_t frame, uint64_t ns) {
+    static uint64_t slow, window;
+    draw_phase_stats *s = &g_draw_phase;
+    if (s->samples && (ns >= 200000000 || (ns >= 50000000 && (!slow || frame - slow >= 30)))) {
+        LOG("[perf] draw_phases frame=%llu draws=%u samples=%u dense=%u prog_ms=%.3f view_ms=%.3f "
+            "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f",
+            (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
+            s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6);
+        slow = frame;
+    }
+    *s = (draw_phase_stats){0};
+    if (frame - window >= 300) {
+        LOG("[perf] vertex_plan frame=%llu enabled=%d hits=%llu builds=%llu",
+            (unsigned long long)frame, draw_plan_on(), (unsigned long long)g_plan_hit,
+            (unsigned long long)g_plan_build);
+        window = frame;
+        g_plan_hit = g_plan_build = 0;
+    }
+}
 static void rd_close(void);
 static int ind_read(uint64_t addr, void *out, size_t n) {   // indirect arguments (and multi-draw counts), read on the CPU once the GPU's writes have landed
     if (!addr || !mtl_addr(addr, n, NULL, NULL)) { RED_ONCE(105, "indirect arguments at %#llx are in no memory pool: the draw is skipped", (unsigned long long)addr); return 0; }
@@ -5815,7 +5873,18 @@ static int ind_again(const vshader *s, uint64_t ind, VkBuffer *ib, VkDeviceSize 
     if (C) *aseq = C->seq;
     return r;
 }
-static int vk_draw__(const p_draw *dw, const p_draw_idx *di) { int r = vk_draw_(dw, di); g_dsf_dsw = -1; rd_close(); g_vdisp = 0; g_vr0 = g_vr1 = 0; g_drawing = 0; g_fwd_nwb = -1; g_c1d_on = 0; g_sb_ro = NULL; tc_clear(); g_wl_draw = g_wl_late = g_wl_npend = 0; return r; }
+static int vk_draw__(const p_draw *dw, const p_draw_idx *di) {
+    uint64_t at, *stamp = NULL;
+    if (draw_phase_on() && draw_phase_sample(&g_draw_phase)) {
+        stamp = &at;
+        at = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        draw_phase_begin(&g_draw_phase, at);
+    }
+    int r = vk_draw_(dw, di, stamp);
+    g_dsf_dsw = -1; rd_close(); g_vdisp = 0; g_vr0 = g_vr1 = 0; g_drawing = 0; g_fwd_nwb = -1; g_c1d_on = 0; g_sb_ro = NULL; tc_clear(); g_wl_draw = g_wl_late = g_wl_npend = 0;
+    draw_phase_mark(stamp, &g_draw_phase.tail);   // cleanup and any unfinished phase
+    return r;
+}
 // DM_VK_TBUF_RANGE=0 (env.txt): a shader with a buffer texture or image syncs its draw on anything pending, as before draw_view looked their memory up (the A/B of that alone)
 static int tbuf_range_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TBUF_RANGE"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TBUF_RANGE=0: a buffer texture or image syncs on anything pending"); } return v; }
 // DM_VK_DEP_LOG=<n> (env.txt; a diagnostic): one in every n reads that met a pending write-back is logged, the whole run long, instead of the first 40
@@ -6162,7 +6231,7 @@ static void rd_close(void) {   // the pass ended, the scratch copies back in the
     g_rd_nback = 0;
 }
 static uint64_t g_drop[8];   // draws not made, by reason: 0 shader missing, 1 targets, 2 pipeline, 3 descriptors, 4 an invalid binding, 5 pass, 6 vertex buffers
-static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
+static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
     if (!g_d_init) draw_state_reset();
     if (!D.bst[0]) { RED_ONCE(95, "draw with no vertex program bound"); return 0; }
     pipe_key k; memset(&k, 0, sizeof k); int pst[4] = {-1, -1, -1, -1}; const prog_t *pprog[4] = {0};
@@ -6205,7 +6274,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     // by the fragment form as a discarded draw's are (this function again, rd 2), then the draw or the capture, which read those storage buffers (g_sb_ro) as a later
     // draw would (vsw_ok). A discarded draw without a capture is the fragment form itself (rd_draw)
     if (!g_vsw_pre && k.sh[0]->nost && (!D.rast_discard || D.tf_on)) {
-        g_vsw_pre = 1; int r = vk_draw_(dw, di); rd_close(); g_vdisp = 0; g_vr0 = g_vr1 = 0; g_drawing = 0; g_fwd_nwb = -1; tc_clear(); g_vsw_pre = 0;   // (as vk_draw__ between draws)
+        g_vsw_pre = 1; int r = vk_draw_(dw, di, NULL); rd_close(); g_vdisp = 0; g_vr0 = g_vr1 = 0; g_drawing = 0; g_fwd_nwb = -1; tc_clear(); g_vsw_pre = 0;   // (as vk_draw__ between draws)
         if (r) { if (!g_vsw_made++) LOG("[vk] a %s draw whose vertex shader writes memory: its writes made first in the fragment stage, then the draw with the shader's module without them (vertex %s; DM_VK_VS_FRAG=0 draws it as it is)", D.rast_discard ? "captured" : "rasterized", k.sh[0]->key); }
         else if (!g_vsw_lost++) LOG("[RED] [vk] a %s draw whose vertex shader writes memory (vertex %s): its writes could not be made in the fragment stage, so they are lost (said once; counted on the draws not made line)", D.rast_discard ? "captured" : "rasterized", k.sh[0]->key);
         g_sb_ro = k.sh[0];
@@ -6229,11 +6298,14 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         LOG("[RED] [vk] a rasterized draw writes memory from its vertex%s stage (shader %s), which this GPU has no vertex-stage storage writes for: drawn as it is, its writes may be lost (said once; counted on the draws not made line)", rd_writes(k.sh[2]) ? " or geometry" : "", k.sh[0]->key);
     if (dw) { g_vr0 = dw->first; g_vr1 = (int64_t)dw->first + dw->count; }   // the vertices it fetches (stream_rng)
     g_wl_draw = wl_on() && !D.rast_discard && !D.tf_on; g_wl_npend = 0; g_wl_late = 0; g_wl_nprom = 0;   // a plain draw keeps notes of its accesses to copies others write in place (wb_live.h)
+    draw_phase_mark(stamp, &g_draw_phase.prog);
     draw_view(k.sh, di, 1);   // what this draw reads of guest memory: pending GPU writes to it land first
+    draw_phase_mark(stamp, &g_draw_phase.view);
     if (D.rast_discard && !rd) return tf_capture(k.sh[0], pprog[0], pst[0], dw, di);   // the vertex stage only: a capture, or nothing
     for (int i = 0; i < 4; i++) if (k.sh[i]) stage_textures(k.sh[i]);
     int pool = (k.sh[0] && k.sh[0]->pool) || (k.sh[1] && k.sh[1]->pool) || (k.sh[2] && k.sh[2]->pool) || (k.sh[3] && k.sh[3]->pool);
     if (pool) pool_sync();   // the IDs read since made, before the pass begins (their uploads would end it)
+    draw_phase_mark(stamp, &g_draw_phase.textures);
     if (!rd && !rp_prepare_((k.sh[0] && k.sh[0]->wlayer) || (k.sh[2] && k.sh[2]->wlayer) || (k.sh[3] && k.sh[3]->wlayer))) { g_drop[1]++; return 0; }
     if (!rd && g_dup_mask) dup_check();
     g_drawing = 1;   // from here no chunk is closed (chunk_submit reports one)
@@ -6245,6 +6317,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         g_pg_need = !rd; pp = pipe_get(&k); g_pg_need = 0; if (!pp) { g_drop[2]++; return 0; }
         if (!rd) { if (pp->p) pso_memo_note(&k, prim, pp, pm); else g_pso_m.pp = NULL; } }   // (the memo keeps the targets' pass's made pipelines)
     uint32_t base_inst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+    draw_phase_mark(stamp, &g_draw_phase.pipeline);
     dsf_begin(!rd);   // its textures may name the pass's depth attachment (gfx_vk_dsfeed.inc)
     VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][18];   // dyn: each stage's dynamic offsets (stage_set)
     for (int t = 0;; t++) {   // t 1: every stage again from the chunk recorded now when a sync inside stage_set closed the one the sets came from (ds_moved)
@@ -6256,6 +6329,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         if (!ds_moved(dseq) || ds_again(t, 0)) { g_drop[3]++; return 0; }
     }
     if (g_bind_bad) { g_drop[4]++; static int nb; if (nb < 10) { nb++; LOG("[RED] [vk] draw skipped: a binding has no valid descriptor (shaders %s %s)", k.sh[0]->key, k.sh[1] ? k.sh[1]->key : "-"); } return 0; }
+    draw_phase_mark(stamp, &g_draw_phase.sets);
     if (!rd) dsf_start();
     if (rd ? !rd_open(rd == 2) : !rp_start()) { g_drop[5]++; return 0; }   // after the textures: their uploads end a pass begun before (it is begun again on the same targets); it only takes cur(), so the sets' chunk is the one they are bound in below
     if (g_wl_draw) wl_apply();   // its accesses noted at the epoch it runs in
@@ -6357,6 +6431,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         vs_layer_groups(c, pp, ib ? icount : count, inst, ib ? (int32_t)((di ? di->base_vertex : 0) - lo) : (int32_t)(dw->first - lo), base_inst - inst_shift(base_inst), ib != VK_NULL_HANDLE);
     g_draws++; C->ndraw++; crumb((dw ? dw->ind : di->ind) ? 'D' : 'd', k.sh[0]->key, k.sh[1] ? k.sh[1]->key : NULL, ib ? icount : count, inst);
     dsf_end();
+    draw_phase_mark(stamp, &g_draw_phase.emit);
     rdump_note_draw(k.sh[0]->key, k.sh[1] ? k.sh[1]->key : NULL);   // DM_VK_RDUMP: the pass's first draw and its draw count
     if (g_prof_cur >= 0) { prof_rec *pr = &g_prof[g_prof_cur]; uint64_t nv = (uint64_t)(ib ? icount : count) * inst; pr->draws++; pr->verts += nv;
         if (nv > pr->big) { pr->big = nv; pr->bigvs = k.sh[0]->key; pr->bigfs = k.sh[1] ? k.sh[1]->key : NULL; } }

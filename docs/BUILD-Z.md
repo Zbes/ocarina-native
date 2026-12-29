@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.19 Vertex formats, staging, command capture and 120 Hz cadence
+
+Version 1.19 uses versionCode 25 and the existing Android signer. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh`, replay, upload and launcher checks. Test the signed update over 1.18. Synthetic tests cover changed layouts and shader inputs, sample timing, pressure, command isolation and snapshot collisions, missing present IDs and timing rollback.
+
+- `DM_VK_VERTEX_PLAN=0` restores per-draw decoding. The cache matches all 16 attributes, input types and the physical device. Buffers, offsets, strides and active input masks are still resolved on every draw. `vertex_plan` counts hits and rebuilds. `DM_VK_DRAW_PHASES=0` disables sampling. `draw_phases` measures one in 64 draws and then samples densely after 40 ms from the first sample. The phase values are sums over sampled draws only.
+- `DM_VK_STG_WARM=0` disables preparation of up to three additional 16 MiB staging blocks. Stop at five blocks or below 3072 MiB available memory. This uses the existing prewarm thread and pool. For up to 5400 presents, preserve up to three idle blocks during trimming and hold up to two back from large array splitting. Pressure cancels this protection. `stage_warm` counts are cumulative. Compare alloc_ms in tex_stage at the same loading transition.
+- `DM_NVN_CAPTURE_FAST=0` restores map-only snapshots and ordinary heap disposal on growth. A stack index with 16 write-once slots covers one submission including nested lists. Collisions use the original full-key map. Pins belong to the job. Replaced buffers can enter the existing command cache only after copying, before publication. Compare `capture_fast` with copy_cpu_ms_per_frame and reserve_ms_per_frame.
+- `DM_VK_FG_PHASE=0` restores the 1.18 policy. The 30 FPS / 120 Hz path counts consecutive original, midpoint and original IDs in `fg_phase`. After repeated 3/1 patterns a reachable midpoint can move one refresh earlier. For repeated 1/3 gaps with late originals, optional wake delay can shrink by 1/8 refresh. Real targets remain unchanged. Compare gap_22, mid_seen, real_late and display gaps together.
+
+Repeat a fixed route and the initial transition separately on Y700 Gen 4 at 720p, game AA, GSR direct, 30 FPS with adaptive 2x and 120 Hz. Compare drivers separately after warming each cache, with identical power settings. The emulated checks do not establish device performance.
+
 ### 1.18 Display timing, small texture hints and fence notifications
 
 Version 1.18 uses versionCode 24 and the same Android signer. Check a signed upgrade over 1.17. Run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh`, the ARM replay and upload stripe checks and the Java log and update tests. The new fence test covers two sleepers, an early publication, a timeout, spurious wakes, rearming and the fallback.

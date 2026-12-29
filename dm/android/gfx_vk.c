@@ -476,8 +476,8 @@ uint32_t vkb_mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
 }
 
 // ---------------- Staging buffers ----------------
-typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize n, used; } stg_t;   // used: a pool block's bytes cut so far (stg_take)
-static _Atomic uint64_t g_stg_allocs, g_stg_frees; static uint32_t g_stg_mt = UINT32_MAX;   // staging vkAllocateMemory / vkFreeMemory calls (DM_VK_STG_STAT); the memory type the last one took
+typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize n, used; unsigned warmed; } stg_t;   // warmed: created in the background and still unused
+static _Atomic uint64_t g_stg_allocs, g_stg_frees; static _Atomic uint32_t g_stg_mt = UINT32_MAX;   // shared with the staging reserve builder
 static int stg_new(stg_t *s, VkDeviceSize n) {
     memset(s, 0, sizeof *s); if (!n) n = 16;
     VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -488,8 +488,11 @@ static int stg_new(stg_t *s, VkDeviceSize n) {
     VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
     if (mt == UINT32_MAX || vkAllocateMemory(g_vk.dev, &ma, NULL, &s->m) != VK_SUCCESS) { vkDestroyBuffer(g_vk.dev, s->b, NULL); return 0; }
     atomic_fetch_add(&g_stg_allocs, 1); g_stg_mt = mt;
-    vkBindBufferMemory(g_vk.dev, s->b, s->m, 0);
-    if (vkMapMemory(g_vk.dev, s->m, 0, n, 0, (void **)&s->p) != VK_SUCCESS) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); atomic_fetch_add(&g_stg_frees, 1); return 0; }
+    if (vkBindBufferMemory(g_vk.dev, s->b, s->m, 0) != VK_SUCCESS ||
+        vkMapMemory(g_vk.dev, s->m, 0, n, 0, (void **)&s->p) != VK_SUCCESS) {
+        vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL);
+        atomic_fetch_add(&g_stg_frees, 1); return 0;
+    }
     s->n = n; return 1;
 }
 static void stg_free(stg_t *s) { if (s->b) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); atomic_fetch_add(&g_stg_frees, 1); } memset(s, 0, sizeof *s); }
@@ -830,13 +833,17 @@ static void cb_barrier(void) {
 typedef struct { VkBuffer b; VkDeviceSize off; uint8_t *p; int st; } stg_sl;   // a slice: its buffer and its offset there (bufferOffset; a write-back's wb_t.off), its mapped bytes, the write-back's wb_t.st; p NULL: none
 enum { SP_BLOCK = 16u << 20, SP_MAXREQ = SP_BLOCK, SP_KEEP = 128u << 20, SP_NBLK = SP_KEEP / SP_BLOCK, SP_TRIM = 4096, SP_ST = 1 << 24 };   // SP_MAXREQ: a 1920x1080 RGBA8 or RGBA16F linear target (8.3 / 16.6 MB) and its uploads stay pooled
 static pthread_mutex_t g_sp_mu = PTHREAD_MUTEX_INITIALIZER; static stg_t g_sp_free[SP_NBLK]; static int g_sp_nfree, g_sp_nblk, g_sp_low;   // under g_sp_mu: the free list, the blocks alive, the free list's least length this window
-static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full, g_sp_made; static _Atomic uint64_t g_sp_trimmed;   // slices cut, requests over SP_MAXREQ, requests with the pool at its cap, blocks made / trimmed
+static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full; static _Atomic uint64_t g_sp_trimmed, g_sp_made;   // slices cut, requests over SP_MAXREQ, requests with the pool at its cap, blocks trimmed / made
 #include "staging_fit.h"
 static int g_sp_reuse;
 static unsigned g_sp_grace; // under g_sp_mu
 static int g_sp_reserve_on, g_sp_wide_on;
 static struct { uint64_t arrays, parts, reused, bytes, regions, saved; } g_wide_uploads;
-static _Atomic int g_sp_pressure; // published by replay, sampled only at a trim
+static _Atomic int g_sp_pressure;
+static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
+static int g_sp_warm_on;
+typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled; } sp_warm_stats;
+static sp_warm_stats g_sp_warm; // under g_sp_mu
 static sp_reserve g_sp_reserve; // under g_sp_mu
 enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
 static const char *const sp_path[SP_PATHS] = {"current", "tail", "free", "new", "private"};
@@ -848,6 +855,8 @@ static int stg_pool_on(void) {
         g_sp_reuse = g_sp_on && !getenv("DM_VK_SAFE") && !(e && *e == '0');
         e = getenv("DM_VK_STG_RESERVE");
         g_sp_reserve_on = g_sp_reuse && !(e && *e == '0');
+        e = getenv("DM_VK_STG_WARM");
+        g_sp_warm_on = g_sp_reserve_on && !(e && *e == '0');
         e = getenv("DM_VK_UPLOAD_GROUPS");
         g_sp_wide_on = g_sp_reuse && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
@@ -861,12 +870,58 @@ static VkDeviceSize stg_align(int texel) {   // a slice's offset alignment: lcm 
     VkDeviceSize t = texel > 0 ? (VkDeviceSize)texel : 1;
     return base / sp_gcd(base, t) * t;   // base is a multiple of 4: lcm(base, t) is a multiple of lcm(t, 4)
 }
+// prewarm_thread runs beside play, after the first memory poll and device
+// selection. Reserve a slot under the same cap as sp_block, then build
+// outside the lock. A demand allocation never waits for this work.
+static void sp_warm_start(void) {
+    if (!g_sp_warm_on) return;
+    for (;;) {
+        pthread_mutex_lock(&g_sp_mu);
+        if (!sp_warm_room(g_sp_nblk, SP_NBLK, g_sp_warm.made,
+                          atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure))) {
+            pthread_mutex_unlock(&g_sp_mu);
+            return;
+        }
+        ++g_sp_nblk;
+        pthread_mutex_unlock(&g_sp_mu);
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        stg_t b;
+        int got = stg_new(&b, SP_BLOCK);
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        pthread_mutex_lock(&g_sp_mu);
+        g_sp_warm.ns += elapsed;
+        if (!got || atomic_load(&g_sp_pressure) || atomic_load(&g_sp_avail) < 3072) {
+            if (got) {
+                ++g_sp_warm.canceled;
+                pthread_mutex_unlock(&g_sp_mu);
+                stg_free(&b);
+                pthread_mutex_lock(&g_sp_mu);
+            } else ++g_sp_warm.failed;
+            --g_sp_nblk;
+            pthread_mutex_unlock(&g_sp_mu);
+            return;
+        }
+        if (!g_sp_warm.made) g_sp_warm.start = atomic_load(&g_presents);
+        ++g_sp_warm.made;
+        ++g_sp_made;
+        b.warmed = 1;
+        g_sp_free[g_sp_nfree++] = b;
+        pthread_mutex_unlock(&g_sp_mu);
+    }
+}
+static unsigned sp_warm_idle(void) { // g_sp_mu held
+    if (!g_sp_warm.made || atomic_load(&g_sp_avail) < 3072) return 0;
+    return sp_warm_keep(g_sp_warm.made, g_sp_warm.start, atomic_load(&g_presents), atomic_load(&g_sp_pressure));
+}
 static stg_t *sp_block(sp_trace *trace, int idle_only) {   // a block for the current chunk: from the free list, else a new one while fewer than SP_NBLK exist; NULL: none (the request takes a buffer of its own)
     stg_t b; int got = 0, make = 0;
     uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&g_sp_mu);
-    if (g_sp_nfree) {
+    if (idle_only && sp_warm_hold_array(g_sp_nfree, sp_warm_idle())) {
+        ++g_sp_warm.held;
+    } else if (g_sp_nfree) {
         b = g_sp_free[--g_sp_nfree]; got = 1;
+        if (b.warmed) { b.warmed = 0; ++g_sp_warm.used; }
         if (g_sp_nfree < g_sp_low) g_sp_low = g_sp_nfree;
         if (g_sp_reserve_on) sp_borrow(&g_sp_reserve, (unsigned)g_sp_nfree);
     }
@@ -937,6 +992,7 @@ static void sp_trim(void) {
         int trim = g_sp_reserve_on
             ? sp_reserve_trim(&g_sp_reserve, g_sp_low, &g_sp_grace, atomic_load_explicit(&g_sp_pressure, memory_order_relaxed))
             : sp_trim_count(g_sp_low, &g_sp_grace);
+        trim = sp_warm_trim(trim, g_sp_low, sp_warm_idle());
         for (int k = trim; k > 0 && g_sp_nfree && ngone < SP_NBLK; k--) gone[ngone++] = g_sp_free[--g_sp_nfree];   // the free list never held fewer than g_sp_low: that many were idle the whole window
         g_sp_low = g_sp_nfree;
         pthread_mutex_unlock(&g_sp_mu); }
@@ -2357,11 +2413,15 @@ static void upload_stat(void) {
     memset(&g_wide_uploads, 0, sizeof g_wide_uploads);
     pthread_mutex_lock(&g_sp_mu);
     sp_reserve sr = g_sp_reserve;
+    sp_warm_stats sw = g_sp_warm;
+    unsigned keep = sp_warm_idle();
     int blocks = g_sp_nblk, unused = g_sp_nfree;
     pthread_mutex_unlock(&g_sp_mu);
     LOG("[perf] stage_reserve enabled=%d blocks=%d unused=%d kept_total=%llu hits_total=%llu pressure=%d",
         g_sp_reserve_on, blocks, unused, (unsigned long long)sr.holds, (unsigned long long)sr.hits,
         atomic_load_explicit(&g_sp_pressure, memory_order_relaxed));
+    LOG("[perf] stage_warm enabled=%d made=%u used=%u held=%u failed=%u canceled=%u keep=%u alloc_ms=%.3f",
+        g_sp_warm_on, sw.made, sw.used, sw.held, sw.failed, sw.canceled, keep, sw.ns * 1e-6);
     LOG("[perf] tex_uploads=%llu view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f peak_ms=%.2f regions=%llu copy_calls=%llu strip_jobs=%llu strip_mib=%.2f helper_mib=%.2f join_ms=%.2f record_ms=%.2f bc_jobs=%llu layout_hits=%llu small_chains=%llu",
         (unsigned long long)g_up_window.count, g_up_window.view / 1e6, g_up_window.setup / 1e6,
         g_up_window.copy / 1e6, g_up_window.peak / 1e6, (unsigned long long)g_up_window.regions, (unsigned long long)g_up_window.calls,
@@ -3957,6 +4017,7 @@ void mtl_exec(const uint8_t *p) {
                 replay_report("exec_slow", frame, &current, reuse);
                 last_slow = frame;
             }
+            draw_phase_finish(frame, ns);
             replay_accumulate(&window, &current);
             memset(&current, 0, sizeof current);
             if (frame - since >= 300) {
@@ -4261,6 +4322,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
     draw_window(atomic_load(&g_presents) + 1);
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
+    if (g_sp_warm_on) atomic_store_explicit(&g_sp_avail, g_mp_avail, memory_order_relaxed);
     atomic_store_explicit(&g_reload_pressure, g_mp_level != 0, memory_order_relaxed);
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)

@@ -23,6 +23,27 @@ static int replay(int reuse) {
 }
 
 int main(void) {
+    assert(!sp_warm_room(2, 8, 0, 3071, 0));
+    assert(!sp_warm_room(2, 8, 0, 8192, 1));
+    assert(!sp_warm_room(2, 2, 0, 8192, 0));
+    assert(!sp_warm_room(5, 8, 0, 8192, 0));
+    unsigned made = 0, blocks = 2;
+    while (sp_warm_room(blocks, 8, made, 3072, 0)) { ++blocks; ++made; }
+    assert(blocks == 5 && made == 3 && !sp_warm_room(1, 8, made, 8192, 0));
+    assert(sp_warm_keep(made, 30, 30, 0) == 3);
+    assert(!sp_warm_keep(made, 30, 29, 0));
+    assert(!sp_warm_keep(made, 30, 35, 1));
+    assert(!sp_warm_keep(made, 30, 30 + SP_WARM_AGE, 0));
+    assert(sp_warm_hold_array(2, 3) && sp_warm_hold_array(1, 1));
+    assert(!sp_warm_hold_array(3, 3) && !sp_warm_hold_array(2, 0));
+    for (int low = 0; low <= 8; ++low)
+        for (int trim = 0; trim <= low; ++trim) {
+            assert(sp_warm_trim(trim, low, 0) == trim);
+            int less = sp_warm_trim(trim, low, 3);
+            assert(less >= 0 && less <= trim && trim - less <= 3);
+            assert(low - less >= (low < 3 ? low : 3));
+        }
+    puts("PASS: warm staging headroom, allocation bounds, array sharing and expiry");
     assert(replay(0) == 3 && replay(1) == 2);
     stg_t b[] = {{CAP, CAP - MIB}, {CAP, CAP - 2 * MIB}, {CAP, 0}};
     uint64_t o = 0;

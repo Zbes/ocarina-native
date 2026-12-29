@@ -38,10 +38,12 @@ typedef struct nq_node {
 static int nq_inline_commands, nq_reuse_cmd;  // immutable after pthread_once
 static nq_cmd_cache nq_retired;
 static nq_cmd_spares nq_spares;
+static int nq_capture_fast;
 static int nq_producer;  // published under nq_mu during pthread_once
 // Producer-only under g_nvn_capture_mu. The worker touches only the free slots.
 typedef struct {
     uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns, pooled, jumps;
+    uint64_t local_hits, local_new, overflow, recycled, recycled_bytes;
 } nq_cmd_perf;
 static nq_cmd_perf nq_cmd_current;
 static inline int nq_in_node(const nq_node *n) {
@@ -82,16 +84,53 @@ static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->objects.keys); free(j->objects.vals); free(j);
 }
+// A command submission owns its captured descriptors until replay retires
+// the job. Only the lookup index is temporary. Direct slots are write-once
+// within the submission: a collision always uses the original exact map,
+// so a given (address, kind) can never be pinned twice through both paths.
+typedef struct {
+    nq_job *job;
+#if DM_ANDROID
+    struct { uint64_t address; nq_owned *copy; } slot[16];
+#endif
+} nq_capture;
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {
-    (void)payload;(void)size; nq_job *j=ctx; if(!*field || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
-    uint64_t key[2]={*field,(unsigned)kind}; nq_owned *o=nvn_hm_get(&j->objects,key);
+    (void)payload; (void)size;
+    if (!*field || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
+    nq_capture *capture = ctx;
+    nq_job *j = capture->job;
+    uint64_t key[2] = {*field, (unsigned)kind};
+    nq_owned *o = NULL;
+#if DM_ANDROID
+    unsigned slot = (unsigned)((*field >> 4) ^ (*field >> 10) ^ (unsigned)kind) & 15;
+    int local = nq_capture_fast;
+    if (local && capture->slot[slot].copy) {
+        nq_owned *cached = capture->slot[slot].copy;
+        if (capture->slot[slot].address == *field && cached->kind == (unsigned)kind) {
+            ++nq_cmd_current.local_hits;
+            *field = (uintptr_t)cached->data;
+            return 1;
+        }
+        ++nq_cmd_current.overflow;
+        local = 0;
+    }
+    if (!local)
+#endif
+        o = nvn_hm_get(&j->objects, key);
     if(!o) {
         size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=calloc(1,sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
         o->kind=kind; o->next=j->owned; j->owned=o;
         if(kind==CAP_K_PROG) mtl_prog_snapshot((prog_t *)o->data,(const prog_t *)(uintptr_t)*field);
         else { memcpy(o->data,(const void *)(uintptr_t)*field,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
-        nvn_hm_put(&j->objects,key,o);
+#if DM_ANDROID
+        if (local) {
+            capture->slot[slot].address = *field;
+            capture->slot[slot].copy = o;
+            ++nq_cmd_current.local_new;
+        } else
+#endif
+            nvn_hm_put(&j->objects,key,o);
     }
     *field=(uintptr_t)o->data;return 1;
 }
@@ -582,6 +621,8 @@ static void *nq_worker(void *unused) {
 }
 static void nq_start(void) {
 #if DM_ANDROID
+    const char *capture=getenv("DM_NVN_CAPTURE_FAST");
+    nq_capture_fast=!(capture && *capture=='0') && !getenv("DM_VK_SAFE");
     const char *small=getenv("DM_NVN_INLINE_COMMANDS");
     nq_inline_commands=!(small && *small=='0') && !getenv("DM_VK_SAFE");
     const char *reuse=getenv("DM_NVN_CMD_CACHE");
@@ -630,7 +671,15 @@ static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
         }
         if (p) {
             if (n->length) memcpy(p, n->bytes, n->length);
-            if (heap) free(n->bytes);
+            if (heap) {
+                // The replacement is already populated, and this node has
+                // never been published. Only detached storage is returned
+                // to an empty slot, never an inline or realloc source.
+                if (nq_capture_fast && nq_producer && nq_cmd_retire(&nq_retired, n->bytes, n->capacity)) {
+                    ++nq_cmd_current.recycled;
+                    nq_cmd_current.recycled_bytes += n->capacity;
+                } else free(n->bytes);
+            }
             nq_cmd_current.hits++;
         } else if (heap) {
             p = realloc(n->bytes, c);
@@ -661,13 +710,14 @@ static void nq_end(nq_job *j) {
     nq_cmd_current.bytes += n->length;
 #endif
 }
-static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
+static void nq_flatten(nq_capture *capture,const uint8_t *p,unsigned depth) {
+    nq_job *j = capture->job;
     if(depth>64) die("NVN command call nesting exceeds64");
     for(;;) {
         op_hdr h; memcpy(&h,p,8); if(h.size<8 || h.size&7) die("invalid NVN command size"); const uint8_t *a=p+8;
         if(h.op==OP_END) return;
         if(h.op==OP_JUMP) { memcpy(&p,a,8); continue; }
-        if(h.op==OP_CALL) { const uint8_t *called; memcpy(&called,a,8); nq_flatten(j,called,depth+1); p+=h.size; continue; }
+        if(h.op==OP_CALL) { const uint8_t *called; memcpy(&called,a,8); nq_flatten(capture,called,depth+1); p+=h.size; continue; }
         if(h.op==OP_WAIT_EVENT || h.op==OP_WAIT_SYNC || h.op==OP_FENCE_SYNC) {
             nq_end(j); nq_node *n=nq_append(j,h.op==OP_WAIT_EVENT?NQ_EVENT:h.op==OP_WAIT_SYNC?NQ_SYNC:NQ_FENCE);
             if(h.op==OP_WAIT_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); }
@@ -677,7 +727,7 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
             size_t run=cap_queue_run(p,h);
             if(run) { nq_bytes(n,p,run); p+=run; continue; }
             size_t offset=n->length; nq_bytes(n,p,h.size);
-            if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
+            if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,capture)) die("queue snapshot: unknown command %u",h.op);
             if(h.op==OP_SIGNAL_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); nq_end(j);
                 // Retain the actual commit, queued write and dependency.
                 // Only the private turn between continuations is implicit.
@@ -717,7 +767,8 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 #if DM_ANDROID
     nq_cmd_current=(nq_cmd_perf){0};
 #endif
-    for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i],0); nq_end(j);
+    nq_capture capture = {.job = j};
+    for(int i=0;i<count;i++) nq_flatten(&capture,(const uint8_t *)(uintptr_t)handles[i],0); nq_end(j);
     cost=nq_cost_end(cost);
 #if DM_ANDROID
     static nq_submit_stats totals;
@@ -756,6 +807,11 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
         commands = running;
         running = (nq_cmd_perf){0};
     }
+    running.local_hits += nq_cmd_current.local_hits;
+    running.local_new += nq_cmd_current.local_new;
+    running.overflow += nq_cmd_current.overflow;
+    running.recycled += nq_cmd_current.recycled;
+    running.recycled_bytes += nq_cmd_current.recycled_bytes;
     running.bytes += nq_cmd_current.bytes;
     running.hits += nq_cmd_current.hits;
     running.pooled += nq_cmd_current.pooled;
@@ -779,6 +835,11 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             (unsigned long long)frame, nq_reuse_cmd, (unsigned long long)commands.hits,
             (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
             commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
+        LOG("[perf] capture_fast frame=%llu enabled=%d local_hits=%llu local_new=%llu overflow=%llu "
+            "recycled=%llu recycled_kib=%llu",
+            (unsigned long long)frame, nq_capture_fast, (unsigned long long)commands.local_hits,
+            (unsigned long long)commands.local_new, (unsigned long long)commands.overflow,
+            (unsigned long long)commands.recycled, (unsigned long long)(commands.recycled_bytes/1024));
         // Wait wall times across callers for nonzero nvn_sync_wait only.
         // They can overlap. Pooled is part of hits, jumps part of pooled.
         LOG("[perf] cmd_producer frame=%llu enabled=%d pooled=%llu jumps=%llu quiet=%llu receipt_ms=%.3f fence_ms=%.3f",

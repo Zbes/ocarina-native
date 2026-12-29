@@ -90,3 +90,25 @@ static inline int sp_reserve_trim(sp_reserve *r, int low, unsigned *grace, int p
     r->holds += r->protected_count;
     return trim;
 }
+
+// The background pipeline pass runs just once beside play. Bound its
+// contribution independently of the normal reserve and of the pool cap.
+enum { SP_WARM_EXTRA = 3, SP_WARM_TARGET = 5, SP_WARM_AGE = 5400 };
+static inline int sp_warm_room(unsigned blocks, unsigned cap, unsigned made,
+                               uint64_t available_mib, int pressure) {
+    return !pressure && available_mib >= 3072 && blocks < cap &&
+           blocks < SP_WARM_TARGET && made < SP_WARM_EXTRA;
+}
+static inline unsigned sp_warm_keep(unsigned made, uint64_t start,
+                                    uint64_t now, int pressure) {
+    return !pressure && now >= start && now - start < SP_WARM_AGE ? made : 0;
+}
+static inline int sp_warm_trim(int trim, int low, unsigned keep) {
+    int extra = low > (int)keep ? low - (int)keep : 0;
+    return trim < extra ? trim : extra;
+}
+// Large arrays already have a private suffix. Keep two warmed blocks for
+// nearby small uploads that would otherwise allocate on the replay thread.
+static inline int sp_warm_hold_array(unsigned idle, unsigned keep) {
+    return idle && idle <= keep && idle <= 2;
+}

@@ -201,7 +201,73 @@ static void check_slack(int enabled) {
     puts("PASS: bounded slack feedback, protection on missing midpoints and rollback");
 }
 
+static void check_phase(void) {
+    const uint64_t r=8333332, t=1000000000;
+    fg_tracker h={.phase_on=1,.spacing=1};
+    // Consecutive 3/1 triples across the 32-bit ID boundary.
+    uint32_t start=UINT32_MAX-4u;
+    fg_track_submit(&h,start,FG_REAL,t-r/2);
+    fg_track_report(&h,start,t,r);
+    for (unsigned i=0;i<2;i++) {
+        uint32_t id=start+1u+i*2u;
+        uint64_t a=t+4*i*r;
+        fg_track_submit(&h,id,FG_MID,a+3*r/2);
+        fg_track_submit(&h,id+1u,FG_REAL,a+7*r/2);
+        fg_real_times(&h,id+1u,a+7*r/2,a,a,a,a,r,1);
+        fg_track_report(&h,id,a+3*r,r);
+        fg_track_report(&h,id+1u,a+4*r,r);
+        fg_track_pair(&h,id+8u);
+        assert(h.phase_bias==(int)i+1);
+    }
+    uint64_t vs=t+8*r, mid=vs+5*r/2;
+    assert(h.count.phase_31==2 && h.latest==vs);
+    assert(fg_phase_mid(&h,0,mid,vs,r)==mid-r);
+    assert(fg_phase_mid(&h,0,mid,vs+r+1,r)==mid); // insufficient lead
+    assert(fg_phase_mid(&h,0,mid-r,vs,r)==mid-r); // already two slots
+    assert(fg_phase_mid(&h,1,mid,vs,r)==mid); // not adjacent
+    assert(fg_phase_mid(&h,0,mid,vs,2*r)==mid);
+    h.guarded=1;
+    assert(fg_phase_mid(&h,0,mid,vs,r)==mid);
+    h.guarded=0;
+    h.phase_on=0;
+    assert(fg_phase_mid(&h,0,mid,vs,r)==mid && h.count.phase_mid==1);
+    h.phase_on=1;
+    for (unsigned i=0;i<2;i++) {
+        uint32_t id=i*2u;
+        uint64_t a=vs+4*i*r;
+        fg_track_submit(&h,id,FG_MID,a+r/2);
+        fg_track_submit(&h,id+1u,FG_REAL,a+5*r/2);
+        fg_real_times(&h,id+1u,a+5*r/2,a,a,a,a,r,1);
+        fg_track_report(&h,id,a+r,r);
+        fg_track_report(&h,id+1u,a+4*r,r);
+        fg_track_pair(&h,id+8u);
+        assert(h.phase_bias==-(int)i-1);
+    }
+    vs=h.latest;
+    mid=vs+r/2;
+    assert(h.count.phase_13==2);
+    assert(fg_space_real(&h,vs,vs,vs,mid,mid+2*r,r,1)==vs+r-r/8);
+    h.phase_on=0;
+    assert(fg_space_real(&h,vs,vs,vs,mid,mid+2*r,r,1)==vs+r);
+    h.phase_on=1;
+    h.suspect=1;
+    assert(fg_space_real(&h,vs,vs,vs,mid,mid+2*r,r,1)==vs+r);
+    h.suspect=0;
+    assert(fg_space_real(&h,vs,vs+r,vs+r,mid,mid+2*r,r,1)==mid+2*r-r/2-FG_MARGIN_MIN);
+    assert(h.count.phase_real==1);
+    fg_track_submit(&h,22,FG_MID,mid);
+    fg_track_submit(&h,23,FG_REAL,mid+2*r);
+    fg_real_times(&h,23,mid+2*r,vs,vs,vs,vs,r,1);
+    fg_track_report(&h,23,vs+4*r,r);
+    fg_track_pair(&h,30);
+    assert(h.count.mid_pending==1 && !h.phase_bias);
+    fg_relock(&h);
+    assert(!h.phase_on && !h.phase_bias && h.count.phase_31==2);
+    puts("PASS: ordered 3/1 and 1/3 triples, phase guard, ID rollover and rollback");
+}
+
 int main(void) {
+    check_phase();
     check_timing();
     check_slack(0);
     check_slack(1);

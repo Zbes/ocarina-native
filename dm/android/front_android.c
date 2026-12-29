@@ -815,7 +815,7 @@ static struct display_samples {
 } scan;
 static fg_tracker reports;
 static uint64_t fg_epoch;
-static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack;
+static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
 static void vs_read(void) {   // the main thread, before a present
     vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
     if (!g_vs_past) {
@@ -1233,6 +1233,7 @@ static void fg_reset(void) {
     fg_state.spacing_mid=fg_state.mid_done=0;
     reports.wake_at=reports.margin_ns=0;
     reports.pressure=reports.reserve_ns=0;
+    reports.phase_on=reports.phase_bias=0;
     fg_state.source=fg_state.present=fg_state.generated=fg_state.skipped=0;
 }
 // After the previous submission's fence, before taking the replay lock.
@@ -1472,6 +1473,10 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f",
             c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
             c->tight_late,c->trimmed,reports.reserve_ns*1e-6);
+        LOG("[perf] fg_phase enabled=%d gap_13=%u gap_22=%u gap_31=%u other=%u "
+            "mid_earlier=%u real_earlier=%u bias=%d",
+            g_fg_phase,c->phase_13,c->phase_22,c->phase_31,c->phase_other,
+            c->phase_mid,c->phase_real,reports.phase_bias);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
@@ -1627,23 +1632,34 @@ static int frame_draw(void) {
     vs_read();
     uint64_t original_target=extra ? fr.show_at : 0;
     int train_slack=extra && g_fg_slack && reports.wake_at && !fg_state.refused;
+    uint64_t display_target=fr.show_at;
     if (generated && vkb()->has_display_timing) {
         int dm_fps_fixed(void);
         uint64_t requested=fr.show_at;
-        fr.show_at=fg_grid_mid(&fg_state.grid,requested,mono_ns(),atomic_load(&g_vs_r),
+        uint64_t now=mono_ns();
+        fr.show_at=fg_grid_mid(&fg_state.grid,requested,now,atomic_load(&g_vs_r),
                                fg_state.half,dm_fps_fixed());
         if (fg_state.grid.refresh) fg_state.half=2*fg_state.grid.refresh;
         reports.count.rebased+=requested!=fr.show_at;
+        reports.phase_on=g_fg_phase && fg_state.grid.refresh && vs_lead_fixed()==0;
+        if (!reports.phase_on) reports.phase_bias=0;
+        // fg_schedule uses fr.show_at to plan the original. Only this
+        // midpoint's Vulkan presentation timestamp may advance one slot.
+        display_target=fg_phase_mid(&reports,g_vs_id,fr.show_at,now,fg_state.grid.refresh);
     } else if (extra && vkb()->has_display_timing) {
         uint64_t requested=fr.show_at;
         uint64_t prepared=mono_ns();
         fr.show_at=fg_grid_real(&fg_state.grid,requested,prepared);
+        display_target=fr.show_at;
         // A refused swap image is a retry, not a late looper wake.
         if (reports.wake_at && !fg_state.refused)
             fg_margin_sample(&reports,ready,prepared,requested!=fr.show_at);
         reports.count.adjusted+=requested!=fr.show_at;
-    } else fg_state.grid=(fg_grid){0};
-    uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(fr.show_at, vid)};
+    } else {
+        fg_state.grid=(fg_grid){0};
+        reports.phase_on=reports.phase_bias=0;
+    }
+    uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(display_target, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
     uint64_t submit_start = mono_ns();
     pthread_mutex_lock(&vkb()->qmu);
@@ -2105,6 +2121,8 @@ void android_main(struct android_app *app) {
     g_fg_margin=g_fg_spacing && (!margin_fg || strcmp(margin_fg,"0"));
     const char *slack_fg=getenv("DM_VK_FG_SLACK");
     g_fg_slack=g_fg_margin && (!slack_fg || strcmp(slack_fg,"0"));
+    const char *phase_fg=getenv("DM_VK_FG_PHASE");
+    g_fg_phase=g_fg_slack && (!phase_fg || strcmp(phase_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);

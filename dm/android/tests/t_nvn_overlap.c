@@ -178,10 +178,12 @@ static void test_command_storage(void) {
     memset(large+32768, 0x3b, 8192);
     n = nq_append(&next, NQ_COMMANDS);
     nq_bytes(n, large, 32768);
+    uint64_t retired = nq_cmd_current.recycled;
     uint64_t before = nq_cmd_current.hits;
     nq_bytes(n, large+32768, 8192);
     nq_end(&next);
     assert(nq_cmd_current.hits == before + (unsigned)enabled);
+    assert(nq_cmd_current.recycled == retired + (unsigned)(nq_capture_fast && nq_producer));
     assert(n->capacity == (enabled ? 131072u : 65536u));
     assert(n->length == 40968 && !memcmp(large, n->bytes, 40960));
     op_hdr end;
@@ -518,6 +520,49 @@ static void test_multi_waits(void) {
                  : "PASS: original multi-queue polling and raw-store fallback");
 }
 
+// Exercise the same capture walk as nested command lists, with more
+// source addresses than slots. Reuse each source before the next job.
+static void test_local_snapshots(void) {
+    enum { MANY = 49 };
+    static tex_t objects[MANY];
+    uint64_t refs[MANY];
+    const char *opt = getenv("DM_NVN_CAPTURE_FAST");
+    int enabled = !(opt && *opt == '0') && !getenv("DM_VK_SAFE");
+    assert(enabled == nq_capture_fast);
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    unsigned baseline = pins;
+    for (unsigned pass=0; pass<3; ++pass) {
+        nq_job *job = nq_job_new();
+        assert(job);
+        job->objects.klen=16;
+        nq_capture capture = {.job=job};
+        uint64_t hits=nq_cmd_current.local_hits, added=nq_cmd_current.local_new;
+        for (int i=0; i<MANY; ++i) {
+            objects[i].serial=42;
+            objects[i].off=pass*100+i;
+            refs[i]=(uintptr_t)&objects[i];
+            assert(nq_snapshot_object(&capture, CAP_K_TEX, refs+i, NULL, 0));
+            assert(refs[i] != (uintptr_t)&objects[i]);
+            if (!i && enabled) assert(!job->objects.n && !job->objects.cap);
+        }
+        assert(pins == baseline + MANY);
+        for (int i=MANY-1; i>=0; --i) {
+            objects[i].off=888;
+            uint64_t t=(uintptr_t)&objects[i];
+            assert(nq_snapshot_object(&capture, CAP_K_TEX, &t, NULL, 0));
+            assert(t == refs[i] && ((tex_t *)(uintptr_t)t)->off == pass*100+i);
+        }
+        unsigned local = (unsigned)(nq_cmd_current.local_new - added);
+        assert((enabled && local && local<=16) || (!enabled && !local));
+        assert(job->objects.n == MANY-local && nq_cmd_current.local_hits-hits == local);
+        assert(pins == baseline + MANY);
+        nq_job_free(job);
+        assert(pins == baseline);
+    }
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    puts("PASS: descriptor collisions, per-submit isolation and one pin per object");
+}
+
 int main(void) {
     alarm(20);   // a lock regression must fail rather than hang the runner
     queue_t q = {.serial = 77};
@@ -543,6 +588,7 @@ int main(void) {
         }
     }
     test_command_storage();
+    test_local_snapshots();
     test_client_notifications();
     assert(submit_calls == JOBS && pins == JOBS && !releases && !submitted);
     sync_t fence = {0};
