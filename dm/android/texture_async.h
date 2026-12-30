@@ -19,6 +19,12 @@
 
 enum { UA_BASE=6, UA_N=8, UA_STREAM_KEYS=128, UA_EXTRA=6*1024*1024, UA_MAX=8*1024*1024, UA_TTL=120 };
 enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
+enum { UA_LEADS=4, UA_READ_CHUNK=64*1024 };
+typedef struct {
+    uint64_t serial, frame, offset;
+    size_t bytes, read;
+    int fd;
+} ua_file_lead;
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
     nvn_texdesc d;
@@ -44,6 +50,8 @@ typedef struct {
     unsigned allocated_kib, limit_kib, loading;
     unsigned stream_on, stream_demand, stream_queued, stream_reused;
     unsigned stream_kib, stream_fallback, stream_deferred;
+    unsigned read_jobs, read_done, read_errors, read_cancel, read_kib, reserved_prefix;
+    unsigned read_matched, read_before_kib;
 } up_async_stats;
 
 typedef struct {
@@ -60,6 +68,10 @@ typedef struct {
     _Atomic uint64_t stream_keys[UA_STREAM_KEYS];
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
     uint64_t stream_quiet_until, stream_mib; // protected by mu
+    ua_file_lead lead[UA_LEADS];
+    uint64_t lead_frame;
+    size_t lead_spent;
+    unsigned high_end, used_reserve;
     uint64_t id, base, next_probe;
     size_t spent;
     unsigned offers;
@@ -138,6 +150,92 @@ static inline int ua_expired(const up_async_slot *s, uint64_t frame) {
     return frame < s->frame || frame - s->frame > UA_TTL;
 }
 
+// File offsets belong to the process-lifetime texture backing file and
+// are never recycled. A staging slot is unnecessary to warm its cache.
+// The worker discards these bytes, including stale reads and holes.
+static inline void ua_drop_lead(up_async *a, uint64_t serial) {
+    for (unsigned i=0;i<UA_LEADS;++i) {
+        ua_file_lead *p=&a->lead[i];
+        if (!serial || p->serial==serial) {
+            if (p->bytes) ++a->stats.read_cancel;
+            p->bytes=0;
+            p->read=0;
+        }
+    }
+}
+static inline size_t ua_lead_limit(const up_async *a) {
+    return scene_read_budget(a->stream_mib,a->high_end,a->saver);
+}
+static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, int fd,
+                                uint64_t offset, size_t bytes, uint64_t remaining) {
+    if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial || fd<0 ||
+        bytes>(128u<<20) || offset>INT64_MAX-bytes || pthread_mutex_trylock(&a->mu)) return 0;
+    int sent=0;
+    size_t budget=ua_lead_limit(a), skip=0;
+    if (!budget || a->stop || a->purge || a->pressure || frame<a->lead_frame ||
+        (frame<a->last_frame && a->last_frame-frame>SCENE_RECENT)) goto out;
+    if (frame-a->lead_frame>=30) {
+        a->lead_frame=frame;
+        a->lead_spent=0;
+    }
+    ua_file_lead *pick=NULL;
+    for (unsigned i=0;i<UA_LEADS;++i) {
+        ua_file_lead *p=&a->lead[i];
+        if (p->serial==serial && (p->bytes || frame<=p->frame || frame-p->frame<30)) goto out;
+        if (!p->bytes && (!pick || !p->serial || p->frame<pick->frame)) pick=p;
+    }
+    if (!pick) goto out;
+    for (unsigned i=0;i<UA_N;++i) {
+        up_async_slot *s=&a->slots[i];
+        if (s->state!=UA_FREE && !s->cancelled && s->serial==serial &&
+            s->fd==fd && s->offset==offset && s->bytes==bytes) skip=s->span;
+    }
+    size_t n=scene_read_range(bytes,skip,remaining,budget,a->lead_spent);
+    if (!n) goto out;
+    *pick=(ua_file_lead){.serial=serial,.frame=frame,.offset=offset+skip,.bytes=n,.fd=fd};
+    a->lead_spent+=n;
+    ++a->stats.read_jobs;
+    sent=1;
+    pthread_cond_signal(&a->cv);
+out:
+    pthread_mutex_unlock(&a->mu);
+    return sent;
+}
+
+// Called with mu held. Yield after each chunk to new array decodes,
+// memory pressure and demand. Only the numeric file range leaves mu.
+static inline int ua_read_chunk(up_async *a) {
+    for (unsigned i=0;i<UA_LEADS;++i) {
+        ua_file_lead *p=&a->lead[i];
+        if (!p->bytes) continue;
+        if (!ua_lead_limit(a) || (a->last_frame>p->frame && a->last_frame-p->frame>SCENE_RECENT)) {
+            p->bytes=0;
+            ++a->stats.read_cancel;
+            continue;
+        }
+        ua_file_lead copy=*p;
+        pthread_mutex_unlock(&a->mu);
+        uint8_t scratch[UA_READ_CHUNK];
+        size_t n=copy.bytes<sizeof scratch ? copy.bytes : sizeof scratch;
+        ssize_t got=pread(copy.fd,scratch,n,(off_t)copy.offset);
+        int retry=got<0 && errno==EINTR;
+        pthread_mutex_lock(&a->mu);
+        if (!p->bytes || p->serial!=copy.serial || p->offset!=copy.offset || p->frame!=copy.frame) return 1;
+        if (got>0) {
+            p->offset+=(size_t)got;
+            p->bytes-=(size_t)got;
+            p->read+=(size_t)got;
+            a->stats.read_kib+=(unsigned)got>>10;
+            if (!p->bytes) ++a->stats.read_done;
+        } else if (!retry) {
+            p->bytes=0;
+            ++a->stats.read_errors;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
     nvn_tex_layout(&s->d, &lay);
@@ -208,6 +306,7 @@ static void *ua_run(void *arg) {
     for (;;) {
         if (a->purge || a->stop || a->trim) {
             unsigned first=(a->purge || a->stop) ? 0 : UA_BASE;
+            if (!first) ua_drop_lead(a,0);
             // A concurrent pressure request during a trim must still
             // trigger a full pass. Extra slots stay disabled until done.
             for (unsigned i=first; i<UA_N; ++i) {
@@ -254,6 +353,8 @@ static void *ua_run(void *arg) {
                 a->stats.prepared++;
                 if (s->span<s->bytes) a->stats.large_prepared++;
             }
+        } else if (!a->stop && !a->pressure && ua_read_chunk(a)) {
+            continue;
         } else if (a->dirty) {
             snapshot = a->history;
             a->dirty = 0;
@@ -313,7 +414,12 @@ static inline void ua_loading(up_async *a, unsigned enabled) {
 static inline void up_async_window(up_async *a, uint64_t frame, uint64_t available_mib,
                                    int high_end, int busy_loading) {
     if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
-    if (a->last_frame<=frame) a->stream_mib=available_mib;
+    if (a->last_frame<=frame) {
+        size_t previous=ua_lead_limit(a);
+        a->stream_mib=available_mib;
+        a->high_end=!!high_end;
+        if (ua_lead_limit(a)<previous) ua_drop_lead(a,0);
+    }
     if (a->last_frame<frame) a->last_frame=frame;
     unsigned enabled=!a->saver && high_end && busy_loading && !a->pressure &&
         !a->purge && !a->trim && frame>=a->base &&
@@ -390,6 +496,7 @@ static inline void ua_unused(up_async *a, up_async_slot *s) {
 // read and allocation. Borrowed staging data cannot be invalidated here.
 static inline int up_async_cancel(up_async *a, uint64_t serial) {
     if (!serial || !a->ready || pthread_mutex_trylock(&a->mu)) return 0;
+    ua_drop_lead(a,serial);
     int found=0;
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
@@ -447,6 +554,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
         a->spent=0;
         a->offers=0;
         a->next_probe=0;
+        a->used_reserve=0;
     }
     if (!rank || (rank==1 && frame<a->next_probe)) goto out;
     // Small unproven shapes may not occupy the last full-size slot.
@@ -455,6 +563,15 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     unsigned extra=a->stats.loading ? 8u : 0;
     unsigned tickets=12-3*a->saver+extra;
     size_t budget=(size_t)(12-4*a->saver+extra)<<20;
+    // Many ordinary registrations can consume the normal window before
+    // the first chunky array. Permit one extra complete prefix in an
+    // existing slot. Do not increase the resident buffer limit.
+    size_t normal_budget=budget;
+    unsigned normal_tickets=tickets;
+    if (wide && a->stats.stream_on && !a->used_reserve && ua_lead_limit(a)) {
+        budget+=6u<<20;
+        ++tickets;
+    }
     size_t room=a->spent<budget ? budget-a->spent : 0;
     size_t best_span=0, victim_span=0;
     for (unsigned i=0; i<UA_N; ++i) {
@@ -573,6 +690,10 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     if (a->stats.loading) ++a->stats.burst_queued;
     s->span=span; s->layers=(unsigned)(span/layer_size);
     s->offset=offset; s->fd=fd; s->cancelled=0; s->state=UA_PENDING;
+    if (wide && (a->offers>=normal_tickets || a->spent+span>normal_budget)) {
+        a->used_reserve=1;
+        ++a->stats.reserved_prefix;
+    }
     a->spent+=span;
     a->offers++;
     if (rank==1) a->next_probe=frame+6;
@@ -615,6 +736,18 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
     if (!a->ready || a->pressure || !src || !dst || !serial ||
         !ua_shape(d,bytes) || !group_layers || group_layers>d->depth ||
         pthread_mutex_trylock(&a->mu)) return 0;
+    if (bytes>UA_MAX) {
+        // Count only bytes already read when replay asks for that serial.
+        // This measures a head start, not cache residency or time saved.
+        for (unsigned i=0;i<UA_LEADS;++i) {
+            const ua_file_lead *p=&a->lead[i];
+            if (p->serial==serial && p->read && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
+                ++a->stats.read_matched;
+                a->stats.read_before_kib+=(unsigned)(p->read>>10);
+            }
+        }
+        ua_drop_lead(a,serial);
+    }
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;

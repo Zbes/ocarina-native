@@ -62,6 +62,17 @@ int main(void) {
     assert(scene_file_span(9,10,10,1)==0 && !scene_file_span(3,4,8,0));
     assert(scene_high_end(0,15153ull<<20) && !scene_high_end(1,15153ull<<20));
     assert(!scene_high_end(0,12ull<<30));
+    assert(!scene_read_budget(4096,1,1) && !scene_read_budget(4096,1,2));
+    assert(!scene_read_budget(5000,0,0) && !scene_read_budget(2303,1,0));
+    assert(scene_read_budget(2304,1,0)==(8u<<20));
+    assert(scene_read_budget(2816,1,0)==(16u<<20));
+    assert(scene_read_budget(4096,1,0)==(32u<<20));
+    assert(scene_read_range(8*surface,surface,8*surface,8u<<20,0)==(4u<<20));
+    assert(!scene_read_range(8*surface,0,8*surface-1,8u<<20,0));
+    assert(!scene_read_range(8*surface,0,8*surface,8u<<20,8u<<20));
+    assert(!scene_read_range(8*surface,8*surface,8*surface,8u<<20,0));
+    assert(!scene_read_range(8*surface,SIZE_MAX,8*surface,8u<<20,0));
+    assert(scene_read_range(90*layer,0,90*layer,8u<<20,7u<<20)==(1u<<20));
     assert(scene_first_touch(1,5120,0,0,100,4096));
     assert(!scene_first_touch(1,5120,0,2,100,4096));
     assert(!scene_first_touch(1,5120,1,0,100,4096));

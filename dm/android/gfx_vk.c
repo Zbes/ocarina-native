@@ -450,10 +450,11 @@ static int vk_try(char *why, size_t nwhy) {
 // A DM_VK_DRIVER driver opens only if it offers a GPU (vk_driver.c), but it can still fail any step after that. Each such failure tries again on the system's driver, with a
 // [RED] line saying why (vk_driver_fallback): before this, the game ran with no picture, as the front end had no device to draw with
 static void up_async_boot(void);
+static void ia_boot_device(void);
 static void vk_make(void) {
     for (;;) {
         char why[200];
-        if (vk_try(why, sizeof why)) { g_vk_ok = 1; up_async_boot(); return; }
+        if (vk_try(why, sizeof why)) { g_vk_ok = 1; up_async_boot(); ia_boot_device(); return; }
         if (!vk_driver_name()) { LOG("[RED] [vk] %s", why); return; }   // the system's driver: nothing to fall back to
         if (g_vk.inst) vkDestroyInstance(g_vk.inst, NULL);
         pthread_mutex_destroy(&g_vk.qmu); memset(&g_vk, 0, sizeof g_vk); pthread_mutex_init(&g_vk.qmu, NULL);
@@ -850,7 +851,7 @@ static int g_sp_post;
 static _Atomic uint64_t g_sp_post_count, g_sp_post_bytes, g_sp_post_ns;
 static unsigned g_sp_grace; // under g_sp_mu
 static int g_sp_reserve_on, g_sp_wide_on;
-static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces, surface_reused; } g_wide_uploads;
+static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces, surface_reused, tails; } g_wide_uploads;
 static _Atomic int g_sp_pressure;
 static _Atomic int g_reload_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
@@ -2180,8 +2181,8 @@ static void ia_host_worker(void) {
 #include "image_ahead.h"
 static ia_pool g_image_ahead = IA_INIT;
 static uint64_t g_ia_spare_hits, g_ia_spare_misses;
-// Only replay opens the device worker. Texture initialization may run
-// elsewhere, and can offer a copy of the descriptor only after opening.
+// Device setup publishes the worker before the first scene. Texture
+// initialization may run elsewhere and offers only copied descriptors.
 static int image_ahead_on(void) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -2247,6 +2248,65 @@ static VkFormat srgb_twin(VkFormat f) {
 }
 // DM_VK_UBWC=0 (env.txt): colour images MUTABLE_FORMAT with no format list, as before (vt_create)
 static int ubwc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UBWC"); v = !(e && *e == '0') && g_fmt_list; LOG("[vk] colour images %s", v ? "list their format and its sRGB twin, so Adreno keeps their framebuffer compression (DM_VK_UBWC=0: MUTABLE_FORMAT, any format of the texel size)" : g_fmt_list ? "MUTABLE_FORMAT with no format list (DM_VK_UBWC=0)" : "MUTABLE_FORMAT with no format list (no VK_KHR_image_format_list)"); } return v; }
+static VkImageUsageFlags vt_usage(VkFormatFeatureFlags ff,int flags) {
+    VkImageUsageFlags u=0;
+    if (ff & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) u |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (ff & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) u |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) u |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if ((flags & NVN_TEXTURE_FLAGS_IMAGE) && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+    return u;
+}
+// Only ordinary 2D colour textures can skip history. Do not speculate on
+// reinterpreted, decoded, depth, protected or sparse images. The replay
+// checks the final usage, extension list and actual requirements again.
+static int ia_plan_first(ia_spec *s) {
+    const nvn_texdesc *d=&s->desc;
+    const VkPhysicalDeviceLimits *limits=&g_vk.props.limits;
+    if ((d->target!=1 && d->target!=4) || d->samples>1 || !d->width || !d->height ||
+        !d->levels || d->width>limits->maxImageDimension2D || d->height>limits->maxImageDimension2D ||
+        (d->target==4 && (!d->depth || d->depth>limits->maxImageArrayLayers)) ||
+        d->levels>32u-(unsigned)__builtin_clz(d->width>d->height?d->width:d->height)) return 0;
+    uint32_t m=0; uint8_t swz[4]; int conv=0, px=0;
+    if (!nvn_fmt_to_mtl(d->format,&m,swz) || !m) return 0;
+    VkFormat f=vk_of_mtl(m);
+    if (!f || aspect_of(f)!=VK_IMAGE_ASPECT_COLOR_BIT || n16_twin(f,&conv,&px)) return 0;
+    if ((f>=VK_FORMAT_BC1_RGB_UNORM_BLOCK && f<=VK_FORMAT_BC7_SRGB_BLOCK && !g_vk.has_bc) ||
+        (f>=VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f<=VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !g_vk.has_astc)) return 0;
+    VkFormatProperties props;
+    dm_format_props(g_vk.pd,f,&props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return 0;
+    s->format=f;
+    s->usage=vt_usage(props.optimalTilingFeatures,d->flags);
+    int compressed=f>=VK_FORMAT_BC1_RGB_UNORM_BLOCK && f<=VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+    VkFormat twin=srgb_twin(f);
+    int listed=compressed ? g_fmt_list : !(s->usage & VK_IMAGE_USAGE_STORAGE_BIT) && ubwc_on();
+    int mut=compressed ? twin!=VK_FORMAT_UNDEFINED : !listed || twin!=VK_FORMAT_UNDEFINED;
+    if (mut) s->flags=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (listed && mut) {
+        s->nf=2; s->formats[0]=f; s->formats[1]=twin;
+    }
+    return 1;
+}
+static int ia_size_first(VkImage img,ia_spec *s) {
+    VkMemoryRequirements mr;
+    if (ih_query2(ih_get_query2(),g_vk.dev,img,&mr)!=0 || mr.size<=IH_MAX || mr.size>(64u<<20)) return 0;
+    uint32_t mt=vkb_mem_type(mr.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt>=32) return 0;
+    s->type=mt; s->bytes=mr.size;
+    return 1;
+}
+static void ia_boot_device(void) {
+    if (!image_ahead_on() || atomic_load(&g_image_ahead.active)) return;
+    // Initialize replay's lazy, immutable device options before publishing.
+    (void)ubwc_on(); (void)ih_get_query2(); (void)ih_block();
+    g_image_ahead.spare=spare_on() ? ia_probe_retired : NULL;
+    g_image_ahead.plan=ia_plan_first;
+    g_image_ahead.size_image=ia_size_first;
+    if (ia_open(&g_image_ahead,g_vk.dev))
+        ia_tick(&g_image_ahead,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure));
+}
 static vtex *vt_create_(const tex_t *t);
 // the images made and their time: the frame rows @img_new and @img_new_ms (gfx_vk_spare.inc g_imn_n)
 static vtex *vt_create(const tex_t *t) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); vtex *v = vt_create_(t); atomic_fetch_add(&g_imn_n, 1); uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_imn_ns, dt); t_replay_cost.image += dt; return v; }
@@ -2292,13 +2352,7 @@ static vtex *vt_create_(const tex_t *t) {
         static int nl; if (nl++ < 4) LOG("[vk] buffer texture read through a 2D slot: an image of %ux%u rows of %u texels (ser=%llu, %u elements of format %#x; vt_get_s, tbuf_rows.h)", rw, rh, TBR_ROW,
                                          (unsigned long long)t->serial, (unsigned)t->d.width, t->d.format); }
     v->samples = t->d.samples > 1 ? (VkSampleCountFlagBits)t->d.samples : VK_SAMPLE_COUNT_1_BIT;
-    VkImageUsageFlags u = 0;
-    if (ff & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) u |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (ff & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) u |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) u |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageUsageFlags u=vt_usage(ff,t->d.flags);
     if (rows) u &= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;   // only read: written by its uploads alone (vt_get_s keeps it from targets and image slots)
     v->usage = u;   // STORAGE added later if the texture is bound to an image slot all the same (vt_storage_up)
     // an uncompressed colour image may be viewed in another format of its texel size (NVN texture views: sRGB over UNORM and the like): mutable. So may a BC image
@@ -2334,11 +2388,6 @@ static vtex *vt_create_(const tex_t *t) {
         !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->L.size>=32768 &&
         !is_linear(t) && ia_describe(&want,&t->d,&ic);
     if (predict) {
-        if (!atomic_load(&g_image_ahead.active)) {
-            g_image_ahead.spare=spare_on() ? ia_probe_retired : NULL;
-            if (ia_open(&g_image_ahead,g_vk.dev))
-                ia_tick(&g_image_ahead,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure));
-        }
         prepared=ia_take(&g_image_ahead,&want,t->serial,&prior);
     }
     if (prepared.img) v->img=prepared.img;
@@ -2677,11 +2726,12 @@ static void upload_stat(void) {
         g_sp_uploads.pool_ns / 1e6, g_sp_uploads.alloc_ns / 1e6);
     memset(&g_sp_uploads, 0, sizeof g_sp_uploads);
     LOG("[perf] upload_groups arrays=%llu parts=%llu reused_kib=%llu total_kib=%llu regions=%llu saved=%llu "
-        "surface_jobs=%llu surface_reused_kib=%llu",
+        "surface_jobs=%llu surface_reused_kib=%llu tail_kib=%llu",
         (unsigned long long)g_wide_uploads.arrays, (unsigned long long)g_wide_uploads.parts,
         (unsigned long long)(g_wide_uploads.reused >> 10), (unsigned long long)(g_wide_uploads.bytes >> 10),
         (unsigned long long)g_wide_uploads.regions, (unsigned long long)g_wide_uploads.saved,
-        (unsigned long long)g_wide_uploads.surfaces, (unsigned long long)(g_wide_uploads.surface_reused >> 10));
+        (unsigned long long)g_wide_uploads.surfaces, (unsigned long long)(g_wide_uploads.surface_reused >> 10),
+        (unsigned long long)(g_wide_uploads.tails >> 10));
     memset(&g_wide_uploads, 0, sizeof g_wide_uploads);
     pthread_mutex_lock(&g_sp_mu);
     sp_reserve sr = g_sp_reserve;
@@ -2704,11 +2754,12 @@ static void upload_stat(void) {
         (unsigned long long)g_up_window.strips.bc_jobs, (unsigned long long)g_up_window.strips.layout_hits,
         (unsigned long long)g_up_window.small_chains);
     LOG("[perf] tex_array jobs=%llu mib=%.2f second_mib=%.2f "
-        "bulk_arrays=%llu bulk_tickets=%llu bulk_join_ms=%.3f",
+        "bulk_arrays=%llu bulk_tickets=%llu bulk_join_ms=%.3f spread_arrays=%llu spread_mib=%.2f",
         (unsigned long long)g_up_window.strips.array_jobs,
         g_up_window.strips.array_bytes / 1048576.0, g_up_window.strips.burst_bytes / 1048576.0,
         (unsigned long long)g_up_window.strips.bulk_arrays,
-        (unsigned long long)g_up_window.strips.bulk_tickets, g_up_window.strips.bulk_join_ns / 1e6);
+        (unsigned long long)g_up_window.strips.bulk_tickets, g_up_window.strips.bulk_join_ns / 1e6,
+        (unsigned long long)g_up_window.strips.spread_arrays, g_up_window.strips.spread_bytes / 1048576.0);
     LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f "
         "burst_plans=%llu tail_first=%llu burst_join_ms=%.3f "
         "chain_offers=%llu chain_second_kib=%llu chain_backoff=%llu chain_split=%llu chain_relief=%llu",
@@ -2750,10 +2801,16 @@ static void upload_stat(void) {
     if (ua.stream_on)
         LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u",
             ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred);
+    if (ua.stream_on)
+        LOG("[perf] tex_source jobs=%u completed=%u cancelled=%u errors=%u read_kib=%u reserve_queued=%u matched=%u before_kib=%u",
+            ua.read_jobs,ua.read_done,ua.read_cancel,ua.read_errors,ua.read_kib,ua.reserved_prefix,
+            ua.read_matched,ua.read_before_kib);
     if (atomic_load(&g_image_ahead.active) && !pthread_mutex_trylock(&g_image_ahead.mu)) {
         ia_stats st=g_image_ahead.stats;
         uint64_t limit=atomic_load(&g_image_ahead.limit), held=g_image_ahead.reserved;
         pthread_mutex_unlock(&g_image_ahead.mu);
+        LOG("[perf] image_first queued=%u hits=%u memory=%u skipped=%u unavailable=%u",
+            st.cold,st.cold_hits,st.cold_bytes,st.cold_skip,st.full);
         LOG("[perf] image_ahead offers=%u made=%u hits=%u memory=%u late=%u dropped=%u failed=%u mismatch=%u",
             st.offers,st.made,st.hits,st.memory,st.late,st.dropped,st.failed,st.mismatch);
         LOG("[perf] image_budget available_mib=%llu budget_kib=%llu held_kib=%llu capped=%u trims=%u blocked=%u "
@@ -2903,6 +2960,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.bulk_arrays += times.strips.bulk_arrays;
         g_up_window.strips.bulk_tickets += times.strips.bulk_tickets;
         g_up_window.strips.bulk_join_ns += times.strips.bulk_join_ns;
+        g_up_window.strips.spread_arrays += times.strips.spread_arrays;
+        g_up_window.strips.spread_bytes += times.strips.spread_bytes;
         g_up_window.strips.burst_bytes += times.strips.burst_bytes;
         g_up_window.strips.wait_ns += times.strips.wait_ns;
         g_up_window.strips.bc_jobs += times.strips.bc_jobs;
@@ -2972,7 +3031,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                 up_slow_logged++;
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
                     " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu"
-                    " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f",
+                    " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f spread=%llu",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
@@ -2982,7 +3041,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     (times.copy_end - times.copy_start - times.record - times.strips.wait_ns) / 1e6,
                     (end - times.copy_end) / 1e6, cpu, offcpu, minor, major, vol, invol,
                     (unsigned long long)times.strips.array_jobs, (unsigned long long)(times.strips.burst_bytes >> 10),
-                    sp_path[times.stage.path], times.stage.chunk_ns / 1e6, times.stage.pool_ns / 1e6, times.stage.alloc_ns / 1e6);
+                    sp_path[times.stage.path], times.stage.chunk_ns / 1e6, times.stage.pool_ns / 1e6, times.stage.alloc_ns / 1e6,
+                    (unsigned long long)times.strips.spread_arrays);
             }
         }
         if (track && t->has_layout && !v->conv && !v->sparse && times.copy_end > times.copy_start)
@@ -3130,7 +3190,7 @@ typedef struct {
     up_layer_group group[UP_GROUP_MAX];
     stg_sl slice[UP_GROUP_MAX];
     unsigned count;
-    size_t reused;
+    size_t reused, tails;
 } up_wide;
 static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total,
                          int bpb, int bw, int bh, up_timing *times) {
@@ -3155,6 +3215,7 @@ static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total
     if (!C && !cur()) return -1;
     w->count = 0;
     w->reused = 0;
+    w->tails = 0;
     uint32_t first = 0;
     if (!atomic_load_explicit(&g_sp_pressure, memory_order_relaxed)) {
         while (w->count + 1 < UP_GROUP_MAX && total - w->reused > SP_BLOCK) {
@@ -3168,6 +3229,27 @@ static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total
             w->reused += n*per;
             first += n;
             ++g_sp_slices;
+        }
+        // A busy pool can still have mapped space in this chunk. Append
+        // whole layers without moving earlier slices or touching another
+        // chunk. Free blocks retain the existing small-transfer reserve.
+        if (up_spread_enabled()) {
+            uint64_t align = stg_align(bpb);
+            for (int slot = C->nsb - 1; slot >= 0 && w->count + 1 < UP_GROUP_MAX; --slot) {
+                stg_t *k = &C->sb[slot];
+                uint64_t off;
+                uint32_t n = up_tail_layers(k->used, k->n, align, total - w->reused,
+                                            per, SP_BLOCK, !w->count, &off);
+                if (!n) continue;
+                k->used = off + n * per;
+                unsigned i = w->count++;
+                w->slice[i] = (stg_sl){.b=k->b, .off=off, .p=k->p+off, .st=SP_ST+slot};
+                w->group[i] = (up_layer_group){k->p+off, n*per, first, n};
+                w->reused += n*per;
+                w->tails += n*per;
+                first += n;
+                ++g_sp_slices;
+            }
         }
     }
     // A single ordinary allocation covers any suffix, including the
@@ -3208,6 +3290,7 @@ static int up_wide_copy(up_wide *w, const vtex *v, const uint8_t *src, size_t to
     }
     g_wide_uploads.parts += w->count;
     g_wide_uploads.reused += w->reused;
+    g_wide_uploads.tails += w->tails;
     g_wide_uploads.bytes += total;
     g_wide_uploads.regions += times->regions;
     g_wide_uploads.saved += (v->layers - w->count) * w->plan.levels;
@@ -3305,7 +3388,16 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
             array_batch = up_dispatch_array(&plan,src,s.p,total,&times->strips,NULL);
         }
     }
-    if (!prepared && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
+    if (!prepared && v->layers >= 8 && (v->layers < 64 || v->levels == 1) &&
+        total >= SP_BLOCK && !v->conv && !v->sparse && !is_linear(t) &&
+        v->type == VK_IMAGE_TYPE_2D && v->w == t->d.width && v->h == t->d.height &&
+        v->levels == t->d.levels && upload_array_on() && upload_chain_on() &&
+        up_spread_enabled() && !atomic_load_explicit(&g_sp_pressure, memory_order_relaxed)) {
+        up_array_plan plan;
+        if (up_plan_contiguous(&t->d, v->layers, t->L.size, total, &times->strips, &plan))
+            array_batch = up_dispatch_array(&plan, src, s.p, total, &times->strips, NULL);
+    }
+    if (!array_batch && !prepared && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
         !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels) {
         static _Thread_local up_chain_budget budget;
@@ -3660,7 +3752,8 @@ static void tex_init_source(const tex_t *t, int packaged) {
     if (atomic_load(&g_image_ahead.active) && t && t->has_layout && t->pool && t->mem &&
         !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->L.size>=32768 &&
         (packaged || t->L.size>UA_MAX) && (t->d.target==1 || t->d.target==4) &&
-        t->d.samples<=1 && !is_linear(t)) ia_offer(&g_image_ahead,&t->d,t->serial);
+        t->d.samples<=1 && !is_linear(t))
+        ia_schedule(&g_image_ahead,&t->d,t->serial,t->L.size>=(2u<<20));
     if (t && t->d.target==4 && t->L.size>UA_MAX && g_async.ready) {
         if (!t->has_layout || !t->pool || !t->mem) {
             atomic_fetch_add(&g_early.large_init,1);
@@ -4153,7 +4246,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         return -1;
     }
     int fd=-1, found=0;
-    uint64_t off=0;
+    uint64_t off=0, remaining=0;
     size_t span=0;
     if (g_fb_fd>=0 && g_fb) for (uint32_t i=0;i<g_fb_n;i++) {
         if (r->addr<g_fb[i].lo || r->addr>=g_fb[i].hi) continue;
@@ -4163,6 +4256,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         uint64_t delta=r->addr-g_fb[i].lo;
         if (delta>UINT64_MAX-g_fb[i].off) break;
         off=g_fb[i].off+delta;
+        remaining=g_fb[i].hi-r->addr;
         fd=g_fb_fd;
         break;
     }
@@ -4176,6 +4270,9 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     }
     int ok=up_async_offer_span(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
                                fd,off,registered,span);
+    // A valid large file piece can be warmed even if no decoded slot
+    // fits. Never count page reads as transfers into the GPU image.
+    if (large) up_async_lead(&g_async,r->serial,frame,fd,off,r->bytes,remaining);
     if (large && ok) {
         atomic_fetch_add(&g_early.accepted,1);
         if (r->file_only) atomic_fetch_add(&g_early.file_queued,1);

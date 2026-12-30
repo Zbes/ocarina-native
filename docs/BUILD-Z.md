@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.5.1 first scene and streaming checks
+
+Use versionCode 44, versionName and tag 1.5.1. Check the signed package over versionCode 43 (1.50), as a clean install, and with the previous launcher's public update parser.
+
+Run CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh and bash dm/android/tests/run_upload_stripes.sh. Test a 297216 KiB memory requirement, exact-size reuse only after retirement, pressure and saver rejection, a zero-history first encounter, cancellation during creation, parallel upload equality and read cancellation.
+
+For a device comparison, fix the driver, route, starting save, power mode, cap, resolution and frame generation. Separate the first visit and a return visit. Match front_hitch to the preceding frame. Check image_first, image_large, tex_source, tex_array and upload_groups before interpreting a change in long frame gaps. Counters can overlap. File read completion does not guarantee page residency at draw time. The software Vulkan checks use synthetic resources and cannot predict a device frame rate.
+
 ### 1.5 scene preparation checks
 
 Build versionCode 43 with versionName and tag `1.50`. Verify the exact APK name `ocarina-native-z-1.50.apk`, public URL, digest, package ID and signer with the previous updater. Test both a fresh Android 14 installation and an upgrade over `1.40` (42). Check that the launcher displays `1.5` and that the upgrade keeps settings and saves.

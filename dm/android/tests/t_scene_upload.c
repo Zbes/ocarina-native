@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include "../image_ahead.h"
+#include "../image_large.h"
 
 typedef struct {
     const char *status,*reason;
@@ -126,6 +127,66 @@ static int bench_bind(bench_mix *m,bench_result *r) {
     r->reason="image_bind";
     return vkBindImageMemory(m->dev,h->img,h->mem,0)==VK_SUCCESS;
 }
+// One allocation, two successive image owners. No command buffer uses the
+// images, so destroying the first image is sufficient for retirement.
+// The payload is 297216 KiB before any driver padding. Do not map or touch
+// its pages, and do not include this fixture in the timed comparison.
+static int bench_large_rebind(VkDevice dev,const VkPhysicalDeviceMemoryProperties *mp) {
+    VkImageCreateInfo ic={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+        .format=VK_FORMAT_R8G8B8A8_UNORM,.extent={1024,2752,1},.mipLevels=1,.arrayLayers=27,
+        .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
+        .usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
+    il_slot s={0};
+    uint64_t total=0;
+    VkDeviceMemory mem=VK_NULL_HANDLE;
+    VkImage img=VK_NULL_HANDLE;
+    int ok=0;
+    il_tick(&s,&total,il_budget(1,1,0,0,2300,0),1);
+    for (int pass=0;pass<2;pass++) {
+        if (vkCreateImage(dev,&ic,NULL,&img)!=VK_SUCCESS) { img=VK_NULL_HANDLE; goto done; }
+        VkImageMemoryRequirementsInfo2 in={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,.image=img};
+        VkMemoryDedicatedRequirements ded={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 out={.sType=VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,.pNext=&ded};
+        vkGetImageMemoryRequirements2(dev,&in,&out);
+        VkMemoryRequirements req=out.memoryRequirements;
+        if (ded.requiresDedicatedAllocation || ded.prefersDedicatedAllocation ||
+            req.size<=IL_MIN || req.size>s.limit || !req.alignment) goto done;
+        uint32_t type=UINT32_MAX;
+        if (!pass) {
+            for (uint32_t i=0;i<mp->memoryTypeCount;i++) {
+                VkMemoryPropertyFlags f=mp->memoryTypes[i].propertyFlags;
+                if ((req.memoryTypeBits&(1u<<i)) && (f&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                    !(f&(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT))) {
+                    type=i; break;
+                }
+            }
+            if (type>=32) goto done;
+            VkMemoryAllocateInfo ma={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize=req.size,.memoryTypeIndex=type};
+            if (vkAllocateMemory(dev,&ma,NULL,&mem)!=VK_SUCCESS) { mem=VK_NULL_HANDLE; goto done; }
+        } else {
+            mem=il_tick(&s,&total,s.limit,2989);
+            if (mem) goto done;
+            mem=il_take(&s,&total,req.size,req.memoryTypeBits,1,&type);
+            if (!mem || total || s.hits!=1 || type>=32) goto done;
+        }
+        if (vkBindImageMemory(dev,img,mem,0)!=VK_SUCCESS) goto done;
+        vkDestroyImage(dev,img,NULL); img=VK_NULL_HANDLE;
+        if (!pass) {
+            if (!il_offer(&s,&total,mem,req.size,type,1)) goto done;
+            mem=VK_NULL_HANDLE;
+        }
+    }
+    ok=1;
+    printf("PASS: large retired Vulkan image rebind, %" PRIu64 " KiB, one allocation\n",s.hit_bytes>>10);
+done:
+    if (img) vkDestroyImage(dev,img,NULL);
+    if (mem) vkFreeMemory(dev,mem,NULL);
+    if (s.mem) vkFreeMemory(dev,s.mem,NULL);
+    return ok;
+}
+
 static void bench_image(bench_result *r,int trial,int mixed,int sequence) {
     VkInstance instance=VK_NULL_HANDLE;
     VkDevice dev=VK_NULL_HANDLE;
@@ -167,6 +228,9 @@ static void bench_image(bench_result *r,int trial,int mixed,int sequence) {
     if (!bench_req(dev,sample,&req)) goto done;
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(pd,&mem);
+    if (!mixed && !trial && !sequence && !bench_large_rebind(dev,&mem)) {
+        r->status="fail"; r->reason="large_rebind"; goto done;
+    }
     for (uint32_t i=0;i<mem.memoryTypeCount;i++) {
         VkMemoryPropertyFlags f=mem.memoryTypes[i].propertyFlags;
         if ((req.memoryTypeBits & (1u<<i)) && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&

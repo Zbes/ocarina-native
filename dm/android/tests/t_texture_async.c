@@ -438,6 +438,58 @@ static void check_stream(int fd, unsigned group, int previously_excluded) {
     up_async_stop(&saver);
     assert(!unsetenv("DM_VK_SCENE_PREP"));
 }
+static void check_source_reads(int fd) {
+    const size_t bytes=layout.size;
+    up_async a=UP_ASYNC_INIT;
+    assert(!setenv("DM_VK_SCENE_PREP","1",1));
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).stream_on);
+    WAIT_FOR(set_headroom(&a,1,2303));
+    assert(!up_async_lead(&a,101,1,fd,prefix,bytes,bytes));
+    WAIT_FOR(set_headroom(&a,2,2304));
+    assert(!up_async_lead(&a,101,2,fd,prefix,bytes,bytes-1));
+    assert(!up_async_lead(&a,101,2,fd,INT64_MAX-bytes+1,bytes,bytes));
+    // A scene entry can consume the ordinary ticket and byte limits
+    // with small registrations before the first large surface arrives.
+    pthread_mutex_lock(&a.mu);
+    a.offers=12;
+    a.spent=12u<<20;
+    pthread_mutex_unlock(&a.mu);
+    WAIT_FOR(registered(&a,fd,101,2));
+    WAIT_FOR(up_async_read(&a).large_prepared==1);
+    assert(!registered(&a,fd,102,2));
+    WAIT_FOR(up_async_lead(&a,101,2,fd,prefix,bytes,bytes));
+    assert(!up_async_lead(&a,101,2,fd,prefix,bytes,bytes));
+    WAIT_FOR(up_async_lead(&a,102,2,fd,prefix,bytes,bytes));
+    assert(!up_async_lead(&a,103,2,fd,prefix,bytes,bytes));
+    up_async_stats st;
+    WAIT_FOR((st=up_async_read(&a)).read_done==2);
+    assert(st.reserved_prefix==1 && st.read_jobs==2 && st.read_kib==8192);
+    assert(!st.read_errors && !st.reused && !st.read_cancel && st.allocated_kib<=st.limit_kib);
+    pthread_mutex_lock(&a.mu);
+    unsigned beyond_prefix=0;
+    size_t layer_prefix=ua_span(&a,&desc,bytes,layout.layer_size);
+    for (unsigned i=0;i<UA_LEADS;++i) if (a.lead[i].serial==101)
+        beyond_prefix=a.lead[i].offset==prefix+layer_prefix+(4u<<20);
+    pthread_mutex_unlock(&a.mu);
+    assert(beyond_prefix);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,101,3,source,buffer+GUARD,
+                                  total,layout.layers)==layer_prefix/layout.layer_size);
+    check_group(layout.layers,(unsigned)(layer_prefix/layout.layer_size));
+    // A short read fails closed. Cache warming never manufactures a
+    // decoded result and cannot read from a guest address.
+    WAIT_FOR(set_headroom(&a,35,2304));
+    WAIT_FOR(up_async_lead(&a,103,35,fd,prefix+bytes,bytes,bytes));
+    WAIT_FOR((st=up_async_read(&a)).read_errors==1);
+    assert(st.reused==1 && st.prepared==1);
+    assert(st.read_matched==1 && st.read_before_kib==4096);
+    up_async_pressure(&a,1);
+    assert(!up_async_lead(&a,104,35,fd,prefix,bytes,bytes));
+    up_async_stop(&a);
+    assert(!unsetenv("DM_VK_SCENE_PREP"));
+    puts("PASS: large-array source reader, reserved prefix, deduplication, EOF and pressure");
+}
 static void check_large(void) {
     // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
     desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
@@ -454,12 +506,14 @@ static void check_large(void) {
     check_window(fd);
     check_snapshot();
     check_stream(fd,24,0);
+    check_source_reads(fd);
     release_file(fd);
     desc=(nvn_texdesc){.target=4,.format=6,.width=1775,.height=1175,.depth=8,.levels=1,
                        .pkg_block_h=1};
     fd=make_file(37,8192);
     assert(layout.size>(16u<<20) && layout.size<=(33u<<20));
     check_split(fd,0,4);
+    check_source_reads(fd);
     release_file(fd);
     desc=(nvn_texdesc){.target=4,.format=6,.width=1800,.height=1380,.depth=8,.levels=1,
                        .pkg_block_h=1};

@@ -32,11 +32,12 @@ typedef struct {
     ia_spec spec;
     ia_handles h;
     uint64_t serial, frame, reserve;
-    int state, cancel;
+    int state, cancel, cold;
 } ia_slot;
 typedef struct {
     unsigned offers, made, hits, memory, late, dropped, failed, mismatch;
     unsigned hinted, busy, capped, trims, blocked, alloc_failed;
+    unsigned cold, cold_hits, cold_bytes, cold_skip, full;
 } ia_stats;
 typedef struct {
     pthread_mutex_t mu;
@@ -48,6 +49,10 @@ typedef struct {
     _Atomic unsigned suspend;
     _Atomic uint64_t limit;
     ia_spare_probe spare;
+    // Cold plans run on the worker, even when replay has not learned a
+    // single descriptor yet. Neither callback may dereference guest data.
+    int (*plan)(ia_spec *);
+    int (*size_image)(VkImage,ia_spec *);
     void *context;
     unsigned cursor, fill;
     uint64_t frame, reserved;
@@ -87,7 +92,7 @@ static inline void ia_free(VkDevice dev, ia_handles h) {
 // Rebuild the only supported extension chain on this thread's stack.
 // The new image remains unbound. Replay rechecks the requirements,
 // chooses the normal heap on any mismatch, and performs every GPU op.
-static inline ia_handles ia_make(ia_pool *p,const ia_spec *s,uint64_t reserve) {
+static inline ia_handles ia_create_unbound(ia_pool *p,const ia_spec *s) {
     VkDevice dev=p->dev;
     VkImageFormatListCreateInfoKHR list={.sType=VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
         .viewFormatCount=s->nf,.pViewFormats=s->formats};
@@ -98,7 +103,11 @@ static inline ia_handles ia_make(ia_pool *p,const ia_spec *s,uint64_t reserve) {
         .initialLayout=VK_IMAGE_LAYOUT_UNDEFINED,.flags=s->flags,.pNext=s->nf?&list:NULL};
     ia_handles h={0};
     if (vkCreateImage(dev,&ic,NULL,&h.img)!=VK_SUCCESS) return (ia_handles){0};
-    if (reserve && s->type<32 && reserve<=atomic_load(&p->limit) && !atomic_load(&p->suspend)) {
+    return h;
+}
+static inline ia_handles ia_allocate(ia_pool *p,ia_handles h,const ia_spec *s,uint64_t reserve) {
+    VkDevice dev=p->dev;
+    if (h.img && reserve && s->type<32 && reserve<=atomic_load(&p->limit) && !atomic_load(&p->suspend)) {
         int hint=p->spare ? p->spare(p->context,reserve,s->type) : 0;
         if (hint) { h.spare_hint=hint>0 ? 1 : 2; return h; }
         VkMemoryAllocateInfo ma={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -135,11 +144,33 @@ static void *ia_worker(void *arg) {
             continue;
         }
         j->state=IA_BUILDING;
+        ia_spec plan=j->spec;
+        int cold=j->cold;
+        uint64_t reserve=j->reserve;
         pthread_mutex_unlock(&p->mu);
-        ia_handles h=ia_make(p,&j->spec,j->reserve);
+        int ok=!cold || p->plan(&plan);
+        ia_handles h=ok ? ia_create_unbound(p,&plan) : (ia_handles){0};
+        if (cold && h.img && p->size_image && p->size_image(h.img,&plan)) {
+            // Never guess the actual GPU size from the source byte count.
+            // The consumer may have cancelled this serial during creation.
+            pthread_mutex_lock(&p->mu);
+            uint64_t cap=atomic_load(&p->limit);
+            if (!j->cancel && !p->stop && !atomic_load(&p->suspend)) {
+                if (p->reserved<=cap && plan.bytes<=cap-p->reserved) {
+                    reserve=j->reserve=plan.bytes;
+                    p->reserved+=reserve;
+                } else ++p->stats.capped;
+            }
+            pthread_mutex_unlock(&p->mu);
+        }
+        h=ia_allocate(p,h,&plan,reserve);
         pthread_mutex_lock(&p->mu);
+        j->spec=plan;
         j->h=h;
-        if (!h.img) { ++p->stats.failed; p->reserved-=j->reserve; j->state=IA_EMPTY; }
+        if (!h.img) {
+            if (!ok) ++p->stats.cold_skip; else ++p->stats.failed;
+            p->reserved-=j->reserve; j->state=IA_EMPTY;
+        }
         else {
             if (j->reserve && !h.mem) {
                 if (h.spare_hint==1) ++p->stats.hinted;
@@ -209,7 +240,7 @@ static inline void ia_learn(ia_pool *p,const ia_spec *spec) {
     p->history[i]=*spec;
     pthread_mutex_unlock(&p->mu);
 }
-static inline int ia_offer(ia_pool *p,const nvn_texdesc *d,uint64_t serial) {
+static inline int ia_schedule(ia_pool *p,const nvn_texdesc *d,uint64_t serial,int cold) {
     if (!serial || !atomic_load(&p->active) || pthread_mutex_trylock(&p->mu)) return 0;
     int sent=0;
     if (!p->pressure && !p->stop && !atomic_load(&p->suspend)) {
@@ -219,6 +250,7 @@ static inline int ia_offer(ia_pool *p,const nvn_texdesc *d,uint64_t serial) {
             if (s->state==IA_EMPTY) j=s;
             else if (s->serial==serial) { j=NULL; break; }
         }
+        if (!j) ++p->stats.full;
         if (j) for (unsigned i=0;i<p->fill;++i) {
             const ia_spec *spec=&p->history[i];
             if (memcmp(&spec->desc,d,sizeof *d)) continue;
@@ -229,9 +261,17 @@ static inline int ia_offer(ia_pool *p,const nvn_texdesc *d,uint64_t serial) {
             p->reserved+=bytes; ++p->stats.offers; sent=1;
             pthread_cond_signal(&p->cv); break;
         }
+        if (j && !sent && cold && p->plan) {
+            *j=(ia_slot){.spec={.desc=*d,.type=UINT32_MAX},.serial=serial,.frame=p->frame,.state=IA_ASKED,.cold=1};
+            ++p->stats.cold; ++p->stats.offers; sent=1;
+            pthread_cond_signal(&p->cv);
+        }
     } else ++p->stats.blocked;
     pthread_mutex_unlock(&p->mu);
     return sent;
+}
+static inline int ia_offer(ia_pool *p,const nvn_texdesc *d,uint64_t serial) {
+    return ia_schedule(p,d,serial,0);
 }
 static inline ia_handles ia_take(ia_pool *p,const ia_spec *want,uint64_t serial,ia_spec *old) {
     ia_handles h={0};
@@ -239,11 +279,13 @@ static inline ia_handles ia_take(ia_pool *p,const ia_spec *want,uint64_t serial,
     for (unsigned i=0;i<IA_SLOTS;++i) {
         ia_slot *s=&p->slots[i];
         if (s->state==IA_EMPTY || s->serial!=serial) continue;
-        if (!ia_match(want,&s->spec)) ++p->stats.mismatch;
+        if (s->cold && s->state!=IA_DONE) ++p->stats.late;
+        else if (!ia_match(want,&s->spec)) ++p->stats.mismatch;
         else if (s->state==IA_DONE && !p->pressure && !atomic_load(&p->suspend) &&
                  s->reserve<=atomic_load(&p->limit)) {
             h=s->h; *old=s->spec; s->state=IA_EMPTY;
             p->reserved-=s->reserve; ++p->stats.hits; p->stats.memory+=!!h.mem;
+            if (s->cold) { ++p->stats.cold_hits; p->stats.cold_bytes+=!!h.mem; }
             break;
         } else ++p->stats.late;
         ia_drop_locked(p,s); break;

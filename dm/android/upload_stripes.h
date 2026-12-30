@@ -62,7 +62,7 @@ typedef struct {
     void *dst;
     size_t pitch;
     size_t src_stride, dst_stride;
-    uint32_t step, count, per_layer;
+    uint32_t step, count, per_layer, lanes;
     up_bc bc;
     const up_array_plan *array;
     _Atomic uint32_t next;
@@ -76,7 +76,7 @@ typedef struct {
     uint64_t array_jobs, array_bytes, burst_bytes;
     uint64_t wide_jobs, single_jobs, single_bytes, single_helper_bytes;
     uint64_t burst_plans, tail_first, burst_join_ns;
-    uint64_t bulk_arrays, bulk_tickets, bulk_join_ns;
+    uint64_t bulk_arrays, bulk_tickets, bulk_join_ns, spread_arrays, spread_bytes;
     uint64_t chain_offers, chain_second, chain_backoff, chain_split, chain_relief;
 } up_strip_stats;
 
@@ -388,19 +388,44 @@ static int up_single_take(up_stripes *j, uint64_t *copied) {
     }
 }
 
-// Source layers contain complete mip chains. Walk each layer once while
-// its pages are hot. Staging stays mip-major, exactly as for the level loop.
-// Claim a bounded contiguous group so simultaneous faults can land in
-// different read-ahead windows. No worker owns a fixed share of the image.
+// Interleave the row tickets of two or three neighboring layers. Issuing
+// adjacent stripes from the same cold layer can stall all workers on the
+// same pages. The layers remain sequential within each window, and a
+// delayed helper never owns a fixed range. Exclude any prepared prefix
+// before transposing the last (possibly incomplete) window.
+static inline uint32_t up_layer_ticket(uint32_t ticket, uint32_t per, uint32_t layers,
+                                       uint32_t prepared, uint32_t lanes) {
+    if (lanes < 2 || !per) return ticket;
+    uint32_t layer = ticket / per;
+    uint32_t start = layer - (layer - prepared) % lanes;
+    if (lanes > layers - start) lanes = layers - start;
+    uint32_t within = ticket - start * per;
+    return start * per + (within % lanes) * per + within / lanes;
+}
+
+// DMA staging is still mip-major. Align each ticket to full block rows
+// when practical so two different owners do not fault the same GOB stack.
+static inline uint32_t up_bulk_step(const nvn_row_layout *r, int spread) {
+    uint32_t step = 8 * (1 + (128 * 1024 - 1) / 8 / r->row_bytes);
+    if (spread && r->th <= 4) {
+        uint32_t block = 8u << r->th;
+        uint32_t aligned = (step + block - 1) & ~(block - 1);
+        if ((uint64_t)aligned * r->row_bytes <= (512u << 10) && aligned < r->rows)
+            return aligned;
+    }
+    return step;
+}
+
 static int up_array_take(up_stripes *j, uint64_t *copied) {
     const up_array_plan *p = j->array;
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
         if (ticket >= j->count) return 0;
-        // For a large array, one ticket covers a stripe of mip 0 or all
-        // smaller mips of one layer. Adjacent tickets stay within that layer.
+        // One ticket covers a stripe of mip 0 or all smaller mips of one layer.
         uint32_t first, end, level = 0, limit = p->levels, block = 0;
         if (j->per_layer) {
+            if (j->lanes)
+                ticket = up_layer_ticket(ticket, j->per_layer, p->layers, p->prepared_layers, j->lanes);
             first = ticket / j->per_layer;
             end = first + 1;
             block = ticket % j->per_layer;
@@ -523,6 +548,8 @@ static int up_strip_offer(up_stripes *j) {
                 up_burst_pending = j;
                 pthread_cond_signal(&up_burst_work);
             }
+            if (j->lanes)
+                j->lanes = 1u + !up_hint_active + (up_burst_started > 0);
         }
     }
     pthread_mutex_unlock(&up_strip_mu);
@@ -536,7 +563,10 @@ static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *st
         first = job->per_layer ? n * job->per_layer : n / job->step;
     }
     atomic_init(&job->next, first);
-    if (!up_strip_offer(job)) return up_strip_take(job, NULL);
+    if (!up_strip_offer(job)) {
+        job->lanes = 0;
+        return up_strip_take(job, NULL);
+    }
     int error = up_strip_take(job, NULL);
     uint64_t join_start = up_strip_clock();
     pthread_mutex_lock(&up_strip_mu);
@@ -657,6 +687,52 @@ static int up_bulk_enabled(void) {
     return enabled;
 }
 
+static inline int up_spread_enabled(void) {
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_UPLOAD_SPREAD");
+        enabled = up_bulk_enabled() && (!e || *e != '0');
+    }
+    return enabled;
+}
+
+// A complete layer can also fit the unused end of an already mapped block
+// in this chunk. Keep a suffix larger than the pool admission threshold:
+// shrinking it below that point could force a fresh full block allocation.
+// The first slice still has room for a previously prepared prefix.
+static inline uint32_t up_tail_layers(uint64_t used, uint64_t capacity, uint64_t align,
+                                      size_t remaining, size_t layer, size_t block,
+                                      int first, uint64_t *offset) {
+    if (!align || !layer || layer > block || remaining <= block || used > capacity ||
+        remaining % layer) return 0;
+    uint64_t pad = (align - used % align) % align;
+    if (pad > capacity - used) return 0;
+    uint64_t fit = (capacity - used - pad) / layer;
+    size_t limit = (remaining - block - 1) / layer;
+    if (fit > limit) fit = limit;
+    if (!fit || fit > UINT32_MAX || fit * layer < (first ? 8u << 20 : 2u << 20)) return 0;
+    *offset = used + pad;
+    return (uint32_t)fit;
+}
+
+// Private contiguous buffers have no 16 MiB group boundary. Use the same
+// whole-layer work queue for an oversized unprepared surface or a medium
+// array even when no mapped group or asynchronous prefix was available.
+static inline int up_plan_contiguous(const nvn_texdesc *d, uint32_t layers, size_t storage,
+                                     size_t total, up_strip_stats *stats, up_array_plan *out) {
+    if (!nvn_gob_switch2 || d->target != 4 || d->depth != layers ||
+        layers < 8 || layers > 2048 || !d->levels || d->levels > UP_MIP_LIMIT ||
+        d->samples < 0 || d->samples > 1 || (d->flags & 0x50) ||
+        !d->width || !d->height || d->width > 8192 || d->height > 8192 ||
+        total < (16u << 20) || total > (128u << 20) || total > storage ||
+        total % layers || storage % layers) return 0;
+    up_array_plan p;
+    if (!up_array_layout(d, layers, storage, total, 8u << 20, stats, &p) ||
+        p.rows[0].row_bytes < 64) return 0;
+    *out = p;
+    return 1;
+}
+
 static int up_dispatch_array(const up_array_plan *plan, const void *src, void *dst, size_t total,
                              up_strip_stats *stats, up_chain_budget *share) {
     uint32_t layers = plan->layers;
@@ -702,7 +778,9 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
         main->row_bytes >= 64 && main->rows >= 24 && up_bulk_enabled()) {
         // Target 128 KiB rounded up to complete GOB rows. Reserve one
         // ticket for each nonempty tail and one terminal fetch per worker.
-        job.step = 8 * (1 + (128 * 1024 - 1) / 8 / main->row_bytes);
+        int spread = layers - plan->prepared_layers >= 2 && up_spread_enabled();
+        job.step = up_bulk_step(main, spread);
+        job.lanes = spread ? 3u : 0u;   // narrowed under the worker mutex
         job.per_layer = 1 + (main->rows - 1) / job.step + (plan->levels > 1);
         if (job.per_layer > (UINT32_MAX - 3u) / layers) return 0;
         job.count = layers * job.per_layer;
@@ -712,6 +790,10 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
     if (up_strip_dispatch(&job, work, stats)) return -1;
     if (job.per_layer) {
         ++stats->bulk_arrays;
+        if (job.lanes > 1) {
+            ++stats->spread_arrays;
+            stats->spread_bytes += work;
+        }
         stats->bulk_tickets += job.count - job.per_layer * plan->prepared_layers;
         stats->bulk_join_ns += stats->wait_ns - before;
     }

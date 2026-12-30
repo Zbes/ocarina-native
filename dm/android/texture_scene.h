@@ -98,6 +98,23 @@ static inline size_t scene_file_span(uint64_t remaining, size_t want, size_t byt
 static inline int scene_high_end(int saver, uint64_t physical) {
     return !saver && physical>=(UINT64_C(14)<<30);
 }
+// Soft page-cache reads are separate from the fixed decoded slots. Keep
+// the first part of an array hot even when there is no room to decode a
+// whole layer. Charge the entire requested range, even if replay arrives
+// before the reader finishes. Never widen a short or fragmented mapping.
+static inline size_t scene_read_budget(uint64_t available, int high_end, unsigned saver) {
+    if (!high_end || saver || available<2304) return 0;
+    return (size_t)(available>=4096 ? 32 : available>=2816 ? 16 : 8)<<20;
+}
+static inline size_t scene_read_range(size_t bytes, size_t already, uint64_t remaining,
+                                      size_t budget, size_t spent) {
+    if (bytes<=(8u<<20) || bytes>(128u<<20) || bytes>remaining || already>=bytes ||
+        !budget || spent>=budget) return 0;
+    size_t n=bytes-already;
+    if (n>budget/2) n=budget/2;
+    if (n>budget-spent) n=budget-spent;
+    return n;
+}
 static inline int scene_first_touch(int high, uint64_t avail, int pressure, unsigned made,
                                     uint64_t elapsed_ns, long page) {
     return high && !pressure && avail>=5120 && made<2 && elapsed_ns<4000000 &&

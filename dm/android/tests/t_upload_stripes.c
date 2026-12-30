@@ -99,6 +99,42 @@ static void compare_layers(nvn_texdesc d, unsigned level, int parallel) {
     free(src); free(ref); free(got);
 }
 
+static void test_spread(void) {
+    for (unsigned layers = 1; layers <= 16; ++layers)
+        for (unsigned prepared = 0; prepared < layers; ++prepared)
+            for (unsigned per = 1; per <= 33; ++per)
+                for (unsigned lanes = 1; lanes <= 3; ++lanes) {
+                    uint8_t seen[16 * 33] = {0};
+                    unsigned first = prepared * per;
+                    for (unsigned i = first; i < layers * per; ++i) {
+                        unsigned k = up_layer_ticket(i, per, layers, prepared, lanes);
+                        assert(k >= first && k < layers * per && !seen[k]);
+                        if (i - first < lanes && i - first < layers - prepared)
+                            assert(k == first + (i - first) * per);
+                        seen[k] = 1;
+                    }
+                }
+    nvn_row_layout r = {.th=4, .rows=1175, .row_bytes=3550};
+    assert(up_bulk_step(&r, 0) == 40 && up_bulk_step(&r, 1) == 128);
+    r.th = 0;
+    assert(up_bulk_step(&r, 1) == 40);
+    r.th = 4; r.row_bytes = 8192;
+    assert(up_bulk_step(&r, 1) == 16);
+    const size_t mb = 1u << 20, block = 16 * mb;
+    uint64_t offset = 0;
+    size_t per = 1775u * 1175 * 2;
+    assert(up_tail_layers(2 * mb + 1, block, 256, per * 8, per, block, 1, &offset) == 3);
+    assert(offset == 2 * mb + 256 && offset + per * 3 < block);
+    assert(up_tail_layers(0, block, 256, per * 8, per, block, 1, &offset) == 3);
+    assert(!up_tail_layers(10 * mb, block, 256, per * 8, per, block, 1, &offset));
+    assert(up_tail_layers(10 * mb, block, 256, per * 8, per, block, 0, &offset) == 1);
+    assert(!up_tail_layers(0, block, 256, block + mb, mb, block, 0, &offset));
+    assert(!up_tail_layers(0, block, 0, block * 2, mb, block, 0, &offset));
+    assert(!up_tail_layers(block + 1, block, 256, block * 2, mb, block, 0, &offset));
+    assert(!up_tail_layers(block - 1, block, 256, block * 2, mb, block, 0, &offset));
+    puts("PASS: independent layer windows, GOB alignment, bounded staging tails");
+}
+
 // Contiguous staging, including one array that exceeds the two-block
 // surface cap. Change the source after staging the prefix so a redundant
 // decode of any prepared layer is observable even in the tiny mip tails.
@@ -149,6 +185,19 @@ static void compare_stream_suffix(nvn_texdesc d, unsigned prepared) {
         }
     }
     assert(off==n+31);
+    up_array_plan whole;
+    assert(!up_plan_contiguous(&d,t.layers,t.size-1,n,&stats,&whole));
+    assert(!up_plan_contiguous(&d,t.layers,t.size,n-1,&stats,&whole));
+    if (n >= (16u << 20)) {
+        assert(up_plan_contiguous(&d,t.layers,t.size,n,&stats,&whole));
+        up_strip_stats base = {0};
+        uint8_t *full = malloc(n + 64);
+        assert(full);
+        memset(full,0xcd,n+64);
+        assert(up_dispatch_array(&whole,src,full+31,n,&base,NULL)==1);
+        assert(!memcmp(full,ref,n+64));
+        free(full);
+    }
     memset(src,0x19,prepared*t.layer_size);
     assert(up_dispatch_array(&p,src,got+31,n,&stats,NULL)==1);
     assert(stats.array_jobs==1 && stats.array_bytes==(n/t.layers)*(t.layers-prepared));
@@ -204,8 +253,12 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     if (((d.width == 1365 && t.layers == 90) || surface) && up_bulk_enabled()) {
         assert(stats.bulk_arrays == 2 && stats.bulk_tickets > 2u * t.layers);
         assert(stats.bulk_join_ns == stats.wait_ns);
+        if (exclusive && !fail_start && up_spread_enabled()) {
+            assert(stats.spread_arrays == 2 && stats.spread_bytes == 2 * n);
+        }
+        if (fail_start || !up_spread_enabled()) assert(!stats.spread_arrays && !stats.spread_bytes);
         if (surface) {
-            unsigned step = 8 * (1 + (128 * 1024 - 1) / 8 / rows[0].row_bytes);
+            unsigned step = up_bulk_step(&rows[0], up_spread_enabled());
             assert(stats.bulk_tickets == 2u * t.layers * (1 + (rows[0].rows - 1) / step));
         }
     } else assert(!stats.bulk_arrays && !stats.bulk_tickets && !stats.bulk_join_ns);
@@ -639,6 +692,7 @@ int main(int argc, char **argv) {
     nvn_gob_switch2 = 0;
     compare(rgba, 0, 1, 0);
     nvn_gob_switch2 = 1;
+    test_spread();
     for (unsigned count = 4; count <= 24; ++count) {
         unsigned covered = 0;
         for (unsigned i = 0; i < count; ++i) {

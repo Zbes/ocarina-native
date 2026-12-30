@@ -179,6 +179,52 @@ static void check_windows(VkDevice dev,ia_spec *spec) {
     assert(made==freed && allocated==released);
     puts("PASS: prediction budgets, trim, spare probes, pressure latch and recovery");
 }
+static int cold_plan(ia_spec *s) {
+    if (s->desc.format) return 0;
+    s->format=VK_FORMAT_R8G8B8A8_UNORM;
+    s->usage=VK_IMAGE_USAGE_SAMPLED_BIT;
+    s->flags=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    s->nf=2; s->formats[0]=s->format; s->formats[1]=VK_FORMAT_R8G8B8A8_SRGB;
+    return 1;
+}
+static int cold_size(VkImage image,ia_spec *s) {
+    assert(image);
+    s->type=2; s->bytes=48u<<20;
+    return 1;
+}
+static void first_scene(VkDevice dev,ia_spec s) {
+    ia_spec old={0};
+    pool.plan=cold_plan; pool.size_image=cold_size; pool.spare=NULL;
+    assert(ia_open(&pool,dev));
+    assert(!pool.fill);
+    ia_tick(&pool,1,2600,0);
+    WAIT_FOR((ia_tick(&pool,1,2600,0),ia_schedule(&pool,&s.desc,801,1)));
+    WAIT_FOR(state(801)==IA_DONE);
+    WAIT_FOR(ia_schedule(&pool,&s.desc,802,1));
+    WAIT_FOR(state(802)==IA_DONE);
+    ia_handles h=ia_take(&pool,&s,802,&old);
+    assert(h.img && !h.mem);
+    ia_free(dev,h);
+    h=ia_take(&pool,&s,801,&old);
+    assert(h.img && h.mem && old.bytes==s.bytes && old.type==2);
+    ia_free(dev,h);
+    // If replay beats the worker, no speculative allocation is needed.
+    unsigned before=alloc_calls;
+    hold=1;
+    WAIT_FOR(ia_schedule(&pool,&s.desc,803,1));
+    WAIT_FOR(state(803)==IA_BUILDING);
+    assert(!ia_take(&pool,&s,803,&old).img);
+    hold=0;
+    WAIT_FOR(state(803)==IA_EMPTY);
+    assert(before==alloc_calls);
+    nvn_texdesc unsupported=s.desc; unsupported.format=1;
+    WAIT_FOR(ia_schedule(&pool,&unsupported,804,1));
+    WAIT_FOR(state(804)==IA_EMPTY);
+    ia_close(&pool);
+    assert(pool.stats.cold==4 && pool.stats.cold_hits==2 && pool.stats.cold_bytes==1 && pool.stats.cold_skip==1);
+    assert(made==freed && allocated==released && !pool.reserved);
+    puts("PASS: first-scene prediction with empty history, cap, cancellation and unsupported format");
+}
 int main(void) {
     VkDevice dev=(VkDevice)(uintptr_t)1;
     nvn_texdesc d={.target=4,.width=256,.height=256,.levels=1,.depth=4};
@@ -255,5 +301,6 @@ int main(void) {
     assert(made==freed && allocated==released);
     puts("PASS: image prediction, cancellation, pressure, fallback and single ownership");
     check_windows(dev,&s);
+    first_scene(dev,s);
     return 0;
 }
