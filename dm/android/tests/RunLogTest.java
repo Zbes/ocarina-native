@@ -136,8 +136,8 @@ public final class RunLogTest {
         Path current = dir.resolve("log.txt"), previous = dir.resolve("log.prev.txt"), other = dir.resolve("env.txt");
         try {
             require(capture(dir.toFile()).contains("Unavailable"));
-            String timing = prefix + "[perf] game_window ms=5000.000 frames=150 intervals=150 over37=7 over50=0 peak_ms=47.000\n";
-            Files.write(current, timing.getBytes(StandardCharsets.UTF_8));
+            String gameWindow = prefix + "[perf] game_window ms=5000.000 frames=150 intervals=150 over37=7 over50=0 peak_ms=47.000\n";
+            Files.write(current, gameWindow.getBytes(StandardCharsets.UTF_8));
             Files.write(previous, (prefix + "[perf] compare mode=base rows=648\n" +
                     prefix + "[perf] compare_start mode=base rows=648\n").getBytes(StandardCharsets.UTF_8));
             String exported = capture(dir.toFile());
