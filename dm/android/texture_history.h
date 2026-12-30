@@ -22,7 +22,7 @@ typedef struct { uint64_t key; unsigned score, quiet; } up_history_item;
 typedef struct {
     unsigned count;
     up_history_item slots[UP_HISTORY_CAP];
-} up_history;
+} up_shape_history;
 
 // Numeric fields only. In particular do not hash a struct with padding,
 // addresses, pool IDs or pointers. No part of this key is used for rendering.
@@ -51,7 +51,7 @@ static inline uint64_t up_history_id(const char *title, const char *build) {
 static inline unsigned up_history_bucket(uint64_t key) {
     return (unsigned)(key % UP_HISTORY_BUCKETS) * UP_HISTORY_WAYS;
 }
-static inline unsigned up_history_score(const up_history *h, uint64_t key) {
+static inline unsigned up_history_score(const up_shape_history *h, uint64_t key) {
     if (!key) return 0;
     const up_history_item *bucket = &h->slots[up_history_bucket(key)];
     for (unsigned i = 0; i < UP_HISTORY_WAYS; ++i)
@@ -62,7 +62,7 @@ static inline unsigned up_history_score(const up_history *h, uint64_t key) {
 // One slow copy qualifies on the next launch. Prefer repeat offenders, but
 // avoid treating one fast, possibly preloaded copy as negative evidence.
 // Report changes of priority only so the worker can batch snapshots.
-static inline int up_history_observe(up_history *h, uint64_t key, uint64_t copy_ns, long major) {
+static inline int up_history_observe(up_shape_history *h, uint64_t key, uint64_t copy_ns, long major) {
     if (!key) return 0;
     up_history_item *bucket = &h->slots[up_history_bucket(key)], *s = bucket;
     for (unsigned i = 0; i < UP_HISTORY_WAYS; ++i) {
@@ -95,10 +95,10 @@ static inline uint64_t up_history_check(const uint64_t *w) {
     for (unsigned i = 0; i < UP_HISTORY_WORDS - 1; ++i) h = up_history_mix(h, w[i]);
     return h;
 }
-static inline int up_history_decode(up_history *h, const uint64_t *w, uint64_t id) {
+static inline int up_history_decode(up_shape_history *h, const uint64_t *w, uint64_t id) {
     if (!id || w[0] != UP_HISTORY_V1 || w[1] != id || w[2] > UP_HISTORY_CAP ||
         w[UP_HISTORY_WORDS-1] != up_history_check(w)) return 0;
-    up_history loaded = {0};
+    up_shape_history loaded = {0};
     unsigned count = 0;
     for (unsigned i = 0; i < UP_HISTORY_CAP; ++i) {
         uint64_t key = w[3+2*i], score = w[4+2*i];
@@ -127,8 +127,8 @@ static inline int up_history_path(char *path, const char *root, const char *suff
     int n = snprintf(path, UP_HISTORY_PATH, "%s/cache/texture-history.v1%s", root, suffix);
     return n > 0 && n < UP_HISTORY_PATH;
 }
-static inline int up_history_load(up_history *h, const char *internal_dir, uint64_t id) {
-    *h = (up_history){0};
+static inline int up_history_load(up_shape_history *h, const char *internal_dir, uint64_t id) {
+    *h = (up_shape_history){0};
     char path[UP_HISTORY_PATH];
     if (!id || !up_history_path(path, internal_dir, "")) return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -147,7 +147,7 @@ static inline int up_history_load(up_history *h, const char *internal_dir, uint6
     close(fd);
     return n == sizeof w && up_history_decode(h, w, id);
 }
-static inline int up_history_save(const up_history *h, const char *internal_dir, uint64_t id) {
+static inline int up_history_save(const up_shape_history *h, const char *internal_dir, uint64_t id) {
     char path[UP_HISTORY_PATH], tmp[UP_HISTORY_PATH];
     if (!id || !up_history_path(path, internal_dir, "") ||
         !up_history_path(tmp, internal_dir, ".XXXXXX")) return 0;

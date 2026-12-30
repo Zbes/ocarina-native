@@ -19,6 +19,7 @@ static int start_thread(pthread_t *thread, const pthread_attr_t *attr, void *(*f
 #define pthread_create start_thread
 #include "../upload_stripes.h"
 #undef pthread_create
+#include "../texture_async.h"   // both upload modules share the Android translation unit
 
 static void compare(nvn_texdesc d, size_t pad, int enabled, int expect_job) {
     nvn_texlayout storage;

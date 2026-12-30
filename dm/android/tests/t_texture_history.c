@@ -3,7 +3,7 @@
 #include "../texture_history.h"
 
 static void check_priority(void) {
-    up_history h = {0};
+    up_shape_history h = {0};
     uint64_t k = up_history_key(256,256,1,42,1,9,131072,131072);
     assert(k && !up_history_score(&h,k));
     assert(!up_history_key(0,256,1,42,1,9,131072,131072));
@@ -40,7 +40,7 @@ static void check_priority(void) {
 }
 
 static void check_codec(void) {
-    up_history h = {0};
+    up_shape_history h = {0};
     uint64_t id=up_history_id("title","build");
     assert(id && !up_history_id("", "build") && !up_history_id("title",NULL));
     assert(up_history_id("a","bc")!=up_history_id("ab","c"));
@@ -71,7 +71,7 @@ static void check_disk(void) {
     assert(mkdtemp(dir));
     assert(snprintf(cache,sizeof cache,"%s/cache",dir)>0);
     assert(up_history_path(path,dir,""));
-    up_history h={0}, readback={0};
+    up_shape_history h={0}, readback={0};
     uint64_t id=up_history_id("title","app");
     assert(up_history_observe(&h,100,8000000,0));
     assert(up_history_observe(&h,101,2000000,1));
