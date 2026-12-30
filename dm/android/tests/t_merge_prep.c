@@ -39,6 +39,57 @@ static void pieces(void) {
     assert(!gm_same_piece(first, stale));
 }
 
+static void two_piece(void) {
+    const size_t mib = 1u << 20, piece = 256*mib, size = 305*mib;
+    const uint64_t used = 1750ull*mib, cap = used + 354*mib;
+    gm_prep_key a = {17,4096,size,0,piece}, b = {17,4096,size,piece,size-piece};
+    size_t tail = gm_pair_tail(a,piece,used,cap,0,1);
+    assert(tail == 49*mib && gm_pair_ready(a,b,tail,GM_READY,1));
+    assert(gm_pair_tail(a,piece,used,0,0,1)==tail);
+    assert(!gm_pair_tail(a,piece,used,cap,0,0));
+    assert(!gm_pair_tail(a,piece,used,cap-1,0,1));
+    assert(!gm_pair_tail(a,piece,used,cap,1,1));
+    assert(!gm_pair_tail(a,piece,used,cap,2,1));
+    assert(!gm_pair_tail(a,piece/2,used,cap,0,1));
+    assert(!gm_pair_tail(b,piece,used,cap,0,1));
+    gm_prep_key stale = a;
+    stale.lo = UINTPTR_MAX-size+1;
+    assert(!gm_pair_tail(stale,piece,used,cap,0,1));
+    stale = a; stale.owner=0;
+    assert(!gm_pair_tail(stale,piece,used,cap,0,1));
+    for (unsigned n=0; n<=350; ++n) {
+        gm_prep_key k = {17,4096,piece+n*mib,0,piece};
+        size_t expect=n>=8 && n<=64 ? n*mib : 0;
+        assert(gm_pair_tail(k,piece,0,0,0,1)==expect);
+    }
+    for (int st=GM_EMPTY; st<=GM_CANCEL; ++st) {
+        assert(gm_pair_ready(a,b,tail,st,1)==(st==GM_READY));
+        assert(!gm_pair_ready(a,b,tail,st,0)); // second mapping failed
+    }
+    stale=b; stale.owner++;
+    assert(!gm_pair_ready(a,stale,tail,GM_READY,1));
+    stale=b; stale.lo+=4096;
+    assert(!gm_pair_ready(a,stale,tail,GM_READY,1));
+    stale=b; --stale.offset;
+    assert(!gm_pair_ready(a,stale,tail,GM_READY,1));
+    stale=b; --stale.n;
+    assert(!gm_pair_ready(a,stale,tail,GM_READY,1));
+    assert(!gm_pair_ready(a,b,gm_pair_tail(a,piece,used,cap,1,1),GM_READY,1));
+    // A cancellation wins before publishing either piece, or the
+    // placement thread owns both. A promoted tail must still match the
+    // original pool for rollback on the first import failure.
+    _Atomic int state = GM_BUILDING;
+    assert(gm_cancel_build(&state) && !gm_publish_build(&state,1));
+    assert(!gm_pair_ready(a,b,tail,atomic_load(&state),1));
+    atomic_store(&state,GM_BUILDING);
+    assert(gm_publish_build(&state,1) && !gm_cancel_build(&state));
+    assert(gm_pair_ready(a,b,tail,atomic_load(&state),1));
+    assert(gm_same_pool(b,a.owner,a.lo,a.total) && !gm_same_piece(a,b));
+    assert(!gm_direct_ok(a,a.owner,a.lo,size,piece,1,1));
+    assert(!gm_direct_ok(b,a.owner,a.lo,size,piece,1,1));
+    puts("PASS: opt-in 256+49 MiB prep, reserve, pressure, cancellation and rollback ownership");
+}
+
 static void direct_merge(void) {
     const size_t n = 88u << 20;
     gm_prep_key k = {23, 4096, n, 0, n};
@@ -176,6 +227,7 @@ static void stripes(void) {
 
 int main(void) {
     pieces();
+    two_piece();
     direct_merge();
     publication();
     stripes();

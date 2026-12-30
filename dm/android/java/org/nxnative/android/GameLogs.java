@@ -20,7 +20,7 @@ import static org.nxnative.android.UiLang.t;
 /** Shared by the launcher and game. Transfers only happen in response to a tap.
  * Use a single SAF document rather than asking for access to a folder or account. */
 final class GameLogs {
-    private static final int SAVE = 0x4752, LINK = 0x4753;
+    private static final int SAVE = 0x4752, LINK = 0x4753, BENCH = 0x4754;
     private static final int READ = Intent.FLAG_GRANT_READ_URI_PERMISSION;
     private static final int WRITE = Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
     private static final AtomicBoolean busy = new AtomicBoolean();
@@ -65,11 +65,19 @@ final class GameLogs {
         String once = t("Save a text file…", "텍스트 파일로 저장…");
         String setup = old == null ? t("Link a file for updates…", "갱신할 로그 파일 연결…")
                                    : t("Change linked file…", "연결 파일 변경…");
-        String[] choices = old == null ? new String[]{drive, once, setup}
+        String[] logs = old == null ? new String[]{drive, once, setup}
                 : new String[]{drive, once, setup, t("Update linked file", "연결한 로그 파일 갱신"), t("Unlink file", "파일 연결 해제")};
+        // Never load benchmark JNI in the game's process. Keep its report
+        // independent of session logs and the user's linked document.
+        int extra = a instanceof Launcher ? (TransitionBench.hasReport(a) ? 2 : 1) : 0;
+        String[] choices = java.util.Arrays.copyOf(logs, logs.length + extra);
+        if (extra > 0) choices[logs.length] = TransitionBench.title();
+        if (extra > 1) choices[logs.length + 1] = t("Share last benchmark only", "최근 테스트 결과만 공유");
         new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(t("Export logs", "로그 내보내기"))
             .setItems(choices, (d, i) -> {
+                if (i == logs.length) { ((Launcher)a).benchmark.open(); return; }
+                if (i > logs.length) { benchmark(a); return; }
                 if (i == 0) transfer(a, null, 0, 0);
                 if (i == 1) pick(a, SAVE);
                 if (i == 2) new AlertDialog.Builder(a)
@@ -86,16 +94,27 @@ final class GameLogs {
             }).setNegativeButton(t("Cancel", "취소"), null).show();
     }
 
+    static void benchmark(Activity a) {
+        if (busy.get()) { toast(a, t("Saving diagnostics…", "로그 저장 중입니다.")); return; }
+        new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(t("Benchmark results only", "테스트 결과만 공유"))
+            .setItems(new String[]{t("Share to Google Drive", "Google Drive로 공유"),
+                                  t("Save a text file…", "텍스트 파일로 저장…")}, (d, i) -> {
+                if (i == 0) transfer(a, null, BENCH, 0);
+                else pick(a, BENCH);
+            }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
     private static void pick(Activity a, int request) {
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(LogShareProvider.TYPE).putExtra(Intent.EXTRA_TITLE,
-                    request == LINK ? "Ocarina-Android-latest.txt" : name() + ".txt");
+                    request == LINK ? "Ocarina-Android-latest.txt" : name() + (request == BENCH ? "-benchmark.txt" : ".txt"));
         if (request == LINK) i.addFlags(WRITE | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         try { a.startActivityForResult(i, request); }
         catch (RuntimeException e) { toast(a, t("Could not open the file picker.", "파일 선택기를 열 수 없습니다.")); }
     }
     static boolean result(Activity a, int request, int result, Intent data) {
-        if (request != SAVE && request != LINK) return false;
+        if (request != SAVE && request != LINK && request != BENCH) return false;
         if (result != Activity.RESULT_OK) return true;
         Uri u = data == null ? null : data.getData();
         if (u == null || !"content".equals(u.getScheme())) {
@@ -143,7 +162,7 @@ final class GameLogs {
         catch (IOException e) { f.delete(); throw e; }
         return LogShareProvider.uri(c, f.getName());
     }
-    private static void share(Activity a, Uri u) {
+    private static void share(Activity a, Uri u, int request) {
         Intent send = new Intent(Intent.ACTION_SEND).setType(LogShareProvider.TYPE)
                 .setPackage("com.google.android.apps.docs").putExtra(Intent.EXTRA_STREAM, u).addFlags(READ);
         send.setClipData(ClipData.newRawUri("Ocarina Android", u));
@@ -151,7 +170,7 @@ final class GameLogs {
         catch (RuntimeException unavailable) {
             // The document picker also works without a Drive app or account.
             toast(a, t("Drive unavailable. Choose a save location.", "Drive를 열 수 없어 파일 저장 위치를 선택합니다."));
-            pick(a, SAVE);
+            pick(a, request == BENCH ? BENCH : SAVE);
         }
     }
 
@@ -160,12 +179,14 @@ final class GameLogs {
         Context c = a.getApplicationContext();
         new Thread(() -> {
             ContentResolver r = c.getContentResolver();
-            Uri old = saved(c), staged = null;
+            Uri old = request == BENCH ? null : saved(c), staged = null;
             String message = null;
             boolean granted = false;
             try {
-                byte[] bytes = snapshot(c);
-                if (bytes == null) message = t("No diagnostics yet. Run the game first.", "내보낼 기록이 없습니다. 게임 실행 후 다시 시도하세요.");
+                byte[] bytes = request == BENCH ? TransitionBench.report(c) : snapshot(c);
+                if (bytes == null) message = request == BENCH
+                        ? t("Run the benchmark first.", "먼저 전환 성능 테스트를 실행해 주세요.")
+                        : t("No diagnostics yet. Run the game first.", "내보낼 기록이 없습니다. 게임 실행 후 다시 시도하세요.");
                 else if (u == null) staged = stage(c, bytes);
                 else {
                     if (request == 0 && (!u.equals(old) || !retained(r, u))) throw new IOException("Access expired");
@@ -192,7 +213,7 @@ final class GameLogs {
             final String status = message;
             a.runOnUiThread(() -> {
                 if (a.isDestroyed() || a.isFinishing()) return;
-                if (ready != null) share(a, ready);
+                if (ready != null) share(a, ready, request);
                 else toast(c, status);
             });
         }, "game-log-export").start();

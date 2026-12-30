@@ -173,6 +173,15 @@ target_compile_options(nxloader PRIVATE -O2 -Wall -fvisibility=hidden)
 target_link_libraries(nxloader log android dl)
 target_link_options(nxloader PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
 
+# Explicitly loaded only by the launcher's synthetic transition test.
+# The game and loader keep their independent driver dispatch and layout.
+add_library(transitionbench SHARED transition_bench.c
+  ${DM}/gfx/nvn/nvn_tex.c ${DM}/gfx/tex/nvn_deswizzle.c)
+target_compile_options(transitionbench PRIVATE -O2 -Wall -fsigned-char -fvisibility=hidden)
+target_link_libraries(transitionbench android nativewindow vulkan m)
+target_link_options(transitionbench PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
+add_dependencies(nxloader transitionbench)
+
 # The NPU switch's kernel module, ocn_cdsp_on.ko (dm/android/npu: cdsp_on.c and the Odin 3 kernel's numbers in cdsp_on_kmi.S, from dm/android/tools/kmi.py), built
 # freestanding for the Linux kernel with the NDK's clang and lld. The APK carries it in assets/npu (build_apk.py --npu-module) for the launcher, which loads it as
 # root through AYN's root helper on the player's word (NpuSwitch.java, npu/npu_on.sh)

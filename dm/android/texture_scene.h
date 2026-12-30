@@ -49,6 +49,18 @@ static inline int scene_source(int large, int linear, int virt, int image, int c
     return SCENE_ORDINARY;
 }
 
+// A previously demanded array may stream complete layers into an existing
+// slot. The caller limits slot_bytes by the live backing extent as well.
+// Never cross a layer, a per-window ticket budget or the 8 MiB raw slot.
+static inline size_t scene_stream_span(size_t bytes, uint64_t layer, unsigned depth,
+                                       size_t slot_bytes, size_t budget_bytes) {
+    if (bytes<=(8u<<20) || bytes>(128u<<20) || depth<2 || depth>2048 ||
+        !layer || layer>(8u<<20) || layer*depth!=bytes) return 0;
+    size_t cap=slot_bytes<budget_bytes ? slot_bytes : budget_bytes;
+    if (cap>(8u<<20)) cap=8u<<20;
+    return cap/(size_t)layer*(size_t)layer;
+}
+
 // Partial read-ahead is valid only for an already eligible layered prefix.
 // The normal path still requires every source byte of a single texture.
 static inline size_t scene_file_span(uint64_t remaining, size_t want, size_t bytes, uint64_t layer) {

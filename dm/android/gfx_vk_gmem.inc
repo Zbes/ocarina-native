@@ -272,6 +272,8 @@ static int gm_ahb_fd(AHardwareBuffer *b) {
 // merge. Multi-piece pools prepare the first piece. Once handed to the
 // replay, the same worker may prepare a short tail while the first piece
 // is copied. The tail never delays the frozen pool waiting for the worker.
+// DM_VK_TRANSITION_TEST=1: prepare an eligible final piece before
+// publication of the first. Only the replay ever copies a multi-piece pool.
 // DM_VK_RAW_GMEM_PREP=0 uses synchronous placement throughout.
 #include "merge_prep.h"
 #ifndef MADV_POPULATE_WRITE
@@ -280,6 +282,12 @@ static int gm_ahb_fd(AHardwareBuffer *b) {
 #define GM_PREP_WAIT_NS 1000000000ull
 typedef struct { gm_prep_key key; AHardwareBuffer *ahb; int fd; void *p; uint64_t asked, ns; size_t warm; unsigned retries; } gm_prep_t;
 static gm_prep_t g_prep = {.fd = -1}; static _Atomic int g_prep_st;
+// A single state publishes both buffers. The worker never changes keys.
+// Until GM_READY, cancellation transfers cleanup of both to the worker.
+static gm_prep_t g_prep_tail = {.fd = -1};
+static int g_prep_pair;
+static uint64_t g_pair_asked, g_pair_cancel, g_pair_used;
+static unsigned g_pair_backoff;
 static uint64_t g_prep_kib, g_prep_tails, g_prep_tail_used;
 static pthread_mutex_t g_prep_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_prep_cv = PTHREAD_COND_INITIALIZER;
 static gm_stripes g_prep_copy;
@@ -290,20 +298,45 @@ static unsigned g_prep_retries;
 static int g_prep_backoff, g_prep_split;
 static uint64_t g_prep_used, g_prep_late, g_prep_failed, g_prep_took_ns, g_prep_off_ns;   // merges given a buffer made ahead; made in the frame after GM_PREP_WAIT_NS; not made; the last one's
 static int gm_prep_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_RAW_GMEM_PREP"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_RAW_GMEM_PREP=0: a pool merge makes its AHardwareBuffer in the frame"); } return v; }
+static void gm_prep_drop(gm_prep_t *part) {
+    if (part->p) munmap(part->p, part->key.n);
+    if (part->fd >= 0) close(part->fd);
+    if (part->ahb) AHardwareBuffer_release(part->ahb);
+    part->p = NULL; part->fd = -1; part->ahb = NULL;
+}
 static void gm_prep_release(void) {   // replay with a published result, or worker after cancellation
-    if (g_prep.p) munmap(g_prep.p, g_prep.key.n);
-    if (g_prep.fd >= 0) close(g_prep.fd);
-    if (g_prep.ahb) AHardwareBuffer_release(g_prep.ahb);
-    g_prep.p = NULL; g_prep.fd = -1; g_prep.ahb = NULL; atomic_store(&g_prep_st, GM_EMPTY);
+    gm_prep_drop(&g_prep_tail);
+    gm_prep_drop(&g_prep);
+    atomic_store(&g_prep_st, GM_EMPTY);
 }
 // g_gm_pl held. Retire the slot even if the guest immediately reuses
 // the same pool object, address and length. Never wait for allocation.
 static void gm_prep_discard(uintptr_t owner, uintptr_t lo, size_t total) {
     int st = atomic_load(&g_prep_st);
     if (!st || !gm_same_pool(g_prep.key, owner, lo, total)) return;
-    if (st == GM_BUILDING && gm_cancel_build(&g_prep_st)) return;
+    if (st == GM_BUILDING && gm_cancel_build(&g_prep_st)) {
+        if (g_prep_tail.key.n) ++g_pair_cancel;
+        return;
+    }
     st = atomic_load(&g_prep_st);
     if (st == GM_READY || st == GM_FAILED) gm_prep_release();
+}
+// Only this worker owns the new memory. Check cancellation on both
+// sides of allocation. Neither mapping here points to guest memory.
+static int gm_prep_buffer(gm_prep_t *part) {
+    size_t n = part->key.n;
+    AHardwareBuffer_Desc d = {.width = (uint32_t)n, .height = 1, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_BLOB,
+                              .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER};
+    if (!n || atomic_load(&g_prep_st) != GM_BUILDING ||
+        AHardwareBuffer_allocate(&d, &part->ahb) || !part->ahb ||
+        atomic_load(&g_prep_st) != GM_BUILDING ||
+        (part->fd = gm_ahb_fd(part->ahb)) < 0 || lseek(part->fd, 0, SEEK_END) < (off_t)n) return 0;
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, part->fd, 0);
+    if (p == MAP_FAILED) return 0;
+    part->p = p;
+    if (madvise(p, n, MADV_POPULATE_WRITE))
+        for (size_t o = 0; o < n; o += 4096) ((volatile uint8_t *)p)[o] = 0;
+    return 1;
 }
 static void *gm_prep_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "gm-prep"); { void dm_android_host_thread_cpus(const char *who); dm_android_host_thread_cpus("gm-prep"); }   // its CPUs, not its creator's (plat_android.c: the replay's are the fast cores with DM_FAST_CORES=1)
@@ -329,39 +362,33 @@ static void *gm_prep_thread(void *arg) {
         }
         pthread_mutex_unlock(&g_prep_mu);
         if (st == GM_CANCEL) { gm_prep_release(); continue; }
-        uint64_t t0 = gm_now(); size_t n = g_prep.key.n; int ok = 0; g_prep.ahb = NULL; g_prep.fd = -1; g_prep.p = NULL;
-        g_prep.warm = 0; g_prep.retries = 0;
-        AHardwareBuffer_Desc d = {.width = (uint32_t)n, .height = 1, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_BLOB,
-                                  .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER};
-        if (!AHardwareBuffer_allocate(&d, &g_prep.ahb) && g_prep.ahb && atomic_load(&g_prep_st) == GM_BUILDING &&
-            (g_prep.fd = gm_ahb_fd(g_prep.ahb)) >= 0 && lseek(g_prep.fd, 0, SEEK_END) >= (off_t)n) {
-            void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, g_prep.fd, 0);
-            if (p != MAP_FAILED) {
-                g_prep.p = p; ok = 1;
-                if (madvise(p, n, MADV_POPULATE_WRITE)) for (size_t o = 0; o < n; o += 4096) ((volatile uint8_t *)p)[o] = 0;   // every page now (the copy writes them all)
-                // and the pool's own pages for reading, 2 MiB at a time: a placed piece (a dma-buf mapping) fails the call, and one call over the whole pool stopped at the first
-                // one. A file-backed pool (gfx_vk_fileback.inc) is mostly blocks reserved and never written, each read a new zeroed page of the file's cache: that was most of the
-                // copy's 41-48 ms in the merge. A part that can't be is faulted in by the copy itself, as before
-                // Never touch guest memory after cancellation or during a
-                // remap. For a tail the replay already holds the freeze.
-                for (size_t o = 0; !g_prep.key.offset && o < n;) {
-                    if (pthread_mutex_trylock(&g_gm_pl)) {
-                        if (!gm_warm_retry(atomic_load(&g_prep_st), g_prep.retries)) break;
-                        ++g_prep.retries;
-                        usleep(100);  // worker only, no locks held
-                        continue;
-                    }
-                    int live = atomic_load(&g_prep_st) == GM_BUILDING;
-                    size_t step = n - o < GM_WARM_STEP ? n - o : GM_WARM_STEP;
-                    if (live && !madvise((void *)(g_prep.key.lo + o), step, MADV_POPULATE_READ))
-                        g_prep.warm += step;
-                    pthread_mutex_unlock(&g_gm_pl);
-                    if (!live) break;
-                    o += step;
-                }
+        uint64_t t0 = gm_now();
+        int ok = gm_prep_buffer(&g_prep);
+        // Warm only the first piece in 2 MiB ranges. No guest reads on
+        // cancellation or during a remap. A refused hint falls back to
+        // ordinary faults during replay's copy from the frozen pool.
+        size_t n = g_prep.key.n;
+        for (size_t o = 0; ok && !g_prep.key.offset && o < n;) {
+            if (pthread_mutex_trylock(&g_gm_pl)) {
+                if (!gm_warm_retry(atomic_load(&g_prep_st), g_prep.retries)) break;
+                ++g_prep.retries;
+                usleep(100);  // worker only, no locks held
+                continue;
             }
+            int live = atomic_load(&g_prep_st) == GM_BUILDING;
+            size_t step = n - o < GM_WARM_STEP ? n - o : GM_WARM_STEP;
+            if (live && !madvise((void *)(g_prep.key.lo + o), step, MADV_POPULATE_READ))
+                g_prep.warm += step;
+            pthread_mutex_unlock(&g_gm_pl);
+            if (!live) break;
+            o += step;
         }
         g_prep.ns = gm_now() - t0;
+        if (ok && g_prep_tail.key.n && atomic_load(&g_prep_st) == GM_BUILDING) {
+            uint64_t start = gm_now();
+            if (!gm_prep_buffer(&g_prep_tail)) gm_prep_drop(&g_prep_tail);
+            g_prep_tail.ns = gm_now() - start;
+        }
         if (!gm_publish_build(&g_prep_st, ok)) gm_prep_release();
     }
     return NULL;
@@ -375,10 +402,20 @@ static int gm_prep_start(gm_prep_key k) {
     if (!started) {
         const char *split = getenv("DM_VK_RAW_GMEM_SPLIT");
         g_prep_split = !vk_safe() && (!split || strcmp(split,"0")) && sysconf(_SC_NPROCESSORS_ONLN) >= 4;
+        const char *pair = getenv("DM_VK_TRANSITION_TEST");
+        g_prep_pair = pair && !strcmp(pair,"1") && !vk_safe() && !ram_level();
         pthread_t t; if (pthread_create(&t, NULL, gm_prep_thread, NULL)) { failed = 1; return 0; } pthread_detach(t); started = 1;
     }
     pthread_mutex_lock(&g_prep_mu);
-    g_prep.key = k; g_prep.asked = gm_now();
+    g_prep = (gm_prep_t){.key = k, .fd = -1, .asked = gm_now()};
+    size_t tail = gm_pair_tail(k, g_gm_piece, g_gm_bytes, g_gm_cap, g_mp_level, g_prep_pair);
+    if (tail && g_pair_backoff) { --g_pair_backoff; tail = 0; }
+    g_prep_tail = (gm_prep_t){.fd = -1};
+    if (tail) {
+        g_prep_tail.key = (gm_prep_key){k.owner, k.lo, k.total, k.n, tail};
+        g_prep_tail.asked = g_prep.asked;
+        ++g_pair_asked;
+    }
     atomic_store(&g_prep_st, GM_BUILDING);
     pthread_cond_signal(&g_prep_cv);
     pthread_mutex_unlock(&g_prep_mu);
@@ -393,6 +430,22 @@ static int gm_prep_merge(uintptr_t owner, uintptr_t lo, size_t total) {
     gm_prep_key first = {owner, lo, total, 0, gm_prep_size(total, 0)};
     int st = atomic_load(&g_prep_st);
     if (st == GM_EMPTY) return gm_prep_start(first);
+    // Recheck the reservation while the old pool is still usable. Never
+    // allocate a synchronous replacement alongside a cancelling pair.
+    if (gm_same_pool(g_prep.key, owner, lo, total) && g_prep_tail.key.n) {
+        if (st == GM_CANCEL) return 1;
+        size_t allowed = gm_pair_tail(first, g_gm_piece, g_gm_bytes, g_gm_cap, g_mp_level, g_prep_pair);
+        if (st == GM_BUILDING) {
+            if (allowed && gm_now() - g_prep.asked < GM_PREP_WAIT_NS) return 1;
+            if (allowed) { ++g_prep_late; g_pair_backoff = 4; }
+            gm_prep_discard(owner, lo, total);
+            return 1;
+        }
+        if (st == GM_READY && !allowed && g_prep_tail.p) {
+            gm_prep_drop(&g_prep_tail);
+            ++g_pair_cancel;
+        }
+    }
     if (!gm_same_piece(g_prep.key, first)) {
         gm_prep_discard(owner, lo, total);
         return 0;
@@ -419,11 +472,21 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s, gm_prep_key piece, i
         ++g_prep_used; g_prep_kib += n >> 10; g_prep_tail_used += piece.offset != 0;
         g_prep_warm += g_prep.warm; g_prep_retries += g_prep.retries;
         g_prep_took_ns = g_prep.ns; g_prep_off_ns = gm_now() - g_prep.asked;
-        atomic_store(&g_prep_st, GM_EMPTY);
         size_t next = piece.offset + n;
-        if (next < piece.total) {
-            gm_prep_key tail = {piece.owner, piece.lo, piece.total, next, gm_prep_size(piece.total, next)};
-            if (gm_prep_start(tail)) ++g_prep_tails;
+        size_t allowed = gm_pair_tail(piece, g_gm_piece, g_gm_bytes, g_gm_cap, g_mp_level, g_prep_pair);
+        if (gm_pair_ready(piece, g_prep_tail.key, allowed, GM_READY, g_prep_tail.p != NULL)) {
+            // The first handles are now local. Keep GM_READY for gm_swap's
+            // second iteration. If the first import fails, discard() owns
+            // the remaining handles. No partial multi-piece direct swap.
+            g_prep = g_prep_tail;
+            g_prep_tail = (gm_prep_t){.fd = -1};
+            ++g_prep_tails;
+        } else {
+            gm_prep_release();
+            if (next < piece.total) {
+                gm_prep_key tail = {piece.owner, piece.lo, piece.total, next, gm_prep_size(piece.total, next)};
+                if (gm_prep_start(tail)) ++g_prep_tails;
+            }
         }
         t0 = gm_now();
     } else {

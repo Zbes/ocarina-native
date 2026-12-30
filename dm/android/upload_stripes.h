@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include "../gfx/tex/nvn_deswizzle.h"
+#include "texture_scene.h"
 
 typedef void (*up_bc_decode_fn)(int, const uint8_t *, size_t, uint32_t, uint32_t, uint8_t *, size_t, int);
 typedef struct {
@@ -566,22 +567,13 @@ static inline int up_surface_shape(const nvn_texdesc *d, uint32_t layers, size_t
     return !(total & 3) && !(first & 3) && total - first <= (16u << 20);
 }
 
-// Compact arrays group adjacent layers. Bigger layers get a ticket each.
-// A single 2D chain splits rows. Validate every stride and destination before
-// publishing work. Unsupported layouts retain the existing per-mip path.
-static int up_plan_array(const nvn_texdesc *d, uint32_t layers, size_t storage, size_t total,
-                         int enabled, int extend, up_strip_stats *stats, up_array_plan *out) {
-    int surface = extend && up_surface_shape(d, layers, total);
-    if (!enabled || !nvn_gob_switch2 || !d->width || !d->height || (d->flags & 0x50) ||
-        (!surface && d->levels < 2) || d->levels > UP_MIP_LIMIT)
-        return 0;
-    if (layers == 1) {
-        if (!extend || d->target != 1 || total < UP_CHAIN_MIN || total > UP_CHAIN_MAX) return 0;
-    } else if (!surface && (d->target != 4 || layers < 64 || layers > 2048 || total < 1024 * 1024))
-        return 0;
+// Both the ordinary grouped planner and the contiguous suffix planner
+// require exactly the same NVN geometry and packed destination strides.
+static int up_array_layout(const nvn_texdesc *d, uint32_t layers, size_t storage, size_t total,
+                           size_t layer_limit, up_strip_stats *stats, up_array_plan *out) {
     nvn_texlayout t;
     nvn_tex_layout(d, &t);
-    if (t.layers != layers || !t.layer_size || t.layer_size > (surface ? 8u << 20 : extend ? 1024u << 10 : 128u << 10) ||
+    if (t.layers != layers || !t.layer_size || t.layer_size > layer_limit ||
         t.layer_size * layers != storage || t.size != storage) return 0;
     up_array_plan p = {.levels=d->levels, .layers=layers};
     size_t offset = 0;
@@ -598,6 +590,44 @@ static int up_plan_array(const nvn_texdesc *d, uint32_t layers, size_t storage, 
     if (offset != total) return 0;
     p.src_stride = (size_t)t.layer_size;
     *out = p;
+    return 1;
+}
+
+// Compact arrays group adjacent layers. Bigger layers get a ticket each.
+// A single 2D chain splits rows. Validate every stride and destination before
+// publishing work. Unsupported layouts retain the existing per-mip path.
+static int up_plan_array(const nvn_texdesc *d, uint32_t layers, size_t storage, size_t total,
+                         int enabled, int extend, up_strip_stats *stats, up_array_plan *out) {
+    int surface = extend && up_surface_shape(d, layers, total);
+    if (!enabled || !nvn_gob_switch2 || !d->width || !d->height || (d->flags & 0x50) ||
+        (!surface && d->levels < 2) || d->levels > UP_MIP_LIMIT)
+        return 0;
+    if (layers == 1) {
+        if (!extend || d->target != 1 || total < UP_CHAIN_MIN || total > UP_CHAIN_MAX) return 0;
+    } else if (!surface && (d->target != 4 || layers < 64 || layers > 2048 || total < 1024 * 1024))
+        return 0;
+    return up_array_layout(d,layers,storage,total,
+                           surface ? 8u << 20 : extend ? 1024u << 10 : 128u << 10,stats,out);
+}
+
+// A validated prefix already lives in one contiguous staging allocation.
+// No Vulkan group boundaries are needed for this suffix. Do not loosen
+// up_surface_shape or the normal array heuristic for unprepared uploads.
+static inline int up_plan_stream_suffix(const nvn_texdesc *d, uint32_t layers,
+                                        size_t storage, size_t total, unsigned prepared,
+                                        int enabled, up_strip_stats *stats, up_array_plan *out) {
+    if (!enabled || !nvn_gob_switch2 || !prepared || prepared>=layers ||
+        layers<8 || layers>2048 || d->target!=4 || d->depth!=layers ||
+        !d->levels || d->levels>UP_MIP_LIMIT || d->samples<0 || d->samples>1 ||
+        !d->width || d->width>8192 || !d->height || d->height>8192 || (d->flags&0x50) ||
+        !total || total>storage || total%layers || storage%layers) return 0;
+    size_t layer=storage/layers;
+    if (!layer || scene_stream_span(storage,layer,layers,8u<<20,8u<<20)/layer<prepared) return 0;
+    up_array_plan plan;
+    if (!up_array_layout(d,layers,storage,total,8u<<20,stats,&plan) ||
+        plan.rows[0].row_bytes<64) return 0;
+    plan.prepared_layers=prepared;
+    *out=plan;
     return 1;
 }
 

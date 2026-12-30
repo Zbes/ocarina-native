@@ -125,6 +125,11 @@ public class Launcher extends Activity {
     }
 
     private final AppUpdate updates = new AppUpdate(this);
+    final TransitionBench benchmark = new TransitionBench(this);
+    boolean canBenchmark() {
+        return !launchQueued && !isDestroyed() && !isFinishing() && !prepare.active()
+            && !saves.busy && !driver.busy && !npu.busy && runningGame() == null;
+    }
     String launcherVersion = "";
     private TextView updateAction;
     private boolean compactUpdate;
@@ -150,6 +155,7 @@ public class Launcher extends Activity {
 
 
     @Override protected void onDestroy() {
+        benchmark.cancel();
         updates.cancel();
         super.onDestroy();
     }
@@ -200,6 +206,7 @@ public class Launcher extends Activity {
     // The desktop app's Play (scripts/nxnative_android.py: am start ... --es game <title ID> [--ez play true]): that game's settings, or the game itself
     @Override protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
+        benchmark.cancel();
         setIntent(i);
         quickPending = false;
         if (ACTION_RETURN.equals(i.getAction())) {
@@ -233,6 +240,7 @@ public class Launcher extends Activity {
         updates.foreground();
     }
     @Override protected void onPause() {
+        benchmark.cancel();
         updates.stopProbe();
         super.onPause();
     }
@@ -448,6 +456,9 @@ public class Launcher extends Activity {
             resumeButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { resume(); } }); row.addView(resumeButton);
         }
         if (gs.isEmpty()) {
+            TextView bench = pill(TransitionBench.title(), LIFT, READY);
+            bench.setOnClickListener(v -> benchmark.open());
+            row.addView(bench);
             TextView test = pill(t("Run self-test", "자체 테스트"), LIFT, READY);
             test.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { selftest(); } }); row.addView(test);
         }
@@ -659,6 +670,11 @@ public class Launcher extends Activity {
             s.def = defaults.containsKey("DM_FAST_CORES") ? defaults.get("DM_FAST_CORES") : "0"; settings.add(s);
         }
         settings.add(ramSaverSetting(deviceMemory()));
+        s = new Setting("DM_VK_TRANSITION_TEST", "toggle", "Game",
+            t("Scene transition optimizations (experimental)", "장면 전환 최적화 (실험)"),
+            t("Prepares resources earlier at the cost of temporary memory. Off by default. Restart the game to apply. Run a separate device test from Export logs.",
+              "화면 전환에 필요한 자원을 미리 준비해 일시적으로 메모리를 더 쓸 수 있습니다. 기본은 꺼짐이며 게임을 다시 시작하면 적용됩니다. 기기 테스트는 ‘로그 내보내기’에서 별도로 실행할 수 있습니다."));
+        s.def = "0"; settings.add(s);
         if (AUTOTDP_ROW && AutoTdp.seen == 1) {   // an AYN handheld: its root helper, PServerBinder (AutoTdp.java), lets the game set the CPU and GPU clocks itself while it is in front (autotdp.c);
                                    // looked up at the launcher's start on a thread of its own, the list drawn again when it answers (AutoTdp.lookup)
             s = new Setting("DM_AUTOTDP", "toggle", "Game", t("CPU/GPU AutoTDP for AYN devices", "AYN 기기 CPU·GPU 자동 전력 조절"),
@@ -1024,6 +1040,7 @@ public class Launcher extends Activity {
     void play() { play(false); }
     // desktop: the desktop app's Play started it (it said the first start takes a while before it did), so a first start gets a toast here, not a dialog to tap
     void play(final boolean desktop) {
+        if (benchmark.busy()) return;
         final Game g = game;
         if (launchQueued) return;
         if (returningFromGame() && runningGame() != null) {
@@ -1104,6 +1121,7 @@ public class Launcher extends Activity {
         return false;
     }
     void selftest() {
+        if (benchmark.busy()) return;
         List<String> hosts = hosts(); if (hosts.isEmpty()) { toast(t("This app carries no game host", "게임을 실행할 모듈이 없습니다.")); return; }
         if (gameLeftover()) endGame();
         later(hosts.get(0), true);
@@ -1117,6 +1135,7 @@ public class Launcher extends Activity {
         } }, 600);   // after the old process is gone
     }
     void start(String id, boolean selftest) {
+        if (benchmark.busy()) return;
         app.edit().putString("running", id).apply();
         File dir = PackService.gameDir(this, id), lt = new File(dir, "launcher.txt");   // what this start takes: resumeOrRestart compares later choices with it
         try { if (lt.isFile()) writeText(new File(dir, "launcher.started.txt"), new String(readAll(lt), StandardCharsets.UTF_8)); else new File(dir, "launcher.started.txt").delete(); }

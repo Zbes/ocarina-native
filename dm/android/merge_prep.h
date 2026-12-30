@@ -79,7 +79,27 @@ static inline size_t gm_prep_bytes(size_t total, size_t offset, uint64_t piece,
     return n;
 }
 
-// Publication and cancellation compete for ownership of the one buffer.
+// Prepare exactly two pieces before freezing the pool. Keep the normal
+// tail's conservative allowance for cancellation plus a direct fallback.
+static inline size_t gm_pair_tail(gm_prep_key first, uint64_t piece, uint64_t placed,
+                                  uint64_t cap, int pressure, int enabled) {
+    if (!enabled || !first.owner || first.offset || !first.n || first.n != piece ||
+        first.total <= first.n || first.lo > UINTPTR_MAX - first.total ||
+        gm_prep_bytes(first.total, 0, piece, placed, cap, pressure) != first.n) return 0;
+    return gm_prep_bytes(first.total, first.n, piece, placed, cap, pressure);
+}
+
+// A failed or cancelled second allocation never invalidates the first.
+// Consume the second only after publication of the pair for this owner.
+static inline int gm_pair_ready(gm_prep_key first, gm_prep_key tail,
+                                size_t allowed, int state, int mapped) {
+    return state == GM_READY && mapped && allowed && !first.offset && first.n &&
+           first.total > first.n && allowed == first.total - first.n &&
+           tail.offset == first.n && tail.n == allowed &&
+           gm_same_pool(tail, first.owner, first.lo, first.total);
+}
+
+// Publication and cancellation compete for ownership of the entire slot.
 // Only the worker frees a cancelled build. A published result belongs to
 // the placement thread, including any partial resources on failure.
 static inline int gm_cancel_build(_Atomic int *state) {

@@ -15,8 +15,9 @@
 #endif
 #include "../gfx/tex/nvn_deswizzle.h"
 #include "texture_history.h"
+#include "texture_scene.h"
 
-enum { UA_BASE=6, UA_N=8, UA_EXTRA=6*1024*1024, UA_MAX=8*1024*1024, UA_TTL=120 };
+enum { UA_BASE=6, UA_N=8, UA_STREAM_KEYS=128, UA_EXTRA=6*1024*1024, UA_MAX=8*1024*1024, UA_TTL=120 };
 enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
@@ -28,7 +29,7 @@ typedef struct {
     size_t stride[16];
     int fd;
     _Atomic int cancelled;
-    unsigned rank, boosted;
+    unsigned rank, boosted, streaming;
     uint8_t *data;
 } up_async_slot;
 
@@ -41,6 +42,8 @@ typedef struct {
     unsigned transitions, boosted, boost_hits, guarded, burst_queued, trimmed;
     unsigned unused, throttled, rewarded, reserved, weak_order;
     unsigned allocated_kib, limit_kib, loading;
+    unsigned stream_on, stream_demand, stream_queued, stream_reused;
+    unsigned stream_kib, stream_fallback, stream_deferred;
 } up_async_stats;
 
 typedef struct {
@@ -52,6 +55,11 @@ typedef struct {
     _Atomic unsigned large_reused, prefix_kib, stale_hits, boost_hits;
     int started, stop, dirty, purge, trim;
     unsigned saver;
+    // Fixed, session-local demand hints only. Registration can look these
+    // up before it has a file piece, without grabbing the worker lock.
+    _Atomic uint64_t stream_keys[UA_STREAM_KEYS];
+    _Atomic unsigned stream_demand, stream_reused, stream_kib;
+    uint64_t stream_quiet_until;
     uint64_t id, base, next_probe;
     size_t spent;
     unsigned offers;
@@ -91,12 +99,27 @@ static inline int ua_shape(const nvn_texdesc *d, size_t bytes) {
         (d->pkg_block_h <= 6 || (d->target==4 && d->pkg_block_h<=256 &&
                                  ((d->pkg_block_h-1)&15)<=5));
 }
+static inline uint64_t ua_stream_key(const nvn_texdesc *d, size_t bytes, uint64_t layer) {
+    uint64_t key=up_history_key(d->width,d->height,d->depth,d->format,d->target,d->levels,bytes,layer);
+    key=up_history_mix(key,((uint64_t)(uint32_t)d->flags<<32) | d->stride);
+    key=up_history_mix(key,((uint64_t)(uint32_t)d->samples<<32) | (uint32_t)d->pkg_block_h);
+    return key ? key : 1;
+}
+static inline int ua_stream_seen(const up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t layer) {
+    if (!a->stats.stream_on || bytes<=UA_MAX || d->target!=4) return 0;
+    uint64_t key=ua_stream_key(d,bytes,layer);
+    return atomic_load_explicit(&a->stream_keys[key%UA_STREAM_KEYS],memory_order_relaxed)==key;
+}
 // Match the grouped dispatch families. Never split a layer or pass
 // a partial mip to the deswizzler, even when a single layer is too large.
 static inline size_t ua_span(const up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t layer) {
     size_t max = ua_slot_limit(a,UA_BASE-1);
     if (!layer || layer>max || !d->depth || layer*d->depth!=bytes) return 0;
     if (bytes<=max) return bytes;
+    // Only an actual upload of this layout can extend the cold policy.
+    // A shape hit is permission to try, never permission to skip validation.
+    if (ua_stream_seen(a,d,bytes,layer))
+        return scene_stream_span(bytes,layer,d->depth,max,max);
     if (d->target!=4 || !(d->levels>1 ? (d->depth>=64 && layer<=(1u<<20)) :
         (d->depth>=8 && d->depth<=32 && bytes>(16u<<20) && bytes<=(33u<<20)))) return 0;
     size_t prefix = max/2;
@@ -149,9 +172,20 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         if (stride>(s->span-total)/s->layers) return 0;
         s->stride[l]=stride;
         for (unsigned y=0; y<s->layers; ++y) {
-            if (s->cancelled || a->pressure) return -1;
-            if (nvn_deswizzle_rows(&r,s->data+y*lay.layer_size,s->data+s->capacity+total,
-                                    r.row_bytes,0,r.rows)) return 0;
+            // Let demand cancel a multi-MiB layer between GOB-aligned
+            // stripes. Keep the same base pointer for every row range.
+            unsigned step=r.rows;
+            if (s->streaming && stride>(256u<<10)) {
+                step=((256u<<10)/r.row_bytes)&~7u;
+                if (!step) step=8;
+            }
+            for (unsigned row=0;row<r.rows;) {
+                if (s->cancelled || a->pressure) return -1;
+                unsigned end=r.rows-row>step ? row+step : r.rows;
+                if (nvn_deswizzle_rows(&r,s->data+y*lay.layer_size,s->data+s->capacity+total,
+                                        r.row_bytes,row,end)) return 0;
+                row=end;
+            }
             total+=stride;
         }
     }
@@ -237,6 +271,8 @@ static void *ua_run(void *arg) {
 // Called once from automatic upload initialization, never from texture init.
 static inline int up_async_start(up_async *a, const char *dir, uint64_t id) {
     if (a->started) return 0;
+    const char *mode=getenv("DM_VK_TRANSITION_TEST");
+    a->stats.stream_on=mode && !strcmp(mode,"1");
     a->id = id;
     if (dir && strlen(dir) < sizeof a->dir) strcpy(a->dir,dir);
     if (pthread_create(&a->thread,NULL,ua_run,a)) return 0;
@@ -286,8 +322,17 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
 }
 static inline void up_async_demand(up_async *a, const nvn_texdesc *d, size_t bytes,
                                    uint64_t layer_size, uint64_t frame) {
-    if (!a->ready || a->pressure || !ua_shape(d,bytes) || !layer_size ||
-        pthread_mutex_trylock(&a->mu)) return;
+    if (!a->ready || a->pressure || !ua_shape(d,bytes) || !layer_size) return;
+    int stream=a->stats.stream_on && d->target==4 &&
+        scene_stream_span(bytes,layer_size,d->depth,ua_slot_limit(a,UA_BASE-1),UA_MAX);
+    if (stream) {
+        // Learn even when the worker is busy at the exact upload boundary.
+        uint64_t key=ua_stream_key(d,bytes,layer_size);
+        atomic_store_explicit(&a->stream_keys[key%UA_STREAM_KEYS],key,memory_order_relaxed);
+        atomic_fetch_add_explicit(&a->stream_demand,1,memory_order_relaxed);
+    }
+    if (pthread_mutex_trylock(&a->mu)) return;
+    if (stream) a->stream_quiet_until=frame+2;
     if (up_order_note(&a->order,ua_key(d,bytes,layer_size),frame)) ++a->stats.transitions;
     pthread_mutex_unlock(&a->mu);
 }
@@ -374,6 +419,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     unsigned score=up_history_score(&a->history,key);
     int useful=up_yield_score(&a->yield_table,key)>0;
     int wide=span<bytes;
+    int stream=wide && ua_stream_seen(a,d,bytes,layer_size);
     unsigned boosted=up_order_predict(&a->order,key,frame);
     if (boosted && !wide && !useful && !up_order_confident(&a->order,key,frame)) {
         ++a->stats.weak_order;
@@ -381,6 +427,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     }
     unsigned rank=score>=2 ? 6+score : ua_cold_rank(d,bytes);
     if (wide) rank+=96;
+    if (stream) rank+=32;
     if (useful) rank+=40;
     if (boosted) rank+=12;
     if (registered && rank) rank+=8;
@@ -394,6 +441,11 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     // Small unproven shapes may not occupy the last full-size slot.
     int small=!wide && !useful && score<6 && span<=ua_slot_limit(a,3);
     unsigned best=UA_N, victim=UA_N, guarded=0, reserved=0, recent=0;
+    unsigned extra=a->stats.loading ? 8u : 0;
+    unsigned tickets=12-3*a->saver+extra;
+    size_t budget=(size_t)(12-4*a->saver+extra)<<20;
+    size_t room=a->spent<budget ? budget-a->spent : 0;
+    size_t best_span=0, victim_span=0;
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
@@ -413,22 +465,35 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
         }
         if (state!=UA_FREE && state!=UA_BORROWED && s->key==key &&
             frame>=s->frame && frame-s->frame<16) ++recent;
-        if (span>ua_slot_limit(a,i) || state==UA_WORKING || state==UA_BORROWED) continue;
-        if (small && i==UA_BASE-1) { reserved=1; continue; }
+        if (state==UA_WORKING || state==UA_BORROWED) continue;
+        size_t limit=ua_slot_limit(a,i);
+        size_t fit=stream ? scene_stream_span(bytes,layer_size,d->depth,limit<span ? limit : span,room) : span;
+        if (!fit || fit>limit) continue;
+        if (i==UA_BASE-1 && (small || (a->stats.stream_on && !wide &&
+             span<=ua_slot_limit(a,UA_BASE-2)))) { reserved=1; continue; }
         if (state==UA_FREE || ua_expired(s,frame)) {
-            if (best==UA_N) best=i;
+            if (fit>best_span) { best=i; best_span=fit; }
         } else if (s->rank<rank || (s->rank==rank && frame-s->frame>=16)) {
             // Bursts of unrelated registrations used to evict reads that
             // just finished. Give replay a chance before replacing them.
             if (state==UA_DONE && !useful && !wide &&
                 frame-s->frame < (s->boosted ? 30u : 16u)) { guarded=1; continue; }
-            if (victim==UA_N || s->rank<a->slots[victim].rank ||
-                (s->rank==a->slots[victim].rank && s->frame<a->slots[victim].frame)) victim=i;
+            if (stream && s->span<s->bytes && frame-s->frame<16) continue;
+            if (victim==UA_N || fit>victim_span || (fit==victim_span &&
+                (s->rank<a->slots[victim].rank || (s->rank==a->slots[victim].rank &&
+                 s->frame<a->slots[victim].frame)))) { victim=i; victim_span=fit; }
         }
     }
     if (best==UA_N && victim==UA_N && guarded) ++a->stats.guarded;
     // Always admit duplicate promotions above, without re-reading. Wide
     // prefixes have a separate high priority even on their first encounter.
+    // Leave the foreground upload bandwidth for two presents. Existing
+    // work can still be promoted, and demand-proven jobs remain eligible.
+    if ((!wide && !useful && !boosted && frame<a->stream_quiet_until) ||
+        (stream && (up_yield_defer(&a->yield_table,key,frame) || (!useful && recent>=2)))) {
+        ++a->stats.stream_deferred;
+        goto full;
+    }
     if (!wide && (up_yield_defer(&a->yield_table,key,frame) ||
         (registered && !useful && score<6 && recent>=2))) {
         ++a->stats.throttled;
@@ -436,9 +501,16 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     }
     // Set aside tickets for registration and wide arrays. Unregistered
     // texture probes cannot exhaust the whole window on scene entry.
-    unsigned extra=a->stats.loading ? 8u : 0;
-    unsigned tickets=12-3*a->saver+extra;
-    size_t budget=(size_t)(12-4*a->saver+extra)<<20;
+    if (stream) {
+        if (best==UA_N && victim!=UA_N) { best=victim; best_span=victim_span; }
+        if (!best_span || a->offers>=tickets) {
+            ++a->stats.stream_deferred;
+            if (room<layer_size || a->offers>=tickets) ++a->stats.budget_skip;
+            else ++a->stats.slots_busy;
+            goto full;
+        }
+        span=best_span;
+    }
     if (small) {
         tickets-=2;
         budget-=(4u<<20)>>a->saver;
@@ -475,7 +547,12 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     // slot search. Drain this slot before overwriting its old shape key.
     ua_credit(a,s);
     ua_unused(a,s);
-    if (!wide) up_yield_probe(&a->yield_table,key,frame);
+    if (!wide || stream) up_yield_probe(&a->yield_table,key,frame);
+    s->streaming=stream;
+    if (stream) {
+        ++a->stats.stream_queued;
+        if (span<max) ++a->stats.stream_fallback;
+    }
     if (useful) ++a->stats.rewarded;
     s->key=key;
     if (s->state!=UA_FREE) a->stats.replaced++;
@@ -558,6 +635,10 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             }
             taken=s->layers;
             s->credit=1;
+            if (s->streaming) {
+                atomic_fetch_add(&a->stream_reused,1);
+                atomic_fetch_add(&a->stream_kib,(unsigned)(s->total>>10));
+            }
             if (s->boosted) atomic_fetch_add(&a->boost_hits,1);
             atomic_fetch_add(&a->reused,1);
             atomic_fetch_add(&a->reused_kib,(unsigned)(s->total>>10));
@@ -595,6 +676,9 @@ static inline up_async_stats up_async_read(up_async *a) {
         r.prefix_kib=a->prefix_kib;
         r.stale_hits=a->stale_hits;
         r.boost_hits=a->boost_hits;
+        r.stream_demand=a->stream_demand;
+        r.stream_reused=a->stream_reused;
+        r.stream_kib=a->stream_kib;
         pthread_mutex_unlock(&a->mu);
     }
     return r;

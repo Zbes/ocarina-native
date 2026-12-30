@@ -99,6 +99,63 @@ static void compare_layers(nvn_texdesc d, unsigned level, int parallel) {
     free(src); free(ref); free(got);
 }
 
+// Contiguous staging, including one array that exceeds the two-block
+// surface cap. Change the source after staging the prefix so a redundant
+// decode of any prepared layer is observable even in the tiny mip tails.
+static void compare_stream_suffix(nvn_texdesc d, unsigned prepared) {
+    nvn_texlayout t;
+    nvn_tex_layout(&d,&t);
+    assert(t.layers==d.depth && t.layer_size && prepared<t.layers);
+    size_t n=0;
+    nvn_row_layout rows[UP_MIP_LIMIT];
+    for (unsigned l=0;l<d.levels;++l) {
+        assert(!nvn_prepare_rows(&d,l,0,&rows[l]));
+        n+=(size_t)rows[l].rows*rows[l].row_bytes*t.layers;
+    }
+    up_strip_stats stats={0};
+    up_array_plan p;
+    if (d.levels==1) assert(n>(32u<<20));
+    assert(!up_plan_array(&d,t.layers,t.size,n,1,1,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers,t.size,n,prepared,0,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers,t.size,n,0,1,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers,t.size,n,t.layers,1,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers,t.size,n,t.layers-1,1,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers,t.size-1,n,prepared,1,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers,t.size,n-t.layers,prepared,1,&stats,&p));
+    assert(!up_plan_stream_suffix(&d,t.layers-1,t.size,n,prepared,1,&stats,&p));
+    nvn_texdesc bad=d;
+    bad.flags|=0x10;
+    assert(!up_plan_stream_suffix(&bad,t.layers,t.size,n,prepared,1,&stats,&p));
+    bad=d; bad.width=8193;
+    assert(!up_plan_stream_suffix(&bad,t.layers,t.size,n,prepared,1,&stats,&p));
+    assert(up_plan_stream_suffix(&d,t.layers,t.size,n,prepared,1,&stats,&p));
+    assert(!p.group && p.prepared_layers==prepared && p.src_stride==t.layer_size);
+    uint8_t *src=malloc(t.size), *ref=malloc(n+64), *got=malloc(n+64);
+    assert(src && ref && got);
+    uint32_t seed=63;
+    for (size_t i=0;i<t.size;++i) {
+        seed=seed*1664525u+1013904223u;
+        src[i]=(uint8_t)(seed>>24);
+    }
+    memset(ref,0xcd,n+64);
+    memset(got,0xcd,n+64);
+    size_t off=31;
+    for (unsigned l=0;l<d.levels;++l) {
+        size_t stride=(size_t)rows[l].rows*rows[l].row_bytes;
+        for (unsigned y=0;y<t.layers;++y) {
+            assert(!nvn_deswizzle(&d,l,y,src,ref+off,rows[l].row_bytes));
+            if (y<prepared) memcpy(got+off,ref+off,stride);
+            off+=stride;
+        }
+    }
+    assert(off==n+31);
+    memset(src,0x19,prepared*t.layer_size);
+    assert(up_dispatch_array(&p,src,got+31,n,&stats,NULL)==1);
+    assert(stats.array_jobs==1 && stats.array_bytes==(n/t.layers)*(t.layers-prepared));
+    assert(!memcmp(got,ref,n+64));
+    free(got); free(ref); free(src);
+}
+
 // Every output byte must agree with the mip-major serial path, including
 // the tiny compressed tails and a final group shorter than one ticket.
 static void compare_array(nvn_texdesc d, int exclusive) {
@@ -636,6 +693,9 @@ int main(int argc, char **argv) {
     fail_burst = 0;
     compare_array((nvn_texdesc){4, 0x06, 0, 0, 1775, 1175, 8, 1, 0, 1}, 1);
     puts("PASS: two-slice 2D surfaces, partial last stripe, second helper fallback");
+    compare_stream_suffix((nvn_texdesc){4,0x06,0,0,1800,1380,8,1,0,1},1);
+    compare_stream_suffix((nvn_texdesc){4,0x80,0,0,1365,1365,24,11,0,1},3);
+    puts("PASS: prepared streaming suffix, oversized surface and mip-major byte parity");
     compare_array((nvn_texdesc){1, 0x25, 0, 0, 256, 256, 1, 9, 0}, 1);
     puts("PASS: streamed mip burst admission, existing helper reuse, bounded backoff and exact output");
     test_fault_watch();

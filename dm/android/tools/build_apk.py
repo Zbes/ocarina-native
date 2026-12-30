@@ -67,6 +67,11 @@ def main():
     ap.add_argument('--icon-aspect',type=float,help="width / height of a landscape icon to center on a transparent square (e.g. 500/305 = 1.63934)")
     ap.add_argument('--version-name', help="the app's version, as Android's settings show it (the manifest's version otherwise)")
     a = ap.parse_args()
+    # Keep older / separately staged builds usable. The launcher reports
+    # an unavailable benchmark if a legacy loader directory lacks this DSO.
+    bench = os.path.join(os.path.dirname(a.loader), 'libtransitionbench.so')
+    if os.path.isfile(bench) and not any(os.path.basename(p) == 'libtransitionbench.so' for p in a.lib):
+        a.lib.append(bench)
     for so in a.so:
         n = os.path.basename(so)
         if not (n.startswith('libdmhost_') and n.endswith('.so')): sys.exit(f'--so must be a game host named libdmhost_<title ID>.so: {so}')

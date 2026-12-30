@@ -246,6 +246,11 @@ static void gm_lz_merge(gm_lz *L) {
         gm_prep_discard((uintptr_t)L->pool, L->lo, size);
         L->failed_ns = gm_now(); ++g_lz_overlap; return;
     }
+    // Only published state permits inspecting the worker's mappings.
+    int pair = atomic_load(&g_prep_st) == GM_READY &&
+               gm_same_pool(g_prep.key, (uintptr_t)L->pool, L->lo, size) && g_prep_tail.key.n;
+    int pair_ready = pair && g_prep_tail.p;
+    uint64_t pair_ns = pair ? g_prep_tail.ns : 0;
     uint64_t t0 = gm_now();
     all_wait(); g_gm_waits++;   // the old pieces' last readers (in-place bindings, raw loads) and every pending write done
     uint64_t t1 = gm_now();
@@ -308,12 +313,16 @@ static void gm_lz_merge(gm_lz *L) {
     nvn_dirty_close();
     uintptr_t done = L->lo + (uintptr_t)r * (uintptr_t)g_gm_piece; if (done > L->hi) done = L->hi;
     if (!keep_chunks) for (uint32_t k = 0; k < L->nch; k++) L->st[k] = gm_lz_end(L, k) <= done ? LZ_PLACED : LZ_REFUSED;
+    int pair_used = pair_ready && r == 2 && g_prep_tail_used != ready0;
+    if (pair_used) ++g_pair_used;
     if (t3 - t0 >= 4000000 || size > g_gm_piece) {
         LOG("[perf] pool_merge kib=%llu prep=%d drain_ms=%.3f restore_ms=%.3f place_ms=%.3f copy_ms=%.3f "
             "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f "
             "copy_helper_kib=%llu copy_join_ms=%.3f copy_backoff=%d "
             "direct=%d bypass_kib=%llu warm_kib=%llu warm_retry=%u copy_minflt=%ld copy_majflt=%ld "
-            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f keep_chunks=%d",
+            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f keep_chunks=%d "
+            "pair_enabled=%d pair_ready=%d pair_used=%d pair_worker_ms=%.3f "
+            "pair_asked_total=%llu pair_cancel_total=%llu pair_used_total=%llu",
             (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
             (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6, r,
             (unsigned long long)(g_prep_kib-kib0), (unsigned long long)(g_prep_tails-tails0),
@@ -321,7 +330,9 @@ static void gm_lz_merge(gm_lz *L) {
             (unsigned long long)g_prep_copy_kib, g_prep_join_ns*1e-6, g_prep_backoff,
             direct, (unsigned long long)(direct && r ? old_bytes >> 10 : 0),
             (unsigned long long)(g_prep_warm >> 10), g_prep_retries, g_gp_minflt, g_gp_majflt,
-            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6, keep_chunks);
+            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6, keep_chunks,
+            g_prep_pair, pair_ready, pair_used, pair_ns*1e-6,
+            (unsigned long long)g_pair_asked, (unsigned long long)g_pair_cancel, (unsigned long long)g_pair_used);
     }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
     if (keep_chunks) {

@@ -65,7 +65,17 @@ if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     DM_NVN_EVENT_WAKE=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
 fi
 
+cc "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \
+    dm/android/tests/t_image_ahead.c -o "$tmp/image-ahead"
+timeout 30 "$tmp/image-ahead"
+if [[ ${CHECK_ARM64:-0} == 1 ]]; then
+    aarch64-linux-gnu-gcc "${flags[@]}" -static -I"$tmp/include" dm/android/tests/t_image_ahead.c -o "$tmp/arm-image-ahead"
+    timeout 60 qemu-aarch64 "$tmp/arm-image-ahead"
+fi
 if [[ ${CHECK_VULKAN:-0} == 1 ]]; then
+    cc -std=gnu11 -O2 -pthread -fsigned-char dm/android/transition_bench.c dm/gfx/nvn/nvn_tex.c \
+        dm/gfx/tex/nvn_deswizzle.c -lm -lvulkan -o "$tmp/transition-bench"
+    timeout 90 "$tmp/transition-bench"
     cc "${flags[@]}" dm/android/tests/t_vk_layer_groups.c -lvulkan -o "$tmp/vk-layer-groups"
     timeout 30 "$tmp/vk-layer-groups"
 fi
