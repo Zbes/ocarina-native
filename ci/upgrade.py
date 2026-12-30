@@ -121,8 +121,18 @@ def cached_update_badge():
         run_as=['adb','shell','-T']
         path='/data/user/0/'+pkg+'/shared_prefs/app.xml'
     shell('am','force-stop',pkg)
-    original=sh.check_output([*run_as,'cat',path],timeout=15)
-    prefs=ET.fromstring(original)
+    exist=sh.run([*run_as,'test','-f',path],timeout=15).returncode==0
+    original=sh.check_output([*run_as,'cat',path],timeout=15) if exist else None
+    prefs=ET.fromstring(original) if exist else ET.Element('map')
+    if not exist:
+        print('PASS: no cached update result on first offline launch')
+        sh.run([*run_as,'touch',path],check=True,timeout=15)
+        if path.startswith('/data/'):
+            owner=shell('stat','-c','%u',path.rsplit('/',1)[0])
+            assert owner.isdecimal() and int(owner)>=10000,owner
+            shell('chown',owner+':'+owner,path)
+            shell('chmod','600',path)
+            shell('restorecon',path)
     assert prefs.tag=='map'
     for node in list(prefs):
         if node.get('name') in ('update_version','update_checked','update_installed'):
@@ -147,7 +157,10 @@ def cached_update_badge():
         print('PASS: cached 1.30.2 update appears without tapping download')
     finally:
         shell('am','force-stop',pkg)
-        write(original)
+        if exist:
+            write(original)
+        else:
+            sh.run([*run_as,'rm','-f',path],check=True,timeout=15)
         if path.startswith('/data/'):
             adb('unroot')
             time.sleep(2)
@@ -155,7 +168,7 @@ def cached_update_badge():
         start()
     d=wait('게임 파일 선택','로그 내보내기','업데이트 확인')
     assert not shown(d)
-    print('PASS: original preferences restored and simulated badge cleared')
+    print('PASS: original preference state restored and simulated badge cleared')
 cached_update_badge()
 
 def log_menu():
