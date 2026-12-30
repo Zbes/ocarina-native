@@ -75,17 +75,43 @@ public class LauncherHomeTest {
         check("dynamic".equals(Launcher.nearest(rows, "dynamic")), "keep dynamic");
         check(sizes[1][0].endsWith(ko ? "기본)" : "Original)"), "localized resolution");
         String[] limits = {"0", "60", "40", "30", "24", "20"};
-        check(Launcher.fpsChoices()[1][0].equals(ko ? "제한 해제" : "Unlocked"), "localized frame rate");
-        for (float hz : new float[] {0, 60, 90, 119.88f, 120, 144, 165}) {
+        check(Launcher.fpsChoices(120, 30)[1][0].equals(ko ? "제한 해제" : "Unlocked"), "localized frame rate");
+        for (float hz : new float[] {Float.NaN, Float.POSITIVE_INFINITY, 0, 48, 300})
+            check(java.util.Arrays.equals(Launcher.fpsChoices(hz, 30)[0], limits), "unknown mode fallback");
+        for (float hz : new float[] {59.94f, 60, 89.9f, 90, 119.88f, 120, 120.7f, 144, 165, 240}) {
             Launcher.Setting cap = Launcher.frameRateSetting(hz, "30");
-            check(java.util.Arrays.equals(cap.values, limits), "all frame limits at " + hz);
+            String[] expected = hz < 61 ? new String[] {"0","60","30","20"}
+                              : hz < 91 ? new String[] {"0","45","30","23"}
+                              : hz < 122 ? limits
+                              : hz == 144 ? new String[] {"0","48","36","30","24","21"}
+                              : hz == 165 ? new String[] {"0","55","41","33","30","24","21"}
+                              : new String[] {"0","60","48","40","34","30","27","24","22","20"};
+            check(java.util.Arrays.equals(cap.values, expected), "whole display intervals at " + hz);
             check("30".equals(cap.def) && "30".equals(Launcher.nearest(cap, cap.def)), "keep 30 at " + hz);
             check("30".equals(Launcher.frameRateSetting(hz, null).def), "missing cap defaults to 30");
             check("0".equals(Launcher.frameRateSetting(hz, "0").def), "keep unlocked");
             for (String kept : limits) check(kept.equals(Launcher.nearest(cap, kept)), "preserve " + kept);
-            check(cap.note.contains("Hz") == (hz > 0), "display mode is informational");
+            check(cap.note.contains("Hz") && cap.note.contains(ko ? "자동" : "automatically"), "refresh and auto note");
+            check(Launcher.indexOf(Launcher.frameRateSetting(hz, "37").values, "37") >= 0, "keep custom");
+            check("37".equals(Launcher.nearest(cap, "37")), "keep side-menu value across a mode change");
         }
-        System.out.println("PASS: all limits including 24 and 30 persisted independently of display mode");
+        check("30 → 28.8 FPS".equals(Launcher.fpsLabel(144,30)), "144 Hz effective limit");
+        check("30 → 27.5 FPS".equals(Launcher.fpsLabel(165,30)), "165 Hz effective limit");
+        check("40 → 30 FPS".equals(Launcher.fpsLabel(90,40)), "kept request in a new mode");
+        check("60 FPS".equals(Launcher.fpsLabel(59.94f,60)), "fractional panel tolerance");
+        check(Launcher.fpsHold(90,23) == 4 && Launcher.fpsHold(90,22) == 5, "integer cap encoding");
+        for (int i = 5880; i <= 24050; ++i) {
+            float hz = i / 100f;
+            int prev = 0;
+            for (String request : Launcher.fpsChoices(hz,30)[0]) {
+                int value = Integer.parseInt(request);
+                if (value == 0) continue;
+                int hold = (int)Math.ceil(hz / (value * 1.01));
+                check(hold > prev && value >= 20 && value <= 60, "unique effective limits at " + hz);
+                prev = hold;
+            }
+        }
+        System.out.println("PASS: display-aware FPS choices, preserved requests and effective labels");
         System.out.println("PASS: launcher skip, return, recovery and display settings in " + (ko ? "Korean" : "English"));
     }
 }

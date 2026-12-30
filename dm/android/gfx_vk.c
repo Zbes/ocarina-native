@@ -4722,7 +4722,12 @@ void mtl_present_pace(void) {
         mach_wait_until(wake);
         g_psleep_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         g_psleep_ns = g_psleep_end - now;
-    } else { next = now; g_psleep_ns = 0; }
+    } else {
+        uint64_t r=0;
+        if (locked) front_vsync(&r);
+        next=dp_keep_start(next,now,g_pace_per,r);
+        g_psleep_ns=0;
+    }
     g_tl_pres[tk].pace1 = tl_now();
     g_vs_start = locked ? next : 0;   // where the next frame's work starts: on the grid, or now when late
     next += g_pace_per; slept = clock_gettime_nsec_np(CLOCK_MONOTONIC);

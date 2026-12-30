@@ -509,6 +509,7 @@ public class Launcher extends Activity {
     // file goes: from here on the screen's choice is the one the next start takes (Play writes launcher.txt). Only keys this screen has are taken
     // A choice of numbers whose kept value is not one of them (a render scale from the earlier slider, 0.75) reads as the nearest one
     static String nearest(Setting s, String v) {
+        if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
         if (s.key.equals("DM_LANG")) return s.def;   // the saved language may be absent in a new pack
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
@@ -591,8 +592,8 @@ public class Launcher extends Activity {
               "게임 프레임 사이에 중간 화면을 한 장 생성합니다. 30 FPS 제한과 60Hz 이상을 권장합니다. 입력 지연, 잔상과 전력 소모가 늘 수 있습니다. 사이드 메뉴에서도 바로 바꿀 수 있습니다."));
         s.def = "0"; settings.add(s);
         s = new Setting("DM_VK_FG_ADAPTIVE", "toggle", "Game", t("Prioritize 30 game FPS", "원본 30 FPS 우선"),
-            t("With 2× and the 30 FPS limit, briefly pause interpolation under sustained GPU load. Keep it paused only while game FPS improves enough. Applies at game start.",
-              "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
+            t("When 2× is on and the display allows a 30 FPS limit, pause interpolation under sustained GPU load. Keep it paused only while game FPS improves enough. Applies at game start.",
+              "현재 주사율에서 30 FPS 제한이 적용되고 프레임 생성 2배를 켰을 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
         s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
@@ -883,17 +884,19 @@ public class Launcher extends Activity {
         list.addView(remove.rows(game));
     }
 
-    View row(final Setting s) {
-        final String fk = fixedBy(s); final boolean fixed = fk != null;
-        final String cur = s.key.equals(fk) ? envFile.get(fk) : chosen.get(s.key);
+    View row(final Setting setting) {
+        final String fk = fixedBy(setting); final boolean fixed = fk != null;
+        final String cur = setting.key.equals(fk) ? envFile.get(fk) : chosen.get(setting.key);
+        final boolean fps = "DM_FPS_CAP".equals(setting.key);
+        final Setting s = fps ? frameRateSetting(screenHz(), cur) : setting;
         LinearLayout r = new LinearLayout(this); r.setGravity(Gravity.CENTER_VERTICAL);
         r.setMinimumHeight(px(52)); r.setPadding(0, px(9), 0, px(9));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
         words.addView(text(s.label, 15, TEXT, 500));
         String note = fixed ? t("Set in env.txt  ", "env.txt에서 지정됨  ") + fk + "=" + envFile.get(fk) : s.note;
-        if (note != null) {
-            TextView t = text(note, 12, TEXT2, 400);
-            t.setPadding(0, px(4), px(10), 0); t.setLineSpacing(0, 1.19f); words.addView(t);
+        final TextView detail = note == null ? null : text(note, 12, TEXT2, 400);
+        if (detail != null) {
+            detail.setPadding(0, px(4), px(10), 0); detail.setLineSpacing(0, 1.19f); words.addView(detail);
         }
         // A narrow phone or enlarged text can leave the note only a word wide.
         boolean stack = !s.kind.equals("toggle") &&
@@ -925,10 +928,15 @@ public class Launcher extends Activity {
             v.setCompoundDrawablesRelative(null, null, glyph(new float[] {6, 3, 11, 8, 6, 13}, Parchment.INK, false), null);
             v.setCompoundDrawablePadding(px(6));
             v.setOnClickListener(new View.OnClickListener() { public void onClick(View x) {
+                // Recheck on every open. Keep this dialog's indices paired
+                // with the labels even if Android switches modes mid-pick.
+                final Setting menu = fps ? frameRateSetting(screenHz(), chosen.get(s.key)) : s;
+                int at = Math.max(indexOf(menu.values, chosen.get(s.key)), 0);
+                if (fps) { v.setText(menu.labels[at]); if (detail != null) detail.setText(menu.note); }
                 new AlertDialog.Builder(Launcher.this, android.R.style.Theme_Material_Light_Dialog_Alert)
-                .setTitle(s.label)
-                .setSingleChoiceItems(s.labels, Math.max(indexOf(s.values, chosen.get(s.key)), 0), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int i) {
-                    set(s, s.values[i]); v.setText(s.labels[i]); d.dismiss();
+                .setTitle(menu.label)
+                .setSingleChoiceItems(menu.labels, at, new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int i) {
+                    set(s, menu.values[i]); v.setText(menu.labels[i]); d.dismiss();
                 } }).show();
             } });
             ctl = v;
@@ -1367,28 +1375,75 @@ public class Launcher extends Activity {
     static String pct(float v) { return Math.round(v * 100) + "%"; }
     static float parse(String s, float d) { try { return Float.parseFloat(s); } catch (Exception e) { return d; } }
     static int indexOf(String[] a, String v) { for (int i = 0; i < a.length; i++) if (a[i].equals(v)) return i; return -1; }
-    // The display can change modes between the launcher and gameplay. Never
-    // discard a saved limit or round a profile's 30 fps to 24 on a 144 Hz panel.
-    static final int[] FPS_RATES = {60, 40, 30, 24, 20};
-    static String[][] fpsChoices() {
-        String[] values = new String[FPS_RATES.length + 1], labels = new String[values.length];
-        values[0] = "0"; labels[0] = t("Unlocked", "제한 해제");
-        for (int i = 0; i < FPS_RATES.length; i++) {
-            values[i + 1] = Integer.toString(FPS_RATES[i]);
-            labels[i + 1] = values[i + 1] + " FPS";
+    // Match nvn_fstep_cap_refreshes in nvn_fstep.h, including the tolerance for
+    // panels which run fractionally fast. The game's upper limit is 60 FPS.
+    static boolean knownHz(float hz) { return hz >= 58.8f && hz <= 240.5f; }
+    static int fpsHold(float hz, int cap) {
+        if (!knownHz(hz) || cap <= 0) return 0;
+        return Math.min(Math.round(hz) / 10, (int)Math.ceil(hz / (Math.min(cap, 60) * 1.01)));
+    }
+    static int fpsValue(String value) {
+        if (value != null) try {
+            int n = Integer.parseInt(value);
+            if (n >= 0 && n <= 240) return n;
+        } catch (NumberFormatException ignored) {}
+        return 30;
+    }
+    static String fpsLabel(float hz, int cap) {
+        if (cap == 0) return t("Unlocked", "제한 해제");
+        int hold = fpsHold(hz, cap);
+        if (hold > 0) {
+            double rate = (double)hz / hold;
+            if (Math.abs(rate - cap) > cap * .01) {
+                String actual = Math.abs(rate - Math.round(rate)) < .05 ? Long.toString(Math.round(rate))
+                    : String.format(Locale.ROOT, "%.1f", rate);
+                return cap + " → " + actual + " FPS";
+            }
+        }
+        return cap + " FPS";
+    }
+    static String[][] fpsChoices(float hz, int kept) {
+        // Offer one request per whole display interval count, from 60 down
+        // to about 20 FPS. Keep the 30 choice used by adaptive interpolation
+        // even when its interval is fractional in FPS (e.g. 144 / 5 = 28.8).
+        java.util.SortedSet<Integer> rates = new java.util.TreeSet<>(java.util.Collections.reverseOrder());
+        if (knownHz(hz)) {
+            for (int k = fpsHold(hz, 60); hz / k >= 19.8f; k++) {
+                int cap = Math.min(60, Math.max(20, Math.round(hz / k)));
+                if (fpsHold(hz, cap) > k) cap++;   // rounding down can add a refresh
+                if (k == fpsHold(hz, 30)) cap = 30;
+                if (cap <= 60 && fpsHold(hz, cap) == k) rates.add(cap);
+            }
+        } else {
+            rates.addAll(Arrays.asList(60, 40, 30, 24, 20));
+        }
+        // The game and launcher may have different refresh rates. Never
+        // rewrite the stored request just because the active mode changed.
+        rates.add(30);
+        if (kept > 0 && kept <= 240) rates.add(kept);
+        String[] values = new String[rates.size() + 1], labels = new String[values.length];
+        values[0] = "0"; labels[0] = fpsLabel(hz, 0);
+        int i = 1;
+        for (int cap : rates) {
+            values[i] = Integer.toString(cap);
+            labels[i++] = fpsLabel(hz, cap);
         }
         return new String[][] {values, labels};
     }
+    static String fpsAutoNote() {
+        return t("Unlocked adjusts frame timing automatically.", "제한 해제 시 화면 간격을 자동으로 조절합니다.");
+    }
     static Setting frameRateSetting(float hz, String preset) {
-        String note = t("Game frame limit before frame generation.", "프레임 생성 전의 목표값이에요.");
-        if (hz > 0 && !Float.isInfinite(hz)) {
-            note += String.format(Locale.ROOT, t(" Launcher display %.0f Hz. The game may use a different rate.",
-                " 현재 런처는 %.0fHz로 표시돼요. 게임에서는 달라질 수 있어요."), hz);
+        String note = t("Game FPS before frame generation. ", "프레임 생성 전의 목표값입니다. ") + fpsAutoNote();
+        if (knownHz(hz)) {
+            note += String.format(Locale.ROOT, t(" At %.0f Hz, → shows the effective limit. Game refresh may differ.",
+                " 현재 %.0fHz에서 화살표 뒤가 적용 한도입니다. 게임에서는 주사율이 달라질 수 있습니다."), hz);
         }
         Setting s = new Setting("DM_FPS_CAP", "choice", "Game", t("Frame rate", "프레임 제한"), note);
-        String[][] choices = fpsChoices();
+        int request = fpsValue(preset);
+        String[][] choices = fpsChoices(hz, request);
         s.values = choices[0]; s.labels = choices[1];
-        s.def = indexOf(s.values, preset) >= 0 ? preset : "30";
+        s.def = Integer.toString(request);
         return s;
     }
     float screenHz() {

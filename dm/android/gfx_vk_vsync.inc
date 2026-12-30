@@ -8,6 +8,7 @@
 // copy fit its period less one refresh is shown on that vsync whatever the work took, one refresh later than the earliest it could have been; a later one at the next. At one
 // refresh FIFO already shows a frame each vsync (a schedule there made frames that came a little late miss theirs: 60 fps at 60 Hz showed 91 of 500 twice), and with no
 // whole number the frames fall between vsyncs whatever their times, so neither is touched. A late frame starts the next at once, as before. DM_VK_PRESENT_TIMING=0: as before
+#include "display_pace.h"
 #define VS_AFTER 1000000ull   // ns past the vsync a frame's work starts at
 uint64_t front_vsync(uint64_t *refresh);   // front_android.c: a vsync the swapchain reported and the refresh period, fitted to the vsyncs once it can be (vs_fit; 0 = not known)
 static uint64_t g_vs_start;   // where the frame being replayed started its work on the grid (0 = not locked); the replay thread's
@@ -15,7 +16,9 @@ static int vs_on(void) { static int v = -1; if (v < 0) { const char *e = getenv(
 // A refresh under VS_MIN_R is a variable-rate panel's vsync timeline, not its refresh: the Pixel 9 Pro XL reports 4.17 ms (240 Hz) and shows a frame when it is ready, at
 // least 8.33 ms after the last. Locked to that timeline, Divinity's 30 fps there showed 52 frames off-beat in 496 against 46 in 495 without, and 60 fps (4 "refreshes")
 // was locked too. Such a panel is left as before
-#define VS_MIN_R 8000000ull
+// front_android.c only publishes a vsync for a sub-8ms display if its
+// window callback and Vulkan agree. Avoid unverified fast timelines.
+#define VS_MIN_R DP_GRID_MIN_NS
 static uint64_t vs_k(uint64_t T, uint64_t R) {   // the refreshes a frame spans, when a whole number of 2 or more (else 0)
     if (!R || !T || R < VS_MIN_R) return 0;
     uint64_t k = (T + R / 2) / R, off = T > k * R ? T - k * R : k * R - T;
@@ -29,6 +32,13 @@ static int vs_snap(uint64_t *next, uint64_t T) {
         if (k) LOG("[vk] frames start on the display's vsyncs, %llu refreshes apart (%.3f ms)", (unsigned long long)k, T / 1e6);
         else if (R < VS_MIN_R) LOG("[vk] frames paced on the host's clock: the display reports a vsync every %.3f ms, a variable-rate panel's timeline", R / 1e6);
         else LOG("[vk] frames paced on the host's clock: the period %.3f ms is not 2 or more whole refreshes of %.3f ms", T / 1e6, R / 1e6); }
+    static uint64_t last_refresh, last_period;
+    // Rebase a new rate at the next source boundary. The prior interval
+    // can be much longer, especially after a menu or display switch.
+    int reset = (last_refresh && !dp_same(R,last_refresh)) ||
+                (last_period && (T>last_period ? T-last_period : last_period-T)>last_period/50);
+    last_period=T; last_refresh=R;
+    if (reset) { *next=0; g_vs_start=0; return 0; }
     if (!k || !V || !*next) return 0;
     int64_t m = (int64_t)llround(((double)(int64_t)(*next - VS_AFTER) - (double)(int64_t)V) / (double)R);
     *next = (uint64_t)((int64_t)V + m * (int64_t)R) + VS_AFTER;
@@ -37,7 +47,11 @@ static int vs_snap(uint64_t *next, uint64_t T) {
 // mtl_present, for the frame presented now: when it is to be shown (0 = as soon as drawn)
 static uint64_t vs_show_time(uint64_t T) {
     uint64_t R = 0, V = front_vsync(&R);
-    if (!g_vs_start || !V || !R || !vs_k(T, R)) return 0;
+    static uint64_t last_refresh, last_period;
+    int reset = (last_refresh && !dp_same(R,last_refresh)) ||
+                (last_period && (T>last_period ? T-last_period : last_period-T)>last_period/50);
+    last_refresh=R; last_period=T;
+    if (reset || !g_vs_start || !V || !R || !vs_k(T, R)) return 0;
     uint64_t t = g_vs_start + T, e = t > V ? V + (t - V + R - 1) / R * R : V;   // the first vsync at least the period after the start
     return e - R / 2;
 }

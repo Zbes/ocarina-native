@@ -2329,11 +2329,19 @@ static int fps_unlocked(void) { return dm_fps_state && __atomic_load_n((uint32_t
 #define UL_WIN_MIN 8
 #if DM_ANDROID
 static double fstep_clock_scale(void);
+static int ul_trials_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_FPS_UNLOCK_TRIAL");
+        on = !(e && *e == '0');
+        if (!on) LOG("[nvn] DM_FPS_UNLOCK_TRIAL=0: the unlocked pacer makes no clock trials");
+    }
+    return on;
+}
 #endif
 static double ul_clock_scale(void) {   // the GPU clock over its top clock (0: not known)
 #if DM_ANDROID
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_FPS_UNLOCK_TRIAL"); on = !(e && *e == '0'); if (!on) LOG("[nvn] DM_FPS_UNLOCK_TRIAL=0: the unlocked pacer makes no top-clock trials"); }
-    return on ? fstep_clock_scale() : 0;
+    return ul_trials_enabled() ? fstep_clock_scale() : 0;
 #else
     return 0;
 #endif
@@ -2473,15 +2481,16 @@ static void ul_tick(int c) {
     // recorder's CPU time (stage_cpu_ns); the GPU's
     double pipe = old ? 0 : stage_cpu_ns() / v, cpu = shown - (pw + (old ? ps : blocked)) / v, cost = cpu > gpu ? cpu : gpu;
     if (pipe > cost) cost = pipe;
-    int kmin = ul_kmin(c), kmax = hz / 10, h = atomic_load(&g_ul_h);
+    // Sample the refresh and the cap once. A concurrent mode change must
+    // not mix one display's period with another display's hold count.
+    int kmin = nvn_fstep_cap_refreshes(1e9 / v, c), kmax = hz / 10, h = atomic_load(&g_ul_h);
     if (h < kmin) h = kmin;
-    const int fix = ul_fixed_hold();   // the player's fixed rate (above): none of the rules below move its hold
-    { static int fwas = -1, fhz; if (fix != fwas || (fix && hz != fhz)) {
-        int f = dm_fps_fixed();
+    const int f = dm_fps_fixed(), fix = f ? nvn_fstep_cap_refreshes(1e9 / v, f) : 0;
+    { static int fwas = -1, fhz, fcap; if (fix != fwas || (fix && (hz != fhz || f != fcap))) {
         if (fix) LOG("[nvn] frame rate: fixed at %d fps: each frame held %d refreshes of the %d Hz screen (%.1f fps)%s", f, fix < kmin ? kmin : fix, hz, hz / (double)(fix < kmin ? kmin : fix),
                      fabs(hz / (double)f - fix) > 0.05 ? ": the screen's refresh does not divide by it, so the next whole count, below it" : "");
         else if (fwas > 0) LOG("[nvn] frame rate: unlocked again (the pacer picks the hold)");
-        fwas = fix; fhz = hz; } }
+        fwas = fix; fhz = hz; fcap = f; } }
     // the top-clock trial's state (above): the GPU time scaled to the top clock and the CPU stages' cost of the window's frames; the trial's hold (0: none), the hold before
     // it, its grace frames left, its frames in a row shown later than the old hold would show them; when its hold counts as held; the next trial's earliest time and the wait
     static double gw[30], cw[30], tr_wait = UL_TRIAL_WAIT0_S; static int ngw, tr_h, tr_from, tr_left, tr_bad, tr_log; static uint64_t tr_held_at, tr_next, tr_n, tr_ok, tr_fail;
@@ -2497,6 +2506,26 @@ static void ul_tick(int c) {
     uint64_t dm_guest_cpu_busiest_ns(void);
     const double gbusy = tcpu && !fix ? dm_guest_cpu_busiest_ns() / v : 0;   // (read every frame: its deltas are a frame's; not at a fixed rate, which tries nothing)
     int hmin = atomic_load(&g_ul_hmin), tdp = dm_tdp_wants_frames() || hmin > 0;
+    static int lt_on = -1, lt_pre, lt_h; static double lt_ns; static uint64_t lt_end, lt_n;
+    static uint64_t last_gpu, repeats;
+    static ul_probe probe;
+    int target = 0;
+#if DM_ANDROID
+    static ul_epoch epoch;
+    ul_epoch current = {r, c, f, kmin, fix, !f && dm_movie_hz() != 0, tdp};
+    if (ul_epoch_changed(&epoch, current)) {
+        // All cost windows use refreshes of the previous mode. Drop the
+        // boundary frame and begin the new epoch at its permitted rate.
+        // ul_step handles the game's clock and debt independently.
+        lt_pre = lt_h = 0; lt_ns = 0; lt_end = 0;
+        tr_h = tr_left = tr_bad = 0; tr_next = 0; tr_wait = UL_TRIAL_WAIT0_S;
+        nwin = ngw = late = 0; probe = (ul_probe){0};
+        last_gpu = g_frame; repeats = 0; shown = 0; h = kmin;
+    }
+    if (!fix && ul_trials_enabled()) target = ul_recovery_hold(current);
+#else
+    const ul_epoch current = {0};
+#endif
     if (tr_h && tdp) tr_h = tr_left = 0;   // AutoTDP took over: the trial ends, neither held nor failed
     // A load (a frame on screen a second or more): the GPU idled through it and its clock fell, so the trials before it say nothing of the scene after it. A trial
     // running ends, neither held nor failed, and the wait before the next starts again: a load after failed trials would leave the frames after it at a low clock for
@@ -2507,12 +2536,17 @@ static void ul_tick(int c) {
     }
     // The light stretch (above): its length so far, the hold of the last frame before it (0 after a load: the scene before says nothing of the one after), the hold
     // the stretch's end found and when it came
-    static int lt_on = -1, lt_pre, lt_h; static double lt_ns; static uint64_t lt_end, lt_n;
+    const int new_gpu = completed > last_gpu && gpu > 0;
+    const double fresh = ul_late_sample(cpu, pipe, gpu, completed, &last_gpu);
+    int dedup = 0;
+#if DM_ANDROID
+    dedup = ul_measured(r) && !tdp && c == 60 && !current.movie;
+#endif
     if (lt_on < 0) { const char *e = getenv("DM_FPS_UNLOCK_LIGHT"); lt_on = !(e && *e == '0'); if (!lt_on) LOG("[nvn] DM_FPS_UNLOCK_LIGHT=0: a light stretch's end leaves the trials as they are"); }
-    if (lt_on && shown > 0 && !fix) {
+    if (lt_on && shown > 0 && !fix && !current.movie) {
         if (shown * v >= 1e9) { lt_pre = 0; lt_ns = 0; lt_end = 0; }   // a load
-        else if (gpu > 0 && gpu * 4 < h) lt_ns += shown * v;
-        else if (gpu > 0) {
+        else if (gpu > 0 && (!dedup || new_gpu) && gpu * 4 < h) lt_ns += shown * v;
+        else if (gpu > 0 && (!dedup || new_gpu)) {
             if (lt_ns >= UL_LIGHT_S * 1e9) {
                 lt_n++; lt_end = tnow; lt_h = lt_pre; tr_wait = UL_TRIAL_WAIT0_S; tr_next = 0;
                 if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: a light stretch of %.1f s ended (the GPU under a quarter of hold %d; %d before it): the trials' wait starts again (light stretch %llu)",
@@ -2521,22 +2555,21 @@ static void ul_tick(int c) {
             lt_ns = 0; lt_pre = h;
         }
     }
-    static uint64_t last_gpu;
-#if DM_ANDROID
-    static uint64_t resume_after, repeats;
-#endif
-    const double fresh = ul_late_sample(cpu, pipe, gpu, completed, &last_gpu);
-    double late_cost = cost;
-#if DM_ANDROID
-    if (hz == 120 && !tdp) late_cost = fresh;
-#else
-    (void)fresh;
-#endif
-    if (fix || tdp || c != 60) { lt_end = 0; lt_ns = 0; lt_pre = 0; }
-    if (shown > 0 && !fix) {
-#if DM_ANDROID
+    const double late_cost = dedup ? fresh : cost;
+    if (fix || tdp || c != 60 || current.movie) { lt_end = 0; lt_ns = 0; lt_pre = 0; }
+    const int may_probe = ul_may_probe(target, tr_h, sc, tnow, probe.after);
+    if (shown > 0 && !fix && probe.to) {
+        // Do not mix the shortened interval with the pre-trial window.
+        // Abandon it on overload, missing feedback or a long load.
+        int verdict = ul_probe_tick(&probe, tnow, shown, new_gpu, fresh);
+        if (verdict != UL_WAIT) {
+            h = verdict == UL_KEPT ? probe.to : probe.from;
+            if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: recovery=%s hold=%d elapsed_ms=%.1f",
+                verdict == UL_KEPT ? "kept" : "rollback", h, (tnow-probe.start)*1e-6);
+            probe.to = 0;
+        }
+    } else if (shown > 0 && !fix) {
         if (cost > h + FSTEP_LATE && late_cost <= h + FSTEP_LATE) repeats++;
-#endif
         int wskip = wtime && shown * v >= 1e9;   // a load's frame, or (below) the frame whose lateness stepped the hold: left out of the window, which starts after it
         if (tr_left > 0) {   // the trial's grace: the GPU busy all the time while the governor raises the clock
             tr_bad = shown > tr_from + 1 ? tr_bad + 1 : 0;
@@ -2556,22 +2589,15 @@ static void ul_tick(int c) {
                     if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: trial of hold %d from %d after a light stretch (%d before it): the GPU at %.0f %% of its top clock took %.2f refreshes (trial %llu)",
                                            lt_t, n, lt_h, sc * 100, gpu, (unsigned long long)tr_n);
                 }
-#if DM_ANDROID
-                else if (ul_resume_trial(hz, kmin, lt_h, n, !tdp && !tr_h && c == 60 && lt_on,
-                                         sc, gpu, tnow, lt_end, resume_after) && !dm_movie_hz()) {
-                    const char *mode = getenv("DM_FPS_UNLOCK_TRIAL");
-                    h = n;
-                    if (!mode || *mode != '0') {
-                        // No change to game time accounting. Three consecutive misses
-                        // beyond the former budget still cancel the trial immediately.
-                        tr_from = n; tr_h = h = 4; tr_bad = 0; tr_left = 18; tr_n++;
-                        resume_after = tnow + 15000000000ull;
-                        if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: resume_trial from=%d hold=4 grace=18 stale_misses=%llu", n, (unsigned long long)repeats);
-                    }
+                else if (may_probe && lt_on && new_gpu &&
+                         ul_resume_trial(current, target, lt_h, n, tnow, lt_end)) {
+                    ul_probe_start(&probe, n, target, tnow);
+                    h = target;
+                    if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: resume_trial from=%d hold=%d hz=%d stale_misses=%llu",
+                                           n, h, hz, (unsigned long long)repeats);
                 }
-#endif
                 else h = n;
-                lt_end = 0; late = 0; nwin = ngw = 0; wskip = wtime; }
+                lt_end = 0; late = 0; nwin = ngw = 0; wskip = wtime || probe.to; }
         } else late = 0;
         // The trial's outcome: its hold, or one shorter than the old, held UL_TRIAL_HOLD_S; or at once a hold below its own, to which the window rule went (beaten: the
         // clock rose and the frames fit it), grace or not. A beaten trial lets the next start at the next window, as the clock is still rising: judged only at its
@@ -2590,20 +2616,28 @@ static void ul_tick(int c) {
         }
         if (wskip) nwin = ngw = 0;
         else {
-        if (!nwin) w_at = tnow;
+        if (!nwin) { w_at = tnow; probe.candidates = 0; }
+        if (may_probe && new_gpu && ul_room(target, h, gpu, pipe, gbusy, cpu, shown)) probe.candidates++;
         if (sc > 0 && ngw < 30) { double c = tcpu ? cpu * sc : cpu; if (c < gbusy) c = gbusy; gw[ngw] = gpu * sc; cw[ngw] = c > pipe ? c : pipe; ngw++; }
         win[nwin++] = cost;
         if (nwin == 30 || (wtime && nwin >= UL_WIN_MIN && tnow - w_at >= (uint64_t)(UL_WIN_S * 1e9))) {   // the window's 90th percentile (its 27th of 30): the hold it fits with FSTEP_LATE to spare
             for (int i = 1; i < nwin; i++) for (int j = i; j > 0 && win[j - 1] > win[j]; j--) { double t = win[j]; win[j] = win[j - 1]; win[j - 1] = t; }
             int t = (int)ceil(win[(nwin * 9 + 9) / 10 - 1] + FSTEP_LATE); if (t < kmin) t = kmin;
             if (t < h) h = t;
+            else if (may_probe && tcpu && !ngw && h > target &&
+                     ul_window_ready(nwin, probe.candidates)) {
+                ul_probe_start(&probe, h, h-1, tnow);
+                --h; late = 0;
+                if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: window_trial from=%d hold=%d hz=%d stale_misses=%llu",
+                                       h+1, h, hz, (unsigned long long)repeats);
+            }
             // the hold this window would fit at the GPU's top clock: tried when it is shorter, the clock below the top, and no trial or wait is in the way. A trial past
             // its grace whose frames fit so far is no longer in the way (DM_FPS_UNLOCK_CHAIN): it counts as held and the shorter hold is tried from it. Waiting out its hold
             // (UL_TRIAL_HOLD_S) first kept Kokiri Forest at 30 fps for 19 s after a camera turn (Odin 3, 2026-12-09, the tour): the turn's compiles took the hold to 5,
             // the trial of 4 from 5 held, and every window of its 10 s said hold 3 fit at the top clock (the GPU at 67 % of it, 24 ms a frame at 4), which the next
             // trial took 4 s after it ended
             static int chain = -1; if (chain < 0) { const char *e = getenv("DM_FPS_UNLOCK_CHAIN"); chain = !(e && *e == '0'); if (!chain) LOG("[nvn] DM_FPS_UNLOCK_CHAIN=0: a trial holds its %.0f s before the next is tried, as before", UL_TRIAL_HOLD_S); }
-            if (ngw * 10 >= nwin * 9 && (!tr_h || (chain && !tr_left && h == tr_h)) && !tdp && tnow >= tr_next && sc < 0.97) {
+            if (!current.movie && ngw * 10 >= nwin * 9 && (!tr_h || (chain && !tr_left && h == tr_h)) && !tdp && tnow >= tr_next && sc < 0.97) {
                 qsort(gw, (size_t)ngw, sizeof *gw, dcmp); qsort(cw, (size_t)ngw, sizeof *cw, dcmp);
                 int q = ngw * 9 / 10 - 1, tg = (int)ceil(gw[q] + FSTEP_LATE), tc = (int)ceil(cw[q] + FSTEP_LATE), to = tg > tc ? tg : tc;
                 if (to < kmin) to = kmin;

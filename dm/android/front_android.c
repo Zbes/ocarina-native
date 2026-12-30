@@ -727,6 +727,19 @@ static void sc_follow_window(void) {
 // gfx_vk.c locks the host's pacing grid to the display's vsyncs and gives each frame the time it is to be shown (vkb_frame.show_at; gfx_vk_vsync.inc says why). This side
 // reads the vsyncs from the swapchain: its refresh period (vkGetRefreshCycleDurationGOOGLE) and the vsync the newest shown frame came up at (vkGetPastPresentationTimingGOOGLE),
 // on the main thread before each present, for the replay thread to read (front_vsync); and it presents each frame with its time
+#include "display_pace.h"
+// Android's UI looper publishes just a snapshot. The Vulkan owner samples
+// it between source images, never in the middle of an interpolation pair.
+static _Atomic uint64_t g_display_mode;
+static uint64_t g_display_seen, g_display_retry;
+static unsigned g_display_checks;
+static int g_display_grid;
+static void JNICALL n_window_refresh(JNIEnv *e, jclass c, jint id, jlong ns) {
+    (void)e; (void)c;
+    uint64_t period=dp_valid((uint64_t)ns) ? (uint64_t)ns : 0;
+    uint64_t mode=((uint64_t)(uint32_t)id<<32) | period;
+    atomic_store_explicit(&g_display_mode,mode,memory_order_release);
+}
 static _Atomic uint64_t g_vs_at, g_vs_r;   // a vsync the swapchain reported, and the refresh period: as the swapchain reports it, then as fitted (vs_fit) (CLOCK_MONOTONIC ns; 0 = not known)
 static _Atomic uint64_t g_vs_host;   // the refresh the host's frame pacing counts in once the fit has one (VS_FAST less), else 0: g_vs_r
 uint64_t front_screen_refresh_ns(void) {   // hle_nvn.c ul_tick, present_period: the unlocked frame rate's holds count in these
@@ -770,7 +783,7 @@ static int vs_fit_on(void) {
 static void vs_fit_start(uint64_t rep) { memset(&g_vf, 0, sizeof g_vf); g_vf.rep = rep; g_vf.r = (double)rep; atomic_store(&g_vs_host, 0); }
 static void vs_fit_from(uint64_t a) { g_vf.last = a; g_vf.k = 0; g_vf.ncp = 1; g_vf.cpa[0] = a; g_vf.cpk[0] = 0; }   // count afresh from vsync a (the refresh found so far kept)
 static int vs_fit(uint64_t a) {   // a vsync a frame came up at (the main thread, in order); 1: ask the swapchain again
-    if (!vs_fit_on() || g_vf.rep < 8000000ull || a <= g_vf.last) return 0;
+    if (!g_display_grid || !vs_fit_on() || g_vf.rep < DP_GRID_MIN_NS || a <= g_vf.last) return 0;
     if (!g_vf.last) { vs_fit_from(a); return 0; }
     double d = (double)(a - g_vf.last), n = floor(d / g_vf.r + 0.5), res = d - n * g_vf.r;
     if ((!g_vf.pub && n > 120) || n > 20000) { vs_fit_from(a); return 0; }
@@ -818,19 +831,47 @@ static fg_tracker reports;
 static uint64_t fg_epoch;
 static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
 static int g_fg_trial, g_fg_match, g_fg_credit, g_fg_headroom;
-static void vs_read(void) {   // the main thread, before a present
-    vkb_ctx *c = vkb(); if (!c || !c->has_display_timing) return;
-    if (!g_vs_past) {
+static void fg_display_change(uint64_t now);
+static void vs_prepare(uint64_t now) {
+    vkb_ctx *c = vkb(); if (!c) return;
+    uint64_t mode=atomic_load_explicit(&g_display_mode,memory_order_acquire);
+    uint64_t app=(uint32_t)mode, old_app=(uint32_t)g_display_seen;
+    int moved=(mode>>32)!=(g_display_seen>>32);
+    int changed=moved || !dp_same(app,old_app);
+    int again=g_vs_sc==g_sc;
+    int retry=g_display_retry && now>=g_display_retry;
+    if (again && !changed && !g_vs_again && !retry) return;
+    if (c->has_display_timing && !g_vs_past) {
         g_vs_refresh = (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(g_dev, "vkGetRefreshCycleDurationGOOGLE");
         g_vs_past = (PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(g_dev, "vkGetPastPresentationTimingGOOGLE");
-        if (!g_vs_refresh || !g_vs_past) { c->has_display_timing = 0; LOG("[front] VK_GOOGLE_display_timing has no functions: frames are paced on the host's own clock"); return; }
+        if (!g_vs_refresh || !g_vs_past) { c->has_display_timing=0; LOG("[front] no Vulkan display timing functions, using window period"); }
     }
-    if (g_vs_sc != g_sc || g_vs_again) {   // a new swapchain (window), or the fit asked: its refresh; no vsync known until a frame of it is shown
-        VkRefreshCycleDurationGOOGLE rc = {0}; int again = g_vs_sc == g_sc; g_vs_sc = g_sc; g_vs_again = 0; atomic_store(&g_vs_at, 0);
-        atomic_store(&g_vs_r, g_vs_refresh(g_dev, g_sc, &rc) == VK_SUCCESS ? rc.refreshDuration : 0);
-        int resets = g_vf.resets; vs_fit_start(atomic_load(&g_vs_r)); if (again) g_vf.resets = resets;
-        if (!again || resets <= 3) LOG("[front] the swapchain reports its vsyncs (VK_GOOGLE_display_timing; DM_VK_PRESENT_TIMING=0 turns their use off): the display refreshes every %.3f ms", atomic_load(&g_vs_r) / 1e6);
+    VkRefreshCycleDurationGOOGLE rc={0};
+    uint64_t vk=c->has_display_timing && g_vs_refresh(g_dev,g_sc,&rc)==VK_SUCCESS ? rc.refreshDuration : 0;
+    dp_choice pick=dp_pick(app,vk);
+    if (changed || !again) g_display_checks=0;
+    uint64_t wait=c->has_display_timing ? dp_retry_ns(app,vk,g_display_checks) : 0;
+    if (wait) ++g_display_checks;
+    g_display_retry=wait ? now+wait : 0;
+    g_display_seen=mode;
+    uint64_t old=atomic_load(&g_vs_r);
+    if (again && (moved || !dp_same(old,pick.period) || g_display_grid!=pick.grid)) {
+        fg_display_change(now);
     }
+    g_vs_sc=g_sc; g_vs_again=0;
+    atomic_store(&g_vs_at,0);
+    g_display_grid=pick.grid;
+    int resets=g_vf.resets;
+    vs_fit_start(pick.period);
+    if (again && !changed) g_vf.resets=resets;
+    atomic_store(&g_vs_r,pick.period);
+    if (!again || changed || resets<=3)
+        LOG("[perf] display_mode id=%u app_hz=%.2f vk_hz=%.2f pace_hz=%.2f grid=%d recheck=%u",
+            (unsigned)(mode>>32), app ? 1e9/app : 0.0, vk ? 1e9/vk : 0.0,
+            pick.period ? 1e9/pick.period : 0.0, pick.grid, g_display_checks);
+}
+static void vs_read(void) {   // the main thread, before a present
+    vkb_ctx *c = vkb(); if (!c || !c->has_display_timing || !g_vs_past) return;
     VkPastPresentationTimingGOOGLE past[16]; uint32_t n = 16;
     VkResult r = g_vs_past(g_dev, g_sc, &n, past);
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !n) return;
@@ -854,7 +895,7 @@ static void vs_read(void) {   // the main thread, before a present
         }
         scan.last=at;
     }
-    if (newest) atomic_store_explicit(&g_vs_at, newest, memory_order_relaxed);
+    if (newest && g_display_grid) atomic_store_explicit(&g_vs_at, newest, memory_order_relaxed);
     if (again) g_vs_again = 1;   // asked again before the next present
     // DM_VK_PRESENT_STATS=1: how long each picture was on screen, in refreshes, from the times the swapchain reports, and how many came up more than a refresh after
     // the time asked for; a line every 600 pictures
@@ -943,7 +984,7 @@ static void vs_lq_add(const VkPastPresentationTimingGOOGLE *t, uint64_t R) {   /
     if (++g_lq.fresh >= VS_LQ_EVERY && g_lq.n >= VS_LQ_EVERY) vs_lq_look(R);
 }
 static uint64_t vs_show_at(uint64_t at, uint32_t id) {   // the main thread: the present time a frame is given (its show_at; 0 = as soon as it can), counted
-    if (!at || !vkb()->has_display_timing) return 0;
+    if (!at || !g_display_grid || !vkb()->has_display_timing) return 0;
     uint64_t R = atomic_load_explicit(&g_vs_r, memory_order_relaxed); int lead = (vs_lead_fixed(), atomic_load(&g_vs_lead));
     if (R) at += (uint64_t)lead * R;
     uint64_t now = mono_ns(); int64_t d = (int64_t)(now - at);   // > 0: after it
@@ -1275,7 +1316,8 @@ static void fg_window_down(void) {
     scan=(struct display_samples){0};
     reports=(fg_tracker){0};
     g_vs_sc=VK_NULL_HANDLE;
-    atomic_store(&g_vs_at,0);
+    g_display_retry=0; g_display_grid=0;
+    atomic_store(&g_vs_at,0); atomic_store(&g_vs_r,0); atomic_store(&g_vs_host,0);
 }
 // A retained swapchain can outlive the activity's display mode. Drop
 // its old target and fitting history before replay starts pacing again.
@@ -1294,6 +1336,15 @@ static void fg_relock_display(uint64_t now) {
     memset(&g_lq,0,sizeof g_lq);
     if (vs_lead_fixed()<0) atomic_store(&g_vs_lead,0);
 }
+static void fg_display_change(uint64_t now) {
+    // Keep GPU allocations. An old display's phase, pressure measurements
+    // and interpolation history must not train the new display.
+    fg_relock_display(now);
+    fg_state.load=(fg_load){0};
+    fg_state.spacing_mid=fg_state.mid_done=0;
+    reports=(fg_tracker){0};
+    scan=(struct display_samples){.since=now};
+}
 static int fg_begin(vkb_frame *fr) {
     if (!(atomic_load(&g_fg_active)&1u) || atomic_load(&g_bg)) return 0;
     uint32_t w=(uint32_t)fr->crop[2], h=(uint32_t)fr->crop[3];
@@ -1305,9 +1356,10 @@ static int fg_begin(vkb_frame *fr) {
     if (!fg_state.start) fg_state.start=now;
     fg_state.source++;
     uint64_t refresh=atomic_load(&g_vs_r);
+    int dm_fps_fixed(void);
     int credit=0;
     if (g_fg_adaptive) {
-        int dm_fps_fixed(void), dm_fps_unlock_on(void);
+        int dm_fps_unlock_on(void);
         double vk_hud_gpu_ms(void);
         fg_load *l=&fg_state.load;
         int was=l->hold;
@@ -1329,8 +1381,8 @@ static int fg_begin(vkb_frame *fr) {
     // must not disable interpolation indefinitely.
     if (fg_epoch && vkb()->has_display_timing && !reports.latest &&
         now>=fg_epoch && now-fg_epoch<100000000ull) return 0;
-    fg_state.half=fg_timed_interval(&reports,&fg_state.clock,fr->n,now,fr->show_at,refresh,
-                                    fg_state.grid.refresh,credit);
+    fg_state.half=fg_source_interval(&reports,&fg_state.clock,fr->n,now,fr->show_at,refresh,
+                                     fg_state.grid.refresh,credit,dm_fps_fixed());
     if (!fg_state.half) { fg.valid=0; return 0; }
     if (fr->fmt!=fg.fmt || w!=fg.w || h!=fg.h) {
         // Avoid rebuilding the pipelines for one-off changes in the visible area.
@@ -1626,6 +1678,11 @@ static int frame_draw(void) {
         fr.crop[0]=fr.crop[1]=0; fr.crop[2]=(int)fr.w; fr.crop[3]=(int)fr.h;
         fg.valid=0;
     }
+    if (!extra) {
+        vs_prepare(acquired);
+        // A queued image can carry an absolute target for the previous mode.
+        if (fg_epoch==acquired || !g_display_grid) fr.show_at=0;
+    }
     // Drain pending notifications before treating the clock as stale.
     // Never invalidate a pair between its midpoint and original.
     if (!extra && g_fg_relock && (atomic_load(&g_fg_active)&1u) &&
@@ -1684,7 +1741,7 @@ static int frame_draw(void) {
     int train_slack=extra && g_fg_slack && reports.wake_at && !fg_state.refused;
     uint64_t display_target=fr.show_at;
     int preroll=0;
-    if (generated && vkb()->has_display_timing) {
+    if (generated && g_display_grid && vkb()->has_display_timing) {
         int dm_fps_fixed(void);
         uint64_t requested=fr.show_at;
         uint64_t now=mono_ns();
@@ -1711,7 +1768,7 @@ static int frame_draw(void) {
             reports.mid_start=now;
             display_target=fr.show_at;
         } else display_target=fg_phase_mid(&reports,g_vs_id,fr.show_at,now,fg_state.grid.refresh);
-    } else if (extra && vkb()->has_display_timing) {
+    } else if (extra && g_display_grid && vkb()->has_display_timing) {
         uint64_t requested=fr.show_at;
         uint64_t prepared=mono_ns();
         fr.show_at=fg_grid_real(&fg_state.grid,requested,prepared);
@@ -1978,6 +2035,7 @@ static void gamepad_start(void) {
         {"nativeGpuMs", "()F", (void *)n_gpu_ms}, {"nativeNpu", "([F)I", (void *)n_npu}, {"nativePrewarm", "()J", (void *)n_prewarm},
         {"nativeSide", "(Z)V", (void *)n_side}, {"nativeUpscaler", "(I)I", (void *)n_upscaler}, {"nativeUpscalerInfo", "([I)V", (void *)n_upscaler_info},
         {"nativeAntialias", "(I)I", (void *)n_antialias}, {"nativeFrameRate", "(I)I", (void *)n_frame_rate}, {"nativeRefreshHz", "()F", (void *)n_refresh_hz},
+        {"nativeWindowRefresh", "(IJ)V", (void *)n_window_refresh},
         {"nativeLive", "(II)I", (void *)n_live}, {"nativePrepTap", "(FF)Z", (void *)n_prep_tap}};
     if ((*e)->RegisterNatives(e, c, nm, sizeof nm / sizeof *nm)) { (*e)->ExceptionClear(e); LOG("[RED] Gamepad natives not registered"); return; }
     g_gp = (*e)->NewGlobalRef(e, c);

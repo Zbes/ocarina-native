@@ -655,7 +655,121 @@ static void check_preroll(void) {
     puts("PASS: 6000 30/120 source wakes, unchanged real targets, wrap, stale feedback and no-gain rollback");
 }
 
+// Different panels can expose an identical source period with a different
+// number of scanouts. Only a true four-slot pair trains the 3/1 controller.
+static void check_refresh_modes(void) {
+    const uint64_t t=1000000000;
+    static const struct { unsigned hz,cap,slots; } modes[] = {
+        {60,30,2}, {60,40,2}, {72,24,3}, {90,30,3}, {90,23,4},
+        {96,24,4}, {100,25,4}, {120,30,4}, {120,40,3}, {120,24,5}, {120,20,6},
+        {144,36,4}, {144,30,5}, {144,24,6}, {165,41,4}, {165,33,5},
+        {165,28,6}, {165,21,8}
+    };
+    for (unsigned j=0;j<sizeof modes/sizeof modes[0];j++) {
+        unsigned cap=modes[j].cap, k=modes[j].slots;
+        uint64_t r=(1000000000ull+modes[j].hz/2)/modes[j].hz, period=k*r;
+        assert(fg_source_slots(cap,r)==k);
+        fg_tracker h={0};
+        fg_clock c={0};
+        fg_grid g={0};
+        for (unsigned i=0;i<300;i++) {
+            uint64_t now=t+i*period, at=now+r+(i%2 ? 4000 : 0);
+            uint64_t half=fg_source_interval(&h,&c,i+1,now,at,r,g.refresh,1,cap);
+            if (i<2) { assert(!half); continue; }
+            // A 4 us jitter should disappear on even holds only. Odd holds
+            // retain the existing generic timer instead of claiming 2/2.
+            if (k&1u) assert(half==(i%2 ? period+4000 : period-4000)/2);
+            else assert(half==period/2);
+            uint64_t mid=fg_grid_mid(&g,at,now,r,half,cap);
+            assert(mid==at && g.refresh==(k==4 ? r : 0));
+            fg_slot slot=fg_plan(now,mid,half);
+            assert(slot.target==mid+half && slot.acquire==now);
+            assert(fg_grid_real(&g,slot.target,mid+r/2)==slot.target);
+            if (k==4) {
+                uint64_t wake=fg_preroll_wake(at,now,period,r,now+55000000);
+                assert(wake<at && at-wake<=3000000 && at-wake<=3*r/8);
+                assert(fg_preroll_wake(at,now,period,r,now)==at);
+            }
+        }
+        assert(h.count.relocks==0 && !h.count.clock_credit);
+    }
+    assert(!fg_source_slots(0,8333333) && !fg_source_slots(30,0));
+    assert(!fg_source_slots(30,UINT64_MAX) && !fg_source_slots(240,4000000));
+    assert(fg_source_slots(30,8282000)==4); // 120.74 Hz
+    assert(fg_source_slots(22,11111111)==5);
+    // A valid mode switch and an in-place cap change each require fresh
+    // contiguous frames. A fitted-clock nudge must not reset the stream.
+    const uint64_t r1=8333333,r2=6944444;
+    fg_tracker h={0};
+    fg_clock c={0};
+    uint64_t at=t;
+    for (unsigned i=1;i<=12;i++) {
+        uint64_t r=i<=3 ? r1 : i<=6 ? r2 : r2+500;
+        int cap=i<=3 ? 30 : i<=9 ? 36 : 24;
+        uint64_t period=(i<=9 ? 4 : 6)*r;
+        at+=period;
+        if (i==4 || i==10) {
+            h.early.start=t;
+            h.phase_bias=2;
+            h.credit_due=i;
+            fg_track_submit(&h,20,FG_MID,t);
+        }
+        uint64_t half=fg_source_interval(&h,&c,i,at,at,r,r1,0,cap);
+        assert(half==((i==3 || (i>=6 && i<=9) || i==12) ? period/2 : 0));
+        if (i==4 || i==10) {
+            assert(!h.phase_bias && !h.early.start && !h.credit_due && !h.slot[20].used);
+            fg_track_report(&h,20,t,r1);
+        }
+    }
+    assert(h.count.relocks==2 && h.count.unknown==2);
+    // Do not quantize trajectories in unlocked mode or at unknown rates.
+    for (unsigned j=0;j<2;j++) {
+        uint64_t r=j ? r1 : 0;
+        h=(fg_tracker){0}; c=(fg_clock){0};
+        for (unsigned i=0;i<4;i++) {
+            at+=33111111;
+            uint64_t half=fg_source_interval(&h,&c,1+i,at,at,r,0,0,j ? 0 : 30);
+            assert(half==(i>=2 ? 33111111/2 : 0));
+        }
+    }
+    puts("PASS: 60/72/90/96/100/120/144/165 Hz frame generation, odd holds and live mode changes");
+}
+
+static void check_refresh_train(void) {
+    const uint64_t t=1000000000;
+    uint64_t periods[]={11111111,8333333,6944444,6060606};
+    for (unsigned j=0;j<sizeof periods/sizeof periods[0];j++) {
+        uint64_t r=periods[j];
+        fg_tracker h={.phase_on=1};
+        fg_track_submit(&h,0,FG_REAL,t-r/2);
+        fg_track_report(&h,0,t,r);
+        for (unsigned i=0;i<12;i++) {
+            unsigned id=1+i*2;
+            uint64_t start=t+i*4*r, mid=start+2*r-r/2, real=mid+2*r;
+            fg_track_submit(&h,id,FG_MID,mid);
+            fg_track_submit(&h,id+1,FG_REAL,real);
+            fg_real_times(&h,id+1,real,mid,mid,mid,mid,r,1);
+            fg_track_report(&h,id,start+(i<4 ? 3 : 2)*r,r);
+            fg_track_report(&h,id+1,start+4*r,r);
+        }
+        assert(h.count.phase_31==4 && h.count.phase_22==4 && h.count.tight_pairs==4);
+        // No phase correction for an interleaved non-four-slot pair even
+        // if the ready times happen to mimic a 3/1 display sequence.
+        uint64_t a=t+48*r;
+        fg_track_submit(&h,25,FG_MID,a+r);
+        fg_track_submit(&h,26,FG_REAL,a+5*r/2);
+        fg_real_times(&h,26,a+5*r/2,a,a,a,a,r,1);
+        fg_track_report(&h,25,a+3*r,r);
+        fg_track_report(&h,26,a+4*r,r);
+        fg_track_pair(&h,33);
+        assert(h.count.phase_31==4 && !h.phase_bias);
+    }
+    puts("PASS: four-slot learning across 90/120/144/165 Hz with uneven-ratio rejection");
+}
+
 int main(void) {
+    check_refresh_modes();
+    check_refresh_train();
     check_preroll();
     check_sparse_mid();
     check_mid_headroom();

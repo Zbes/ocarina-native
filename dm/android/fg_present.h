@@ -1,5 +1,5 @@
 // Window-thread presentation policy. Times are CLOCK_MONOTONIC nanoseconds.
-// Keep the existing unscheduled and other-refresh paths in fg_clock.h.
+// Preserve the measured fallback when the display cadence is unknown.
 #pragma once
 #include <stdint.h>
 #include "fg_clock.h"
@@ -8,11 +8,26 @@ typedef struct {
     uint64_t last_real, refresh;
 } fg_grid;
 
+// Mirror nvn_fstep_cap_refreshes in integer nanoseconds, including the
+// 1% slack for a panel slightly faster than its nominal refresh. A label
+// such as 41 on a 165 Hz screen is a four-refresh hold (41.25 FPS).
+static inline unsigned fg_source_slots(int cap, uint64_t r) {
+    if (cap < 1 || cap > 60 || r < 4000000 || r > 17000000) return 0;
+    uint64_t d = r * (unsigned)cap * 101u;
+    return (unsigned)((100000000000ull + d - 1) / d);
+}
+
+// The 3/1 and 2/2 controllers require four display periods per source.
+// Keep their operation within the 24-56 ms source window in fg_interval.
+// An occasional missed or recovered refresh is still a valid sample.
+static inline int fg_four_period(uint64_t r) {
+    return r >= 6000000 && r <= 14000000;
+}
+static inline int fg_four_sample(uint64_t r, uint64_t half) {
+    return fg_four_period(r) && half >= (3*r - r/8)/2 && half <= (5*r + r/8)/2;
+}
 static inline int fg_grid_eligible(int cap, uint64_t r, uint64_t half) {
-    // Four display periods per source. A single missed or recovered
-    // refresh changes the measured interval to three or five periods.
-    return cap == 30 && r >= 8150000 && r <= 8500000 &&
-           half >= (3*r - r/8)/2 && half <= (5*r + r/8)/2;
+    return fg_source_slots(cap,r) == 4 && fg_four_sample(r,half);
 }
 
 // show_at is half a refresh before a latch. Keep that phase when a
@@ -108,7 +123,8 @@ typedef struct {
 typedef struct {
     fg_present_record slot[FG_RECORDS];
     fg_counts count;
-    uint64_t latest;
+    uint64_t latest, source_refresh;
+    int source_cap;
     unsigned pairs, suspect, guarded, quiet, idle;
     unsigned tight, spacing, clean;
     uint64_t margin_ns, wake_at;
@@ -138,7 +154,7 @@ static inline uint64_t fg_timed_interval(fg_tracker *t, fg_clock *c, uint64_t n,
     if (!half || (t->credit_due != n+1 && t->credit_due != n)) t->credit_due = 0;
     if (half || !recover || c->stable || prev.stable != 2 || !prev.at ||
         !prev.desired || target <= prev.desired || n != prev.n+1 || now <= prev.at ||
-        !fg_grid_eligible(30,r,prev.period/2) || previous_r+r/64 < r || previous_r > r+r/64 ||
+        !fg_four_sample(r,prev.period/2) || previous_r+r/64 < r || previous_r > r+r/64 ||
         t->guarded || t->suspect || !t->latest || t->latest > now || now-t->latest > 16*r)
         return half;
     uint64_t dt = now-prev.at, grid = target-prev.desired;
@@ -149,6 +165,31 @@ static inline uint64_t fg_timed_interval(fg_tracker *t, fg_clock *c, uint64_t n,
         t->credit_due = n+2;
     }
     return 0;
+}
+
+// Keep the original clock's host-side continuity and high-rate checks.
+// A display mode or cap switch invalidates both the old pair and its
+// delayed feedback. Skip the first source even if both periods look valid.
+// For an even hold, fit sub-slot noise only. Odd holds use the measured
+// interval, because no whole number of refreshes can split one in half.
+static inline void fg_relock(fg_tracker *t);
+static inline uint64_t fg_source_interval(fg_tracker *t, fg_clock *c, uint64_t n,
+                                           uint64_t now, uint64_t target, uint64_t r,
+                                           uint64_t previous_r, int recover, int cap) {
+    unsigned slots = fg_source_slots(cap,r);
+    uint64_t was = t->source_refresh;
+    if (c->at && (t->source_cap != cap || (r > was ? r-was : was-r) > r/64 ||
+                  slots != fg_source_slots(cap,was))) {
+        *c = (fg_clock){0};
+        fg_relock(t);
+    }
+    t->source_refresh = r;
+    t->source_cap = cap;
+    uint64_t half = fg_timed_interval(t,c,n,now,target,r,previous_r,recover && slots == 4);
+    if (!half || slots < 2 || (slots & 1)) return half;
+    uint64_t fit = (slots/2) * r;
+    if (fit < 12000000 || fit > 28000000) return half;
+    return half >= fit-r/8 && half <= fit+r/8 ? fit : half;
 }
 
 // The existing scanout stream skips repeated or out-of-order timestamps.
@@ -169,7 +210,7 @@ static inline uint64_t fg_mid_clock(const fg_present_record *m) {
 // Use the actual slack after vkQueueSubmit, including any queue contention.
 static inline int fg_tight_late(const fg_present_record *m, const fg_present_record *p) {
     uint64_t r = p->refresh;
-    return p->train && r >= 8150000 && r <= 8500000 && m->seen &&
+    return p->train && fg_four_period(r) && m->seen &&
            p->target == p->original && p->original == fg_mid_clock(m)+2*r &&
            p->actual >= p->queued && p->actual > p->target+r &&
            p->actual >= m->actual+3*r/2 && p->queued+5*r/8 >= p->original;
@@ -248,11 +289,15 @@ static inline void fg_trial_score(fg_tracker *t, const fg_present_record *m,
 // existing sleep, never spin or create debt after a missed deadline.
 static inline uint64_t fg_preroll_wake(uint64_t next, uint64_t now, uint64_t period,
                                         uint64_t refresh, uint64_t until) {
-    if (refresh < 8150000 || refresh > 8500000 || now >= until ||
+    if (!fg_four_period(refresh) || now >= until ||
         until-now > 55000000 || period < 4*refresh-refresh/8 ||
         period > 4*refresh+refresh/8 || next <= now ||
-        next-now < 3500000 || next-now > period+refresh/2) return next;
-    return next-3000000;
+        next-now > period+refresh/2) return next;
+    // Reserve at least 0.5 ms of idle time. Faster panels borrow at
+    // most 3/8 of a display period, never more than 3 ms in total.
+    uint64_t early = 3*refresh/8;
+    if (early > 3000000) early = 3000000;
+    return next-now >= early+500000 ? next-early : next;
 }
 
 static inline void fg_preroll_stop(fg_tracker *t, uint64_t until) {
@@ -305,7 +350,7 @@ static inline void fg_preroll_score(fg_tracker *t, const fg_present_record *m,
 }
 
 static inline uint64_t fg_preroll_request(fg_tracker *t, uint64_t now, uint64_t r) {
-    if (!fg_preroll_allowed(t) || r < 8150000 || r > 8500000 ||
+    if (!fg_preroll_allowed(t) || !fg_four_period(r) ||
         !t->latest || t->latest > now || now-t->latest > 16*r) {
         fg_preroll_stop(t,t->early.until);
         return 0;
@@ -325,14 +370,16 @@ enum { FG_PATTERN_31_22_31 = (1u << 4) | (2u << 2) | 1u };
 
 // A histogram loses the ordering of a short and a long scanout. Match
 // the *previous original*, midpoint and original by consecutive IDs.
-// Ignore holes, delayed feedback across a stall, and non-120 Hz windows.
+// Ignore holes, delayed feedback across a stall and other source ratios.
 // A signed two-sample filter prevents a single jittery pair changing pace.
 static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
                                   const fg_present_record *p) {
     const fg_present_record *a = &t->slot[(m->id-1u) % FG_RECORDS];
     uint64_t r = p->refresh;
     int vote = 0;
-    if (r < 8150000 || r > 8500000 || !m->seen || !a->seen ||
+    if (!fg_four_period(r) || !m->seen || !a->seen ||
+        p->original != fg_mid_clock(m)+2*r ||
+        (a->refresh && (a->refresh > r ? a->refresh-r : r-a->refresh) > r/64) ||
         a->kind != FG_REAL || a->id != m->id-1u || !a->target ||
         a->actual >= m->actual || m->actual >= p->actual ||
         p->actual-a->actual > 6*r) {
@@ -395,7 +442,7 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
     int sparse = t->phase_bias == 1 && t->phase_history == FG_PATTERN_31_22_31 &&
                  id == t->phase_id+10u && t->headroom_on && t->mid_start;
     if (!t->phase_on || (t->phase_bias != 2 && !sparse) || t->guarded || t->suspect ||
-        r < 8150000 || r > 8500000 || !t->latest || t->latest > now ||
+        !fg_four_period(r) || !t->latest || t->latest > now ||
         now-t->latest > 16*r) return mid;
     const fg_present_record *a = &t->slot[(id-1u) % FG_RECORDS];
     uint64_t gap = mid > a->target ? mid-a->target : 0;
@@ -495,10 +542,10 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
         ++t->suspect;
         t->reserve_ns = 0;
     } else if (r->target > fg_mid_clock(m) && r->actual > m->actual && m->actual > fg_mid_clock(m)) {
-        // On a timed 30/120 pair, a late midpoint shown for one refresh
+        // On a four-slot pair, a late midpoint shown for one refresh
         // gives warning before a whole midpoint report goes missing.
         uint64_t half = r->target - fg_mid_clock(m);
-        if (half >= 16300000 && half <= 17000000 &&
+        if (fg_four_period(r->refresh) && half == 2*r->refresh &&
             m->actual - fg_mid_clock(m) > half/2 && r->actual - m->actual < 3*half/4) {
             ++t->tight;
             ++t->count.tight_pairs;
@@ -529,12 +576,12 @@ static inline void fg_track_pair(fg_tracker *t, uint32_t id) {
     t->pairs = t->suspect = 0;
 }
 
-// For a timed 30/120 pair only, leave the midpoint in the compositor
+// For a four-slot pair only, leave the midpoint in the compositor
 // until its target or one refresh at most. Wake via the existing looper.
 // The real image keeps its original deadline, with no cumulative debt.
 static inline uint64_t fg_guard_acquire(fg_tracker *t, uint64_t now,
                                          uint64_t mid, uint64_t r) {
-    if (!t->guarded || r < 8150000 || r > 8500000 || mid <= now) return now;
+    if (!t->guarded || !fg_four_period(r) || mid <= now) return now;
     ++t->count.deferred;
     return mid-now > r ? now+r : mid;
 }
@@ -578,7 +625,7 @@ static inline uint64_t fg_space_real(fg_tracker *t, uint64_t acquire, uint64_t d
     t->wake_at = 0;
     uint64_t start = t->mid_start;
     t->mid_start = 0;
-    if (!mid || !done || done > now || r < 8150000 || r > 8500000 ||
+    if (!mid || !done || done > now || !fg_four_period(r) ||
         target <= mid || target-mid != 2*r) return acquire;
     // Reuse the existing completion timestamp. Follow queue/GPU pressure
     // immediately and relax over a few frames after an isolated slow pair.
@@ -704,6 +751,7 @@ static inline void fg_track_report(fg_tracker *t, uint32_t id, uint64_t actual, 
     if (!actual) { ++t->count.zero; return; }
     p->seen = 1;
     p->actual = actual;
+    if (!p->refresh) p->refresh = r;
     if (p->pending) ++t->count.mid_returned;
     ++t->count.seen[p->kind];
     if (p->queued && actual >= p->queued) {

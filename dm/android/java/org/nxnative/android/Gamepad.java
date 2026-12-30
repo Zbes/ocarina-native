@@ -391,6 +391,7 @@ public final class Gamepad extends View {
 
     // ---- The in-game menu (GameMenu.java): front_android.c's MK_SIDE (Back) and MK_TOGGLE (a controller's Mode or Menu key) open and close it ----
     static native int nativeFrameRate(int set);   // front_android.c n_frame_rate: 0 unlocked, else fps; -1 a game not on the unlocked frame step
+    private static native void nativeWindowRefresh(int displayId, long periodNs);
     static native float nativeRefreshHz();   // the screen's refresh as the host's pacing counts it, 0 before it is known
     static native int nativeFrameGeneration(int set);  // -1 queries the choice, 0/1 enqueue a change
     static native int nativeLive(int what, int v);   // front_android.c n_live: the menu's other live choices (GameMenu.LV_*), -1 none
@@ -523,12 +524,52 @@ public final class Gamepad extends View {
     void padsChanged() { boolean any = anyPad(); if (any != padOff) { padOff = any; reset(); invalidate(); nativeLog("gamepad: " + (any ? "a controller is connected: the touch controls hide" : "no controller: touch controls")); } }
 
     // ---- Start (front_android.c, from the native thread) ----
+    // Publish the current game window's rate. The launcher can be on a
+    // different display or run at a different rate. Never poll per frame.
+    private android.hardware.display.DisplayManager rateManager;
+    private final android.hardware.display.DisplayManager.DisplayListener rateListener =
+        new android.hardware.display.DisplayManager.DisplayListener() {
+            @Override public void onDisplayChanged(int id) { reportDisplay(); }
+            @Override public void onDisplayAdded(int id) { reportDisplay(); }
+            @Override public void onDisplayRemoved(int id) { reportDisplay(); }
+        };
+    private void reportDisplay() {
+        if (rateManager == null || !inForeground || this != view) return;
+        android.view.Display display = getDisplay();
+        if (display == null) display = ((Activity)getContext()).getWindow().getDecorView().getDisplay();
+        if (display == null || !display.isValid()) return;
+        float hz = display.getRefreshRate();
+        if (hz >= 58.8f && hz <= 240.5f)
+            nativeWindowRefresh(display.getDisplayId(), Math.round(1.0e9 / hz));
+        else nativeWindowRefresh(display.getDisplayId(), 0);
+    }
+    private void watchDisplay(boolean active) {
+        if (!active) {
+            if (rateManager != null) rateManager.unregisterDisplayListener(rateListener);
+            rateManager = null;
+            return;
+        }
+        if (rateManager == null) {
+            rateManager = (android.hardware.display.DisplayManager)getContext().getSystemService(Context.DISPLAY_SERVICE);
+            if (rateManager != null) rateManager.registerDisplayListener(rateListener, fpsH);
+        }
+        reportDisplay();
+    }
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (inForeground && this == view) watchDisplay(true);
+    }
+    @Override protected void onDetachedFromWindow() {
+        watchDisplay(false);
+        super.onDetachedFromWindow();
+    }
     static Gamepad view; static PopupWindow popup;
     public static void start(final Activity a) {
         final Handler h = new Handler(Looper.getMainLooper());
         h.post(new Runnable() { public void run() {
             final View decor = a.getWindow().getDecorView();
             if (decor.getWindowToken() == null) { h.postDelayed(this, 100); return; }   // the activity's window is not attached yet
+            if (view != null) view.watchDisplay(false);
             ctx = a.getApplicationContext(); view = new Gamepad(a);
             view.setPadSize(nativeEnv("DM_PAD_SCALE"), nativeEnv("DM_PAD_INSET"), nativeEnv("DM_PAD_RAISE"));   // the launcher's choices (launcher.txt) or env.txt
             popup = new PopupWindow(view, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, false);
@@ -543,7 +584,7 @@ public final class Gamepad extends View {
             }, h);
             view.padsChanged();
             view.checkPreparation.run();
-            if (inForeground) shakeStart(a);
+            if (inForeground) { view.watchDisplay(true); shakeStart(a); }
             nativeLog("gamepad: touch controls shown (" + (view.tap ? "Tap" : view.full ? "3D" : "2D") + (view.scaleSet != 1 || view.insetSet != 0 || view.raiseSet != 0 ?
                 String.format(java.util.Locale.ROOT, ", size %.0f%%, inset %.0f%%, height %.0f%%", view.scaleSet * 100, view.insetSet * 100, view.raiseSet * 100) : "") + ")");
             view.hudSet(a, hudMode(nativeEnv("DM_HUD"), nativeEnv("DM_SHOW_FPS")));   // the performance overlay (Hud.java); off, the preparing row alone while the start-up list runs
@@ -603,6 +644,7 @@ public final class Gamepad extends View {
         inForeground = enabled;
         Gamepad pad = view;
         if (pad == null || pad.getContext() != a) return;
+        pad.watchDisplay(enabled);
         pad.fpsH.removeCallbacks(pad.fpsRun);
         pad.fpsH.removeCallbacks(pad.checkPreparation);
         if (enabled && pad.preparing) pad.checkPreparation.run();

@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.5 display-aware pacing
+
+Build versionCode 37 with tag and versionName `1.30.5`. Test the signed upgrade over 1.30.4. Run the native render tests on host and ARM64 and LauncherHomeTest in both languages.
+
+- Check `display_mode` in an exported log for the Android window rate, Vulkan period, pacing rate and grid status. Test switching modes during gameplay and across sleep. A conflicting or unconfirmed high-frequency compositor timeline must not drive absolute presentation deadlines.
+- Verify saved choices survive mode switches. Check a representative mode at 60, 90, 120, 144 and 165 Hz, as well as a fractional refresh. For example, 40 FPS is a three-refresh hold at 120 Hz and a 30 FPS effective cap at 90 Hz.
+- With interpolation compare `fg_cadence`, the reported display FPS and source FPS for each stable mode. Only expect equal presentation gaps when the source spans an even number of refreshes and rendering finishes on time. On odd counts a 2× pair cannot occupy two equal whole intervals.
+- Unlocked runs can show `resume_trial`, `window_trial` and `recovery`. Check rollback on continued pressure and reset on movie, power-policy or mode changes. Simulated timing tests do not establish device performance or input latency.
+
 ### 1.3.4 frame deadlines and texture streaming
 
 Build versionCode 36 with tag and versionName `1.30.4`. Verify the signed upgrade over 1.30.3, ARM64 and host renderer tests, Vulkan validation, Java updater, notifications and exported diagnostics.

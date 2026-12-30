@@ -80,6 +80,7 @@ final class GameMenu {
     // Material 3's dark colour roles
     final int primary, onPrimary, secCont, onSecCont, surface, surfHigh, surfHighest, onSurface, onSurfVar, outline, outlineVar;
     PopupWindow win; boolean open; View first; TextView info; String infoNow;
+    View fpsRow; float fpsHz;
     Pick overlay;   // the overlay row's, for the self-check (Gamepad.selfCheck)
 
     GameMenu(Gamepad pad, Activity act) {
@@ -122,15 +123,69 @@ final class GameMenu {
     void close() { if (win != null) win.dismiss(); }   // closed() follows, from the dismiss listener (Back and a tap beside the sheet dismiss it too)
     void closed() {
         if (!open) return;
-        open = false; win = null; first = null; info = null; h.removeCallbacks(tick);
+        open = false; win = null; first = null; info = null; fpsRow = null; h.removeCallbacks(tick);
         try { Gamepad.nativeSide(false); } catch (UnsatisfiedLinkError e) {}
         Gamepad.nativeLog("gamepad: menu closed");
     }
     final Runnable tick = new Runnable() { public void run() {   // the scene's sizes and the GPU's time, twice a second while open; set again only when the line changed
         if (!open) return;
         String s = infoLine(); if (info != null && !s.equals(infoNow)) { info.setText(s); infoNow = s; }
+        refreshFrameRateRow();
         h.postDelayed(this, 500);
     } };
+    private static int activeRate() {
+        try { return Gamepad.nativeFrameRate(-1); } catch (UnsatisfiedLinkError e) { return -1; }
+    }
+    private float activeHz() {
+        try {
+            float hz = Gamepad.nativeRefreshHz();
+            if (Launcher.knownHz(hz)) return hz;
+        } catch (UnsatisfiedLinkError ignored) {}
+        try {
+            float hz = act.getWindowManager().getDefaultDisplay().getRefreshRate();
+            if (Launcher.knownHz(hz)) return hz;
+        } catch (RuntimeException ignored) {}
+        return 0;
+    }
+    // Do not replace the anchor under an open dropdown. Keep its selected
+    // request intact and recheck the display after focus returns.
+    private void refreshFrameRateRow() {
+        if (fpsRow == null || !fpsRow.hasWindowFocus() || !(fpsRow.getParent() instanceof LinearLayout)) return;
+        float hz = activeHz();
+        if (Math.abs(hz - fpsHz) < 1f) return;
+        int rate = activeRate();
+        if (rate < 0) return;
+        LinearLayout list = (LinearLayout)fpsRow.getParent();
+        int index = list.indexOfChild(fpsRow);
+        boolean focused = fpsRow.hasFocus();
+        list.removeViewAt(index);
+        fpsHz = hz;
+        fpsRow = frameRateRow(rate, hz);
+        list.addView(fpsRow, index);
+        if (focused) fpsRow.requestFocus();
+    }
+    private View frameRateRow(int rate, float hz) {
+        String[][] fc = Launcher.fpsChoices(hz, rate);
+        final String[] caps = fc[0], labels = fc[1];
+        int at = Launcher.indexOf(caps, Integer.toString(rate));
+        String[] notes = new String[caps.length];
+        String mode = hz == 0 ? "" : String.format(Locale.ROOT, "%.0f Hz · ", hz);
+        notes[0] = mode + Launcher.fpsAutoNote();
+        for (int i = 1; i < notes.length; i++) {
+            notes[i] = mode + (labels[i].contains("→")
+                ? t("The arrow shows the limit at this refresh rate.", "화살표 뒤가 현재 주사율에서 적용되는 한도입니다.")
+                : t("Game FPS before frame generation.", "프레임 생성 전의 목표값입니다."));
+        }
+        return choice(t("Frame rate", "프레임 제한"), labels, labels, notes, Math.max(0, at), new Pick() {
+            public boolean pick(int i) {
+                int want = Integer.parseInt(caps[i]), m = -1;
+                try { m = Gamepad.nativeFrameRate(want); } catch (UnsatisfiedLinkError ignored) {}
+                if (m != want) { Gamepad.nativeLog("[RED] menu: frame rate " + want + " not taken (the host has " + m + ")"); return false; }
+                Gamepad.nativeLog("gamepad: menu: frame rate " + (m == 0 ? "unlocked" : m + " fps"));
+                return true;
+            }
+        });
+    }
     static String infoLine() {
         int[] v = new int[4]; try { Gamepad.nativeUpscalerInfo(v); } catch (UnsatisfiedLinkError e) {}
         boolean same = v[0] > 0 && v[0] == v[2] && v[1] == v[3];   // the scene at the output's own size: nothing to scale, the game's network runs whatever is chosen (gfx_vk_upsq.inc upsq_run)
@@ -256,21 +311,12 @@ final class GameMenu {
         // its background's transparency (Hud.transparency, the launcher's Overlay transparency): drawn at the overlay's next tick; the host keeps it for panel.txt
         list.addView(slider(t("Overlay transparency", "HUD 배경 투명도"), t("How much of the game shows through its background", "값이 클수록 배경이 투명해집니다."), Math.round(Hud.transparency() * 20), 20, new Step() { public void step(int i) {
             Hud.transparency(i / 20f); live(LV_HUD_SEE, i * 5); Gamepad.nativeLog("gamepad: menu: overlay transparency " + (i * 5) + "%"); } }));
-        // Same requested limits as the launcher, independent of display mode.
         // A negative native rate means this game lacks the unlocked frame step.
-        int rate = -1;
-        try { rate = Gamepad.nativeFrameRate(-1); } catch (UnsatisfiedLinkError e) { rate = -1; }
+        int rate = activeRate();
         if (rate >= 0) {
-            String[][] fc = Launcher.fpsChoices(); int n = fc[0].length, at = -1;
-            for (int i = 0; i < n; i++) if (Integer.parseInt(fc[0][i]) == rate) at = i;
-            final int[] rates = new int[at < 0 ? n + 1 : n]; final String[] labels = new String[rates.length], notes = new String[rates.length];
-            for (int i = 0; i < n; i++) { rates[i] = Integer.parseInt(fc[0][i]); labels[i] = fc[1][i]; }
-            if (at < 0) { rates[n] = rate; labels[n] = rate + " FPS"; at = n; }   // Also show a custom rate from env.txt.
-            for (int i = 0; i < rates.length; i++) notes[i] = rates[i] == 0 ? t("As fast as the phone runs the game", "기기가 지원하는 최대 속도로 실행합니다.") : t("The actual rate can be lower depending on display timing and performance.", "주사율과 기기 성능에 따라 실제 FPS는 더 낮을 수 있습니다.");
-            list.addView(choice(t("Frame rate", "프레임 제한"), labels, labels, notes, at, new Pick() { public boolean pick(int i) {
-                int m = -1; try { m = Gamepad.nativeFrameRate(rates[i]); } catch (UnsatisfiedLinkError e) {}
-                if (m != rates[i]) { Gamepad.nativeLog("[RED] menu: frame rate " + rates[i] + " not taken (the host has " + m + ")"); return false; }
-                Gamepad.nativeLog("gamepad: menu: frame rate " + (m == 0 ? "unlocked" : m + " fps")); return true; } }));
+            fpsHz = activeHz();
+            fpsRow = frameRateRow(rate, fpsHz);
+            list.addView(fpsRow);
         }
         int fg = -1;
         try { fg = Gamepad.nativeFrameGeneration(-1); } catch (UnsatisfiedLinkError unavailable) {}
