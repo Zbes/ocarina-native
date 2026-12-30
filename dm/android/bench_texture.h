@@ -1,5 +1,6 @@
 // In-memory CPU benchmark of a second encounter with a synthetic array.
-// No game storage, Vulkan state, device submissions or worker threads.
+// No game storage or queue submissions. The optional mixed workload
+// overlaps Vulkan image prediction with the sequential CPU operations.
 // setup_us pays the source copy and prefix conversion. wait_us includes
 // validation, prefix staging and all remaining layers. Both phases are
 // sequential here, so total_us does not assume any background overlap.
@@ -9,7 +10,7 @@
 #include <string.h>
 #include "texture_async.h"
 
-static void bench_texture(bench_result *r, int trial, int sequence) {
+static void bench_texture(bench_result *r, int trial, int sequence, bench_mix *mix) {
     const nvn_texdesc d={.target=4,.format=0x80,.width=1365,.height=1365,
                          .depth=90,.levels=11,.pkg_block_h=1};
     nvn_texlayout lay;
@@ -38,11 +39,13 @@ static void bench_texture(bench_result *r, int trial, int sequence) {
 
     // Use a prior real upload signal. No persistent cache and no environment
     // override can alter the two cases. Slot sizes come from production.
+    // Replay the low-headroom policy with no memory ballast.
+    up_async_window(&local,frame-1,2560,1,0);
     up_async_demand(&local,&d,bytes,layer,frame-1);
-    size_t span=ua_span(&local,&d,bytes,layer);
+    size_t lookup=ua_span(&local,&d,bytes,layer);
     size_t limit=ua_slot_limit(&local,UA_BASE-1);
-    size_t want=scene_stream_span(bytes,layer,d.depth,trial ? limit : limit/2,12u<<20);
-    if (!span || span!=want || span%layer || span>=bytes) goto done;
+    size_t span=scene_stream_span(bytes,layer,d.depth,trial ? 2u<<20 : limit/2,12u<<20);
+    if (!span || lookup<span || span%layer || span>=bytes) goto done;
     r->bytes=bytes;
     r->reason="memory";
     src=malloc(bytes);
@@ -61,9 +64,10 @@ static void bench_texture(bench_result *r, int trial, int sequence) {
 
     r->reason="admission";
     uint64_t begin=bench_us();
+    if (mix && trial) ia_offer(mix->pool,&mix->spec->desc,1);
     // Only run the scheduler. A nonnegative fd token never reaches I/O:
     // this isolated queue has no worker, and uses a private memory copy.
-    if (!up_async_offer_span(&local,&d,bytes,layer,serial,frame,0,0,1,span)) goto done;
+    if (!up_async_offer_span(&local,&d,bytes,layer,serial,frame,0,0,1,lookup)) goto done;
     unsigned i=0;
     while (i<UA_BASE && local.slots[i].state!=UA_PENDING) ++i;
     if (i==UA_BASE || span>ua_slot_limit(&local,i) || local.spent!=span) goto done;
@@ -78,6 +82,10 @@ static void bench_texture(bench_result *r, int trial, int sequence) {
     if (ua_prepare(&local,s,i)!=1) goto done;
     s->state=UA_DONE;
     uint64_t prepared=bench_us();
+    if (mix) {
+        bench_mix_vertex(mix,r);
+        r->vertex_us=bench_us()-prepared;
+    }
     r->reason="prefix";
     unsigned n=up_async_take_prefix(&local,&d,bytes,serial,frame+1,src,dst,packed,d.depth);
     if (!n || n!=span/layer) goto done;
@@ -90,6 +98,14 @@ static void bench_texture(bench_result *r, int trial, int sequence) {
         }
     }
     uint64_t end=bench_us();
+    r->array_us=end-begin-r->vertex_us;
+    if (mix) {
+        uint64_t request=end;
+        if (!bench_bind(mix,r)) goto done;
+        end=bench_us();
+        r->image_us=end-request;
+        r->lead_us=(unsigned)(request-begin);
+    }
     r->reason="clock";
     if (prepared<begin || end<prepared || end==begin) goto done;
     r->setup_us=prepared-begin;

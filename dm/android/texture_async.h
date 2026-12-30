@@ -22,7 +22,7 @@ enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
     nvn_texdesc d;
-    uint64_t serial, frame, offset, key;
+    uint64_t serial, frame, offset, key, yield_key;
     unsigned credit; // replay publishes only with BORROWED -> FREE
     size_t bytes, total, span, capacity;
     unsigned layers;
@@ -59,7 +59,7 @@ typedef struct {
     // up before it has a file piece, without grabbing the worker lock.
     _Atomic uint64_t stream_keys[UA_STREAM_KEYS];
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
-    uint64_t stream_quiet_until;
+    uint64_t stream_quiet_until, stream_mib; // protected by mu
     uint64_t id, base, next_probe;
     size_t spent;
     unsigned offers;
@@ -313,6 +313,7 @@ static inline void ua_loading(up_async *a, unsigned enabled) {
 static inline void up_async_window(up_async *a, uint64_t frame, uint64_t available_mib,
                                    int high_end, int busy_loading) {
     if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
+    if (a->last_frame<=frame) a->stream_mib=available_mib;
     if (a->last_frame<frame) a->last_frame=frame;
     unsigned enabled=!a->saver && high_end && busy_loading && !a->pressure &&
         !a->purge && !a->trim && frame>=a->base &&
@@ -375,13 +376,13 @@ static inline unsigned ua_cold_rank(const nvn_texdesc *d, size_t bytes) {
 // A FREE slot cannot become BORROWED again while the producer holds mu.
 static inline void ua_credit(up_async *a, up_async_slot *s) {
     if (s->state==UA_FREE && s->credit) {
-        up_yield_record(&a->yield_table,s->key,1,a->last_frame);
+        up_yield_record(&a->yield_table,s->yield_key,s->credit==1,a->last_frame);
         s->credit=0;
     }
 }
 static inline void ua_unused(up_async *a, up_async_slot *s) {
     if (s->state==UA_DONE && !a->pressure && !a->purge) {
-        up_yield_record(&a->yield_table,s->key,0,a->last_frame);
+        up_yield_record(&a->yield_table,s->yield_key,0,a->last_frame);
         ++a->stats.unused;
     }
 }
@@ -417,9 +418,19 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     for (unsigned i=0;i<UA_N;++i) ua_credit(a,&a->slots[i]);
     uint64_t key=ua_key(d,bytes,layer_size);
     unsigned score=up_history_score(&a->history,key);
-    int useful=up_yield_score(&a->yield_table,key)>0;
     int wide=span<bytes;
     int stream=wide && ua_stream_seen(a,d,bytes,layer_size);
+    // ua_span is the file lookup ceiling; only under mu do we know the
+    // exact amount that past transfers and current headroom justify.
+    uint64_t yield_key=stream ? ua_stream_key(d,bytes,layer_size) : key;
+    int balance=up_yield_score(&a->yield_table,yield_key);
+    int useful=balance>0;
+    if (stream) {
+        max=scene_stream_lead(bytes,layer_size,d->depth,ua_slot_limit(a,UA_BASE-1),
+                              a->stream_mib,a->saver,balance,score);
+        if (!max) { ++a->stats.stream_deferred; goto full; }
+        if (span>max) span=max;
+    }
     unsigned boosted=up_order_predict(&a->order,key,frame);
     if (boosted && !wide && !useful && !up_order_confident(&a->order,key,frame)) {
         ++a->stats.weak_order;
@@ -490,7 +501,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     // Leave the foreground upload bandwidth for two presents. Existing
     // work can still be promoted, and demand-proven jobs remain eligible.
     if ((!wide && !useful && !boosted && frame<a->stream_quiet_until) ||
-        (stream && (up_yield_defer(&a->yield_table,key,frame) || (!useful && recent>=2)))) {
+        (stream && (up_yield_defer(&a->yield_table,yield_key,frame) || (!useful && recent>=2)))) {
         ++a->stats.stream_deferred;
         goto full;
     }
@@ -547,14 +558,14 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     // slot search. Drain this slot before overwriting its old shape key.
     ua_credit(a,s);
     ua_unused(a,s);
-    if (!wide || stream) up_yield_probe(&a->yield_table,key,frame);
+    if (!wide || stream) up_yield_probe(&a->yield_table,yield_key,frame);
     s->streaming=stream;
     if (stream) {
         ++a->stats.stream_queued;
         if (span<max) ++a->stats.stream_fallback;
     }
     if (useful) ++a->stats.rewarded;
-    s->key=key;
+    s->key=key; s->yield_key=yield_key;
     if (s->state!=UA_FREE) a->stats.replaced++;
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
     s->boosted=boosted;
@@ -609,6 +620,8 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
         int state=s->state;
         if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
         if (state==UA_PENDING || state==UA_WORKING) {
+            if (s->streaming && !s->cancelled)
+                up_yield_record(&a->yield_table,s->yield_key,0,frame);
             if (state==UA_PENDING) { s->state=UA_FREE; a->stats.cancelled++; }
             else s->cancelled=1;
             a->stats.late++;
@@ -649,7 +662,10 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             // TTL chooses replacement victims, never overrides a successful
             // serial + geometry + current byte-for-byte validation.
             if (ua_expired(s,frame)) atomic_fetch_add(&a->stale_hits,1);
-        } else atomic_fetch_add(&a->changed,1);
+        } else {
+            if (s->streaming) s->credit=2; // producer debits a dirty miss after release
+            atomic_fetch_add(&a->changed,1);
+        }
         atomic_store(&s->state,UA_FREE);
         return taken;
     }

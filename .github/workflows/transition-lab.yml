@@ -1,4 +1,4 @@
-name: Android 1.5-lab build and verification
+name: Android 1.5-lab2 build and verification
 on:
   push:
     branches: [lab-1.5]
@@ -153,22 +153,22 @@ jobs:
           PY
       - name: Build the isolated benchmark with its own application ID
         env:
-          NXNATIVE_ANDROID_PACKAGE: dev.ocarinanative.zbes.bench
+          NXNATIVE_ANDROID_PACKAGE: dev.ocarinanative.zbes.bench2
         run: |
           mkdir out
           libs=()
           for lib in adrenotools binder36_hook file_redirect_hook hook_impl main_hook; do libs+=(--lib "build/lib$lib.so"); done
           python dm/android/tools/build_apk.py --sdk "$ANDROID_HOME" --platform android-36 --selftest inputs/selftest --loader build/libnxloader.so \
             --so "build/libdmhost_$GAME.so" "${libs[@]}" --pack inputs/pack --npu-module build/ocn_cdsp_on.ko \
-            --icon inputs/icon.webp --icon-aspect 1.63934 --version-name 1.5-lab --label 'Ocarina Lab' --unsigned -o out/port.bin
+            --icon inputs/icon.webp --icon-aspect 1.63934 --version-name 1.5-lab2 --label 'Ocarina Lab 2' --unsigned -o out/port.bin
           bt="$ANDROID_HOME/build-tools/36.0.0"
           "$bt/aapt" dump badging out/port.bin > /tmp/id
-          grep -F "package: name='dev.ocarinanative.zbes.bench' versionCode='42' versionName='1.5-lab'" /tmp/id
-          grep -F "application-label:'Ocarina Lab'" /tmp/id
+          grep -F "package: name='dev.ocarinanative.zbes.bench2' versionCode='42' versionName='1.5-lab2'" /tmp/id
+          grep -F "application-label:'Ocarina Lab 2'" /tmp/id
           "$bt/aapt" dump xmltree out/port.bin AndroidManifest.xml > /tmp/xml
-          grep -F 'dev.ocarinanative.zbes.bench.diagnostics' /tmp/xml
+          grep -F 'dev.ocarinanative.zbes.bench2.diagnostics' /tmp/xml
           grep -F 'org.nxnative.android.LogShareProvider' /tmp/xml
-          grep -F 'dev.ocarinanative.zbes.bench.update' /tmp/xml
+          grep -F 'dev.ocarinanative.zbes.bench2.update' /tmp/xml
           grep -F 'android.permission.REQUEST_INSTALL_PACKAGES' /tmp/xml
           grep -F "org.nxnative.android.OcarinaWidget" /tmp/xml
           "$bt/aapt" dump xmltree out/port.bin res/drawable/launcher.xml > /tmp/mark
@@ -198,12 +198,12 @@ jobs:
         run: |
           bt="$ANDROID_HOME/build-tools/36.0.0"
           mkdir -p delivery
-          apk=delivery/ocarina-lab-1.5.apk
-          keytool -genkeypair -keystore "$RUNNER_TEMP/lab.jks" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 1000 -storepass android -keypass android -dname "CN=Ocarina Lab Test, O=Android"
+          apk=delivery/ocarina-lab-1.5.2.apk
+          keytool -genkeypair -keystore "$RUNNER_TEMP/lab.jks" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 1000 -storepass android -keypass android -dname "CN=Ocarina Lab 2 Test, O=Android"
           "$bt/apksigner" sign --ks "$RUNNER_TEMP/lab.jks" --ks-pass pass:android --ks-key-alias androiddebugkey --out "$apk" out/port.bin
           "$bt/zipalign" -P 16 -c 4 "$apk"
           "$bt/apksigner" verify --verbose --print-certs "$apk"
-          (cd delivery && sha256sum ocarina-lab-1.5.apk | tee SHA256SUMS)
+          (cd delivery && sha256sum ocarina-lab-1.5.2.apk | tee SHA256SUMS)
       - name: Install beside 1.4 and exercise the benchmark on Android 14
         env:
           GH_TOKEN: ${{ github.token }}
@@ -248,12 +248,12 @@ jobs:
           adb shell settings put global animator_duration_scale 0
           adb shell settings put system accelerometer_rotation 0
           adb shell wm user-rotation lock 0
-          timeout 240 python3 -u ci/lab.py delivery/ocarina-lab-1.5.apk /tmp/stable.apk || { timeout 8 adb logcat -b crash -d; timeout 8 adb shell dumpsys window | grep mCurrentFocus; exit 1; }
+          timeout 240 python3 -u ci/lab.py delivery/ocarina-lab-1.5.2.apk /tmp/stable.apk || { timeout 8 adb logcat -b crash -d; timeout 8 adb shell dumpsys window | grep mCurrentFocus; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
-          name: ocarina-lab-1.5
+          name: ocarina-lab-1.5.2
           path: |
-            delivery/ocarina-lab-1.5.apk
+            delivery/ocarina-lab-1.5.2.apk
             delivery/SHA256SUMS
           if-no-files-found: error
           compression-level: 0

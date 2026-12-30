@@ -31,13 +31,24 @@ static void bench_vertex(bench_result *r, int trial, int sequence) {
     }
     vertex_quota quota = {0};
     vertex_slice keys[WINDOWS];
-    size_t slots[WINDOWS], bound[READS], used = 0;
+    size_t slots[WINDOWS], bound[READS], begin_at[READS], lengths[READS], used = 0;
+    // Each sparse window is read twice with slightly different bounds.
+    // The second access should find the original key, including when the
+    // narrower view was watched first. Dense overlap stays unchanged.
+    unsigned seen = 0;
+    for (unsigned i = 0; i < READS; ++i) {
+        unsigned w = order[i], again = (seen >> w) & 1u;
+        size_t trim = !overlap && ((w & 1u) ^ again) ? 128 : 0;
+        begin_at[i] = first[w] + trim;
+        lengths[i] = width - 2 * trim;
+        seen |= 1u << w;
+    }
     unsigned entries = 0;
     uint64_t begin = bench_us();
     for (unsigned i = 0; i < READS; ++i) {
-        size_t at = first[order[i]];
-        vertex_slice s = vertex_slice_plan(SOURCE, at, at + width, trial);
-        if (s.first > at || s.count > SOURCE - s.first || s.count < at + width - s.first) {
+        size_t at = begin_at[i];
+        vertex_slice s = vertex_slice_plan(SOURCE, at, at + lengths[i], trial);
+        if (s.first > at || s.count > SOURCE - s.first || s.count < at + lengths[i] - s.first) {
             r->reason = "vertex_range";
             goto done;
         }
@@ -71,11 +82,12 @@ static void bench_vertex(bench_result *r, int trial, int sequence) {
     // Verify every read including cache hits, outside the timing interval.
     uint64_t digest = UINT64_C(14695981039346656037);
     for (unsigned i = 0; i < READS; ++i) {
-        if (bound[i] > used - width || memcmp(cache + bound[i], src + first[order[i]], width)) {
+        if (lengths[i] > used || bound[i] > used - lengths[i] ||
+            memcmp(cache + bound[i], src + begin_at[i], lengths[i])) {
             r->reason = "vertex_mismatch";
             goto done;
         }
-        digest = (digest ^ bench_hash(cache + bound[i], width)) * UINT64_C(1099511628211);
+        digest = (digest ^ bench_hash(cache + bound[i], lengths[i])) * UINT64_C(1099511628211);
     }
     r->digest = digest;
     r->reason = overlap ? "overlap" : "sparse";

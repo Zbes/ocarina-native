@@ -852,6 +852,7 @@ static unsigned g_sp_grace; // under g_sp_mu
 static int g_sp_reserve_on, g_sp_wide_on;
 static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces, surface_reused; } g_wide_uploads;
 static _Atomic int g_sp_pressure;
+static _Atomic int g_reload_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
 static int g_sp_warm_on, g_sp_burst_on, g_sp_borrow_on;
 typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used, array_borrow, touched; uint64_t touch_ns, pages; } sp_warm_stats;
@@ -2178,6 +2179,7 @@ static void ia_host_worker(void) {
 #endif
 #include "image_ahead.h"
 static ia_pool g_ia_trial = IA_INIT;
+static uint64_t g_ia_spare_hits, g_ia_spare_misses;
 // Only replay opens the device worker. Texture initialization may run
 // elsewhere, and can offer a copy of the descriptor only after opening.
 static int ia_trial_on(void) {
@@ -2332,8 +2334,11 @@ static vtex *vt_create_(const tex_t *t) {
         !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->L.size>=32768 &&
         !is_linear(t) && ia_describe(&want,&t->d,&ic);
     if (predict) {
-        if (!atomic_load(&g_ia_trial.active) && ia_open(&g_ia_trial,g_vk.dev))
-            ia_tick(&g_ia_trial,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_sp_pressure));
+        if (!atomic_load(&g_ia_trial.active)) {
+            g_ia_trial.spare=spare_on() ? ia_probe_retired : NULL;
+            if (ia_open(&g_ia_trial,g_vk.dev))
+                ia_tick(&g_ia_trial,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure));
+        }
         prepared=ia_take(&g_ia_trial,&want,t->serial,&prior);
     }
     if (prepared.img) v->img=prepared.img;
@@ -2348,7 +2353,8 @@ static vtex *vt_create_(const tex_t *t) {
     if (large_trial && dedicated<0)
         dedicated=ih_query2(ih_get_query2(),g_vk.dev,v->img,NULL);
     if (prepared.mem && (!large_trial || dedicated!=0 || prior.bytes!=mr.size ||
-        prior.type>=32 || !(mr.memoryTypeBits & (1u<<prior.type)) || atomic_load(&g_sp_pressure))) {
+        prior.type>=32 || !(mr.memoryTypeBits & (1u<<prior.type)) ||
+        mr.size>ia_budget(atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure)))) {
         vkFreeMemory(g_vk.dev,prepared.mem,NULL);
         prepared.mem=VK_NULL_HANDLE;
     }
@@ -2383,7 +2389,14 @@ static vtex *vt_create_(const tex_t *t) {
         if (prepared.mem) vkFreeMemory(g_vk.dev,prepared.mem,NULL);
         prepared.mem=VK_NULL_HANDLE;
         g_ih_cls = image_cls;
+        // Only replay takes a spare. Count the actual transfer separately
+        // from worker predictions that lost it to an intervening draw.
+        uint64_t taken_before=g_spare_taken;
         v->mem = img_mem(v->img, dedicated, &mr, &msz, &v->mem_type, &v->mem_off, &v->mem_blk); g_ih_cls = cls0;
+        if (prepared.spare_hint==1) {
+            if (g_spare_taken!=taken_before) ++g_ia_spare_hits;
+            else ++g_ia_spare_misses;
+        }
     }
     if (!v->mem) { RED_ONCE(16, "image memory of %llu bytes failed", (unsigned long long)mr.size); vkDestroyImage(g_vk.dev, v->img, NULL); free(v); return NULL; }
     VkResult bound=prepared.mem ? VK_SUCCESS : vkBindImageMemory(g_vk.dev, v->img, v->mem, v->mem_off);
@@ -2537,7 +2550,7 @@ static _Atomic unsigned g_lead_wide_init;
 static unsigned g_lead_early, g_lead_bursts, g_lead_wide_replay;
 static _Atomic int g_cold_enabled;
 static _Atomic unsigned g_cold_init, g_cold_replay, g_cold_matches, g_cold_busy, g_cold_kib;
-static _Atomic int g_reload_enabled, g_reload_pressure;
+static _Atomic int g_reload_enabled;
 static _Atomic uint64_t g_reload_init, g_reload_replay, g_reload_until;
 static _Atomic unsigned g_reload_eligible, g_reload_budget_skip, g_reload_span_skip, g_reload_widened, g_reload_kib;
 static int g_small_enabled;   // replay only
@@ -2739,9 +2752,15 @@ static void upload_stat(void) {
             ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred);
     if (atomic_load(&g_ia_trial.active) && !pthread_mutex_trylock(&g_ia_trial.mu)) {
         ia_stats st=g_ia_trial.stats;
+        uint64_t limit=atomic_load(&g_ia_trial.limit), held=g_ia_trial.reserved;
         pthread_mutex_unlock(&g_ia_trial.mu);
         LOG("[perf] image_ahead offers=%u made=%u hits=%u memory=%u late=%u dropped=%u failed=%u mismatch=%u",
             st.offers,st.made,st.hits,st.memory,st.late,st.dropped,st.failed,st.mismatch);
+        LOG("[perf] image_budget available_mib=%llu budget_kib=%llu held_kib=%llu capped=%u trims=%u blocked=%u "
+            "spare_hint=%u spare_hit=%llu spare_miss=%llu busy=%u alloc_failed=%u",
+            (unsigned long long)atomic_load(&g_sp_avail),(unsigned long long)(limit>>10),
+            (unsigned long long)(held>>10),st.capped,st.trims,st.blocked,st.hinted,
+            (unsigned long long)g_ia_spare_hits,(unsigned long long)g_ia_spare_misses,st.busy,st.alloc_failed);
     }
     LOG("[perf] tex_feedback unused=%u throttled=%u rewarded=%u reserved=%u weak_order=%u",
         ua.unused,ua.throttled,ua.rewarded,ua.reserved,ua.weak_order);

@@ -672,8 +672,8 @@ public class Launcher extends Activity {
         settings.add(ramSaverSetting(deviceMemory()));
         s = new Setting("DM_VK_TRANSITION_TEST", "toggle", "Game",
             t("Scene transition optimizations (experimental)", "장면 전환 최적화 (실험)"),
-            t("Prepares resources earlier at the cost of temporary memory. Off by default. Restart the game to apply. Run a separate device test from Export logs.",
-              "화면 전환에 필요한 자원을 미리 준비해 일시적으로 메모리를 더 쓸 수 있습니다. 기본은 꺼짐이며 게임을 다시 시작하면 적용됩니다. 기기 테스트는 ‘로그 내보내기’에서 별도로 실행할 수 있습니다."));
+            t("Reuses image memory and adjusts how much to prepare as free RAM changes. Off by default. Restart the game to apply. Run the separate benchmark from Export logs.",
+              "이미지 메모리를 재사용하고 여유 RAM에 따라 미리 준비할 양을 조절합니다. 기본은 꺼짐이며 게임을 다시 시작하면 적용됩니다. 별도 테스트는 ‘로그 내보내기’에서 실행하세요."));
         s.def = "0"; settings.add(s);
         if (AUTOTDP_ROW && AutoTdp.seen == 1) {   // an AYN handheld: its root helper, PServerBinder (AutoTdp.java), lets the game set the CPU and GPU clocks itself while it is in front (autotdp.c);
                                    // looked up at the launcher's start on a thread of its own, the list drawn again when it answers (AutoTdp.lookup)

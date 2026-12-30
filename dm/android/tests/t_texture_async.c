@@ -337,6 +337,13 @@ static void check_snapshot(void) {
     assert(!ua_offer_source(&saver,&desc,layout.size,layer,712,1,-1,0,0,layer,source));
     up_async_stop(&saver);
 }
+static int set_headroom(up_async *a, uint64_t frame, uint64_t mib) {
+    up_async_window(a,frame,mib,1,0);
+    pthread_mutex_lock(&a->mu);
+    int ok=a->stream_mib==mib;
+    pthread_mutex_unlock(&a->mu);
+    return ok;
+}
 // Demand learns a shape, not a serial, address or copy. Cold and disabled
 // runs keep their old limits. The second live serial must fit the remaining
 // budget without evicting the prepared first serial or splitting a layer.
@@ -358,8 +365,16 @@ static void check_stream(int fd, unsigned group, int previously_excluded) {
     assert(ua_span(&a,&desc,bytes,layer)==cold_span);
     if (!cold_span) assert(!registered(&a,fd,951,1));
     up_async_demand(&a,&desc,bytes,layer,2);
-    size_t full=scene_stream_span(bytes,layer,layout.layers,8u<<20,12u<<20);
-    assert(full && ua_span(&a,&desc,bytes,layer)==full);
+    size_t lookup=scene_stream_span(bytes,layer,layout.layers,8u<<20,12u<<20);
+    assert(lookup && ua_span(&a,&desc,bytes,layer)==lookup);
+    WAIT_FOR(set_headroom(&a,2,2560));
+    size_t full=scene_stream_span(bytes,layer,layout.layers,2u<<20,12u<<20);
+    if (previously_excluded) {
+        assert(!full);
+        WAIT_FOR((assert(!registered(&a,fd,951,2)),up_async_read(&a).stream_deferred));
+        WAIT_FOR(set_headroom(&a,2,4096));
+        full=layer;
+    } else assert(full && full<cold_span && cold_span<lookup);
     nvn_texdesc other=desc;
     other.flags^=4;
     assert(ua_span(&a,&other,bytes,layer)==cold_span);
@@ -367,39 +382,51 @@ static void check_stream(int fd, unsigned group, int previously_excluded) {
     assert(full/layer<group);
     WAIT_FOR(registered(&a,fd,952,3));
     WAIT_FOR(up_async_read(&a).large_prepared==1);
-    size_t smaller=scene_stream_span(bytes,layer,layout.layers,4u<<20,(12u<<20)-full);
-    if (smaller) {
+    if (!previously_excluded) {
         WAIT_FOR(registered(&a,fd,953,3));
         WAIT_FOR(up_async_read(&a).large_prepared==2);
-        assert(smaller<full && full+smaller<=(12u<<20));
+        assert(2*full<=(4u<<20));
     }
     WAIT_FOR((assert(!registered(&a,fd,954,3)),up_async_read(&a).stream_deferred));
     up_async_stats stats;
     WAIT_FOR((stats=up_async_read(&a)).stream_demand==1);
     assert(stats.allocated_kib<=stats.limit_kib && !stats.replaced);
-    assert(stats.stream_queued==(smaller ? 2u : 1u));
-    assert(stats.stream_fallback==(smaller ? 1u : 0u));
+    assert(stats.stream_queued==(previously_excluded ? 1u : 2u));
+    assert(!stats.stream_fallback);
     memset(buffer,FILL,total+2*GUARD);
     WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,952,4,source,buffer+GUARD,group_bytes,group)==full/layer);
     check_group(group,(unsigned)(full/layer));
-    if (smaller) {
+    if (!previously_excluded) {
         memset(buffer,FILL,total+2*GUARD);
-        WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,953,4,source,buffer+GUARD,group_bytes,group)==smaller/layer);
-        check_group(group,(unsigned)(smaller/layer));
+        WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,953,4,source,buffer+GUARD,group_bytes,group)==full/layer);
+        check_group(group,(unsigned)(full/layer));
     }
     WAIT_FOR((stats=up_async_read(&a)).stream_kib && stats.stream_reused==stats.stream_queued);
     assert(stats.stream_kib==stats.prefix_kib);
-    // Change the *last* byte beyond the old prefix. No bytes may be used.
+    // Two validated hits, a costly upload and ample RAM earn a longer lead.
+    WAIT_FOR(set_headroom(&a,42,4096));
+    pthread_mutex_lock(&a.mu);
+    assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),9000000,0));
+    pthread_mutex_unlock(&a.mu);
+    size_t grown=previously_excluded ? layer :
+        scene_stream_span(bytes,layer,layout.layers,6u<<20,12u<<20);
+    assert(previously_excluded || (grown>cold_span && grown<lookup));
+    // A dirty last byte must reject the entire prefix and reduce the next lead.
     WAIT_FOR(registered(&a,fd,955,42));
     WAIT_FOR(up_async_read(&a).large_prepared==stats.stream_queued+1);
-    source[full-1]^=1;
+    source[grown-1]^=1;
     memset(buffer,FILL,total+2*GUARD);
     WAIT_FOR((assert(!up_async_take_prefix(&a,&desc,bytes,955,43,source,buffer+GUARD,group_bytes,group)),
               up_async_read(&a).changed==1));
     untouched();
-    source[full-1]^=1;
+    source[grown-1]^=1;
+    WAIT_FOR(registered(&a,fd,957,80));
+    WAIT_FOR(up_async_read(&a).large_prepared==stats.stream_queued+2);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,957,81,source,buffer+GUARD,group_bytes,group)==full/layer);
+    check_group(group,(unsigned)(full/layer));
     up_async_pressure(&a,1);
-    assert(!registered(&a,fd,956,70));
+    assert(!registered(&a,fd,956,82));
     up_async_stop(&a);
 
     up_async saver=UP_ASYNC_INIT;

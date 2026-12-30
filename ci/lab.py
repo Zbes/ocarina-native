@@ -3,7 +3,7 @@ import subprocess as sh
 import os
 import time,re,xml.etree.ElementTree as ET
 import sys
-pkg='dev.ocarinanative.zbes.bench'
+pkg='dev.ocarinanative.zbes.bench2'
 component=pkg+'/org.nxnative.android.Launcher'
 apk=sys.argv[1]
 
@@ -60,7 +60,7 @@ assert 'Success' in adb('install',apk)
 both=shell('pm','list','packages','-U',stable).splitlines()
 assert before in both and len(both)==2 and len({row.split('uid:')[-1] for row in both})==2,both
 assert 'versionName=1.40' in shell('dumpsys','package',stable).split()
-assert 'versionName=1.5-lab' in shell('dumpsys','package',pkg).split()
+assert 'versionName=1.5-lab2' in shell('dumpsys','package',pkg).split()
 print('PASS: independent 1.4 and Lab Android packages and UIDs')
 start()
 d=wait('Choose game file','Export logs')
