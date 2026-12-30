@@ -81,12 +81,22 @@ identity=uid()
 if previous: assert_installed('1.40',42)
 start()
 d=wait('Choose game file','Export logs')
-for attempt in range(4):
-    if '한국어' in d:break
-    touch(d.get('Launcher language, English',d['English']))
+# A freshly booted emulator can redraw the activity or lose a tap while
+# the language picker is onscreen. Only tap the verified foreground UI.
+for attempt in range(10):
+    if '게임 파일 선택' in d and '로그 내보내기' in d:
+        break
+    if '한국어' in d and ('Launcher language' in d or 'System default' in d):
+        print('Selecting Korean', d['한국어'].get('bounds'))
+        touch(d['한국어'])
+    elif 'Launcher language, English' in d and 'Choose game file' in d:
+        print('Opening launcher language', d['Launcher language, English'].get('bounds'))
+        touch(d['Launcher language, English'])
+    else:
+        print('Waiting for stable launcher',list(d)[:7])
+        time.sleep(1)
     d=view()
-touch(d['한국어'])
-d=wait('게임 파일 선택','로그 내보내기')
+assert '게임 파일 선택' in d and '로그 내보내기' in d, list(d)[:20]
 print('PASS: launcher goes from English to Korean on an empty device')
 shell('am','force-stop',pkg)
 # The pending 1.40 side-menu setting must survive installation over the old app.
