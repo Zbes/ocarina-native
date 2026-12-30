@@ -61,7 +61,7 @@ jobs:
           adb shell wm user-rotation lock 0
           adb shell setprop debug.hwui.renderer skiagl
           curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.30/ocarina-native-z-1.30.apk' -o /tmp/previous.apk
-          echo '6b57e8e8089a5a35c54bdd43378125293b32ed9ae562ecfcb8afbef1bddb5f49  /tmp/previous.apk' | sha256sum -c -
+          echo '6a5b25608c34b6de483d0182edbf435072d0364a7183358a95f9ba881dfaef6a  /tmp/previous.apk' | sha256sum -c -
           sleep 18
           bt="$ANDROID_HOME/build-tools/36.0.0"
           jar="$ANDROID_HOME/platforms/android-36/android.jar"
