@@ -14,11 +14,13 @@ final class UpdateRelease {
     final String version, url, sha;
     final long bytes;
 
-    // Before 1.3.9, Android tags used the 1.30.x spelling. Keep legacy
-    // labels and sort keys compatible while using literal tags in URLs.
+    // Display milestone aliases only. The release URL, APK name and
+    // installed package check all keep the exact versionName from the tag.
     static String label(String tag) {
-        if (tag != null && tag.startsWith("1.30.")) return "1.3" + tag.substring(4);
-        return "1.30".equals(tag) ? "1.3" : tag;
+        if (tag == null) return null;
+        if (tag.equals("1.30") || tag.startsWith("1.30.")) return "1.3" + tag.substring(4);
+        if (tag.equals("1.40") || tag.startsWith("1.40.")) return "1.4" + tag.substring(4);
+        return tag;
     }
 
     private static int[] numbers(String version) throws IOException {
@@ -30,8 +32,11 @@ final class UpdateRelease {
         // Keep tags and APK names literal. In the 1.19 series the final
         // digit is the patch level, and the next milestone is labelled 1.2.
         if (version.matches("1\\.19[1-9]")) version = "1.19." + version.charAt(4);
-        if (version.equals("1.2") || version.startsWith("1.2.")) version = "1.20" + version.substring(3);
-        if (version.equals("1.3") || version.startsWith("1.3.")) version = "1.30" + version.substring(3);
+        // 1.4 and 1.40 name the same milestone. Preserve the patch number
+        // for either spelling, and keep the next short milestone above it.
+        if (version.startsWith("1.") && version.charAt(2) >= '2' && version.charAt(2) <= '5'
+                && (version.length() == 3 || version.charAt(3) == '.'))
+            version = version.substring(0, 3) + "0" + version.substring(3);
         String[] parts = version.split("\\.");
         int[] n = new int[3];
         for (int i = 0; i < parts.length; ++i) n[i] = Integer.parseInt(parts[i]);

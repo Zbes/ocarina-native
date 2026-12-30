@@ -10,7 +10,9 @@ typedef struct {
     VkDescriptorSet vs, ps;
 } draw_set_pair;
 
-static inline int draw_same_static_pair(draw_set_pair *last, uint32_t *valid,
+// Bits 0/1 indicate which VS/PS bindings remain valid. The same layout is
+// required even for set 0, so rebinding one set cannot disturb the other.
+static inline unsigned draw_static_kept(draw_set_pair *last, uint32_t *valid,
                                          uint32_t bit, int eligible, VkPipelineLayout layout,
                                          vshader *const sh[4], const VkDescriptorSet sets[4]) {
     if (!eligible || !layout || !sh[0] || !sh[1] || sh[2] || sh[3] ||
@@ -19,11 +21,21 @@ static inline int draw_same_static_pair(draw_set_pair *last, uint32_t *valid,
         *valid &= ~bit;
         return 0;
     }
-    if ((*valid & bit) && last->layout == layout && last->vs == sets[0] && last->ps == sets[1])
-        return 1;
+    unsigned kept = 0;
+    if ((*valid & bit) && last->layout == layout) {
+        if (last->vs == sets[0]) kept |= 1u;
+        if (last->ps == sets[1]) kept |= 2u;
+        if (kept == 3u) return kept;
+    }
     *last = (draw_set_pair){layout, sets[0], sets[1]};
     *valid |= bit;
-    return 0;
+    return kept;
+}
+
+static inline void draw_bind_changed_stage(VkCommandBuffer c, VkPipelineLayout pl,
+                                            const VkDescriptorSet sets[4], unsigned kept) {
+    uint32_t first = kept == 1u ? 1u : 0u;
+    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, first, 1, sets + first, 0, NULL);
 }
 
 // The recorder copies both the sets and the offsets before returning.

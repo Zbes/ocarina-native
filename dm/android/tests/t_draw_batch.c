@@ -10,11 +10,20 @@ enum { VK_PIPELINE_BIND_POINT_GRAPHICS, SH_VS, SH_PS, SH_GS };
 enum { VK_STENCIL_FACE_FRONT_BIT = 1, VK_STENCIL_FACE_BACK_BIT, VK_STENCIL_FACE_FRONT_AND_BACK };
 typedef struct { int stage, set; uint8_t ndyn; } vshader;
 static unsigned calls, n_offsets;
+static VkDescriptorSet one_set;
+static uint32_t one_first;
 static uint32_t copied[36], faces[2];
 static void vkCmdBindDescriptorSets(VkCommandBuffer c, unsigned bp, VkPipelineLayout pl,
                                     uint32_t first, uint32_t count, const VkDescriptorSet *sets,
                                     uint32_t n, const uint32_t *dyn) {
     assert(c == 4 && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && pl == 7);
+    if (count == 1) {
+        assert(first < 2 && !n && !dyn);
+        one_set = sets[0];
+        one_first = first;
+        ++calls;
+        return;
+    }
     assert(!first && count == 2 && sets[0] == 45 && sets[1] == 55);
     assert(n && n <= 36 && dyn);
     n_offsets = n;
@@ -59,8 +68,9 @@ int main(void) {
     draw_set_pair pair = {0};
     uint32_t valid = 1;
     for (int i = 0; i < 10; ++i) {
-        assert(!draw_same_static_pair(&pair, &valid, 8, 1, 7, sh, sets));
-        assert(draw_same_static_pair(&pair, &valid, 8, 1, 7, sh, sets));
+        unsigned prior = draw_static_kept(&pair, &valid, 8, 1, 7, sh, sets);
+        assert(prior == (i == 2 ? 2u : i == 3 ? 1u : 0u));
+        assert(draw_static_kept(&pair, &valid, 8, 1, 7, sh, sets) == 3u);
         assert(valid == 9);
         if (i == 0) { valid = 1; continue; } // new pass or pipeline
         if (i == 1) sets[0] += 1ull << 32;
@@ -70,7 +80,13 @@ int main(void) {
         if (i == 5) sh[1] = NULL;
         if (i == 6) sets[1] = 0;
         if (i == 7) vs.set = 1;
-        assert(!draw_same_static_pair(&pair, &valid, 8, i != 8, i == 9 ? 8 : 7, sh, sets));
+        unsigned kept = draw_static_kept(&pair, &valid, 8, i != 8, i == 9 ? 8 : 7, sh, sets);
+        assert(kept == (i == 1 ? 2u : i == 2 ? 1u : 0u));
+        if (kept) {
+            calls = 0;
+            draw_bind_changed_stage(4, 7, sets, kept);
+            assert(calls == 1 && one_first == (unsigned)(i - 1) && one_set == sets[one_first]);
+        }
         if (i >= 3 && i <= 8) assert(valid == 1);
         sets[0] = 45; sets[1] = 55;
         sh[3] = NULL; sh[1] = &ps; vs.set = ps.ndyn = 0;

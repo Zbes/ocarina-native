@@ -20,6 +20,33 @@ static void check_order(void) {
     assert(!up_order_predict(&o,13,200)); // same bucket, different predecessor
 }
 
+static void check_feedback(void) {
+    up_yield_table y={0};
+    up_yield_record(&y,11,0,1);
+    assert(!up_yield_defer(&y,11,1));
+    up_yield_record(&y,11,0,2);
+    assert(up_yield_defer(&y,11,31) && !up_yield_defer(&y,11,32));
+    assert(!up_yield_defer(&y,11+UP_YIELD_CAP,31));
+    up_yield_probe(&y,11,32);
+    assert(up_yield_defer(&y,11,33));
+    for (unsigned i=0;i<12;++i) up_yield_record(&y,11,0,33);
+    assert(up_yield_defer(&y,11,272) && !up_yield_defer(&y,11,273));
+    up_yield_record(&y,11,1,34);
+    assert(!up_yield_defer(&y,11,34) && up_yield_score(&y,11)>0);
+    assert(!up_yield_score(&y,11+UP_YIELD_CAP));
+    up_yield_record(&y,11+UP_YIELD_CAP,0,35);
+    assert(!up_yield_score(&y,11));
+    up_order o={0};
+    up_order_note(&o,1,4);
+    up_order_note(&o,2,5);
+    up_order_note(&o,1,6);
+    assert(up_order_predict(&o,2,6) && !up_order_confident(&o,2,6));
+    up_order_note(&o,2,7);
+    up_order_note(&o,1,8);
+    assert(up_order_confident(&o,2,20) && !up_order_confident(&o,2,21));
+    puts("PASS: prefetch feedback, bounded retries and confirmed order");
+}
+
 static void check_priority(void) {
     up_shape_history h = {0};
     uint64_t k = up_history_key(256,256,1,42,1,9,131072,131072);
@@ -115,6 +142,7 @@ static void check_disk(void) {
 }
 int main(void) {
     check_order();
+    check_feedback();
     check_priority();
     check_codec();
     check_disk();

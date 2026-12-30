@@ -32,11 +32,19 @@ static void check_plan(void) {
     assert(draw_plan_zero(&p, ~0u) == 65535);
     for (unsigned n = 0; n < 4096; ++n) {
         uint32_t streams = 0, convert = 0, zero = 0, io = next_word();
+        uint32_t blocked = 0, end[16] = {0};
+        uint8_t order[16], nstreams = 0;
         for (unsigned i = 0; i < 16; ++i) {
             va_st a = {(uint8_t)(next_word() % 5), (uint8_t)((next_word() >> 12) & 15u), (uint16_t)next_word()};
             memcpy(attr+i, &a, 4);
             vin[i] = "fus"[next_word() % 3];
-            if (a.fmt) streams |= 1u << a.stream;
+            if (a.fmt) {
+                if (!(streams & (1u << a.stream))) order[nstreams++] = a.stream;
+                streams |= 1u << a.stream;
+                uint32_t e = a.offset + (a.fmt < 4 ? 1u : 16u);
+                if (e > end[a.stream]) end[a.stream] = e;
+                if (!vfmt_direct(a.fmt, vin[i])) blocked |= 1u << a.stream;
+            }
             if (!a.fmt && ((io >> i) & 1u)) zero |= 1u << i;
             if (a.fmt && a.fmt < 4 && !vfmt_direct(a.fmt, vin[i])) convert |= 1u << i;
         }
@@ -44,6 +52,8 @@ static void check_plan(void) {
         unsigned before = decodes;
         assert(draw_plan_prepare(&p, attr, vin, 1));
         assert(decodes == before && p.streams == streams && p.convert == convert);
+        assert(p.indirect == blocked && nstreams == p.nstreams && !memcmp(order, p.order, nstreams));
+        for (unsigned i = 0; i < nstreams; ++i) assert(p.end[order[i]] == end[order[i]]);
         assert(draw_plan_zero(&p, io) == zero);
         assert(draw_plan_zero(&p, ~io) == (~io & ~p.defined & 65535u));
         unsigned todo = p.convert;
@@ -58,6 +68,31 @@ static void check_plan(void) {
         assert(!draw_plan_prepare(&p, attr, vin, 1));
         assert(!draw_plan_prepare(&p, attr, vin, 2));
     }
+}
+static void check_history(void) {
+    draw_plan_cache c = {0};
+    uint32_t attr[16] = {0};
+    char vin[16] = "f";
+    int hit;
+    for (unsigned i = 0; i < 128; ++i) {
+        va_st a = {1, 3, (uint16_t)(i % DRAW_PLAN_WAYS)};
+        memcpy(attr, &a, 4);
+        unsigned before = decodes;
+        const draw_vertex_plan *p = draw_plan_lookup(&c, attr, vin, 1, &hit);
+        assert(hit == (i < DRAW_PLAN_WAYS ? 0 : 2));
+        assert(p->end[3] == a.offset + 1u && !p->indirect);
+        assert(decodes == before + (i < DRAW_PLAN_WAYS));
+        assert(draw_plan_lookup(&c, attr, vin, 1, &hit) == p && hit == 1);
+        assert(decodes == before + (i < DRAW_PLAN_WAYS));
+    }
+    vin[0] = 's';
+    assert(draw_plan_lookup(&c, attr, vin, 1, &hit)->indirect == 8 && !hit);
+    draw_plan_lookup(&c, attr, vin, 2, &hit);
+    assert(!hit);
+    va_st evicted = {1, 3, 0};
+    memcpy(attr, &evicted, 4);
+    vin[0] = 'f';
+    assert(draw_plan_lookup(&c, attr, vin, 1, &hit)->end[3] == 1 && !hit);
 }
 static void check_bind_runs(void) {
     // All possible changed masks after filtering. Compare each recorded
@@ -112,6 +147,7 @@ static void check_sampling(void) {
 }
 int main(void) {
     check_plan();
+    check_history();
     check_bind_runs();
     check_sampling();
     puts("PASS: 4096 vertex plans, binding order, invalidation and sparse to dense draw sampling");

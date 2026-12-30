@@ -278,13 +278,15 @@ static int gm_ahb_fd(AHardwareBuffer *b) {
 #define MADV_POPULATE_WRITE 23
 #endif
 #define GM_PREP_WAIT_NS 1000000000ull
-typedef struct { gm_prep_key key; AHardwareBuffer *ahb; int fd; void *p; uint64_t asked, ns; } gm_prep_t;
+typedef struct { gm_prep_key key; AHardwareBuffer *ahb; int fd; void *p; uint64_t asked, ns; size_t warm; unsigned retries; } gm_prep_t;
 static gm_prep_t g_prep = {.fd = -1}; static _Atomic int g_prep_st;
 static uint64_t g_prep_kib, g_prep_tails, g_prep_tail_used;
 static pthread_mutex_t g_prep_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_prep_cv = PTHREAD_COND_INITIALIZER;
 static gm_stripes g_prep_copy;
 static uint64_t g_prep_copy_kib, g_prep_join_ns;
-static long g_prep_copy_major;
+static long g_prep_copy_major, g_prep_copy_minor, g_gp_minflt;
+static size_t g_prep_warm;
+static unsigned g_prep_retries;
 static int g_prep_backoff, g_prep_split;
 static uint64_t g_prep_used, g_prep_late, g_prep_failed, g_prep_took_ns, g_prep_off_ns;   // merges given a buffer made ahead; made in the frame after GM_PREP_WAIT_NS; not made; the last one's
 static int gm_prep_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_RAW_GMEM_PREP"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_RAW_GMEM_PREP=0: a pool merge makes its AHardwareBuffer in the frame"); } return v; }
@@ -315,17 +317,20 @@ static void *gm_prep_thread(void *arg) {
             // Only the frozen, single-piece copy uses this worker. The
             // replay holds g_gm_pl and cannot remap until finish returns.
             struct rusage before, after;
-            g_prep_copy_major = 0;
+            g_prep_copy_major = g_prep_copy_minor = 0;
             int sample = !getrusage(RUSAGE_THREAD, &before);
             gm_stripes_help_locked(&g_prep_copy, &g_prep_mu, &g_prep_cv);
-            if (sample && !getrusage(RUSAGE_THREAD, &after))
+            if (sample && !getrusage(RUSAGE_THREAD, &after)) {
                 g_prep_copy_major = after.ru_majflt - before.ru_majflt;
+                g_prep_copy_minor = after.ru_minflt - before.ru_minflt;
+            }
             pthread_mutex_unlock(&g_prep_mu);
             continue;
         }
         pthread_mutex_unlock(&g_prep_mu);
         if (st == GM_CANCEL) { gm_prep_release(); continue; }
         uint64_t t0 = gm_now(); size_t n = g_prep.key.n; int ok = 0; g_prep.ahb = NULL; g_prep.fd = -1; g_prep.p = NULL;
+        g_prep.warm = 0; g_prep.retries = 0;
         AHardwareBuffer_Desc d = {.width = (uint32_t)n, .height = 1, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_BLOB,
                                   .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER};
         if (!AHardwareBuffer_allocate(&d, &g_prep.ahb) && g_prep.ahb && atomic_load(&g_prep_st) == GM_BUILDING &&
@@ -339,12 +344,20 @@ static void *gm_prep_thread(void *arg) {
                 // copy's 41-48 ms in the merge. A part that can't be is faulted in by the copy itself, as before
                 // Never touch guest memory after cancellation or during a
                 // remap. For a tail the replay already holds the freeze.
-                for (size_t o = 0; !g_prep.key.offset && o < n; o += 2u << 20) {
-                    if (pthread_mutex_trylock(&g_gm_pl)) break;
+                for (size_t o = 0; !g_prep.key.offset && o < n;) {
+                    if (pthread_mutex_trylock(&g_gm_pl)) {
+                        if (!gm_warm_retry(atomic_load(&g_prep_st), g_prep.retries)) break;
+                        ++g_prep.retries;
+                        usleep(100);  // worker only, no locks held
+                        continue;
+                    }
                     int live = atomic_load(&g_prep_st) == GM_BUILDING;
-                    if (live) (void)madvise((void *)(g_prep.key.lo + o), n - o < (2u << 20) ? n - o : (2u << 20), MADV_POPULATE_READ);
+                    size_t step = n - o < GM_WARM_STEP ? n - o : GM_WARM_STEP;
+                    if (live && !madvise((void *)(g_prep.key.lo + o), step, MADV_POPULATE_READ))
+                        g_prep.warm += step;
                     pthread_mutex_unlock(&g_gm_pl);
                     if (!live) break;
+                    o += step;
                 }
             }
         }
@@ -404,6 +417,7 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s, gm_prep_key piece, i
             else split = 1;
         }
         ++g_prep_used; g_prep_kib += n >> 10; g_prep_tail_used += piece.offset != 0;
+        g_prep_warm += g_prep.warm; g_prep_retries += g_prep.retries;
         g_prep_took_ns = g_prep.ns; g_prep_off_ns = gm_now() - g_prep.asked;
         atomic_store(&g_prep_st, GM_EMPTY);
         size_t next = piece.offset + n;
@@ -428,12 +442,16 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s, gm_prep_key piece, i
         size_t helped = gm_stripes_finish(&g_prep_copy, &g_prep_mu, &g_prep_cv);
         g_prep_join_ns = gm_now() - join;
         g_prep_copy_kib = helped >> 10;
-        if (helped) g_gp_majflt += g_prep_copy_major;
+        if (helped) { g_gp_majflt += g_prep_copy_major; g_gp_minflt += g_prep_copy_minor; }
         // A slow helper or a preempted reader can lose the time the
         // split saved. Let the next four eligible merges run solo.
         if (g_prep_join_ns > 1000000 || helped < (n >> 4)) g_prep_backoff = 4;
     } else memcpy(p, (const void *)lo, n);
-    uint64_t tc = gm_now(); g_gp_ns[1] += tc - t0; if (ru && !getrusage(RUSAGE_THREAD, &ru1)) g_gp_majflt += ru1.ru_majflt - ru0.ru_majflt;
+    uint64_t tc = gm_now(); g_gp_ns[1] += tc - t0;
+    if (ru && !getrusage(RUSAGE_THREAD, &ru1)) {
+        g_gp_majflt += ru1.ru_majflt - ru0.ru_majflt;
+        g_gp_minflt += ru1.ru_minflt - ru0.ru_minflt;
+    }
     // imported first: a failure leaves the guest's pages as they are
     VkAndroidHardwareBufferPropertiesANDROID hp = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
@@ -491,6 +509,14 @@ static void gm_note_log(const gm_note *g) {   // t_gn, outside the swap
 // nvn_dirty_open / nvn_dirty_close. freeze: game threads may be writing the range (a chunk placed long after its pool's first buffer address), so it is read-only from the
 // copy to the placed map and a write meanwhile waits in gm_frz_hook (gfx_vk_gmem_lazy.inc). → the pieces placed; fail / probe: what to log once outside
 static int gm_frz_begin(uintptr_t lo, uintptr_t hi, int reads); static void gm_frz_end(uintptr_t lo, uintptr_t hi);   // gfx_vk_gmem_lazy.inc
+static void gm_seg_commit(gm_seg *s, const void *pool, size_t k) {
+    s->pool = pool; s->rd = calloc((k + 4095) >> 12, sizeof *s->rd);
+    pthread_mutex_lock(&g_gm_mu);
+    gm_seg_insert(s); g_gm_bytes += k;
+    if (g_gm_bytes > g_gm_peak) g_gm_peak = g_gm_bytes;
+    atomic_fetch_add(&g_gm_gen, 1);
+    pthread_mutex_unlock(&g_gm_mu);
+}
 static int gm_swap(const void *pool, uintptr_t lo, size_t n, int live, int freeze, int may_wait, int merge, gm_note *fail, gm_note *probe) {
     uintptr_t hi = lo + n;
     int bk = live && !t_bk_sub; if (bk) pthread_mutex_lock(&g_bk);
@@ -503,8 +529,7 @@ static int gm_swap(const void *pool, uintptr_t lo, size_t n, int live, int freez
         gm_prep_key piece = {merge ? (uintptr_t)pool : 0, lo, n, a - lo, k};
         int ok = g_gm_mode == 2 ? gm_place1_ahb(a, k, &s, piece, frz) : gm_place1(a, k, &s); if (t_gn.what == 9) *probe = t_gn;
         if (!ok) { *fail = t_gn; g_gm_failed++; break; }
-        s.pool = pool; s.rd = calloc((k + 4095) >> 12, sizeof *s.rd); placed++;
-        pthread_mutex_lock(&g_gm_mu); gm_seg_insert(&s); g_gm_bytes += k; if (g_gm_bytes > g_gm_peak) g_gm_peak = g_gm_bytes; atomic_fetch_add(&g_gm_gen, 1); pthread_mutex_unlock(&g_gm_mu);
+        gm_seg_commit(&s, pool, k); placed++;
     }
     if (frz) { if (a < hi) mprotect((void *)a, hi - a, PROT_READ | PROT_WRITE); gm_frz_end(lo, hi); }   // what was not placed is anonymous and writable again
     if (live) nvn_dirty_close();
@@ -556,6 +581,14 @@ static void gm_place(const void *mem, uint64_t size, int live) {   // live: the 
 // One placed piece back to anonymous pages at its range, the bytes kept (zero pages left untouched, so uncommitted). The GPU must be done with it. Logs nothing (it runs inside a
 // lazy pool's merge window too). → 0 when no room was found: the piece stays placed and is listed again
 enum { GM_GONE = 256 }; static struct { uint64_t lo, hi, gpu, ns; } g_gm_gone[GM_GONE]; static _Atomic unsigned g_gm_ngone;   // the pieces given back lately (gm_fault_near)
+// The mapping has already been replaced. AHardwareBuffer mappings are
+// ours, so releasing these handles never unmaps the new guest pages.
+static void gm_seg_retire(const gm_seg *s) {
+    if (s->ahb) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); AHardwareBuffer_release(s->ahb); }
+    gm_np_free(s->slot); free(s->rd);
+    { unsigned k = atomic_fetch_add(&g_gm_ngone, 1) % GM_GONE; g_gm_gone[k].lo = s->lo; g_gm_gone[k].hi = s->hi; g_gm_gone[k].gpu = s->gpu; g_gm_gone[k].ns = gm_now(); }
+    g_gm_given++;
+}
 static int gm_seg_giveback(const gm_seg *s) {
     size_t len = s->hi - s->lo;
     uint8_t *t = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -571,10 +604,7 @@ static int gm_seg_giveback(const gm_seg *s) {
         void *a = mmap((void *)s->lo, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         if (a != (void *)s->lo) die("raw global memory: pool memory %#lx+%#zx could not be given back (errno %d)", (unsigned long)s->lo, len, errno);
         memcpy(a, t, len); munmap(t, len); }
-    if (s->ahb) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); AHardwareBuffer_release(s->ahb); }   // the mapping is ours: the pages replaced it first
-    gm_np_free(s->slot); free(s->rd);
-    { unsigned k = atomic_fetch_add(&g_gm_ngone, 1) % GM_GONE; g_gm_gone[k].lo = s->lo; g_gm_gone[k].hi = s->hi; g_gm_gone[k].gpu = s->gpu; g_gm_gone[k].ns = gm_now(); }
-    g_gm_given++;
+    gm_seg_retire(s);
     return 1;
 }
 // A lost device's fault address (gpu_fault_log, VK_EXT_device_fault): the placed piece whose device range holds it, or the nearest below and above it, and pieces given back

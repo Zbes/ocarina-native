@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.4 transition checks
+
+Build versionCode 42 with versionName and tag `1.40`. Verify an update over `1.3.9` (41), a clean Android 14 install and the exact public APK URL, digest and literal version through the previous updater. The new launcher and log header display `1.4`. Check both the older milestone aliases and a future `1.4.1` update.
+
+- Compare cold and repeat entries on the same route and power mode. Correlate `front_hitch`, `replay_peak`, `stage_window` and `sync_hitch` by frame. CPU and GPU waits overlap with replay work.
+- Check `tex_gates` for image/virtual/linear flags (can overlap), file-only offers, queued prefixes and byte-verified hits. Sparse, linear and unverified bytes must never use this path. Check `tex_feedback` for unused predictions, throttling, reservations and verified reuse. Repeat under both RAM saver tiers.
+- Inspect `vertex_plan` history hits, view lookups and partial stage binds. Check `pool_merge` direct imports, warm retries, copy faults and import duration. The bypassed range is a potential saving, not a measured copy time.
+- Compare `cmd_producer` prompt counts and receipt wait with `DM_NVN_PROMPT_RECEIPT=0`. A prompt observation is a client probe, not evidence that a physical fence completed. The queue scheduler still waits for publication.
+
 ### 1.3.9 scene transitions
 
 Build versionCode 41 with versionName and tag `1.3.9`. Check a fresh Android 14 installation and an upgrade over `1.30.8` (40). Keep the same signer and application ID. Verify the previous launcher parses the live URL and digest and checks the literal APK version.

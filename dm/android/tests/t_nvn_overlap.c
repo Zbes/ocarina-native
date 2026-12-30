@@ -339,6 +339,75 @@ static void wait_for_park(_Atomic unsigned *counter, unsigned before) {
     pthread_mutex_unlock(&nq_mu);
 }
 
+// Park replay at another queue's command, between the consumers' last
+// executed node and their next scheduler turn. No clock race or fake
+// completion: the backend still gets the full target on every client wait.
+static void test_prompt_receipts(void) {
+    const char *setting=getenv("DM_NVN_PROMPT_RECEIPT");
+    int enabled=!getenv("DM_VK_SAFE") && !(setting && *setting=='0');
+    assert(nq_prompt==enabled);
+    queue_t writer={.serial=79}, dependent={.serial=80}, end={.serial=81}, head={.serial=82};
+    uint64_t prior=submitted;
+    assert(prior);
+    sync_t source={0}, tail={0}, explicit_fence={0}, later={0};
+    source.fenced=1;
+    source.fence=prior;
+    _Atomic uint32_t word=0;
+    struct {
+        op_hdr header; uintptr_t event; uint32_t mode, value; op_hdr end;
+    } signal={{OP_SIGNAL_EVENT,24},(uintptr_t)&word,0,7,{OP_END,8}};
+    struct {
+        op_hdr wait; uintptr_t source; op_hdr fence; uintptr_t target; op_hdr end;
+    } list={{OP_WAIT_SYNC,16},(uintptr_t)&source,{OP_FENCE_SYNC,16},(uintptr_t)&explicit_fence,{OP_END,8}};
+    uint64_t write=(uintptr_t)&signal, handle=(uintptr_t)&list;
+    nvn_queue_test_hold(1);
+    nvn_queue_submit(&writer,1,&write);
+    pthread_mutex_lock(&nq_mu);
+    nq_node *command=nq_get(&writer)->first->first;
+    assert(command && command->kind==NQ_COMMANDS);
+    nq_get(&dependent);    // new queues are prepended, so it runs after both readers
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_wait_sync(&end,&source);
+    nvn_queue_fence(&end,&tail);
+    nvn_queue_submit(&head,1,&handle);
+    nvn_queue_fence(&head,&later);
+    nvn_queue_wait_sync(&dependent,&tail);
+    pthread_mutex_lock(&g_sub_mu);
+    hold_fence=prior;
+    nvn_queue_test_hold(0);
+    for (;;) {
+        pthread_mutex_lock(&nq_mu);
+        if (nq_get(&writer)->first->first!=command) break;
+        pthread_mutex_unlock(&nq_mu);
+        nanosleep(&(struct timespec){0,100000},NULL);
+    }
+    nq_receipt *a=(nq_receipt *)(uintptr_t)tail.fence;
+    nq_receipt *b=(nq_receipt *)(uintptr_t)explicit_fence.fence;
+    assert(!a->published && !b->published);
+    assert(a->encoded==enabled && b->encoded==enabled);
+    if (enabled) assert(a->fence==prior && b->fence==prior);
+    assert(nq_get(&dependent)->first->first->kind==NQ_SYNC);
+    assert(nq_get(&head)->first->first->kind==NQ_FENCE);
+    pthread_mutex_unlock(&nq_mu);
+    assert(!nvn_sync_wait(&tail,0) && !nvn_sync_wait(&explicit_fence,0));
+    hold_fence=0;
+    assert(nvn_sync_wait(&tail,0)==enabled && nvn_sync_wait(&explicit_fence,0)==enabled);
+    assert(!nvn_sync_wait(&later,0));   // no lookahead beyond the explicit fence
+    pthread_mutex_unlock(&g_sub_mu);
+    nvn_queue_forget(&end);
+    nvn_queue_forget(&head);
+    nvn_queue_forget(&dependent);
+    nvn_queue_forget(&writer);
+    assert(nvn_sync_wait(&tail,0) && nvn_sync_wait(&explicit_fence,0) && nvn_sync_wait(&later,0));
+    assert(submitted==prior+1);
+    nvn_event_publish_gpu((volatile uint32_t *)&word,0,7,prior+1);
+    nvn_queue_gpu_progress();
+    nvn_sync_release(&tail);
+    nvn_sync_release(&explicit_fence);
+    nvn_sync_release(&later);
+    puts("PASS: prompt client receipts preserve physical waits, queue turns and retirement");
+}
+
 static void test_queue_waits(queue_t *q) {
     _Atomic uint32_t word = 0;
     struct {
@@ -861,6 +930,7 @@ int main(void) {
     nvn_sync_release(&fence);
     assert(seen == JOBS && submitted == JOBS && !pins && releases == JOBS);
     test_sync_index(&q);
+    test_prompt_receipts();
     test_queue_waits(&q);
     test_handoff(&q);
     test_progress_probe();

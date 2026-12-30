@@ -39,6 +39,26 @@ static inline int gm_same_piece(gm_prep_key k, gm_prep_key wanted) {
     return gm_same_pool(k, wanted.owner, wanted.lo, wanted.total) &&
            k.offset == wanted.offset && k.n && k.n == wanted.n;
 }
+// The prepared AHB can replace the original mappings in one transaction.
+// A partial placement could strand an old piece crossing the new boundary.
+static inline int gm_direct_ok(gm_prep_key k, uintptr_t owner, uintptr_t lo,
+                               size_t n, uint64_t piece, int frozen, int all_ahb) {
+    return frozen && all_ahb && n && n <= piece && !k.offset && k.n == n &&
+           gm_same_pool(k, owner, lo, n);
+}
+// A failed import leaves the old mappings intact. If MAP_FIXED itself
+// fails, gm_place1_ahb restores a complete anonymous copy instead.
+enum { GM_KEEP_OLD, GM_USE_NEW, GM_USE_ANON };
+static inline int gm_direct_result(int placed, int map_failed) {
+    return placed ? GM_USE_NEW : map_failed ? GM_USE_ANON : GM_KEEP_OLD;
+}
+
+// A busy lock at a submission boundary need not abandon the entire
+// remaining warm-up. A single retry budget covers the whole allocation.
+enum { GM_WARM_RETRIES = 8, GM_WARM_STEP = 2u << 20 };
+static inline int gm_warm_retry(int state, unsigned retries) {
+    return state == GM_BUILDING && retries < GM_WARM_RETRIES;
+}
 static inline int gm_fits(uint64_t bytes, uint64_t need, uint64_t cap) {
     return !cap || (bytes <= cap && need <= cap - bytes);
 }

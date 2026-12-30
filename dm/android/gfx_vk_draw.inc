@@ -5528,6 +5528,7 @@ static int fwd_find(uintptr_t lo, uintptr_t hi, VkBuffer *b, VkDeviceSize *o) {
     pthread_mutex_unlock(&g_cmu);
     return r;
 }
+#include "draw_plan.h"
 static int stream_direct(const vshader *vs, int s) {   // every attribute of stream s bound as it is (vfmt_direct)
     for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (a.fmt && a.stream == s && !vfmt_direct(a.fmt, vs ? vs->vin[i] : 'f')) return 0; }
     return 1;
@@ -5543,11 +5544,11 @@ static uint64_t g_fwd_early, g_fwd_look;   // streams answered without a lookup 
 // indexed: g_vr0, g_vr1, set by vk_draw_), else the whole bound range. Games bind a stream's whole buffer: Xenoblade Chronicles 2 binds each attribute of a buffer as a
 // stream of its own, 32 bytes on per attribute and as long as the buffer, so the bound ranges run past the buffer, over what a write-back covers and into the next buffer
 static int64_t g_vr0, g_vr1;
-static void stream_rng(int s, uintptr_t *lo, uintptr_t *hi) {
+static void stream_rng(int s, uintptr_t *lo, uintptr_t *hi, const draw_vertex_plan *plan) {
     const NVNbufferRange *r = &D.vbuf[s]; uint32_t st = D.stream[s].stride; *lo = (uintptr_t)r->address; *hi = (uintptr_t)(r->address + r->size);
     if (g_vr1 <= g_vr0 || g_vr0 < 0 || !st || D.stream[s].divisor) return;
-    uint64_t end = 0;
-    for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (!a.fmt || a.stream != s) continue;
+    uint64_t end = plan ? plan->end[s] : 0;
+    if (!plan) for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (!a.fmt || a.stream != s) continue;
         int kind, bits, cn = vfmt_desc(a.fmt, &kind, &bits); uint64_t e = (uint64_t)a.offset + (cn ? (kind >= 7 ? 4u : (uint64_t)cn * (uint64_t)bits / 8) : 16u); if (e > end) end = e; }
     uint64_t l = (uint64_t)g_vr0 * st, h = (uint64_t)(g_vr1 - 1) * st + end;
     if (!end || l >= r->size) return;
@@ -5572,12 +5573,12 @@ static void stream_clip(uintptr_t lo, uintptr_t *hi) {   // the current chunk's 
         pthread_mutex_unlock(&g_cmu); }
     if (e) { *hi = e; g_stream_clip++; }
 }
-static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) {   // *o: where the stream's address is in the copy (bind_vbufs adds its first vertex's offset)
+static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o, const draw_vertex_plan *plan) {   // *o: where the stream's address is in the copy (bind_vbufs adds its first vertex's offset)
     if (vk_safe()) return 0;
     const NVNbufferRange *r = &D.vbuf[s]; if (!r->address || !r->size) return 0;
     if (fwd_early() && (!C || (!C->nfwd && !atomic_load(&g_inflight_fwd)))) { g_fwd_early++; return 0; }
-    if (!stream_direct(vs, s)) return 0;
-    g_fwd_look++; uintptr_t lo, hi; stream_rng(s, &lo, &hi);
+    if (plan ? (plan->indirect & (1u << s)) : !stream_direct(vs, s)) return 0;
+    g_fwd_look++; uintptr_t lo, hi; stream_rng(s, &lo, &hi, plan);
     if (g_vr1 <= g_vr0 || g_vr0 < 0) stream_clip(lo, &hi);   // indexed: the bound range (before fwd_find, which would learn its overrun as a home range)
     if (!fwd_find(lo, hi, b, o)) return 0;
     VkDeviceSize back = (VkDeviceSize)(lo - (uintptr_t)r->address); if (*o < back) return 0;   // (a copy that starts past the stream's address: its binding cannot start there)
@@ -5591,7 +5592,7 @@ static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) { 
 // differs (values compared bitwise). It is emptied wherever state is set behind it or may be lost: a command buffer's begin (cb), a render pass's begin (rp_start, and
 // tf_capture's own pass: Vulkan keeps the state across passes, the shadow does not rely on it), tf_capture (its own pipeline, viewport and scissor), and the clears drawn in
 // a pass (clear_color_pass, clear_ds_pass: their pipeline makes only viewport, scissor and stencil reference dynamic, so binding it leaves blend constants, stencil masks and
-// depth bias undefined for the next draw). Compute binds have a bind point of their own. Only a consecutive, identical ordinary set pair can keep its binding.
+// depth bias undefined for the next draw). Compute binds have a bind point of their own. Identical stages of consecutive ordinary pairs may keep their bindings.
 // Vertex bindings repeat only when the draw before bound the same buffer at the same offset (bindings start at each draw's first vertex: bind_vbufs).
 // DM_VK_BIND_FILTER=0 (env.txt): every draw records every bind, as before
 static int bind_filter(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_BIND_FILTER"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_BIND_FILTER=0: every draw records every bind"); } return v; }
@@ -5607,7 +5608,7 @@ static int draw_batch_on(void) {
     return on;
 }
 static draw_set_pair g_bound_pair;
-static uint64_t g_pair_reused, g_pair_dynamic, g_stencil_saved;
+static uint64_t g_pair_reused, g_pair_dynamic, g_stencil_saved, g_pair_partial;
 static struct { VkCommandBuffer cb; uint32_t ok, vbok; VkPipeline pipe; dyn_v dyn;
                 VkBuffer ib; VkDeviceSize io; VkIndexType it; VkBuffer vb[32]; VkDeviceSize vo[32];
                 uint32_t vnb, vna; VkVertexInputBindingDescription2EXT vib[32]; VkVertexInputAttributeDescription2EXT via[16]; } g_bf;   // ok / vbok: what is known (BF_*; vertex binding i); vib / via: the vertex input (vin_set)
@@ -5719,8 +5720,7 @@ static uint32_t inst_shift(uint32_t base_inst) {
         return base_inst; }
     return 0;
 }
-#include "draw_plan.h"
-static uint64_t g_plan_hit, g_plan_build;
+static uint64_t g_plan_hit, g_plan_build, g_plan_history, g_view_plans;
 static int draw_plan_on(void) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -5728,6 +5728,18 @@ static int draw_plan_on(void) {
         enabled = draw_layout_on() && !(e && *e == '0');
     }
     return enabled;
+}
+// Replay only, under g_bk. Recheck the full key in both phases, including
+// after any intervening sync. No address, stride or pending write is cached.
+static const draw_vertex_plan *draw_plan_current(const vshader *vs, int view) {
+    static draw_plan_cache cache;
+    int hit;
+    const draw_vertex_plan *p = draw_plan_lookup(&cache, D.attr, vs->vin, (uintptr_t)g_vk.pd, &hit);
+    if (view) ++g_view_plans;
+    if (hit) ++g_plan_hit;
+    else ++g_plan_build;
+    if (hit == 2) ++g_plan_history;
+    return p;
 }
 static uint64_t g_vb_groups, g_vb_saved;
 static int draw_vb_batch_on(void) {
@@ -5773,13 +5785,10 @@ static void bf_submit_streams(VkCommandBuffer c, const draw_stream_batch *batch,
 static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t vhi, uint32_t base_inst, uint32_t inst) {
     if (lo < 0) lo = 0;
     uint32_t ish = inst_shift(base_inst);
-    static draw_vertex_plan memo;   // replay only, under g_bk
     const draw_vertex_plan *plan = NULL;
     uint32_t used = 0;
     if (vs && draw_plan_on()) {
-        if (draw_plan_prepare(&memo, D.attr, vs->vin, (uintptr_t)g_vk.pd)) ++g_plan_hit;
-        else ++g_plan_build;
-        plan = &memo;
+        plan = draw_plan_current(vs, 0);
         used = plan->streams;
     } else for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (a.fmt) used |= 1u << a.stream; }
     if (dump_on()) for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (!a.fmt) continue;
@@ -5796,7 +5805,7 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
         if (stride) { uint32_t dv = D.stream[s].divisor; int64_t last = dv ? (int64_t)base_inst + (dv > 1 && g_divisor ? (inst + dv - 1) / dv : inst) : vhi; uint64_t want = (uint64_t)(last > 0 ? last : 0) * stride + 64; if (want < need) need = want; }
         uint64_t from = (uint64_t)(D.stream[s].divisor ? ish : lo) * stride; if (from > need) from = need;   // instanced streams count from base_inst (from ish when the draw starts there: inst_shift), not lo
         VkBuffer vb; VkDeviceSize vo;
-        if (stream_fwd(vs, s, &vb, &vo)) { g_fwd++; vo += from; bf_stream(batch, c, (uint32_t)s, vb, vo); continue; }   // on the GPU: fwd_find
+        if (stream_fwd(vs, s, &vb, &vo, plan)) { g_fwd++; vo += from; bf_stream(batch, c, (uint32_t)s, vb, vo); continue; }   // on the GPU: fwd_find
         uint8_t *fill = NULL; gc_ent *ge = r->address ? gc_get((uintptr_t)r->address, r->size, 0, r->size, &fill) : NULL;   // the whole buffer kept, bound at the draw's first vertex
         if (ge) {
             if (fill) memcpy(fill, (const void *)(uintptr_t)r->address, r->size);
@@ -5990,15 +5999,17 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
         pthread_mutex_unlock(&g_ih_mu);
         LOG("[perf] vertex_plan frame=%llu enabled=%d hits=%llu builds=%llu "
             "tex_lookup=%d tex_hits=%llu tex_misses=%llu img_sync=%llu img_sync_ms=%.3f img_ahead=%llu img_pending=%llu "
-            "vb_batch=%d vb_groups=%llu vb_saved=%llu",
+            "vb_batch=%d vb_groups=%llu vb_saved=%llu plan_history=%llu view_plans=%llu pair_partial=%llu",
             (unsigned long long)frame, draw_plan_on(), (unsigned long long)g_plan_hit,
             (unsigned long long)g_plan_build, vt_lookup_on(), (unsigned long long)g_vt_lookup.hits,
             (unsigned long long)g_vt_lookup.misses, (unsigned long long)g_ih_sync, g_ih_alloc_ns * 1e-6,
             (unsigned long long)ahead, (unsigned long long)g_ih_pending, draw_vb_batch_on(),
-            (unsigned long long)g_vb_groups, (unsigned long long)g_vb_saved);
+            (unsigned long long)g_vb_groups, (unsigned long long)g_vb_saved, (unsigned long long)g_plan_history,
+            (unsigned long long)g_view_plans, (unsigned long long)g_pair_partial);
         g_vt_lookup.hits = g_vt_lookup.misses = 0;
         window = frame;
         g_plan_hit = g_plan_build = 0;
+        g_plan_history = g_view_plans = g_pair_partial = 0;
         g_vb_groups = g_vb_saved = 0;
     }
 }
@@ -6139,9 +6150,27 @@ static void draw_view(vshader *const sh[4], const p_draw_idx *di, int vtx) {   /
     g_fwd_nwb = C ? C->nwb : 0;   // cs: a dispatch (its stage alone), a draw run as one (g_vdisp), or a task / mesh draw in compute form, whose kernels are dispatches behind full barriers (gfx_vk_meshemu.inc)
     const int cs = (sh[0] && (sh[0]->stage == SH_CS || ((sh[0]->stage == SH_MS || sh[0]->stage == SH_TK) && !g_mesh))) || g_vdisp;
     g_rd_cs = cs;
-    if (vtx) { uint32_t seen = 0; for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); VkBuffer fb; VkDeviceSize fo;
-        if (a.fmt && fwd_early()) { if (seen >> a.stream & 1) continue; seen |= 1u << a.stream; }   // each stream once (stream_fwd)
-        if (a.fmt && !stream_fwd(sh[0], a.stream, &fb, &fo)) { uintptr_t sl, sh_; stream_rng(a.stream, &sl, &sh_); RNG(sl, sh_ - sl); } } }
+    if (vtx) {
+        int once = fwd_early();
+        const draw_vertex_plan *plan = once && sh[0] && draw_plan_on() ? draw_plan_current(sh[0], 1) : NULL;
+        uint32_t seen = 0;
+        for (int i = 0; i < (plan ? plan->nstreams : 16); i++) {
+            int stream;
+            if (plan) stream = plan->order[i];
+            else {
+                va_st a; memcpy(&a, &D.attr[i], 4);
+                if (!a.fmt || (once && (seen >> a.stream & 1u))) continue;
+                stream = a.stream;
+                if (once) seen |= 1u << stream;
+            }
+            VkBuffer fb; VkDeviceSize fo;
+            if (!stream_fwd(sh[0], stream, &fb, &fo, plan)) {
+                uintptr_t sl, sh_;
+                stream_rng(stream, &sl, &sh_, plan);
+                RNG(sl, sh_ - sl);
+            }
+        }
+    }
     K = 'i'; if (di && di->ibuf) RNG(di->ibuf, (uint64_t)(di->count > 0 ? di->count : 0) * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4) + 4);
     int need_buffer_slots = !draw_layout_on();
     for (int k = 0; k < 4; k++) { const vshader *s = sh[k]; if (!s) continue; int nst = nvn_stage_of(s->stage); KS = (signed char)k;
@@ -6507,10 +6536,14 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
     if (pp->lbpc) { int32_t b0 = 0; vkCmdPushConstants(c, pp->pl, pp->lbpc, SPV_LBASE_PC, 4, &b0); }   // the layer base: none (spv_fit_lbase)
     int paired = 0;
     int batch_sets = gfx_bind_pair_on() && draw_batch_on();
-    if (batch_sets && draw_same_static_pair(&g_bound_pair, &g_bf.ok, BF_SETS,
+    unsigned kept = batch_sets ? draw_static_kept(&g_bound_pair, &g_bf.ok, BF_SETS,
             !pool && !g_gm_np && pp->p && g_bf.cb == c && (g_bf.ok & BF_PIPE) && g_bf.pipe == pp->p,
-            pp->pl, k.sh, sets)) {
+            pp->pl, k.sh, sets) : 0u;
+    if (kept == 3u) {
         ++g_pair_reused;
+    } else if (kept) {
+        draw_bind_changed_stage(c, pp->pl, sets, kept);
+        ++g_pair_partial;
     } else if (batch_sets && draw_bind_dynamic_pair(c, pp->pl, k.sh, sets, dyn)) {
         ++g_pair_dynamic;
         paired = 1;

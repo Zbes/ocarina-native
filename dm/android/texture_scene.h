@@ -38,6 +38,17 @@ static inline int scene_tick(scene_window *w, uint64_t frame, uint64_t draws, un
     return (int)w->active;
 }
 
+// A storage view need not be a render target. For large arrays allow
+// file-backed work only, never a speculative read of the guest address.
+// Virtual arrays must also be known to use the ordinary (non-sparse)
+// upload path from their descriptor, without taking the sparse pool lock.
+enum { SCENE_SKIP, SCENE_ORDINARY, SCENE_FILE_ONLY };
+static inline int scene_source(int large, int linear, int virt, int image, int compressible) {
+    if (linear || (virt && !image && !compressible)) return SCENE_SKIP;
+    if (image || virt) return large ? SCENE_FILE_ONLY : SCENE_SKIP;
+    return SCENE_ORDINARY;
+}
+
 // Partial read-ahead is valid only for an already eligible layered prefix.
 // The normal path still requires every source byte of a single texture.
 static inline size_t scene_file_span(uint64_t remaining, size_t want, size_t bytes, uint64_t layer) {

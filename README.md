@@ -1,8 +1,8 @@
-# Ocarina Android · 1.3.9
+# Ocarina Android · 1.4
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.3.9/ocarina-native-z-1.3.9.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.3.9) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.40/ocarina-native-z-1.40.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.40) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.3.8에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.3.9에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -12,7 +12,7 @@
 
 **Y700 4세대 권장 시작 설정**은 퀄컴 시스템 드라이버, 720p, 그림자 낮음, Snapdragon GSR, 30 FPS 제한입니다. 먼저 프레임 생성을 끈 상태로 확인하세요. 120Hz에서는 실험 기능인 2배 프레임 생성과 원본 30 FPS 우선 모드를 함께 시도할 수 있습니다.
 
-실기 테스트는 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 진행해 왔습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다. 1.3.9의 실기 성능과 다른 기기의 호환성은 추가 확인이 필요합니다.
+실기 테스트는 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 진행해 왔습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다. 1.4의 실기 성능과 다른 기기의 호환성은 추가 확인이 필요합니다.
 
 ## 플레이 방법
 
@@ -21,6 +21,18 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.4 변경 사항
+
+새 지역에 들어갈 때 화면이 오래 멈추는 구간을 줄이는 데 집중했습니다. 해상도, 텍스처 품질, 프레임 제한과 RAM 절약 설정은 유지합니다.
+
+- 대형 텍스처 배열의 저장용 이미지도 파일에 연결된 레이어 단위로 미리 변환합니다. 실제로 사용할 때 원본과 비교해 한 바이트라도 다르면 다시 변환합니다.
+- 최근 사용한 정점 입력 설정을 최대 8개까지 기억합니다. 같은 파이프라인에서 주소나 데이터가 바뀐 셰이더 단계만 다시 연결할 수 있습니다.
+- 큰 메모리 풀을 합칠 때 전체 영역에 맞는 버퍼를 바로 사용합니다. 준비 중 잠금이 겹치면 작업 스레드에서 제한적으로 다시 시도합니다.
+- 반복해서 쓰이지 않은 사전 로딩 후보의 우선순위를 낮추고 큰 배열이 들어갈 공간을 확보합니다. 실제로 재사용되면 우선순위를 복구합니다.
+- 명령 처리가 끝나면 CPU가 GPU 완료 여부를 일찍 확인할 수 있습니다. GPU 작업 순서와 실제 완료 대기는 유지합니다.
+
+**버전 안내** 기존 런처에서 업데이트를 찾을 수 있도록 Android 앱 정보, GitHub 태그와 APK 파일명에는 **1.40**을 사용합니다. 1.3.9에서 업데이트할 때 **1.40**이 보이면 정상입니다. 설치 후 새 런처에는 **1.4**가 표시됩니다.
 
 ## 1.3.9 변경 사항
 
@@ -433,9 +445,11 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.3.9](https://github.com/Zbes/ocarina-native/releases/download/1.3.9/ocarina-native-z-1.3.9.apk). Install over versions 0.1 through 1.3.8 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.4](https://github.com/Zbes/ocarina-native/releases/download/1.40/ocarina-native-z-1.40.apk). Install over versions 0.1 through 1.3.9 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-This fork has been play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). A full playthrough, performance of 1.3.9 on hardware and compatibility with other devices remain unverified. Try the system Qualcomm driver, 720p, low shadows, Snapdragon GSR and a 30 FPS cap. Heavy scenes may drop below 30 FPS. Start with frame generation off.
+This fork has been play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). A full playthrough, performance of 1.4 on hardware and compatibility with other devices remain unverified. Try the system Qualcomm driver, 720p, low shadows, Snapdragon GSR and a 30 FPS cap. Heavy scenes may drop below 30 FPS. Start with frame generation off.
+
+Version **1.4** uses **1.40** for the Android package, tag and APK filename so that 1.3.9 can detect and install the update. The updated launcher displays 1.4. The renderer can predecode file-backed layers of large storage images with a live byte check, reserve space for large arrays and back off after unused predictions. It reuses up to eight vertex input plans, avoids redundant descriptor binds and can import a full replacement buffer directly during pool merges. CPU clients can check completed submissions earlier while GPU fence waits and queue ordering remain in place. Resolution, texture quality and RAM saver choices remain unchanged.
 
 Version 1.3.9 uses the same label for the launcher, Android and GitHub. The renderer retries late file mappings and can prepare complete array layers from a partial file range or a freshly copied packaged texture. It checks the live bytes on use. Recent demand order guides prefetch priority. On 16 GB devices with sufficient memory and RAM saver off, short upload bursts can raise the preparation limit from 31 to 55 MiB. A separate retention budget adapts to recent reuse. Fresh staging pages can be touched in the background and the geometry allocator skips repeated range scans. There is no change to resolution or texture quality.
 

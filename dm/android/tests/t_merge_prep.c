@@ -39,6 +39,33 @@ static void pieces(void) {
     assert(!gm_same_piece(first, stale));
 }
 
+static void direct_merge(void) {
+    const size_t n = 88u << 20;
+    gm_prep_key k = {23, 4096, n, 0, n};
+    assert(gm_direct_ok(k, 23, 4096, n, n, 1, 1));
+    assert(!gm_direct_ok(k, 23, 4096, n, n-1, 1, 1));
+    assert(!gm_direct_ok(k, 23, 4096, n, n, 0, 1));
+    assert(!gm_direct_ok(k, 23, 4096, n, n, 1, 0));
+    assert(!gm_direct_ok(k, 24, 4096, n, n, 1, 1));
+    assert(!gm_direct_ok(k, 23, 8192, n, n, 1, 1));
+    assert(!gm_direct_ok(k, 23, 4096, n-4096, n, 1, 1));
+    k.n = n/2;
+    assert(!gm_direct_ok(k, 23, 4096, n, n, 1, 1));
+    k.offset = n/2;
+    assert(!gm_direct_ok(k, 23, 4096, n, n, 1, 1));
+    k.total = k.n = n;
+    assert(!gm_direct_ok(k, 23, 4096, n, n, 1, 1));
+    assert(gm_direct_result(1, 0) == GM_USE_NEW);
+    assert(gm_direct_result(0, 0) == GM_KEEP_OLD);
+    assert(gm_direct_result(0, 1) == GM_USE_ANON);
+    for (int state = GM_EMPTY; state <= GM_CANCEL; ++state) {
+        for (unsigned count = 0; count <= GM_WARM_RETRIES + 1; ++count)
+            assert(gm_warm_retry(state, count) ==
+                   (state == GM_BUILDING && count < GM_WARM_RETRIES));
+    }
+    puts("PASS: single AHB replacement, frozen ownership, import rollback and bounded warm retries");
+}
+
 static void publication(void) {
     // Exercise both interleavings of a worker finishing as the pool
     // goes away, with or without a valid mapping. Retry on the same slot.
@@ -146,6 +173,7 @@ static void stripes(void) {
 
 int main(void) {
     pieces();
+    direct_merge();
     publication();
     stripes();
     puts("PASS: 305 MiB merge pieces, capacity, stale owners, failure, cancellation and retry");

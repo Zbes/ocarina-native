@@ -202,8 +202,9 @@ static void gm_lazy_cross(uint64_t addr) {
     gm_lz *L = gm_lz_of((uintptr_t)addr); if (L) gm_lz_request(L);
     pthread_mutex_unlock(&g_gm_pl);
 }
-// The whole pool as one allocation (pieces of at most g_gm_piece): the GPU waited for, the tracker's pages opened, the pool frozen (reads too), its pieces given back to
-// anonymous pages, then placed again in one swap. The replay's thread at a submission's start, g_bk and g_gm_pl held
+// Merge under g_bk and g_gm_pl at a submission boundary. With the GPU
+// drained and a matching full AHB ready, copy once from the frozen pool.
+// Other routes still give back each piece before placing the pool.
 static const char *gm_prep_note(void) {   // the merge's log: its buffer made ahead (gm_prep_merge)
     static char b[256]; snprintf(b, sizeof b, "; its buffer made ahead in %.1f ms, the merge put off %.0f ms (merges given one %llu, made in the frame after waiting %llu, not made %llu)",
                                  g_prep_took_ns / 1e6, g_prep_off_ns / 1e6, (unsigned long long)g_prep_used, (unsigned long long)g_prep_late, (unsigned long long)g_prep_failed); return b; }
@@ -226,34 +227,86 @@ static void gm_lz_merge(gm_lz *L) {
     }
     if (gm_prep_merge((uintptr_t)L->pool, L->lo, size)) return;   // prepare before freezing or draining
     L->merge = 0;
+    // A smaller pool may have claimed a refused chunk. Never replace
+    // another owner's mapping or part of a segment. g_gm_pl excludes
+    // placements between this check and the swap.
+    int overlap = 0;
+    pthread_mutex_lock(&g_gm_mu);
+    for (int i = 0; i < g_ngm; ++i) {
+        const gm_seg *s = &g_gm[i];
+        if (s->lo >= L->hi) break;
+        if (s->hi > L->lo && (s->pool != L->pool || s->lo < L->lo || s->hi > L->hi)) { overlap = 1; break; }
+    }
+    pthread_mutex_unlock(&g_gm_mu);
+    if (overlap) { gm_prep_discard((uintptr_t)L->pool, L->lo, size); ++g_lz_overlap; return; }
     uint64_t t0 = gm_now();
     all_wait(); g_gm_waits++;   // the old pieces' last readers (in-place bindings, raw loads) and every pending write done
     uint64_t t1 = gm_now();
     nvn_dirty_open((const void *)L->lo, size);
     int frz = gm_frz_begin(L->lo, L->hi, 1);
     static gm_seg *got; static int cap; int n = gm_seg_take(L->pool, L->lo, L->hi, &got, &cap), kept = 0;
-    for (int k = 0; k < n; k++) kept += !gm_seg_giveback(&got[k]);
+    int ahb = n > 0;
+    size_t old_bytes = 0;
+    for (int k = 0; k < n; ++k) {
+        if (!got[k].ahb) ahb = 0;
+        old_bytes += got[k].hi - got[k].lo;
+    }
+    int direct = g_gm_mode == 2 && gm_on() && !vk_safe() && !g_mp_level &&
+                 atomic_load(&g_prep_st) == GM_READY &&
+                 gm_direct_ok(g_prep.key, (uintptr_t)L->pool, L->lo, size, g_gm_piece, frz, ahb);
+    if (!direct) for (int k = 0; k < n; k++) kept += !gm_seg_giveback(&got[k]);
     uint64_t t2 = gm_now();
     gm_note fail = {0}, probe = {0}; int r = 0; memset(g_gp_ns, 0, sizeof g_gp_ns); g_gp_majflt = 0; g_fb_punch_ns = 0; uint64_t pre0 = g_prep_used;
     uint64_t kib0 = g_prep_kib, tails0 = g_prep_tails, ready0 = g_prep_tail_used;
     g_prep_copy_kib = g_prep_join_ns = 0;
-    g_prep_copy_major = 0;
-    if (!kept) r = gm_swap(L->pool, L->lo, size, 0, 1, 1, 1, &fail, &probe);   // GPU idle and tracker open
+    g_prep_copy_major = g_prep_copy_minor = g_gp_minflt = 0;
+    g_prep_warm = g_prep_retries = 0;
+    int keep_chunks = 0;
+    if (direct) {
+        // Keep the original read-only mappings alive until import and
+        // MAP_FIXED succeed. Do not nest a second freeze over this one.
+        gm_seg s;
+        r = gm_place1_ahb(L->lo, size, &s, g_prep.key, frz);
+        if (t_gn.what == 9) probe = t_gn;
+        if (!r) { fail = t_gn; ++g_gm_failed; }
+        int result = gm_direct_result(r, t_gn.what == 5);
+        if (result == GM_KEEP_OLD) {
+            // No map was replaced. Keep the same slots, last-read
+            // stamps and chunk states. Undo only the freeze and take.
+            if (mprotect((void *)L->lo, size, PROT_READ | PROT_WRITE))
+                die("raw global memory: failed to thaw pool after AHB import failure");
+            pthread_mutex_lock(&g_gm_mu);
+            for (int k = 0; k < n; ++k) gm_seg_insert(&got[k]);
+            g_gm_bytes += old_bytes;
+            atomic_fetch_add(&g_gm_gen, 1);
+            pthread_mutex_unlock(&g_gm_mu);
+            keep_chunks = 1;
+        } else {
+            // New AHB or the importer's anonymous recovery mapping.
+            for (int k = 0; k < n; ++k) gm_seg_retire(&got[k]);
+            if (result == GM_USE_NEW) gm_seg_commit(&s, L->pool, size);
+        }
+    } else if (!kept) r = gm_swap(L->pool, L->lo, size, 0, 1, 1, 1, &fail, &probe);   // GPU idle and tracker open
     gm_prep_discard((uintptr_t)L->pool, L->lo, size);   // failed restore, import, or a late tail
     uint64_t t3 = gm_now();
     if (frz) gm_frz_end(L->lo, L->hi);
     nvn_dirty_close();
     uintptr_t done = L->lo + (uintptr_t)r * (uintptr_t)g_gm_piece; if (done > L->hi) done = L->hi;
-    for (uint32_t k = 0; k < L->nch; k++) L->st[k] = gm_lz_end(L, k) <= done ? LZ_PLACED : LZ_REFUSED;
+    if (!keep_chunks) for (uint32_t k = 0; k < L->nch; k++) L->st[k] = gm_lz_end(L, k) <= done ? LZ_PLACED : LZ_REFUSED;
     if (t3 - t0 >= 4000000 || size > g_gm_piece) {
         LOG("[perf] pool_merge kib=%llu prep=%d drain_ms=%.3f restore_ms=%.3f place_ms=%.3f copy_ms=%.3f "
             "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f "
-            "copy_helper_kib=%llu copy_join_ms=%.3f copy_backoff=%d",
+            "copy_helper_kib=%llu copy_join_ms=%.3f copy_backoff=%d "
+            "direct=%d bypass_kib=%llu warm_kib=%llu warm_retry=%u copy_minflt=%ld copy_majflt=%ld "
+            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f",
             (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
             (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6, r,
             (unsigned long long)(g_prep_kib-kib0), (unsigned long long)(g_prep_tails-tails0),
             (unsigned long long)(g_prep_tail_used-ready0), g_gp_ns[0]*1e-6,
-            (unsigned long long)g_prep_copy_kib, g_prep_join_ns*1e-6, g_prep_backoff);
+            (unsigned long long)g_prep_copy_kib, g_prep_join_ns*1e-6, g_prep_backoff,
+            direct, (unsigned long long)(direct && r ? old_bytes >> 10 : 0),
+            (unsigned long long)(g_prep_warm >> 10), g_prep_retries, g_gp_minflt, g_gp_majflt,
+            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6);
     }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
     if (kept) LOG("[RED] [vk] raw global memory: merging pool %#lx+%#zx: %d pieces could not be given back, so its chunks are left as they are", (unsigned long)L->lo, size, kept);

@@ -4,6 +4,14 @@
 #include "../texture_scene.h"
 
 int main(void) {
+    for (unsigned mask=0;mask<32;++mask) {
+        int result=scene_source(mask&1,mask&2,mask&4,mask&8,mask&16);
+        if (mask&2) assert(result==SCENE_SKIP);
+        else if (!(mask&12)) assert(result==SCENE_ORDINARY);
+        else if (!(mask&1) || !(mask&24)) assert(result==SCENE_SKIP);
+        else assert(result==SCENE_FILE_ONLY);
+    }
+    puts("PASS: large storage views require file backing and non-sparse layout");
     scene_window w={0};
     assert(!scene_tick(&w,1,1,0,0,0,0));
     assert(scene_tick(&w,2,90,4,0,0,0));

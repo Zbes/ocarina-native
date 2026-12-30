@@ -107,15 +107,50 @@ static void check_guard(int fd) {
     assert(up_async_start(&a,NULL,0));
     WAIT_FOR(up_async_read(&a).ready);
     unsigned count=0;
-    for (unsigned i=0;i<UA_BASE;++i) if (ua_slot_limit(&a,i)>=layout.size) ++count;
+    for (unsigned i=0;i<UA_BASE-1;++i) if (ua_slot_limit(&a,i)>=layout.size) ++count;
     assert(count && count<=6);
     for (unsigned i=0;i<count;++i) WAIT_FOR(offer(&a,fd,900+i,50));
     WAIT_FOR(up_async_read(&a).prepared==count);
+    WAIT_FOR((assert(!offer(&a,fd,906,51)),up_async_read(&a).reserved));
     WAIT_FOR((assert(!registered(&a,fd,907,51)),up_async_read(&a).guarded));
     assert(!up_async_read(&a).replaced);
-    WAIT_FOR(registered(&a,fd,907,59));
+    WAIT_FOR(registered(&a,fd,907,66));
     WAIT_FOR(up_async_read(&a).replaced==1);
     up_async_stop(&a);
+}
+static void check_precision(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    // A first observation grants no order bonus for ordinary shapes.
+    uint64_t key=ua_key(&desc,layout.size,layout.layer_size);
+    uint64_t prev=key==1 ? 2 : key-1;
+    pthread_mutex_lock(&a.mu);
+    up_order_note(&a.order,prev,7);
+    up_order_note(&a.order,key,8);
+    up_order_note(&a.order,prev,9);
+    pthread_mutex_unlock(&a.mu);
+    for (unsigned i=0;i<2;++i) {
+        WAIT_FOR(registered(&a,fd,800+i,10+i));
+        WAIT_FOR(up_async_read(&a).prepared==i+1);
+        WAIT_FOR(up_async_cancel(&a,800+i));
+    }
+    up_async_stats stats;
+    WAIT_FOR((stats=up_async_read(&a)).unused==2);
+    assert(stats.weak_order>=2 && !stats.boosted);
+    WAIT_FOR((assert(!registered(&a,fd,802,12)),up_async_read(&a).throttled));
+    assert(!offer(&a,fd,803,40));
+    WAIT_FOR(registered(&a,fd,804,41));
+    WAIT_FOR(up_async_read(&a).prepared==3);
+    assert(!registered(&a,fd,805,41)); // one probe, even in a burst
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(take(&a,&desc,804,42,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    WAIT_FOR(registered(&a,fd,806,42));
+    WAIT_FOR((stats=up_async_read(&a)).rewarded==1);
+    assert(stats.queued==4 && stats.unused==2 && stats.reused==1 && stats.throttled>=3);
+    up_async_stop(&a);
+    puts("PASS: prefetch precision, backoff, recovery and large-slot reservation");
 }
 static void check_cold(const char *dir, uint64_t id) {
     assert(up_async_start(&cold,dir,id));
@@ -125,6 +160,7 @@ static void check_cold(const char *dir, uint64_t id) {
     int fd=make_file(76,16384);
     assert(layout.size<=(1u<<20));
     check_guard(fd);
+    check_precision(fd);
     for (unsigned i=0; i<10; ++i) check_cold_transfer(fd,22+i,100,1+i);
     WAIT_FOR((assert(!offer(&cold,fd,32,100)), up_async_read(&cold).budget_skip>=1));
     // A full speculative queue still leaves budget for registration.
@@ -308,6 +344,12 @@ static void check_large(void) {
     int fd=make_file(11,4096);
     assert(layout.size>48u*1024*1024 && layout.layer_size<=(1u<<20));
     for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
+    // Same layout, storage-image capability. Exercise a file hit, then
+    // flip the last byte of the prefix to force the normal upload path.
+    desc.flags |= 4;
+    check_split(fd,0,24);
+    desc.flags &= ~4u;
+    puts("PASS: storage array file prefix and live byte mismatch");
     check_window(fd);
     check_snapshot();
     release_file(fd);

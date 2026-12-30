@@ -7,32 +7,77 @@
 typedef struct {
     uint32_t attr[16], streams, convert, defined;
     char vin[16];
+    uint32_t indirect, end[32];
+    uint8_t order[16], nstreams;
     uintptr_t device;
     int valid;
 } draw_vertex_plan;
+
+static inline int draw_plan_matches(const draw_vertex_plan *p, const uint32_t attr[16],
+                                    const char vin[16], uintptr_t device) {
+    return p->valid && p->device == device && !memcmp(p->attr, attr, sizeof p->attr) &&
+           !memcmp(p->vin, vin, sizeof p->vin);
+}
 
 // va_st, vfmt_desc and vfmt_direct are the same format decoders used by
 // the non-memoized binding loop. Never key by shader or buffer address.
 static inline int draw_plan_prepare(draw_vertex_plan *p, const uint32_t attr[16],
                                     const char vin[16], uintptr_t device) {
-    if (p->valid && p->device == device && !memcmp(p->attr, attr, sizeof p->attr) &&
-        !memcmp(p->vin, vin, sizeof p->vin)) return 1;
-    p->streams = p->convert = p->defined = 0;
+    if (draw_plan_matches(p, attr, vin, device)) return 1;
+    p->streams = p->convert = p->defined = p->indirect = p->nstreams = 0;
     for (unsigned i = 0; i < 16; ++i) {
         va_st a;
         memcpy(&a, &attr[i], 4);
         if (!a.fmt) continue;
         p->defined |= 1u << i;
-        p->streams |= 1u << (a.stream & 31u);
+        unsigned s = a.stream & 31u;
+        if (!(p->streams & (1u << s))) {
+            p->streams |= 1u << s;
+            p->order[p->nstreams++] = (uint8_t)s; // first appearance, as in draw_view
+            p->end[s] = 0;
+        }
         int kind, bits;
-        if (vfmt_desc(a.fmt, &kind, &bits) && !vfmt_direct(a.fmt, vin[i]))
-            p->convert |= 1u << i;
+        int cn = vfmt_desc(a.fmt, &kind, &bits);
+        if (!cn || !vfmt_direct(a.fmt, vin[i])) {
+            p->indirect |= 1u << s;
+            if (cn) p->convert |= 1u << i;
+        }
+        // Same conservative extent as stream_rng for an unknown format.
+        uint32_t end = (uint32_t)a.offset + (!cn ? 16u : kind >= 7 ? 4u : (uint32_t)cn * (uint32_t)bits / 8u);
+        if (p->end[s] < end) p->end[s] = end;
     }
     memcpy(p->attr, attr, sizeof p->attr);
     memcpy(p->vin, vin, sizeof p->vin);
     p->device = device;
     p->valid = 1;
     return 0;
+}
+
+// Keep a small FIFO for alternating layouts. Check the last match first
+// so the view and bind phases of a draw share a single decode in practice.
+enum { DRAW_PLAN_WAYS = 8 };
+typedef struct {
+    draw_vertex_plan entries[DRAW_PLAN_WAYS];
+    unsigned last, next;
+} draw_plan_cache;
+
+static inline const draw_vertex_plan *draw_plan_lookup(draw_plan_cache *cache,
+        const uint32_t attr[16], const char vin[16], uintptr_t device, int *hit) {
+    *hit = 1;
+    if (draw_plan_matches(&cache->entries[cache->last], attr, vin, device))
+        return &cache->entries[cache->last];
+    for (unsigned i = 0; i < DRAW_PLAN_WAYS; ++i) {
+        if (i == cache->last || !draw_plan_matches(&cache->entries[i], attr, vin, device)) continue;
+        *hit = 2;
+        cache->last = i;
+        return &cache->entries[i];
+    }
+    *hit = 0;
+    cache->last = cache->next;
+    cache->next = (cache->next + 1u) % DRAW_PLAN_WAYS;
+    draw_vertex_plan *p = &cache->entries[cache->last];
+    draw_plan_prepare(p, attr, vin, device);
+    return p;
 }
 
 static inline uint32_t draw_plan_zero(const draw_vertex_plan *p, uint32_t read) {

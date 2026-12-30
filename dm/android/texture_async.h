@@ -21,7 +21,8 @@ enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
     nvn_texdesc d;
-    uint64_t serial, frame, offset;
+    uint64_t serial, frame, offset, key;
+    unsigned credit; // replay publishes only with BORROWED -> FREE
     size_t bytes, total, span, capacity;
     unsigned layers;
     size_t stride[16];
@@ -38,6 +39,7 @@ typedef struct {
     unsigned large_queued, large_prepared, large_reused, prefix_kib;
     unsigned cancelled, promoted, duplicates, stale_hits, budget_skip, slots_busy;
     unsigned transitions, boosted, boost_hits, guarded, burst_queued, trimmed;
+    unsigned unused, throttled, rewarded, reserved, weak_order;
     unsigned allocated_kib, limit_kib, loading;
 } up_async_stats;
 
@@ -56,6 +58,8 @@ typedef struct {
     char dir[UP_HISTORY_PATH];
     up_shape_history history;
     up_order order;
+    up_yield_table yield_table;
+    uint64_t last_frame;
     up_async_stats stats;
     up_async_slot slots[UA_N];
 } up_async;
@@ -273,6 +277,7 @@ static inline void ua_loading(up_async *a, unsigned enabled) {
 static inline void up_async_window(up_async *a, uint64_t frame, uint64_t available_mib,
                                    int high_end, int busy_loading) {
     if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
+    if (a->last_frame<frame) a->last_frame=frame;
     unsigned enabled=!a->saver && high_end && busy_loading && !a->pressure &&
         !a->purge && !a->trim && frame>=a->base &&
         available_mib>=(a->stats.loading ? 2560u : 2816u);
@@ -321,6 +326,20 @@ static inline unsigned ua_cold_rank(const nvn_texdesc *d, size_t bytes) {
     if (bytes>=1024*1024) return 4;
     return bytes>=128*1024 ? 1 : 0;
 }
+// The consumer never reacquires mu to report a successful transfer.
+// A FREE slot cannot become BORROWED again while the producer holds mu.
+static inline void ua_credit(up_async *a, up_async_slot *s) {
+    if (s->state==UA_FREE && s->credit) {
+        up_yield_record(&a->yield_table,s->key,1,a->last_frame);
+        s->credit=0;
+    }
+}
+static inline void ua_unused(up_async *a, up_async_slot *s) {
+    if (s->state==UA_DONE && !a->pressure && !a->purge) {
+        up_yield_record(&a->yield_table,s->key,0,a->last_frame);
+        ++a->stats.unused;
+    }
+}
 // Drop speculative work on final release. The worker alone owns its file
 // read and allocation. Borrowed staging data cannot be invalidated here.
 static inline int up_async_cancel(up_async *a, uint64_t serial) {
@@ -331,7 +350,7 @@ static inline int up_async_cancel(up_async *a, uint64_t serial) {
         int state=s->state;
         if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
         if (state==UA_WORKING) s->cancelled=1;
-        else { s->state=UA_FREE; a->stats.cancelled++; }
+        else { ua_unused(a,s); s->state=UA_FREE; a->stats.cancelled++; }
         found=1;
         break;
     }
@@ -347,15 +366,24 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
         offset > INT64_MAX-bytes) return 0;
     size_t max=ua_span(a,d,bytes,layer_size);
     if (!span || span>max || span%layer_size || pthread_mutex_trylock(&a->mu)) return 0;
-    uint64_t key=ua_key(d,bytes,layer_size);
-    unsigned score=up_history_score(&a->history,key);
-    unsigned boosted=up_order_predict(&a->order,key,frame);
-    unsigned rank=score>=2 ? 6+score : ua_cold_rank(d,bytes);
-    if (span<bytes) rank+=24;
-    if (boosted) rank+=40;
-    if (registered && rank) rank+=24;
     int ok=0;
     if (frame<a->base || a->purge || a->pressure) goto out;
+    if (a->last_frame<frame) a->last_frame=frame;
+    for (unsigned i=0;i<UA_N;++i) ua_credit(a,&a->slots[i]);
+    uint64_t key=ua_key(d,bytes,layer_size);
+    unsigned score=up_history_score(&a->history,key);
+    int useful=up_yield_score(&a->yield_table,key)>0;
+    int wide=span<bytes;
+    unsigned boosted=up_order_predict(&a->order,key,frame);
+    if (boosted && !wide && !useful && !up_order_confident(&a->order,key,frame)) {
+        ++a->stats.weak_order;
+        boosted=0;
+    }
+    unsigned rank=score>=2 ? 6+score : ua_cold_rank(d,bytes);
+    if (wide) rank+=96;
+    if (useful) rank+=40;
+    if (boosted) rank+=12;
+    if (registered && rank) rank+=8;
     if (frame-a->base>=30) {
         a->base=frame;
         a->spent=0;
@@ -363,7 +391,9 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
         a->next_probe=0;
     }
     if (!rank || (rank==1 && frame<a->next_probe)) goto out;
-    unsigned best=UA_N, victim=UA_N, guarded=0;
+    // Small unproven shapes may not occupy the last full-size slot.
+    int small=!wide && !useful && score<6 && span<=ua_slot_limit(a,3);
+    unsigned best=UA_N, victim=UA_N, guarded=0, reserved=0, recent=0;
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
@@ -381,24 +411,38 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
             }
             goto out;
         }
+        if (state!=UA_FREE && state!=UA_BORROWED && s->key==key &&
+            frame>=s->frame && frame-s->frame<16) ++recent;
         if (span>ua_slot_limit(a,i) || state==UA_WORKING || state==UA_BORROWED) continue;
+        if (small && i==UA_BASE-1) { reserved=1; continue; }
         if (state==UA_FREE || ua_expired(s,frame)) {
             if (best==UA_N) best=i;
         } else if (s->rank<rank || (s->rank==rank && frame-s->frame>=16)) {
             // Bursts of unrelated registrations used to evict reads that
             // just finished. Give replay a chance before replacing them.
-            if (state==UA_DONE && !boosted && span==bytes &&
-                frame-s->frame < (s->boosted ? 30u : 8u)) { guarded=1; continue; }
+            if (state==UA_DONE && !useful && !wide &&
+                frame-s->frame < (s->boosted ? 30u : 16u)) { guarded=1; continue; }
             if (victim==UA_N || s->rank<a->slots[victim].rank ||
                 (s->rank==a->slots[victim].rank && s->frame<a->slots[victim].frame)) victim=i;
         }
+    }
+    if (best==UA_N && victim==UA_N && guarded) ++a->stats.guarded;
+    // Always admit duplicate promotions above, without re-reading. Wide
+    // prefixes have a separate high priority even on their first encounter.
+    if (!wide && (up_yield_defer(&a->yield_table,key,frame) ||
+        (registered && !useful && score<6 && recent>=2))) {
+        ++a->stats.throttled;
+        goto full;
     }
     // Set aside tickets for registration and wide arrays. Unregistered
     // texture probes cannot exhaust the whole window on scene entry.
     unsigned extra=a->stats.loading ? 8u : 0;
     unsigned tickets=12-3*a->saver+extra;
     size_t budget=(size_t)(12-4*a->saver+extra)<<20;
-    if (!registered && !boosted && span==bytes) {
+    if (small) {
+        tickets-=2;
+        budget-=(4u<<20)>>a->saver;
+    } else if (!registered && !boosted && span==bytes) {
         tickets-=2;
         budget-=(2u<<20)>>a->saver;
     }
@@ -408,7 +452,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     }
     if (best==UA_N) best=victim;
     if (best==UA_N) {
-        if (guarded) ++a->stats.guarded;
+        if (reserved) ++a->stats.reserved;
         a->stats.slots_busy++;
         goto full;
     }
@@ -427,6 +471,13 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
         }
         memcpy(s->data,owned_source,span);
     }
+    // A borrower may have finished between credit collection and the
+    // slot search. Drain this slot before overwriting its old shape key.
+    ua_credit(a,s);
+    ua_unused(a,s);
+    if (!wide) up_yield_probe(&a->yield_table,key,frame);
+    if (useful) ++a->stats.rewarded;
+    s->key=key;
     if (s->state!=UA_FREE) a->stats.replaced++;
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
     s->boosted=boosted;
@@ -506,6 +557,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                 }
             }
             taken=s->layers;
+            s->credit=1;
             if (s->boosted) atomic_fetch_add(&a->boost_hits,1);
             atomic_fetch_add(&a->reused,1);
             atomic_fetch_add(&a->reused_kib,(unsigned)(s->total>>10));

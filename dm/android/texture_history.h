@@ -53,6 +53,48 @@ static inline int up_order_predict(const up_order *o, uint64_t key, uint64_t fra
     return e->from==o->previous && e->to==key;
 }
 
+// Session-local measurements have a different lifetime from the persisted
+// cost history. Do not punish late jobs, I/O errors, memory-pressure purges
+// or dirty data. Only *completed* work evicted or released unused is a miss.
+enum { UP_YIELD_CAP=256 };
+typedef struct { uint64_t key, next; int balance; } up_yield_entry;
+typedef struct { up_yield_entry slot[UP_YIELD_CAP]; } up_yield_table;
+static inline int up_yield_score(const up_yield_table *y, uint64_t key) {
+    const up_yield_entry *e=&y->slot[key%UP_YIELD_CAP];
+    return e->key==key ? e->balance : 0;
+}
+static inline unsigned up_yield_wait(int balance) {
+    return balance<=-5 ? 240u : balance<=-2 ? 30u << (unsigned)(-2-balance) : 0;
+}
+static inline void up_yield_record(up_yield_table *y, uint64_t key, int hit, uint64_t frame) {
+    up_yield_entry *e=&y->slot[key%UP_YIELD_CAP];
+    if (!key) return;
+    if (e->key!=key) *e=(up_yield_entry){key,0,0};
+    if (hit) {
+        // One verified recovery clears a penalty immediately. Positive
+        // credit decays on unused copies, so a hot shape can cool again.
+        e->balance=e->balance<1 ? 2 : e->balance>=4 ? 6 : e->balance+2;
+        e->next=0;
+    } else {
+        if (e->balance>-5) --e->balance;
+        e->next=frame+up_yield_wait(e->balance);
+    }
+}
+static inline int up_yield_defer(const up_yield_table *y, uint64_t key, uint64_t frame) {
+    const up_yield_entry *e=&y->slot[key%UP_YIELD_CAP];
+    return key && e->key==key && e->balance<=-2 && frame<e->next;
+}
+static inline void up_yield_probe(up_yield_table *y, uint64_t key, uint64_t frame) {
+    // Charge one probe only after successful admission. A full queue
+    // must not postpone the next chance to recover.
+    up_yield_entry *e=&y->slot[key%UP_YIELD_CAP];
+    if (e->key==key && e->balance<=-2) e->next=frame+up_yield_wait(e->balance);
+}
+static inline int up_order_confident(const up_order *o, uint64_t key, uint64_t frame) {
+    return up_order_predict(o,key,frame) && frame-o->frame<=12 &&
+        o->edges[o->previous%UP_ORDER_CAP].strength>=2;
+}
+
 // Numeric fields only. In particular do not hash a struct with padding,
 // addresses, pool IDs or pointers. No part of this key is used for rendering.
 static inline uint64_t up_history_mix(uint64_t h, uint64_t v) {
