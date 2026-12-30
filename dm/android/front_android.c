@@ -1236,6 +1236,8 @@ static void fg_reset(void) {
     reports.pressure=reports.reserve_ns=0;
     reports.phase_on=reports.phase_bias=0;
     reports.phase_history=0;
+    reports.align_run=0;
+    reports.align_until=0;
     reports.credit_due=0;
     reports.mid_start=reports.ready_cost=reports.ready_at=0;
     fg_trial_reset(&reports,0);
@@ -1484,9 +1486,11 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
                 c->final_slack_ns*ms,c->to_display_ns*ms);
         }
         LOG("[perf] fg_cadence gap_1=%u gap_2=%u gap_3=%u gap_4plus=%u "
-            "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f",
+            "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f "
+            "align_sent=%u align_seen=%u align_even=%u align_backoff=%u",
             c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
-            c->tight_late,c->trimmed,reports.reserve_ns*1e-6);
+            c->tight_late,c->trimmed,reports.reserve_ns*1e-6,
+            c->align_sent,c->align_seen,c->align_even,c->align_backoff);
         LOG("[perf] fg_phase enabled=%d gap_13=%u gap_22=%u gap_31=%u other=%u "
             "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
             "blocked=%u adjusted_seen=%u adjusted_even=%u "
@@ -1680,6 +1684,7 @@ static int frame_draw(void) {
         if (!reports.phase_on) {
             reports.phase_bias=0;
             reports.phase_history=0;
+            reports.align_run=0;
         }
         // fg_schedule uses fr.show_at to plan the original. Only this
         // midpoint's Vulkan presentation timestamp may advance one slot.
@@ -1689,6 +1694,12 @@ static int frame_draw(void) {
         uint64_t prepared=mono_ns();
         fr.show_at=fg_grid_real(&fg_state.grid,requested,prepared);
         display_target=fr.show_at;
+        if (requested == fr.show_at && !fg_state.refused && fg_state.grid.refresh &&
+            fg_state.source_seq == atomic_load_explicit(&g_frames,memory_order_relaxed)) {
+            display_target=fg_align_real(&reports,g_vs_id,requested,prepared,fg_state.grid.refresh);
+            // Protect the following midpoint from colliding with this image.
+            fg_state.grid.last_real=display_target;
+        }
         // A refused swap image is a retry, not a late looper wake.
         if (reports.wake_at && !fg_state.refused)
             fg_margin_sample(&reports,ready,prepared,requested!=fr.show_at);
@@ -1697,6 +1708,7 @@ static int frame_draw(void) {
         fg_state.grid=(fg_grid){0};
         reports.phase_on=reports.phase_bias=0;
         reports.phase_history=0;
+        reports.align_run=0;
     }
     uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(display_target, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
@@ -1742,6 +1754,10 @@ static int frame_draw(void) {
                 }
                 else fg_track_submit(&reports,vid,extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
                 if (extra) {
+                    if (display_target!=fr.show_at) {
+                        reports.slot[vid%FG_RECORDS].aligned=1;
+                        ++reports.count.align_sent;
+                    }
                     // The display fit can change by a few ns between the two presents.
                     uint64_t period=fg_state.grid.refresh ? fg_state.grid.refresh : atomic_load(&g_vs_r);
                     fg_real_times(&reports,vid,original_target,submit_start,locked,queued,

@@ -9,7 +9,7 @@ typedef struct {
 } gw_cost;
 typedef struct {
     uint64_t last;
-    unsigned streak, reference, trial, cooldown;
+    unsigned streak, reference, trial, cooldown, bridged;
 } gw_policy;
 
 static inline uint64_t gw_delta(uint64_t previous, uint64_t now, uint64_t frames, uint64_t wall) {
@@ -39,6 +39,18 @@ static inline int gw_prefer(gw_cost c, gw_cost best, uint64_t last) {
     if (c.id == last) return c.wake_ns >= best.wake_ns - best.wake_ns / 5;
     if (best.id == last) return best.wake_ns < c.wake_ns - c.wake_ns / 5;
     return c.wake_ns > best.wake_ns || (c.wake_ns == best.wake_ns && c.id < best.id);
+}
+
+// Both contenders must independently qualify *this* window. Keep the
+// incumbent for one close reversal beyond the ordinary 20% tie band only
+// when it also accounts for comparable excess on late frames. A sustained
+// lead switches candidates normally. Never carry an absent worker forward.
+static inline int gw_bridge(const gw_policy *p, gw_cost incumbent, gw_cost leader,
+                            uint64_t old_late_ns, uint64_t new_late_ns) {
+    if (!incumbent.id || incumbent.id != p->last || !leader.id ||
+        incumbent.id == leader.id || p->bridged || !old_late_ns || !new_late_ns) return 0;
+    return incumbent.wake_ns >= leader.wake_ns - leader.wake_ns / 3 &&
+           old_late_ns >= new_late_ns - new_late_ns / 3;
 }
 
 static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,

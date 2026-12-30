@@ -40,6 +40,9 @@ static void check_senders(void) {
     gc_attribute(&late, &p, 0, 100, 1);
     assert(late.senders[late.top].n==2 && late.slow_frames[late.top]==1);
     assert(late.slow_frames[0]==1 && late.slow_frames[1]==1);
+    // Multiple long signals count as one late frame but all their time matters.
+    assert(late.slow_excess[0]==4000000 && late.slow_excess[1]==6000000);
+    assert(!w.stats.slow_excess[0] && !w.stats.slow_excess[1]);
     p.wall += 5000000000ull;
     gc_tick(&w, p, 5, 2);
     p.wall += 1000000; p.wait[2] += 1000000; p.long_ns += 1000000;

@@ -34,6 +34,7 @@ typedef struct {
     uint64_t long_ns, long_signals;
     unsigned n, slow, missed, cpu_over;
     gc_sender senders[GC_SENDERS];
+    uint64_t slow_excess[GC_SENDERS];   // attributed excess on late frames only
     unsigned slow_frames[GC_SENDERS];  // at most one vote per sender per late frame
     uint64_t wake_total, wake_lost;
     unsigned top;
@@ -162,6 +163,7 @@ static inline void gc_attribute(gc_stats *s, const gc_point *p, uint64_t first, 
         while (i<GC_SENDERS && s->senders[i].tid && s->senders[i].tid != r.tid) ++i;
         if (i==GC_SENDERS) { ++s->wake_lost; continue; }
         gc_sender *v = &s->senders[i];
+        if (slow) s->slow_excess[i] += r.excess;
         if (slow && !(seen & (UINT32_C(1) << i))) {
             seen |= UINT32_C(1) << i;
             ++s->slow_frames[i];

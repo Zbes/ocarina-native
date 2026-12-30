@@ -119,12 +119,12 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     memset(got, 0xcd, n + 64);
     up_strip_stats stats = {0};
     int single = t.layers == 1, wide = !single && t.layer_size > (128u << 10);
-    if (single || wide) assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, 0, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 0, 1, &stats));
-    assert(!up_strip_array(&d, t.layers - 1, src, t.size, got + 31, n, 1, 1, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size - 1, got + 31, n, 1, 1, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n - 1, 1, 1, &stats));
-    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n + 1, 1, 1, &stats));
+    if (single || wide) assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, 0, &stats, NULL));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n, 0, 1, &stats, NULL));
+    assert(!up_strip_array(&d, t.layers - 1, src, t.size, got + 31, n, 1, 1, &stats, NULL));
+    assert(!up_strip_array(&d, t.layers, src, t.size - 1, got + 31, n, 1, 1, &stats, NULL));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n - 1, 1, 1, &stats, NULL));
+    assert(!up_strip_array(&d, t.layers, src, t.size, got + 31, n + 1, 1, 1, &stats, NULL));
     assert(!stats.jobs && !stats.array_jobs && !stats.single_jobs && !memcmp(ref, got, n + 64));
     for (int pass = 0; pass < 2; pass++) {
         if (pass) memset(src, 0x39, t.size);
@@ -136,7 +136,7 @@ static void compare_array(nvn_texdesc d, int exclusive) {
             }
         }
         assert(off == n);
-        assert(up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, single || wide || pass, &stats) == 1);
+        assert(up_strip_array(&d, t.layers, src, t.size, got + 31, n, 1, single || wide || pass, &stats, NULL) == 1);
         assert(!memcmp(ref, got, n + 64));
     }
     assert(stats.array_jobs == (single ? 0u : 2u) && stats.array_bytes == (single ? 0 : 2 * n));
@@ -163,13 +163,28 @@ static void compare_array(nvn_texdesc d, int exclusive) {
         assert(stats.tail_first == (burst && n - base >= 48u * 1024 ? 2u : 0u));
         assert(stats.burst_join_ns == stats.wait_ns);
         // A cached geometry must never relax validation of either span.
-        assert(!up_strip_array(&d, 1, src, t.size - 1, got + 31, n, 1, 1, &stats));
-        assert(!up_strip_array(&d, 1, src, t.size, got + 31, n + 1, 1, 1, &stats));
+        assert(!up_strip_array(&d, 1, src, t.size - 1, got + 31, n, 1, 1, &stats, NULL));
+        assert(!up_strip_array(&d, 1, src, t.size, got + 31, n + 1, 1, 1, &stats, NULL));
         assert(!memcmp(ref, got, n + 64));
         up_strip_stats old = {0};
         memset(got, 0xcd, n + 64);
-        assert(up_strip_array_mode(&d, 1, src, t.size, got + 31, n, 1, 1, 0, &old) == 1);
+        assert(up_strip_array_mode(&d, 1, src, t.size, got + 31, n, 1, 1, 0, &old, NULL) == 1);
         assert(!old.burst_plans && !old.tail_first && !memcmp(ref, got, n + 64));
+        // Test both the disabled path and a burst using the same validated
+        // geometry. The helper's byte count depends on scheduling.
+        up_chain_budget share = {0};
+        for (int i = 0; i < 12; ++i) assert(!up_chain_permit(&share, 11));
+        assert(up_chain_permit(&share, 11));
+        for (int enabled = 0; enabled <= 1; ++enabled) {
+            up_strip_stats streamed = {0};
+            memset(got, 0xcd, n + 64);
+            assert(up_strip_array_mode(&d, 1, src, t.size, got + 31, n, 1, 1, enabled, &streamed, &share) == 1);
+            assert(!memcmp(ref, got, n + 64));
+            assert(!streamed.burst_bytes && streamed.chain_second <= streamed.single_helper_bytes);
+            assert(streamed.single_helper_bytes <= n && streamed.chain_backoff <= streamed.chain_offers);
+            if (!enabled || up_burst_started <= 0) assert(!streamed.chain_offers && !streamed.chain_second);
+            else if (d.format == 0x25) assert(streamed.chain_offers == 1);
+        }
         // Same cache bucket, different number of levels, then original key.
         nvn_texdesc alt = d;
         alt.levels--;
@@ -208,7 +223,7 @@ static void compare_array(nvn_texdesc d, int exclusive) {
                         out += (size_t)rows[l].row_bytes * rows[l].rows;
                     }
             assert(out == n);
-            assert(up_dispatch_array(&plan, src, NULL, n, &stats) == 1);
+            assert(up_dispatch_array(&plan, src, NULL, n, &stats, NULL) == 1);
             assert(!memcmp(ref, got, n+64));
         }
         puts("PASS: grouped large arrays match serial reference across every mip and layer");
@@ -491,6 +506,16 @@ static void *contend(void *unused) {
 
 int main(int argc, char **argv) {
     fail_start = argc > 1 && !strcmp(argv[1], "fail");
+    up_chain_budget budget = {0};
+    for (int i = 0; i < 12; ++i) assert(!up_chain_permit(&budget, 0));
+    assert(up_chain_permit(&budget, 0));
+    for (int i = 0; i < 3; ++i) assert(!up_chain_feedback(&budget, 0, 0));
+    assert(!up_chain_feedback(&budget, 4096, 149999) && !budget.misses);
+    for (int i = 0; i < 4; ++i) assert(up_chain_feedback(&budget, 0, 0) == (i == 3));
+    for (int i = 0; i < 16; ++i) assert(!up_chain_permit(&budget, 0));
+    assert(up_chain_permit(&budget, 0));
+    assert(up_chain_feedback(&budget, 4096, 150000));
+    assert(!up_chain_permit(&budget, 1) && budget.chains == 1 && !budget.skip);
     nvn_texdesc rgba = {1, 0x25, 0, 0, 1024, 1024, 1, 5, 0};
     nvn_gob_switch2 = 0;
     compare(rgba, 0, 1, 0);
@@ -520,10 +545,11 @@ int main(int argc, char **argv) {
     assert(up_strip_started == (fail_start ? -1 : 1));
     up_strip_stats small = {0};
     nvn_texdesc tiny = {1, 0x49, 0, 0, 256, 256, 1, 9, 0};
-    assert(!up_strip_array(&tiny, 1, NULL, 0, NULL, UP_CHAIN_MIN - 1, 1, 1, &small));
-    assert(!up_strip_array(&tiny, 1, NULL, 0, NULL, UP_CHAIN_MAX + 1, 1, 1, &small));
+    assert(!up_strip_array(&tiny, 1, NULL, 0, NULL, UP_CHAIN_MIN - 1, 1, 1, &small, NULL));
+    assert(!up_strip_array(&tiny, 1, NULL, 0, NULL, UP_CHAIN_MAX + 1, 1, 1, &small, NULL));
     compare_array((nvn_texdesc){1, 0x49, 0, 0, 576, 576, 1, 10, 0}, 1);
     compare_array((nvn_texdesc){1, 0x8c, 0, 0, 1024, 1024, 1, 11, 0}, 1);
+    compare_array((nvn_texdesc){1, 0x25, 0, 0, 256, 256, 1, 9, 0}, 1);
     assert(!up_burst_started);
     // Simulate extra worker creation failure before any array helper runs.
     fail_burst = 1;
@@ -538,6 +564,7 @@ int main(int argc, char **argv) {
     assert(!up_surface_shape(&surface, 8, 24u << 20));
     surface.samples = 1;
     compare_array(surface, 1);
+    compare_array((nvn_texdesc){1, 0x25, 0, 0, 256, 256, 1, 9, 0}, 1);
     compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 200, 8, 0}, 1);
     compare_array((nvn_texdesc){4, 0x80, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);
     pthread_mutex_lock(&up_strip_mu);
@@ -547,6 +574,8 @@ int main(int argc, char **argv) {
     fail_burst = 0;
     compare_array((nvn_texdesc){4, 0x06, 0, 0, 1775, 1175, 8, 1, 0, 1}, 1);
     puts("PASS: two-slice 2D surfaces, partial last stripe, second helper fallback");
+    compare_array((nvn_texdesc){1, 0x25, 0, 0, 256, 256, 1, 9, 0}, 1);
+    puts("PASS: streamed mip burst admission, existing helper reuse, bounded backoff and exact output");
     test_fault_watch();
     test_hints(rgba);
     compare_array((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);

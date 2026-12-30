@@ -24,6 +24,18 @@ int main(void) {
     assert(!gw_prefer(c,rival,0) && gw_prefer(rival,c,0));
     ++rival.wake_ns;
     assert(!gw_prefer(c,rival,41) && gw_prefer(rival,c,41));
+    gw_policy close = {.last=41,.streak=1};
+    rival.wake_ns = 450000000;
+    assert(gw_bridge(&close,c,rival,2,3));
+    assert(!gw_bridge(&close,c,rival,1,3));
+    assert(!gw_bridge(&close,c,rival,0,0));
+    assert(!gw_bridge(&close,(gw_cost){0},rival,2,3));
+    assert(!gw_bridge(&close,rival,c,2,3));
+    ++rival.wake_ns;
+    assert(!gw_bridge(&close,c,rival,2,3));
+    close.bridged = 1;
+    --rival.wake_ns;
+    assert(!gw_bridge(&close,c,rival,2,3));
     gw_policy p = {0};
     assert(!sample(&p,c,20) && sample(&p,c,20) == 41);
     assert(sample(&p,c,17) == 41 && sample(&p,c,19) == 41);

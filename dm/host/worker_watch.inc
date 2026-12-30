@@ -109,8 +109,9 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     const gc_sender *top = &s->senders[s->top];
     gw_cost first = {.id = top->tid, .wake_ns = top->ns, .wakes = top->n};
     gw_cost other = {0}, busy = {0}, candidate = {0};
-    gw_slot *sender = NULL, *selected = NULL;
-    unsigned count = 0, selected_late = 0;
+    gw_cost incumbent = {0};
+    gw_slot *sender = NULL, *selected = NULL, *prior = NULL;
+    unsigned count = 0, index = 0, prior_index = 0;
     for (gw_slot *w = gw_list; w; w = w->next) {
         uint64_t cpu = gc_time_ns(w->clock);
         uint64_t ns = gw_delta(w->previous, cpu, frames, wall);
@@ -126,21 +127,48 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
             // A relay with long elapsed waits can hide the actual worker.
             // Rank only recurrent senders doing measurable CPU work.
             if (requested && gw_recurrent(s->slow_frames[j], s->slow) &&
-                    gw_eligible(cost, GW_FRAMES) && gw_prefer(cost, candidate, gw_choice.last)) {
-                candidate = cost;
-                selected = w;
-                selected_late = s->slow_frames[j];
+                    gw_eligible(cost, GW_FRAMES)) {
+                if (w->id == gw_choice.last) {
+                    incumbent = cost;
+                    prior = w;
+                    prior_index = j;
+                }
+                if (gw_prefer(cost, candidate, 0)) {
+                    candidate = cost;
+                    selected = w;
+                    index = j;
+                }
             }
             break;
         }
     }
+    // Compare to the actual leader after scanning the complete list so
+    // an intermediate challenger cannot displace a close incumbent.
+    uint64_t leader = candidate.id;
+    int bridge = 0;
+    if (prior && prior != selected) {
+        int tied = gw_prefer(incumbent, candidate, gw_choice.last);
+        bridge = !tied && gw_bridge(&gw_choice, incumbent, candidate,
+                                     s->slow_excess[prior_index], s->slow_excess[index]);
+        if (tied || bridge) {
+            candidate = incumbent;
+            selected = prior;
+            index = prior_index;
+        }
+    }
+    unsigned selected_late = selected ? s->slow_frames[index] : 0;
+    uint64_t excess = selected ? s->slow_excess[index] : 0;
+    uint64_t previous = gw_active ? gw_active->id : 0;
     uint64_t before = sender ? dm_worker_affinity(sender->tid) : 0;
     unsigned late = s->slow_frames[s->top];
     uint64_t chosen = gw_pick(&gw_choice, candidate, requested && gw_extra && !gw_refused && !s->wake_lost,
                               cap, s->n, s->slow, thermal, heat, gpu_ms);
+    gw_choice.bridged = bridge && chosen;
     gw_apply(chosen ? selected : NULL);
     uint64_t active = gw_active ? gw_active->id : 0;
     uint64_t after = sender ? dm_worker_affinity(sender->tid) : 0;
+    uint64_t active_mask = !gw_active ? 0 :
+        gw_active == sender ? after : dm_worker_affinity(gw_active->tid);
     int refused = gw_refused;
     unsigned cooldown = gw_choice.cooldown;
     pthread_mutex_unlock(&gw_lock);
@@ -149,11 +177,14 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
         "wake_tid=%llu wake_cpu_ms=%.3f other_tid=%llu other_cpu_ms=%.3f other_wait_ms=%.3f "
         "mask_before=%llx mask_after=%llx requested=%d extra=%llx active_tid=%llu refused=%d "
         "thermal=%d forecast=%.2f gpu_ms=%.2f cooldown=%u wake_slow_frames=%u "
-        "candidate_tid=%llu candidate_cpu_ms=%.3f candidate_late=%u",
+        "candidate_tid=%llu candidate_cpu_ms=%.3f candidate_late=%u "
+        "leader_tid=%llu prev_active_tid=%llu active_mask=%llx bridged=%d candidate_late_ms=%.3f",
         (unsigned long long)frame, cap, count, (unsigned long long)frames,
         (unsigned long long)busy.id, busy.cpu_ns*ms, (unsigned long long)first.id, first.cpu_ns*ms,
         (unsigned long long)other.id, other.cpu_ns*ms, other.wake_ns*ms,
         (unsigned long long)before, (unsigned long long)after, requested, (unsigned long long)gw_extra,
         (unsigned long long)active, refused, thermal, (double)heat, gpu_ms, cooldown, late,
-        (unsigned long long)candidate.id, candidate.cpu_ns*ms, selected_late);
+        (unsigned long long)candidate.id, candidate.cpu_ns*ms, selected_late,
+        (unsigned long long)leader, (unsigned long long)previous, (unsigned long long)active_mask,
+        bridge && chosen, selected_late ? excess * 1e-6 / selected_late : 0.0);
 }

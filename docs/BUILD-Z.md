@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.3 frame pacing and burst handling
+
+Build versionCode 35 with tag and versionName `1.30.3`. Verify the signed upgrade over 1.30.2. Test the ARM64 and host render suites, upload bytes with and without helper dispatch, Vulkan validation, notifications, and Android log export.
+
+Use a 120 Hz device with the same save, 30 FPS cap and motion interpolation. Check `fg_cadence` (gap_2 as a fraction of reported intervals) and `fg_phase` (gap_31 and gap_22). Track align_sent, align_seen, align_even and align_backoff separately. These counters do not measure input latency. Check `tex_chain` for secondary helper work, `pool_tick` and `pool_merge` for slow pool preparation. The copy time is a subset of placement time. Inspect `game_workers` for leader_tid, prev_active_tid, active_mask, bridged and candidate_late_ms. An expanded mask permits scheduling and does not measure actual core residency.
+
 ### 1.3.2 unified core control and Vulkan waits
 
 Build versionCode 34, tag and versionName `1.30.2`. Check the signed upgrade over 1.30.1. Confirm the toolbar height for both states of the update notice, the retained 630p and 720p options, and log export without the previous release comparison. Use the same signing certificate. Run ARM64, Vulkan and upload tests including the fallback paths.

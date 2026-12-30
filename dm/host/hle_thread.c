@@ -277,8 +277,7 @@ static thr_t *pick(int kind, uint64_t a) {
 // neither operation promises that an equal-priority or other-core peer has run.
 // t joins the waker's current handoff and those the waker is part of: Metroid Dread's main thread (priority 44) waits for its movie dispatcher (30),
 // and for the worker (30) the dispatcher wakes in turn, though the dispatcher's wake of an equal-priority thread is no handoff of its own
-static void note_runnable(thr_t *t) {
-    thr_t *self = pthread_getspecific(g_keythr);
+static void note_runnable(thr_t *t, thr_t *self) {
     t->nhand = 0;
     if (!self || self == t || t->host_owned) return;
     t->hand[t->nhand].by = self; t->hand[t->nhand++].epoch = self->hand_epoch;
@@ -299,9 +298,8 @@ static void note_runnable(thr_t *t) {
 static int holds_back(const thr_t *w, const thr_t *t) {   // holding G: running waker w keeps t off their core
     return w && w != t && !w->host_owned && !t->host_owned && !w->exited && w->prio < t->prio && t->mask == 1ull << (w->core & 63) && w->mask == t->mask;
 }
-static void defer_note(thr_t *t) {   // holding G: t was made runnable by the calling thread
-    thr_t *self = g_wake_defer ? pthread_getspecific(g_keythr) : NULL;
-    t->defer_by = holds_back(self, t) ? self : NULL;
+static void defer_note(thr_t *t, thr_t *self) {   // holding G: t was made runnable by self
+    t->defer_by = g_wake_defer && holds_back(self, t) ? self : NULL;
     if (t->defer_by) t->defer_gave = atomic_load(&self->gave);
 }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
@@ -347,17 +345,19 @@ static __thread int g_clock_owner;
 int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
 #endif
 static int g_address_pick;
-static void wake_unlinked(thr_t *t, int64_t res) {
+static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
 #if defined(__ANDROID__)
     if (t->track_address && t->wkind == 3) {
         uint64_t at = gc_time_ns(CLOCK_MONOTONIC);
-        thr_t *sender = pthread_getspecific(g_keythr);
         gc_signal_from(&g_guest_clock, at, sender ? sender->id : 0);
     }
 #endif
     t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
-    note_runnable(t);
-    defer_note(t);
+    note_runnable(t, sender);
+    defer_note(t, sender);
+}
+static void wake_unlinked(thr_t *t, int64_t res) {
+    wake_from(t, res, pthread_getspecific(g_keythr));
 }
 static void wake(thr_t *t, int64_t res) {
     wait_unlink(t);
@@ -366,9 +366,11 @@ static void wake(thr_t *t, int64_t res) {
 
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
+    // The caller has already checked/updated the value under G. A zero
+    // deadline cannot be signalled here, so never publish a transient waiter.
+    if (ns == 0) return R_TIMEOUT;
     thr_t **head = wait_head(kind, t->waddr);
     t->wkind = kind; t->woke = 0; t->next = *head; *head = t; t->wseq = ++g_wseq;
-    if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t); gave_core(t, 0);
     struct timespec dl;
     int det_wait = ns > 0 && dm_detclock_enabled();
@@ -1277,8 +1279,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         pthread_mutex_lock(&G);
         thr_t *t = h_get((uint32_t)regs[0], O_THREAD);
         if (t) {
-            t->started = 1; pthread_cond_signal(&t->cv); note_runnable(t); defer_note(t);
             thr_t *self = pthread_getspecific(g_keythr);
+            t->started = 1; pthread_cond_signal(&t->cv); note_runnable(t, self); defer_note(t, self);
             if (self && self->yield_pending) { t->start_by = self; t->start_epoch = atomic_load(&self->hand_epoch); }   // this start holds its caller: dm_thread_service_request
         }
         pthread_mutex_unlock(&G);
@@ -1422,10 +1424,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         address_pick first = {0};
         thr_t **head = wait_head(3, addr);
         int nw = 0;
-        if (g_address_pick) {
+        int broadcast = g_address_pick && address_direct_all(type, cnt);
+        if (g_address_pick && !broadcast) {
             first = address_select(head, addr);
             nw = first.count;
-        } else {
+        } else if (!g_address_pick) {
             for (thr_t *w = *head; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
         }
         int64_t r = 0;
@@ -1442,15 +1445,17 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         }
         if (!r && g_address_pick) {
             int left = cnt > 0 && cnt < nw ? cnt : nw;
-            if (left == nw && nw >= 3) {
+            if (broadcast || (left == nw && nw >= 3)) {
                 // All checks (including the conditional update) succeeded.
                 // G still protects both lists and the handoffs between them.
                 thr_t *ready = address_take_all(head, addr);
+                // The same thread sends every wake while G is held.
+                thr_t *sender = ready ? pthread_getspecific(g_keythr) : NULL;
                 while (ready) {
                     thr_t *w = ready;
                     ready = w->next;
                     w->next = NULL;
-                    wake_unlinked(w, 0);
+                    wake_from(w, 0, sender);
                 }
             } else while (first.link && left > 0) {
                 wake_unlinked(address_remove(first), 0);

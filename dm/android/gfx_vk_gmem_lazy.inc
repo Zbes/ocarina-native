@@ -140,6 +140,18 @@ static void gm_lazy_drop(const void *pool) {   // gm_unplace, the pool's Finaliz
         if (atomic_load(&g_prep_st) >= 2 && g_prep.lo == g_lz[i].lo) gm_prep_release();   // a buffer made ahead for its merge, unused
         free(g_lz[i].st); memmove(g_lz + i, g_lz + i + 1, (size_t)(--g_nlz - i) * sizeof *g_lz); atomic_fetch_add(&g_gm_gen, 1); return; }
 }
+// Start an idle preparation worker at the crossing, before the next
+// submission. Only the speculative buffer is prepared. All actual pool
+// changes still happen at the original boundary with the GPU drained.
+// Caller holds g_gm_pl. Be conservative when a memory cap is in effect.
+static void gm_lz_request(gm_lz *L) {
+    if (L->merge) return;
+    L->merge = 1; g_lz_cross++; g_lz_pend = 1;
+    size_t n = L->hi - L->lo;
+    if (!atomic_load(&g_prep_st) && (!g_gm_cap ||
+        (g_gm_bytes <= g_gm_cap && n <= g_gm_cap - g_gm_bytes)))
+        (void)gm_prep_merge(L->lo, n);
+}
 // the replay's thread, under g_bk, inside stage_set: a storage buffer [addr, addr + n) in no placed piece. → 1 when the chunks holding it were placed now (as one allocation)
 static int gm_lazy_bind(uint64_t addr, size_t n) {
     if (!atomic_load(&g_lz_any)) return 0;
@@ -148,7 +160,7 @@ static int gm_lazy_bind(uint64_t addr, size_t n) {
     if (L && addr + n <= L->hi) {
         uint32_t c0 = (uint32_t)((addr - L->lo) / GM_CHUNK), c1 = (uint32_t)((addr + n - 1 - L->lo) / GM_CHUNK); int ok = 1;
         for (uint32_t k = c0; k <= c1; k++) if (L->st[k] == LZ_PLACED || L->st[k] == LZ_REFUSED) ok = 0;
-        if (!ok) { if (!L->merge) { L->merge = 1; g_lz_cross++; g_lz_pend = 1; } }   // part of it placed already (an allocation of its own) or refused: copied now, the pool made one allocation at the next tick
+        if (!ok) gm_lz_request(L);   // part of it placed already (an allocation of its own) or refused: copied now, the pool made one allocation at the next tick
         else { for (uint32_t k = c0; k <= c1; k++) L->st[k] = LZ_WANT; L->want = 1;
                int r = gm_lz_run(L, c0, c1 + 1, 1, 0); got = r > 0 ? r : 0;   // this run alone now: the pool's other wanted chunks wait for the tick
                g_lz_pend = 1;   // (the tick looks at the pool's wanted chunks again)
@@ -188,7 +200,7 @@ static void gm_lazy_ptrs(uint64_t addr, size_t n) {
 // writes all over in time. gm_inplace asks for it (the replay's thread, g_gm_mu not held)
 static void gm_lazy_cross(uint64_t addr) {
     if (!atomic_load(&g_lz_any) || pthread_mutex_trylock(&g_gm_pl)) return;
-    gm_lz *L = gm_lz_of((uintptr_t)addr); if (L && !L->merge) { L->merge = 1; g_lz_cross++; g_lz_pend = 1; }
+    gm_lz *L = gm_lz_of((uintptr_t)addr); if (L) gm_lz_request(L);
     pthread_mutex_unlock(&g_gm_pl);
 }
 // The whole pool as one allocation (pieces of at most g_gm_piece): the GPU waited for, the tracker's pages opened, the pool frozen (reads too), its pieces given back to
@@ -200,6 +212,15 @@ static void gm_lz_merge(gm_lz *L) {
     size_t size = L->hi - L->lo, add = 0;
     for (uint32_t k = 0; k < L->nch; k++) if (L->st[k] != LZ_PLACED) add += gm_lz_end(L, k) - (L->lo + (uintptr_t)k * GM_CHUNK);
     if (g_gm_cap && g_gm_bytes + add > g_gm_cap) { L->merge = 0; g_gm_capped++; return; }
+    // Multiple crossings can otherwise evict the first pool's ready
+    // buffer, or allocate a second one synchronously on the replay thread.
+    int prep = atomic_load(&g_prep_st);
+    if (prep && g_gm_mode == 2 && size >= GM_PREP_MIN && size <= g_gm_piece &&
+        (L->lo != g_prep.lo || size != g_prep.n)) {
+        gm_lz *owner = gm_lz_of(g_prep.lo);
+        int live = owner && owner->merge && owner->lo == g_prep.lo && owner->hi - owner->lo == g_prep.n;
+        if (gm_queue_merge(prep, live, gm_now() - g_prep.asked, GM_PREP_WAIT_NS)) return;
+    }
     if (gm_prep_merge(L->lo, size)) return;   // its AHardwareBuffer being made ahead (gfx_vk_gmem.inc): at a later submission's start, L->merge still set
     L->merge = 0;
     uint64_t t0 = gm_now();
@@ -217,6 +238,11 @@ static void gm_lz_merge(gm_lz *L) {
     nvn_dirty_close();
     uintptr_t done = L->lo + (uintptr_t)r * (uintptr_t)g_gm_piece; if (done > L->hi) done = L->hi;
     for (uint32_t k = 0; k < L->nch; k++) L->st[k] = gm_lz_end(L, k) <= done ? LZ_PLACED : LZ_REFUSED;
+    if (t3 - t0 >= 4000000) {
+        LOG("[perf] pool_merge kib=%llu prep=%d drain_ms=%.3f restore_ms=%.3f place_ms=%.3f copy_ms=%.3f",
+            (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
+            (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6);
+    }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
     if (kept) LOG("[RED] [vk] raw global memory: merging pool %#lx+%#zx: %d pieces could not be given back, so its chunks are left as they are", (unsigned long)L->lo, size, kept);
     if (fail.what) gm_note_log(&fail);
@@ -236,8 +262,14 @@ static void gm_lazy_tick(void) {
     // the pools visited only when one may have work: every submission walked all of them (4,041 in Kokiri Forest, about 73 submissions a frame), 2% of Ocarina of Time's replay
     // thread on a Galaxy Z Fold 8 for pools with nothing to do
     if (scan || g_lz_pend) { int pend = 0;
+        uint64_t scans = g_lz_scan_ns, merges = g_lz_merge_ns;
         for (int i = 0; i < g_nlz; i++) { gm_lz *L = &g_lz[i]; if (L->merge) { gm_lz_merge(L); pend |= L->merge; continue; } if (wr || (scan && L->raw)) gm_lz_scan(L); if (L->want) gm_lz_place(L, 1, 1); pend |= L->want || L->merge; }
-        g_lz_pend = pend; }
+        g_lz_pend = pend;
+        uint64_t work = gm_now() - now;
+        if (work >= 4000000)
+            LOG("[perf] pool_tick total_ms=%.3f scan_ms=%.3f merge_ms=%.3f pending=%d",
+                work*1e-6, (g_lz_scan_ns-scans)*1e-6, (g_lz_merge_ns-merges)*1e-6, pend);
+    }
     if (scan) last = now;
     pthread_mutex_unlock(&g_gm_pl);
 }

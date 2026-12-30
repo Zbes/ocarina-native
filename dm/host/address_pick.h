@@ -44,6 +44,13 @@ static inline thr_t *address_remove(address_pick r) {
     return t;
 }
 
+// A broadcast with no waiter-dependent value update can go straight to
+// extraction after any required compare/exchange. Type 2 needs the exact
+// count first, even for a broadcast; partial wakes need ordered selection.
+static inline int address_direct_all(int type, int count) {
+    return count <= 0 && (type == 0 || type == 1);
+}
+
 // After a successful signal that wakes ALL matching address waiters, walk
 // the bucket once and order just those waiters by their current priority and
 // registration sequence. When all matches have equal priority, each goes

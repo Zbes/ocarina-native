@@ -118,6 +118,12 @@ static void check_bins(void) {
 
 int main(void) {
     check_locks();
+    for (int cnt = -1; cnt <= 3; ++cnt) {
+        assert(address_direct_all(0, cnt) == (cnt <= 0));
+        assert(address_direct_all(1, cnt) == (cnt <= 0));
+        assert(!address_direct_all(2, cnt));
+        assert(!address_direct_all(3, cnt));
+    }
     check_wake_all();
     check_bins();
     for (int n = 0; n < 64; ++n) for (int key = 0; key < 7; ++key) {

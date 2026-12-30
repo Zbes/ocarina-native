@@ -464,14 +464,14 @@ static void gm_place(const void *mem, uint64_t size, int live) {   // live: the 
 // One placed piece back to anonymous pages at its range, the bytes kept (zero pages left untouched, so uncommitted). The GPU must be done with it. Logs nothing (it runs inside a
 // lazy pool's merge window too). → 0 when no room was found: the piece stays placed and is listed again
 enum { GM_GONE = 256 }; static struct { uint64_t lo, hi, gpu, ns; } g_gm_gone[GM_GONE]; static _Atomic unsigned g_gm_ngone;   // the pieces given back lately (gm_fault_near)
+#include "merge_prep.h"
 static int gm_seg_giveback(const gm_seg *s) {
     size_t len = s->hi - s->lo;
     uint8_t *t = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (t == MAP_FAILED) {   // no room: the piece stays placed, and listed again, so its memory is still accounted and in the table
         g_gm_kept++; pthread_mutex_lock(&g_gm_mu); gm_seg_insert(s); g_gm_bytes += len; atomic_fetch_add(&g_gm_gen, 1); pthread_mutex_unlock(&g_gm_mu); return 0; }
     for (uintptr_t a = s->lo; a < s->hi; a += 4096) {
-        const uint64_t *w = (const uint64_t *)a; uint64_t o = 0; for (int j = 0; j < 512 && !o; j++) o |= w[j];
-        if (o) memcpy(t + (a - s->lo), (const void *)a, 4096); }
+        if (gm_page_has_data((const void *)a)) memcpy(t + (a - s->lo), (const void *)a, 4096); }
     if (!s->ahb) {   // a placed map: the free takes the range down, so it comes before the pages move in
         VkMemoryUnmapInfoKHR ui = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .flags = g_gm_mpq.memoryUnmapReserve ? VK_MEMORY_UNMAP_RESERVE_BIT_EXT : 0, .memory = s->m};
         g_gm_unmap2(g_vk.dev, &ui);

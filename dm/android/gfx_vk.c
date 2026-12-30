@@ -2568,11 +2568,15 @@ static void upload_stat(void) {
         (unsigned long long)g_up_window.strips.bulk_arrays,
         (unsigned long long)g_up_window.strips.bulk_tickets, g_up_window.strips.bulk_join_ns / 1e6);
     LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f "
-        "burst_plans=%llu tail_first=%llu burst_join_ms=%.3f",
+        "burst_plans=%llu tail_first=%llu burst_join_ms=%.3f "
+        "chain_offers=%llu chain_second_kib=%llu chain_backoff=%llu",
         (unsigned long long)g_up_window.strips.wide_jobs, (unsigned long long)g_up_window.strips.single_jobs,
         g_up_window.strips.single_bytes / 1048576.0, g_up_window.strips.single_helper_bytes / 1048576.0,
         (unsigned long long)g_up_window.strips.burst_plans, (unsigned long long)g_up_window.strips.tail_first,
-        g_up_window.strips.burst_join_ns / 1e6);
+        g_up_window.strips.burst_join_ns / 1e6,
+        (unsigned long long)g_up_window.strips.chain_offers,
+        (unsigned long long)(g_up_window.strips.chain_second >> 10),
+        (unsigned long long)g_up_window.strips.chain_backoff);
     // A successful advice call only means the kernel accepted the request.
     // A completion can land in the following reporting window.
     unsigned hinted = atomic_exchange(&g_hint_ok, 0);
@@ -2681,6 +2685,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.burst_plans += times.strips.burst_plans;
         g_up_window.strips.tail_first += times.strips.tail_first;
         g_up_window.strips.burst_join_ns += times.strips.burst_join_ns;
+        g_up_window.strips.chain_offers += times.strips.chain_offers;
+        g_up_window.strips.chain_second += times.strips.chain_second;
+        g_up_window.strips.chain_backoff += times.strips.chain_backoff;
         g_up_window.strips.bulk_arrays += times.strips.bulk_arrays;
         g_up_window.strips.bulk_tickets += times.strips.bulk_tickets;
         g_up_window.strips.bulk_join_ns += times.strips.bulk_join_ns;
@@ -2948,7 +2955,7 @@ static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total
 // is mip-major, so one region describes all its layers at a mip level.
 static int up_wide_copy(up_wide *w, const vtex *v, const uint8_t *src, size_t total,
                         VkCommandBuffer c, up_regions *copies, up_timing *times) {
-    if (up_dispatch_array(&w->plan, src, NULL, total, &times->strips) != 1) return 0;
+    if (up_dispatch_array(&w->plan, src, NULL, total, &times->strips, NULL) != 1) return 0;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     for (unsigned i = 0; i < w->count; ++i) {
         const up_layer_group *g = &w->group[i];
@@ -3032,9 +3039,14 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     int array_batch = 0;
     if ((v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
         !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
-        v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels)
+        v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels) {
+        static _Thread_local up_chain_budget budget;
+        int share = v->layers == 1 && v->levels > 1 && upload_array_on() && upload_chain_on() &&
+            !atomic_load_explicit(&g_sp_pressure, memory_order_relaxed) &&
+            up_chain_permit(&budget, atomic_load_explicit(&g_presents, memory_order_relaxed));
         array_batch = up_strip_array(&t->d, v->layers, src, t->L.size, s.p, total, upload_array_on(),
-                                     upload_chain_on(), &times->strips);
+                                     upload_chain_on(), &times->strips, share ? &budget : NULL);
+    }
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         const nvn_row_layout *mip = times->small_chain ? &mips[l] : NULL;
@@ -4052,9 +4064,18 @@ static int rc_skips(void) {   // the clear or draw at hand is dropped
     return 1;
 }
 void mtl_sub_begin(void) {
-    bk_lock_fg(); t_bk_sub = 1; hint_note();
+    uint64_t before_lock = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    bk_lock_fg(); t_bk_sub = 1;
+    uint64_t after_lock = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    hint_note();
     { extern uint64_t nq_idle_ns; extern int nq_idle_kind; g_tl_cont_t = tl_now(); g_tl_cont++; g_tl_idle = nq_idle_ns; g_tl_ik = nq_idle_kind; nq_idle_ns = 0; nq_idle_kind = 0; }   // (the timeline)
+    uint64_t before_pool = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     gm_lazy_tick();   // chunks of large pools placed between submissions (gfx_vk_gmem_lazy.inc)
+    uint64_t after_pool = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (after_pool - before_lock >= 4000000)
+        LOG("[perf] vk_begin frame=%llu lock_ms=%.3f hint_ms=%.3f pool_ms=%.3f",
+            (unsigned long long)atomic_load_explicit(&g_cur_frame, memory_order_relaxed),
+            (after_lock-before_lock)*1e-6, (before_pool-after_lock)*1e-6, (after_pool-before_pool)*1e-6);
     g_dsf_bar++;   // a depth copy serves the submission that took it, as the Mac's (fb_live; gfx_vk_dsfeed.inc)
     static __thread int placed; if (!placed) { placed = 1; void dm_android_place_thread(int done); dm_android_place_thread(0); }
     if (place_log_on()) { int c = sched_getcpu(); g_place_cpu[c >= 0 && c < 16 ? c : 15]++; g_place_n++; if (place_log_on() >= 2) place_frame_note(c); }

@@ -1,5 +1,5 @@
 // One helper for large block-linear uploads and one optional helper for
-// bursts of many small array layers. Only the CPU copy
+// bursts of many small array layers or streamed mip chains. Only the CPU copy
 // and block decompression are shared. Replay owns all buffers, guest synchronization and
 // the Vulkan commands on either side of the copy.
 #pragma once
@@ -37,6 +37,24 @@ typedef struct {
     int tail_first;
 } up_array_plan;
 
+// Replay owns this budget. Only borrow the array helper when many medium
+// chains arrive in one present. Stop offering batches it cannot reach in
+// time, and back off after a long join. No helper is started for this path.
+typedef struct { uint64_t frame; unsigned chains, misses, skip; } up_chain_budget;
+static inline int up_chain_permit(up_chain_budget *b, uint64_t frame) {
+    if (frame != b->frame) *b = (up_chain_budget){.frame=frame};
+    if (b->chains < 12) { ++b->chains; return 0; }
+    if (b->skip) { --b->skip; return 0; }
+    return 1;
+}
+static inline int up_chain_feedback(up_chain_budget *b, uint64_t second_bytes, uint64_t join_ns) {
+    b->misses = second_bytes ? 0 : b->misses + 1;
+    if (b->misses < 4 && join_ns < 150000) return 0;
+    b->misses = 0;
+    b->skip = 16;
+    return 1;
+}
+
 typedef struct {
     nvn_row_layout layout;
     const void *src;
@@ -49,6 +67,7 @@ typedef struct {
     _Atomic uint32_t next;
     uint64_t helper_bytes, burst_bytes;
     int helper_error;
+    int share_chain, chain_offered;
 } up_stripes;
 
 typedef struct {
@@ -57,6 +76,7 @@ typedef struct {
     uint64_t wide_jobs, single_jobs, single_bytes, single_helper_bytes;
     uint64_t burst_plans, tail_first, burst_join_ns;
     uint64_t bulk_arrays, bulk_tickets, bulk_join_ns;
+    uint64_t chain_offers, chain_second, chain_backoff;
 } up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
@@ -424,13 +444,14 @@ static int up_strip_offer(up_stripes *j) {
         up_strip_busy = 1;
         up_strip_pending = j;
         pthread_cond_signal(&up_strip_work);
-        if (j->array && j->array->layers > 1) {
-            if (!up_burst_started) {
+        if (j->array && (j->array->layers > 1 || j->share_chain)) {
+            if (!up_burst_started && j->array->layers > 1) {
                 pthread_t thread;
                 if (pthread_create(&thread, NULL, up_strip_thread, &up_burst_started)) up_burst_started = -1;
                 else { pthread_detach(thread); up_burst_started = 1; }
             }
             if (up_burst_started > 0) {
+                j->chain_offered = j->share_chain;
                 up_burst_pending = j;
                 pthread_cond_signal(&up_burst_work);
             }
@@ -457,7 +478,7 @@ static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *st
     stats->bc_jobs += job->bc.decode != NULL;
     stats->bytes += bytes;
     stats->helper_bytes += job->helper_bytes;
-    stats->burst_bytes += job->burst_bytes;
+    if (!job->chain_offered) stats->burst_bytes += job->burst_bytes;
     return error || job->helper_error ? -1 : 0;
 }
 
@@ -534,7 +555,8 @@ static int up_bulk_enabled(void) {
     return enabled;
 }
 
-static int up_dispatch_array(const up_array_plan *plan, const void *src, void *dst, size_t total, up_strip_stats *stats) {
+static int up_dispatch_array(const up_array_plan *plan, const void *src, void *dst, size_t total,
+                             up_strip_stats *stats, up_chain_budget *share) {
     uint32_t layers = plan->layers;
     up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)plan->src_stride, .array=plan};
     if (layers == 1) {
@@ -542,8 +564,14 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
         job.step = 8 * (1 + (48 * 1024 - 1) / 8 / plan->rows[0].row_bytes);
         job.count = 2 + (plan->rows[0].rows - 1) / job.step;
         if (job.count < 4) return 0;
+        job.share_chain = share && job.count >= 6 && total >= (256u << 10);
         uint64_t before = stats->wait_ns;
         if (up_strip_dispatch(&job, total, stats)) return -1;
+        if (job.chain_offered) {
+            ++stats->chain_offers;
+            stats->chain_second += job.burst_bytes;
+            stats->chain_backoff += up_chain_feedback(share, job.burst_bytes, stats->wait_ns - before);
+        }
         stats->tail_first += plan->tail_first;
         stats->burst_join_ns += stats->wait_ns - before;
         stats->single_jobs++;
@@ -579,7 +607,8 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
 }
 
 static int up_strip_array_mode(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
-                               void *dst, size_t total, int enabled, int extend, int burst, up_strip_stats *stats) {
+                               void *dst, size_t total, int enabled, int extend, int burst, up_strip_stats *stats,
+                               up_chain_budget *share) {
     if (burst && enabled && extend && layers == 1 && d->target == 1 && nvn_gob_switch2 &&
         total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX) {
         // Obtain the entry only after staging and any nested replay.
@@ -595,21 +624,22 @@ static int up_strip_array_mode(const nvn_texdesc *d, uint32_t layers, const void
             if (!up_plan_array(d, layers, storage, total, enabled, extend, stats, p)) return 0;
             p->tail_first = total - p->stride[0] >= 48u * 1024;
         }
-        return up_dispatch_array(p, src, dst, total, stats);
+        return up_dispatch_array(p, src, dst, total, stats, share);
     }
     up_array_plan plan;
     if (!up_plan_array(d, layers, storage, total, enabled, extend, stats, &plan)) return 0;
-    return up_dispatch_array(&plan, src, dst, total, stats);
+    return up_dispatch_array(&plan, src, dst, total, stats, NULL);
 }
 
 static int up_strip_array(const nvn_texdesc *d, uint32_t layers, const void *src, size_t storage,
-                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats) {
+                          void *dst, size_t total, int enabled, int extend, up_strip_stats *stats,
+                          up_chain_budget *share) {
     static _Thread_local int burst = -1;
     if (burst < 0) {
         const char *e = getenv("DM_VK_TEX_BURST");
         burst = !(e && *e == '0');
     }
-    return up_strip_array_mode(d, layers, src, storage, dst, total, enabled, extend, burst, stats);
+    return up_strip_array_mode(d, layers, src, storage, dst, total, enabled, extend, burst, stats, share);
 }
 
 static int up_strip_run(up_stripes *job, uint32_t layers, up_strip_stats *stats) {

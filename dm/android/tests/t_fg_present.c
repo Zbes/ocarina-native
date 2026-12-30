@@ -577,7 +577,77 @@ static void check_sparse_mid(void) {
     puts("PASS: intermittent 3/1 headroom, paired baseline, ID continuity and safe fallback");
 }
 
+static void check_late_alignment(void) {
+    const uint64_t r=8333333, t=1000000000;
+    const uint32_t start=UINT32_MAX-8u;
+    fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1};
+    fg_grid g={0};
+    fg_track_submit(&h,start-1u,FG_REAL,t-2*r);
+    fg_real_times(&h,start-1u,t-2*r,t-3*r,t-3*r,t-3*r,t-3*r,r,1);
+    fg_track_report(&h,start-1u,t-2*r+r/2,r);
+    for (unsigned i=0;i<6000;i++) {
+        uint32_t id=start+i*2u;
+        uint64_t at=t+4*i*r, now=at-r/2, done=at+r/2+100000;
+        assert(h.latest<=now);
+        uint64_t mid=fg_grid_mid(&g,at,now,r,2*r,30);
+        assert(mid==at);
+        uint64_t hint=fg_phase_mid(&h,id,mid,now,r);
+        assert(hint==mid);
+        fg_track_mid(&h,id,hint,mid);
+        uint64_t target=mid+2*r;
+        uint64_t acquire=fg_space_real(&h,now,done,done,mid,target,r,1);
+        uint64_t prepared=(acquire>done ? acquire : done)+100000;
+        assert(fg_grid_real(&g,target,prepared)==target);
+        uint64_t real=fg_align_real(&h,id+1u,target,prepared,r);
+        assert(real==target+(i>=5 ? r : 0));
+        if (i==5) {
+            for (unsigned j=0;j<16;j++) {
+                fg_tracker bad=h;
+                fg_present_record *m=&bad.slot[id%FG_RECORDS];
+                if (j==0) bad.phase_on=0;
+                if (j==1) bad.trial_on=0;
+                if (j==2) bad.match_on=0;
+                if (j==3) bad.headroom_on=0;
+                if (j==4) bad.suspect=1;
+                if (j==5) bad.guarded=1;
+                if (j==6) bad.latest=prepared-17*r;
+                if (j==7) bad.ready_at=mid+r/4;
+                if (j==8) bad.align_id-=2u;
+                if (j==9) m->trial_epoch=1;
+                if (j==10) m->original=mid+1;
+                if (j==11) m->from_credit=1;
+                if (j==12) m->id-=FG_RECORDS;
+                if (j==13) bad.align_until=target;
+                if (j==14) bad.slot[(id-1u)%FG_RECORDS].kind=FG_SOLO;
+                if (j==15) fg_track_report(&bad,id,mid+r/2,r);
+                assert(fg_align_real(&bad,id+1u,target,prepared,r)==target);
+            }
+            assert(fg_align_real(&h,id+1u,target,prepared,2*r)==target);
+            assert(fg_align_real(&h,id+1u,target,target,r)==target);
+            assert(fg_align_real(&h,id+1u,target+r,prepared,r)==target+r);
+        }
+        g.last_real=real;
+        fg_track_submit(&h,id+1u,FG_REAL,real);
+        h.slot[(id+1u)%FG_RECORDS].aligned=real!=target;
+        fg_real_times(&h,id+1u,target,prepared,prepared,prepared,prepared,r,0);
+        fg_track_report(&h,id,mid+r+r/2,r);
+        fg_track_report(&h,id+1u,real+r/2,r);
+    }
+    assert(h.count.phase_31==5 && h.count.align_seen==5991 && h.count.align_even==5990);
+    // Report an early latch on the last shifted pair. Do not keep the
+    // new phase when its original would now be held for three slots.
+    uint32_t id=start+2u*5999;
+    fg_present_record *m=&h.slot[id%FG_RECORDS];
+    m->actual-=r;
+    fg_track_pair(&h,id+8u);
+    assert(h.count.align_backoff==1 && !h.align_run && h.align_until>h.latest);
+    fg_relock(&h);
+    assert(!h.align_run && !h.align_until && h.count.align_backoff==1);
+    puts("PASS: 6000 late 30/120 pairs, one-slot bound, corrected cadence, stale and early fallback");
+}
+
 int main(void) {
+    check_late_alignment();
     check_sparse_mid();
     check_mid_headroom();
     check_clock_credit();
