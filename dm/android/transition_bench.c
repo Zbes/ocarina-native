@@ -60,6 +60,7 @@ typedef struct {
 static void *bench_allocate_tail(void *arg) {
     bench_tail *t=arg;
     t->error=AHardwareBuffer_allocate(&t->desc,&t->out);
+    if (t->error) t->out=NULL;
     return NULL;
 }
 #endif
@@ -85,7 +86,7 @@ static void bench_ahb(bench_result *r,int trial) {
     pthread_t thread;
     uint64_t t0=bench_us();
     r->status="skip"; r->reason="ahb_unavailable";
-    if (AHardwareBuffer_allocate(&desc,&first) || !first) goto done;
+    if (AHardwareBuffer_allocate(&desc,&first) || !first) { first=NULL; goto done; }
     uint64_t start=bench_us();
     r->lead_us=early ? 34000 : 18000;
     if (!early) bench_until(start+16000);
@@ -135,7 +136,7 @@ static void bench_image(bench_result *r,int trial) {
     VkApplicationInfo info={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&info};
     r->status="skip"; r->reason="vulkan_1_1";
-    if (vkCreateInstance(&ci,NULL,&instance)!=VK_SUCCESS) goto done;
+    if (vkCreateInstance(&ci,NULL,&instance)!=VK_SUCCESS) { instance=VK_NULL_HANDLE; goto done; }
     VkPhysicalDevice pd;
     uint32_t count=1;
     VkResult rc=vkEnumeratePhysicalDevices(instance,&count,&pd);
@@ -152,7 +153,7 @@ static void bench_image(bench_result *r,int trial) {
     VkDeviceQueueCreateInfo q={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex=index,.queueCount=1,.pQueuePriorities=&priority};
     VkDeviceCreateInfo dc={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&q};
-    if (vkCreateDevice(pd,&dc,NULL,&dev)!=VK_SUCCESS) goto done;
+    if (vkCreateDevice(pd,&dc,NULL,&dev)!=VK_SUCCESS) { dev=VK_NULL_HANDLE; goto done; }
     VkImageCreateInfo ic={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
         .format=VK_FORMAT_R8G8B8A8_UNORM,.extent={1024,1024,1},.mipLevels=1,.arrayLayers=12,
         .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
@@ -257,7 +258,14 @@ JNIEXPORT jstring JNICALL Java_org_nxnative_android_TransitionBench_runCase(
     return (*env)->NewStringUTF(env,line);
 }
 #else
-int main(void) {
+int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--no-icd")) {
+        char line[512];
+        bench_result r=bench_run(3,1,0,line,sizeof line);
+        if (strcmp(r.status,"skip") || strcmp(r.reason,"vulkan_1_1")) return 4;
+        puts("PASS: unavailable Vulkan device skips the image trial cleanly");
+        return 0;
+    }
     // Desktop CI requires an actual Vulkan ICD (lavapipe is sufficient).
     // Never pass off host allocations as an Android AHB measurement.
     for (int i=0;i<4;i++) for (int seq=0;seq<2;seq++) {

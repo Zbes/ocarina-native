@@ -76,6 +76,8 @@ if [[ ${CHECK_VULKAN:-0} == 1 ]]; then
     cc -std=gnu11 -O2 -pthread -fsigned-char dm/android/transition_bench.c dm/gfx/nvn/nvn_tex.c \
         dm/gfx/tex/nvn_deswizzle.c -lm -lvulkan -o "$tmp/transition-bench"
     timeout 90 "$tmp/transition-bench"
+    VK_ICD_FILENAMES="$tmp/no-such-driver.json" VK_DRIVER_FILES="$tmp/no-such-driver.json" \
+        timeout 10 "$tmp/transition-bench" --no-icd
     cc "${flags[@]}" dm/android/tests/t_vk_layer_groups.c -lvulkan -o "$tmp/vk-layer-groups"
     timeout 30 "$tmp/vk-layer-groups"
 fi
