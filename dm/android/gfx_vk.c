@@ -852,6 +852,7 @@ static unsigned g_sp_grace; // under g_sp_mu
 static int g_sp_reserve_on, g_sp_wide_on;
 static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces, surface_reused; } g_wide_uploads;
 static _Atomic int g_sp_pressure;
+static _Atomic int g_reload_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
 static int g_sp_warm_on, g_sp_burst_on, g_sp_borrow_on;
 typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used, array_borrow, touched; uint64_t touch_ns, pages; } sp_warm_stats;
@@ -2168,6 +2169,27 @@ static _Atomic uint64_t g_imn_n, g_imn_ns, g_ia_ns_a, g_imf_ns;
 #include "gfx_vk_mpress.inc"   // the device's memory pressure, read at presents (DM_VK_MEM_PRESSURE)
 #include "gfx_vk_iheap.inc"   // image memory from blocks (DM_VK_IMAGE_HEAP)
 #include "gfx_vk_spare.inc"   // a freed image's memory kept as a spare (DM_VK_IMAGE_SPARE)
+#ifdef __ANDROID__
+static void ia_host_worker(void) {
+    void dm_android_host_thread_cpus(const char *who);
+    pthread_setname_np(pthread_self(),"image-ahead");
+    dm_android_host_thread_cpus("image-ahead");
+}
+#define IA_HOST_WORKER ia_host_worker
+#endif
+#include "image_ahead.h"
+static ia_pool g_image_ahead = IA_INIT;
+static uint64_t g_ia_spare_hits, g_ia_spare_misses;
+// Only replay opens the device worker. Texture initialization may run
+// elsewhere, and can offer a copy of the descriptor only after opening.
+static int image_ahead_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e=getenv("DM_VK_SCENE_PREP");
+        enabled=e && !strcmp(e,"1") && !vk_safe() && !ram_level();
+    }
+    return enabled;
+}
 // vt_destroy's images held for one views_drop_many (vt_destroy_flush): vt_evict lets a scan's images go together (gfx_vk_evict.inc)
 static vtex **g_vd; static uint32_t g_vd_n, g_vd_cap; static int g_vd_on;
 static void vt_destroy_end(vtex *v) { dead_add(3, (uint64_t)v->img); vt_mem_drop(v); free(v->edge[0]); free(v->edge[1]); free(v); }
@@ -2302,12 +2324,40 @@ static vtex *vt_create_(const tex_t *t) {
                                                            (v->type == VK_IMAGE_TYPE_3D && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0)};   // a 3D target is drawn a slice at a time through 2D views (gfx_vk_draw.inc rp_start)
     if (v->samples > 1) ic.mipLevels = 1;
     if (v->fixed_fmt && mut) ic.pNext = &fli;
-    if (vkCreateImage(g_vk.dev, &ic, NULL, &v->img) != VK_SUCCESS) { RED_ONCE(15, "vkCreateImage %ux%ux%u ×%u levels %u format %d failed", v->w, v->h, v->d, v->layers, v->levels, f); free(v); return NULL; }
+    // The old image_ms bucket includes requirements, bind and clear.
+    // Separate slow calls on both paths so a driver stall can be located.
+    static unsigned slow_image_reports;
+    uint64_t ia_start=slow_image_reports<48 ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    ia_spec want={0}, prior={0};
+    ia_handles prepared={0};
+    int predict = image_ahead_on() && t->serial && t->has_layout && t->mem && t->pool &&
+        !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->L.size>=32768 &&
+        !is_linear(t) && ia_describe(&want,&t->d,&ic);
+    if (predict) {
+        if (!atomic_load(&g_image_ahead.active)) {
+            g_image_ahead.spare=spare_on() ? ia_probe_retired : NULL;
+            if (ia_open(&g_image_ahead,g_vk.dev))
+                ia_tick(&g_image_ahead,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure));
+        }
+        prepared=ia_take(&g_image_ahead,&want,t->serial,&prior);
+    }
+    if (prepared.img) v->img=prepared.img;
+    else if (vkCreateImage(g_vk.dev, &ic, NULL, &v->img) != VK_SUCCESS) { RED_ONCE(15, "vkCreateImage %ux%ux%u ×%u levels %u format %d failed", v->w, v->h, v->d, v->layers, v->levels, f); free(v); return NULL; }
+    uint64_t ia_created=ia_start ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     // Exclude the same compressed render targets from the heap before querying the image.
     uint32_t cls0 = g_ih_cls;
     uint32_t image_cls = cls0 == 1 && v->fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && v->fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK ? 2 : cls0;
     VkMemoryRequirements mr;
     int dedicated = ih_requirements(v->img, image_cls, &mr);
+    int large_candidate=predict && mr.size>IH_MAX && mr.size<=(64u<<20);
+    if (large_candidate && dedicated<0)
+        dedicated=ih_query2(ih_get_query2(),g_vk.dev,v->img,NULL);
+    if (prepared.mem && (!large_candidate || dedicated!=0 || prior.bytes!=mr.size ||
+        prior.type>=32 || !(mr.memoryTypeBits & (1u<<prior.type)) ||
+        mr.size>ia_budget(atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure)))) {
+        vkFreeMemory(g_vk.dev,prepared.mem,NULL);
+        prepared.mem=VK_NULL_HANDLE;
+    }
     if ((u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && v->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !conv && v->w >= 256 && v->h >= 256 && v->levels == 1 && v->layers == 1 && v->d == 1 && v->samples == 1) {
         // a compressed target needs room for its metadata beside the texels: the size says whether the driver kept UBWC (above)
         static int n; uint64_t raw = (uint64_t)v->w * v->h * (uint64_t)fmt_bytes(f);
@@ -2331,11 +2381,50 @@ static vtex *vt_create_(const tex_t *t) {
     }
     uint64_t msz = 0;
     // a block-compressed GPU texture: vt_clear_new can't clear it and nothing may fill it, so its memory is fresh as before (the spare path), not a heap range's old bytes
-    g_ih_cls = image_cls;
-    v->mem = img_mem(v->img, dedicated, &mr, &msz, &v->mem_type, &v->mem_off, &v->mem_blk); g_ih_cls = cls0;
+    uint64_t ia_req=ia_start ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    if (prepared.mem && vkBindImageMemory(g_vk.dev,v->img,prepared.mem,0)==VK_SUCCESS) {
+        v->mem=prepared.mem; v->mem_type=prior.type; msz=mr.size;
+        v->mem_off=0; v->mem_blk=NULL;
+    } else {
+        if (prepared.mem) vkFreeMemory(g_vk.dev,prepared.mem,NULL);
+        prepared.mem=VK_NULL_HANDLE;
+        g_ih_cls = image_cls;
+        // Only replay takes a spare. Count the actual transfer separately
+        // from worker predictions that lost it to an intervening draw.
+        uint64_t taken_before=g_spare_taken;
+        v->mem = img_mem(v->img, dedicated, &mr, &msz, &v->mem_type, &v->mem_off, &v->mem_blk); g_ih_cls = cls0;
+        if (prepared.spare_hint==1) {
+            if (g_spare_taken!=taken_before) ++g_ia_spare_hits;
+            else ++g_ia_spare_misses;
+        }
+    }
     if (!v->mem) { RED_ONCE(16, "image memory of %llu bytes failed", (unsigned long long)mr.size); vkDestroyImage(g_vk.dev, v->img, NULL); free(v); return NULL; }
-    vkBindImageMemory(g_vk.dev, v->img, v->mem, v->mem_off); im_in(v, msz);
+    VkResult bound=prepared.mem ? VK_SUCCESS : vkBindImageMemory(g_vk.dev, v->img, v->mem, v->mem_off);
+    uint64_t ia_bound=ia_start ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    im_in(v, msz);
+    if (bound!=VK_SUCCESS) {
+        RED_ONCE(16,"image memory bind failed (%d)",(int)bound);
+        vkDestroyImage(g_vk.dev,v->img,NULL);
+        v->mem_type=UINT32_MAX; // a rejected allocation cannot become a spare
+        vt_mem_drop(v); free(v); return NULL;
+    }
+    if (predict) {
+        if (large_candidate && dedicated==0 && !v->mem_blk && v->mem_type<32) {
+            want.bytes=mr.size; want.type=v->mem_type;
+        }
+        ia_learn(&g_image_ahead,&want);
+    }
     vt_clear_new(v);
+    if (ia_start) {
+        uint64_t ia_end=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (ia_end-ia_start>=5000000) {
+            ++slow_image_reports;
+            LOG("[perf] image_slow frame=%llu kib=%llu predicted=%d prealloc=%d create_ms=%.3f requirements_ms=%.3f memory_bind_ms=%.3f clear_ms=%.3f",
+                (unsigned long long)atomic_load(&g_presents),(unsigned long long)(mr.size>>10),
+                !!prepared.img,!!prepared.mem,(ia_created-ia_start)*1e-6,(ia_req-ia_created)*1e-6,
+                (ia_bound-ia_req)*1e-6,(ia_end-ia_bound)*1e-6);
+        }
+    }
     return v;
 }
 // A texture bound to an image slot that was made without storage use, as nvn_mtl.m's image_prepare upgrades one (tex_upgrade): the game left NVN's image flag out of its
@@ -2461,7 +2550,7 @@ static _Atomic unsigned g_lead_wide_init;
 static unsigned g_lead_early, g_lead_bursts, g_lead_wide_replay;
 static _Atomic int g_cold_enabled;
 static _Atomic unsigned g_cold_init, g_cold_replay, g_cold_matches, g_cold_busy, g_cold_kib;
-static _Atomic int g_reload_enabled, g_reload_pressure;
+static _Atomic int g_reload_enabled;
 static _Atomic uint64_t g_reload_init, g_reload_replay, g_reload_until;
 static _Atomic unsigned g_reload_eligible, g_reload_budget_skip, g_reload_span_skip, g_reload_widened, g_reload_kib;
 static int g_small_enabled;   // replay only
@@ -2658,6 +2747,21 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
         atomic_exchange(&g_cold_kib, 0));
     up_async_stats ua = up_async_read(&g_async);
+    if (ua.stream_on)
+        LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u",
+            ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred);
+    if (atomic_load(&g_image_ahead.active) && !pthread_mutex_trylock(&g_image_ahead.mu)) {
+        ia_stats st=g_image_ahead.stats;
+        uint64_t limit=atomic_load(&g_image_ahead.limit), held=g_image_ahead.reserved;
+        pthread_mutex_unlock(&g_image_ahead.mu);
+        LOG("[perf] image_ahead offers=%u made=%u hits=%u memory=%u late=%u dropped=%u failed=%u mismatch=%u",
+            st.offers,st.made,st.hits,st.memory,st.late,st.dropped,st.failed,st.mismatch);
+        LOG("[perf] image_budget available_mib=%llu budget_kib=%llu held_kib=%llu capped=%u trims=%u blocked=%u "
+            "spare_hint=%u spare_hit=%llu spare_miss=%llu busy=%u alloc_failed=%u",
+            (unsigned long long)atomic_load(&g_sp_avail),(unsigned long long)(limit>>10),
+            (unsigned long long)(held>>10),st.capped,st.trims,st.blocked,st.hinted,
+            (unsigned long long)g_ia_spare_hits,(unsigned long long)g_ia_spare_misses,st.busy,st.alloc_failed);
+    }
     LOG("[perf] tex_feedback unused=%u throttled=%u rewarded=%u reserved=%u weak_order=%u",
         ua.unused,ua.throttled,ua.rewarded,ua.reserved,ua.weak_order);
     LOG("[perf] tex_gates image=%u virtual=%u linear=%u file_only=%u file_queued=%u file_hits=%u",
@@ -3194,7 +3298,9 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     int array_batch = prepared && prepared == v->layers;
     if (prepared && !array_batch && upload_array_on() && upload_chain_on()) {
         up_array_plan plan;
-        if (up_plan_array(&t->d,v->layers,t->L.size,total,1,1,&times->strips,&plan)) {
+        if (up_plan_array(&t->d,v->layers,t->L.size,total,1,1,&times->strips,&plan) ||
+            up_plan_stream_suffix(&t->d,v->layers,t->L.size,total,prepared,
+                                  g_async.stats.stream_on,&times->strips,&plan)) {
             plan.prepared_layers = prepared;
             array_batch = up_dispatch_array(&plan,src,s.p,total,&times->strips,NULL);
         }
@@ -3547,10 +3653,14 @@ void vt_drop_pool(const void *pool) {
     pthread_mutex_unlock(&g_bk);
 }
 #include "gfx_vk_evict.inc"   // images no draw has used for a while, evicted when their content is still in guest memory (vt_evict)
-// Initialization can precede first use by several submissions. Only consider
-// packaged, block-linear textures here. No replay tables, Vulkan calls, reads
-// from guest storage or helper creation on this path. Missing a hint is safe.
+// Offer just the layout for known, large, block-linear images, including
+// file-backed layouts registered without packaged data. The worker must
+// find an exact prior descriptor. Guest reads remain gated separately.
 static void tex_init_source(const tex_t *t, int packaged) {
+    if (atomic_load(&g_image_ahead.active) && t && t->has_layout && t->pool && t->mem &&
+        !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->L.size>=32768 &&
+        (packaged || t->L.size>UA_MAX) && (t->d.target==1 || t->d.target==4) &&
+        t->d.samples<=1 && !is_linear(t)) ia_offer(&g_image_ahead,&t->d,t->serial);
     if (t && t->d.target==4 && t->L.size>UA_MAX && g_async.ready) {
         if (!t->has_layout || !t->pool || !t->mem) {
             atomic_fetch_add(&g_early.large_init,1);
@@ -4197,7 +4307,7 @@ static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned un
 int vkb_fallback(const char *why) {
     if (!vk_driver_name()) return 0;
     pthread_mutex_lock(&g_vk_mu);
-    if (g_vk_ok) { vkDeviceWaitIdle(g_vk.dev); vkDestroyDevice(g_vk.dev, NULL); }
+    if (g_vk_ok) { ia_close(&g_image_ahead); vkDeviceWaitIdle(g_vk.dev); vkDestroyDevice(g_vk.dev, NULL); }
     if (g_vk.inst) vkDestroyInstance(g_vk.inst, NULL);
     g_vk_ok = 0; g_qreset = NULL; g_fault_info = NULL; g_smid = NULL; g_gm_on = 0; g_mesh = 0; g_draw_mesh = NULL;
     pthread_mutex_destroy(&g_vk.qmu); memset(&g_vk, 0, sizeof g_vk); pthread_mutex_init(&g_vk.qmu, NULL);
@@ -5000,6 +5110,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         up_retry_tick(frame,g_mp_level!=0);
     }
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
+    ia_tick(&g_image_ahead,atomic_load(&g_presents),g_mp_avail,g_mp_level!=0);
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass
     ph_sweep();   // pipelines with scratch blocks no draw has bound for a while (gfx_vk_pheavy.inc)

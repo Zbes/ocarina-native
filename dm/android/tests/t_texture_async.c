@@ -337,6 +337,107 @@ static void check_snapshot(void) {
     assert(!ua_offer_source(&saver,&desc,layout.size,layer,712,1,-1,0,0,layer,source));
     up_async_stop(&saver);
 }
+static int set_headroom(up_async *a, uint64_t frame, uint64_t mib) {
+    up_async_window(a,frame,mib,1,0);
+    pthread_mutex_lock(&a->mu);
+    int ok=a->stream_mib==mib;
+    pthread_mutex_unlock(&a->mu);
+    return ok;
+}
+// Demand learns a shape, not a serial, address or copy. Cold and disabled
+// runs keep their old limits. The second live serial must fit the remaining
+// budget without evicting the prepared first serial or splitting a layer.
+static void check_stream(int fd, unsigned group, int previously_excluded) {
+    size_t bytes=layout.size, layer=layout.layer_size;
+    up_async off=UP_ASYNC_INIT;
+    assert(up_async_start(&off,NULL,0));
+    WAIT_FOR(up_async_read(&off).ready);
+    size_t cold_span=ua_span(&off,&desc,bytes,layer);
+    up_async_demand(&off,&desc,bytes,layer,1);
+    assert(!up_async_read(&off).stream_on && ua_span(&off,&desc,bytes,layer)==cold_span);
+    assert((cold_span==0)==previously_excluded);
+    up_async_stop(&off);
+
+    assert(!setenv("DM_VK_SCENE_PREP","1",1));
+    up_async a=UP_ASYNC_INIT;
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).stream_on);
+    assert(ua_span(&a,&desc,bytes,layer)==cold_span);
+    if (!cold_span) assert(!registered(&a,fd,951,1));
+    up_async_demand(&a,&desc,bytes,layer,2);
+    size_t lookup=scene_stream_span(bytes,layer,layout.layers,8u<<20,12u<<20);
+    assert(lookup && ua_span(&a,&desc,bytes,layer)==lookup);
+    WAIT_FOR(set_headroom(&a,2,2560));
+    size_t full=scene_stream_span(bytes,layer,layout.layers,2u<<20,12u<<20);
+    if (previously_excluded) {
+        assert(!full);
+        WAIT_FOR((assert(!registered(&a,fd,951,2)),up_async_read(&a).stream_deferred));
+        WAIT_FOR(set_headroom(&a,2,4096));
+        full=layer;
+    } else assert(full && full<cold_span && cold_span<lookup);
+    nvn_texdesc other=desc;
+    other.flags^=4;
+    assert(ua_span(&a,&other,bytes,layer)==cold_span);
+    size_t group_bytes=total/layout.layers*group;
+    assert(full/layer<group);
+    WAIT_FOR(registered(&a,fd,952,3));
+    WAIT_FOR(up_async_read(&a).large_prepared==1);
+    if (!previously_excluded) {
+        WAIT_FOR(registered(&a,fd,953,3));
+        WAIT_FOR(up_async_read(&a).large_prepared==2);
+        assert(2*full<=(4u<<20));
+    }
+    WAIT_FOR((assert(!registered(&a,fd,954,3)),up_async_read(&a).stream_deferred));
+    up_async_stats stats;
+    WAIT_FOR((stats=up_async_read(&a)).stream_demand==1);
+    assert(stats.allocated_kib<=stats.limit_kib && !stats.replaced);
+    assert(stats.stream_queued==(previously_excluded ? 1u : 2u));
+    assert(!stats.stream_fallback);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,952,4,source,buffer+GUARD,group_bytes,group)==full/layer);
+    check_group(group,(unsigned)(full/layer));
+    if (!previously_excluded) {
+        memset(buffer,FILL,total+2*GUARD);
+        WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,953,4,source,buffer+GUARD,group_bytes,group)==full/layer);
+        check_group(group,(unsigned)(full/layer));
+    }
+    WAIT_FOR((stats=up_async_read(&a)).stream_kib && stats.stream_reused==stats.stream_queued);
+    assert(stats.stream_kib==stats.prefix_kib);
+    // Two validated hits, a costly upload and ample RAM earn a longer lead.
+    WAIT_FOR(set_headroom(&a,42,4096));
+    pthread_mutex_lock(&a.mu);
+    assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),9000000,0));
+    pthread_mutex_unlock(&a.mu);
+    size_t grown=previously_excluded ? layer :
+        scene_stream_span(bytes,layer,layout.layers,6u<<20,12u<<20);
+    assert(previously_excluded || (grown>cold_span && grown<lookup));
+    // A dirty last byte must reject the entire prefix and reduce the next lead.
+    WAIT_FOR(registered(&a,fd,955,42));
+    WAIT_FOR(up_async_read(&a).large_prepared==stats.stream_queued+1);
+    source[grown-1]^=1;
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR((assert(!up_async_take_prefix(&a,&desc,bytes,955,43,source,buffer+GUARD,group_bytes,group)),
+              up_async_read(&a).changed==1));
+    untouched();
+    source[grown-1]^=1;
+    WAIT_FOR(registered(&a,fd,957,80));
+    WAIT_FOR(up_async_read(&a).large_prepared==stats.stream_queued+2);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,bytes,957,81,source,buffer+GUARD,group_bytes,group)==full/layer);
+    check_group(group,(unsigned)(full/layer));
+    up_async_pressure(&a,1);
+    assert(!registered(&a,fd,956,82));
+    up_async_stop(&a);
+
+    up_async saver=UP_ASYNC_INIT;
+    up_async_set_saver(&saver,2);
+    assert(up_async_start(&saver,NULL,0));
+    WAIT_FOR(up_async_read(&saver).ready);
+    up_async_demand(&saver,&desc,bytes,layer,1);
+    assert(ua_span(&saver,&desc,bytes,layer)==scene_stream_span(bytes,layer,layout.layers,2u<<20,4u<<20));
+    up_async_stop(&saver);
+    assert(!unsetenv("DM_VK_SCENE_PREP"));
+}
 static void check_large(void) {
     // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
     desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
@@ -352,6 +453,7 @@ static void check_large(void) {
     puts("PASS: storage array file prefix and live byte mismatch");
     check_window(fd);
     check_snapshot();
+    check_stream(fd,24,0);
     release_file(fd);
     desc=(nvn_texdesc){.target=4,.format=6,.width=1775,.height=1175,.depth=8,.levels=1,
                        .pkg_block_h=1};
@@ -359,6 +461,13 @@ static void check_large(void) {
     assert(layout.size>(16u<<20) && layout.size<=(33u<<20));
     check_split(fd,0,4);
     release_file(fd);
+    desc=(nvn_texdesc){.target=4,.format=6,.width=1800,.height=1380,.depth=8,.levels=1,
+                       .pkg_block_h=1};
+    fd=make_file(43,8192);
+    assert(layout.size>(33u<<20) && layout.layer_size<=(8u<<20));
+    check_stream(fd,8,1);
+    release_file(fd);
+    puts("PASS: learned texture streaming, intact layers, reserved slot, retry budget and dirty fallback");
     desc=(nvn_texdesc){.target=4,.format=0x4b,.width=128,.height=128,.depth=200,.levels=8};
     fd=make_file(12,4096);
     assert(layout.size<=(8u<<20));
@@ -376,6 +485,7 @@ static void check_large(void) {
 }
 
 int main(void) {
+    assert(!unsetenv("DM_VK_SCENE_PREP"));
     char dir[]="/tmp/ocarina-history-XXXXXX", cache[128], path[UP_HISTORY_PATH];
     assert(mkdtemp(dir));
     assert(snprintf(cache,sizeof cache,"%s/cache",dir)>0 && !mkdir(cache,0700));

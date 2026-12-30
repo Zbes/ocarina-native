@@ -49,6 +49,43 @@ static inline int scene_source(int large, int linear, int virt, int image, int c
     return SCENE_ORDINARY;
 }
 
+// A previously demanded array may stream complete layers into an existing
+// slot. The caller limits slot_bytes by the live backing extent as well.
+// Never cross a layer, a per-window ticket budget or the 8 MiB raw slot.
+static inline size_t scene_stream_span(size_t bytes, uint64_t layer, unsigned depth,
+                                       size_t slot_bytes, size_t budget_bytes) {
+    if (bytes<=(8u<<20) || bytes>(128u<<20) || depth<2 || depth>2048 ||
+        !layer || layer>(8u<<20) || layer*depth!=bytes) return 0;
+    size_t cap=slot_bytes<budget_bytes ? slot_bytes : budget_bytes;
+    if (cap>(8u<<20)) cap=8u<<20;
+    return cap/(size_t)layer*(size_t)layer;
+}
+
+// A real demand qualifies a layout for a small trial, not a full slot.
+// Two validated hits earn the usual 4 MiB lead. Spend more only on costly
+// copies with headroom. Keep one large indivisible layer possible there.
+// The caller still enforces file, slot, per-window and pressure checks.
+static inline size_t scene_stream_lead(size_t bytes, uint64_t layer, unsigned depth,
+                                      size_t slot, uint64_t avail_mib, unsigned saver,
+                                      int balance, unsigned cost) {
+    if (avail_mib && avail_mib<2048) return 0;
+    size_t cap=2u<<20;
+    int room=!saver && avail_mib>=3584;
+    if (!saver && balance>=4 && avail_mib>=2560) {
+        cap=4u<<20;
+        if (room && cost>=4) cap=bytes>(32u<<20) ? 6u<<20 : 8u<<20;
+    }
+    if (saver && cap>slot/2) cap=slot/2;
+    // The yield table applies timed backoff to misses. Keep a one-layer
+    // retry possible once that timer expires, even with negative credit.
+    // A previously eligible single-layer prefix must not disappear after
+    // the first demand, even when one layer exceeds the smaller lead cap.
+    int surface=!saver && avail_mib>=2304 && depth>=8 && depth<=32 &&
+                bytes>(16u<<20) && bytes<=(33u<<20);
+    if ((room || surface) && layer>cap && layer<=slot) cap=(size_t)layer;
+    return scene_stream_span(bytes,layer,depth,slot,cap);
+}
+
 // Partial read-ahead is valid only for an already eligible layered prefix.
 // The normal path still requires every source byte of a single texture.
 static inline size_t scene_file_span(uint64_t remaining, size_t want, size_t bytes, uint64_t layer) {

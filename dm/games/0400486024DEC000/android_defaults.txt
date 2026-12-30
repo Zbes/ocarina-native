@@ -47,7 +47,10 @@ DM_VK_OCCLUSION=0
 # culling makes about 1.4 such dispatches a frame; each drain took the replay thread 7-10 ms a frame on a Galaxy Z Fold 8 and a Galaxy S25 Edge in Kokiri Forest, the GPU idle
 # meanwhile. With the frame step's hold 2 forced on the S25: 27.7 -> 29.4 fps, the GPU at 832 MHz for 99 % of the time. Off for other games until a sweep has run it (2026-11-12)
 DM_VK_IND_FWD=1
-# DM_VK_UP_RANGE=1: a texture upload waits only for the GPU's pending writes over the bytes it reads (gfx_vk.c up_view), not for every pending write-back and copy
+# DM_VK_UP_RANGE=1
+# Scene preparation uses validated texture layers and bounded vertex ranges.
+# The image worker requires normal RAM mode and a compatible renderer.
+DM_VK_SCENE_PREP=1: a texture upload waits only for the GPU's pending writes over the bytes it reads (gfx_vk.c up_view), not for every pending write-back and copy
 # (cpu_view). Off for other games: Breath of the Wild's tall grass collapsed in single frames with it, DM_VK_WB_ABSORB and DM_VK_LINWB_SNAP on together, which of the
 # three is not known. This game has no sparse textures and none of its uploads read bytes a pending write covers (2,846-2,948 uploads in Castle Town's camera route,
 # every one "waited for nothing"; 70-76 waited about 960 ms in all without it). Set 2026-12-09 at the Portal's clock limits (33.69 / 33.68 fps against 33.65 / 33.27 in

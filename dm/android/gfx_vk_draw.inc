@@ -1454,6 +1454,7 @@ static uint8_t *ar_alloc(VkDeviceSize n, VkBuffer *b, VkDeviceSize *off) {
 // copies a frame found no room (40 to 110 MB), with no copy older than 120 presents to let go; most were index ranges of a few hundred bytes, whose classes had no free region
 // left. A range given back waits in g_gc_pend until the chunks that read it have completed (g_seq_done)
 #include "gc_fit.h"
+#include "vertex_range.h"
 enum { GC_BLOCK = 32u << 20, GC_MAXB = 16, GC_MAXN = 8u << 20, GC_RETRY = 600, GC_FORGET = 1800 };
 typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; ih_list l; gc_fit_hint fit; } gc_blk;
 typedef struct gc_pend { int blk; VkDeviceSize off, n; uint64_t seq; struct gc_pend *next; } gc_pend;   // a range given back: free when g_seq_done reaches seq
@@ -1467,6 +1468,19 @@ static int gc_nlive(void) { return g_gc_drain >= 0 ? g_gc_drain : g_gc_nblk; }  
 // or a new block is installed. Successful takes only reduce available space.
 static uint64_t g_gc_no_fit;
 static gc_fit_counts g_gc_search;
+// Replay thread only. Keep the control run measurable with the same counters.
+static vertex_quota g_vertex_quota;
+static struct {
+    uint64_t fills, partial, bytes, avoid, deferred, arena, hits, shared, rounded_hits;
+} g_vr;
+static int vertex_range_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_SCENE_PREP");
+        on = !vk_safe() && e && !strcmp(e, "1");
+    }
+    return on;
+}
 static nvn_hmap g_gc = {.klen = sizeof(gc_key)};
 static uint64_t g_gc_hit, g_gc_made, g_gc_copy, g_gc_bytes, g_gc_forgot;   // draws served from a kept copy, copies kept, draws copied as before, bytes kept, entries dropped (gc_forget)
 static int gc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_GEOCACHE"); v = !(e && *e == '0') && !vk_safe(); } return v; }
@@ -1702,7 +1716,8 @@ static void gc_stats(uint64_t now) {
     for (int k = 0; k < 5; k++) if (one[k] || young[k]) LOG("[vk] gc stats   watched %-5s asked for once %llu (%.1f MB), made in the last 300 presents %llu", kn[k], (unsigned long long)one[k], oneb[k] / 1048576.0, (unsigned long long)young[k]);
 }
 // the kept GPU copy of guest memory [src, src + n) as kind (out_n bytes on the GPU): *fresh when the caller fills it now (from src: unchanged since the stamp); NULL: copy it per draw
-static gc_ent *gc_get(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, uint8_t **fill) {
+enum { GC_NORMAL, GC_VERTEX, GC_VERTEX_PARTIAL };
+static gc_ent *gc_get_policy(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, uint8_t **fill, int mode) {
     *fill = NULL;
     if (!gc_on() || !C || !src || !n || out_n > GC_MAXN) return NULL;
     gc_key k; memset(&k, 0, sizeof k); k.src = src; k.n = n; k.kind = kind;
@@ -1712,6 +1727,9 @@ static gc_ent *gc_get(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, 
     if (gc_stats_on()) { static uint64_t next_st; if (now >= next_st) { next_st = now + 300; gc_stats(now); } }
     gc_ent *e = nvn_hm_get(&g_gc, &k);
     if (!e) {
+        // Leave table headroom for indices and other buffers when the
+        // caller walks many distinct subranges of a single stream.
+        if (mode == GC_VERTEX_PARTIAL && g_gc.n >= 49152) return NULL;
         if (g_gc.n >= 65536 || !(e = calloc(1, sizeof *e))) return NULL;
         e->k = k; e->span = nvn_dirty_span((const void *)src, n); e->seen = now; e->born = now; e->last = now; e->uses = 1;
         if (!e->span) e->state = 2; else { e->stamp = nvn_dirty_now(); nvn_dirty_protect((const void *)src, n); }   // untracked memory: always copied
@@ -1730,10 +1748,43 @@ static gc_ent *gc_get(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, 
     if (e->state == 0) {   // kept once seen unchanged in a later frame than it was stamped in
         if (e->seen == now) return NULL;
         uint64_t held = (out_n + 255) & ~(uint64_t)255;
+        if (mode != GC_NORMAL && !vertex_quota_take(&g_vertex_quota, now, held)) {
+            ++g_vr.deferred;
+            e->seen = now;
+            return NULL;   // this draw uses the ordinary arena path
+        }
         uint8_t *p = gc_alloc(held, &e->blk, &e->off); if (!p) { e->miss_at = now; return NULL; }
         e->held = held; e->state = 1; g_gc_made++; g_gc_bytes += held; *fill = p;
     }
     e->seen = now; e->seq = C->seq; g_gc_hit++;
+    return e;
+}
+static gc_ent *gc_get(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, uint8_t **fill) {
+    return gc_get_policy(src, n, kind, out_n, fill, GC_NORMAL);
+}
+// An existing whole copy need not be duplicated for a sparse draw. This
+// lookup is a hint only. Validation and lifetime accounting are always
+// performed by gc_get_policy, which may retire the entry before use.
+static int gc_vertex_whole(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n) {
+    if (!src || !n || out_n > GC_MAXN || !gc_on() || !C) return 0;
+    gc_key k; memset(&k, 0, sizeof k); k.src = src; k.n = n; k.kind = kind;
+    gc_ent *e = nvn_hm_get(&g_gc, &k);
+    return e && e->state == 1 && e->held >= out_n;
+}
+static gc_ent *gc_vertex(uintptr_t src, uint64_t n, uint64_t kind, uint64_t out_n, uint8_t **fill,
+                         int enabled, int partial, uint64_t whole) {
+    int mode = !enabled ? GC_NORMAL : partial ? GC_VERTEX_PARTIAL : GC_VERTEX;
+    gc_ent *e = gc_get_policy(src, n, kind, out_n, fill, mode);
+    if (*fill) {
+        ++g_vr.fills;
+        g_vr.bytes += out_n;
+        if (partial) {
+            ++g_vr.partial;
+            // Per-fill comparison only. A shared whole copy can serve
+            // several ranges. Oversize copies were never eligible.
+            if (whole <= GC_MAXN) g_vr.avoid += whole - out_n;
+        }
+    } else if (e) ++g_vr.hits;
     return e;
 }
 static VkBuffer gc_buf(const gc_ent *e) { return g_gc_blk[e->blk].b; }
@@ -5785,6 +5836,7 @@ static void bf_submit_streams(VkCommandBuffer c, const draw_stream_batch *batch,
 static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t vhi, uint32_t base_inst, uint32_t inst) {
     if (lo < 0) lo = 0;
     uint32_t ish = inst_shift(base_inst);
+    const int ranges = vertex_range_on();
     const draw_vertex_plan *plan = NULL;
     uint32_t used = 0;
     if (vs && draw_plan_on()) {
@@ -5806,14 +5858,25 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
         uint64_t from = (uint64_t)(D.stream[s].divisor ? ish : lo) * stride; if (from > need) from = need;   // instanced streams count from base_inst (from ish when the draw starts there: inst_shift), not lo
         VkBuffer vb; VkDeviceSize vo;
         if (stream_fwd(vs, s, &vb, &vo, plan)) { g_fwd++; vo += from; bf_stream(batch, c, (uint32_t)s, vb, vo); continue; }   // on the GPU: fwd_find
-        uint8_t *fill = NULL; gc_ent *ge = r->address ? gc_get((uintptr_t)r->address, r->size, 0, r->size, &fill) : NULL;   // the whole buffer kept, bound at the draw's first vertex
+        // Cover the arena path's entire conservative span. Do not opt in
+        // when the format extends beyond its trailing guard bytes.
+        int bounded = ranges && plan && stride && from < need && plan->end[s] <= (uint64_t)stride + 64;
+        vertex_slice slice = vertex_slice_plan(r->size, from, need, bounded && r->size >= 65536);
+        int shared = slice.partial && gc_vertex_whole((uintptr_t)r->address, r->size, 0, r->size);
+        if (shared) slice = (vertex_slice){0, r->size, 0};
+        uintptr_t src = (uintptr_t)r->address + slice.first;
+        uint8_t *fill = NULL;
+        gc_ent *ge = r->address ? gc_vertex(src, slice.count, 0, slice.count, &fill, bounded, slice.partial, r->size) : NULL;
         if (ge) {
-            if (fill) memcpy(fill, (const void *)(uintptr_t)r->address, r->size);
-            if (need > ge->hi) ge->hi = need;
-            vb = gc_buf(ge); vo = ge->off + from; bf_stream(batch, c, (uint32_t)s, vb, vo); continue;
+            if (fill) memcpy(fill, (const void *)src, slice.count);
+            else if (shared) ++g_vr.shared;
+            else if (slice.partial && slice.count > need - from) ++g_vr.rounded_hits;
+            if (need - slice.first > ge->hi) ge->hi = need - slice.first;
+            vb = gc_buf(ge); vo = ge->off + (from - slice.first); bf_stream(batch, c, (uint32_t)s, vb, vo); continue;
         }
         g_gc_copy++;
         uint64_t n = need - from; uint8_t *d = ar_alloc(n ? n : 16, &vb, &vo); if (!d) return 0;
+        g_vr.arena += n;
         if (r->address && n) memcpy(d, (const void *)(uintptr_t)(r->address + from), n); else memset(d, 0, 16);
         bf_stream(batch, c, (uint32_t)s, vb, vo);
     }
@@ -5828,16 +5891,29 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
         int bytes = kind >= 7 ? 4 : cn * bits / 8;
         int64_t v0 = !stride ? 0 : dv ? ((int64_t)ish < last ? (int64_t)ish : last - 1) : lo < last ? lo : last - 1;   // the first vertex (or instance: inst_shift) converted: the binding's element 0
         VkBuffer vb; VkDeviceSize vo;
-        // the whole buffer converted once and kept (gc_get): every element the buffer holds, bound at v0
-        uint64_t nall = !r->address ? 0 : !stride ? 1 : r->size >= (uint64_t)a.offset + (uint64_t)bytes ? (r->size - a.offset - bytes) / stride + 1 : 0;
-        if (nall && (uint64_t)last <= nall) {
-            uint8_t *fill = NULL; gc_ent *ge = gc_get((uintptr_t)r->address, r->size, 1ull << 63 | (uint64_t)a.fmt | (uint64_t)a.offset << 16 | (uint64_t)stride << 32, nall * 16, &fill);
+        // Conversion reads strided guest bytes but emits one 16-byte slot
+        // per element. Track the source span, never its packed output size.
+        uint64_t end = (uint64_t)a.offset + (uint64_t)bytes;
+        uint64_t nall = !r->address || r->size < end ? 0 : !stride ? 1 : (r->size - end) / stride + 1;
+        if (nall && (uint64_t)last <= nall && nall <= UINT64_MAX / 16) {
+            uint64_t key = 1ull << 63 | (uint64_t)a.fmt | (uint64_t)a.offset << 16 | (uint64_t)stride << 32;
+            vertex_slice slice = vertex_slice_units(nall, (uint64_t)v0, (uint64_t)last, ranges, stride, 16);
+            int shared = slice.partial && gc_vertex_whole((uintptr_t)r->address, r->size, key, nall * 16);
+            if (shared) slice = (vertex_slice){0, nall, 0};
+            uint64_t start = 0, span = r->size;
+            int valid = !slice.partial || vertex_slice_source(slice, r->size, stride, end, &start, &span);
+            uintptr_t src = (uintptr_t)r->address + start;
+            uint8_t *fill = NULL;
+            gc_ent *ge = valid ? gc_vertex(src, span, key, slice.count * 16, &fill, ranges, slice.partial, nall * 16) : NULL;
             if (ge) {
-                if (fill) for (uint64_t v = 0; v < nall; v++) vfmt_regs(kind, bits, cn, (const uint8_t *)(uintptr_t)(r->address + v * stride + a.offset), (uint32_t *)fill + v * 4);
-                vb = gc_buf(ge); vo = ge->off + (VkDeviceSize)v0 * 16; bf_vbuf(c, 16u + (uint32_t)i, vb, vo); continue;
+                if (fill) for (uint64_t v = 0; v < slice.count; v++) vfmt_regs(kind, bits, cn, (const uint8_t *)(src + v * stride + a.offset), (uint32_t *)fill + v * 4);
+                else if (shared) ++g_vr.shared;
+                else if (slice.partial && slice.count > (uint64_t)(last - v0)) ++g_vr.rounded_hits;
+                vb = gc_buf(ge); vo = ge->off + ((VkDeviceSize)v0 - slice.first) * 16; bf_vbuf(c, 16u + (uint32_t)i, vb, vo); continue;
             }
         }
         uint32_t *d = (uint32_t *)ar_alloc((VkDeviceSize)(last - v0) * 16, &vb, &vo); if (!d) return 0;
+        g_vr.arena += (uint64_t)(last - v0) * 16;
         for (int64_t v = v0; v < last; v++) {
             uint64_t at = (uint64_t)v * stride + a.offset; uint32_t *o = d + (v - v0) * 4;
             if (r->address && at + (uint64_t)bytes <= r->size) vfmt_regs(kind, bits, cn, (const uint8_t *)(uintptr_t)(r->address + at), o);
@@ -5980,18 +6056,25 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
         LOG("[perf] draw_phases frame=%llu draws=%u samples=%u dense=%u prog_ms=%.3f view_ms=%.3f "
             "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f "
             "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f "
-            "index_lookup_ms=%.3f gc_requests=%llu gc_scans=%llu gc_ranges=%llu gc_reuse=%llu gc_skip=%llu gc_exact=%llu",
+            "index_lookup_ms=%.3f gc_requests=%llu gc_scans=%llu gc_ranges=%llu gc_reuse=%llu gc_skip=%llu gc_exact=%llu "
+            "vr_on=%d vr_fills=%llu vr_partial=%llu vr_kib=%llu vr_avoid_kib=%llu vr_defer=%llu vr_arena_kib=%llu vr_hits=%llu "
+            "vr_whole_hits=%llu vr_rounded_hits=%llu",
             (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
             s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6,
             s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6,
             g_gc_index_ns*1e-6, (unsigned long long)g_gc_search.requests, (unsigned long long)g_gc_search.scans,
             (unsigned long long)g_gc_search.ranges, (unsigned long long)g_gc_search.reused,
-            (unsigned long long)g_gc_search.skipped, (unsigned long long)g_gc_search.exact);
+            (unsigned long long)g_gc_search.skipped, (unsigned long long)g_gc_search.exact,
+            vertex_range_on(), (unsigned long long)g_vr.fills, (unsigned long long)g_vr.partial,
+            (unsigned long long)(g_vr.bytes >> 10), (unsigned long long)(g_vr.avoid >> 10),
+            (unsigned long long)g_vr.deferred, (unsigned long long)(g_vr.arena >> 10), (unsigned long long)g_vr.hits,
+            (unsigned long long)g_vr.shared, (unsigned long long)g_vr.rounded_hits);
         slow = frame;
     }
     *s = (draw_phase_stats){0};
     g_gc_index_ns = 0;
     g_gc_search = (gc_fit_counts){0};
+    memset(&g_vr, 0, sizeof g_vr);
     if (frame - window >= 300) {
         // Lookup counters cover this window. Heap counters are cumulative.
         pthread_mutex_lock(&g_ih_mu);

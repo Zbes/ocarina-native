@@ -2,6 +2,16 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.5 scene preparation checks
+
+Build versionCode 43 with versionName and tag `1.50`. Verify the exact APK name `ocarina-native-z-1.50.apk`, public URL, digest, package ID and signer with the previous updater. Test both a fresh Android 14 installation and an upgrade over `1.40` (42). Check that the launcher displays `1.5` and that the upgrade keeps settings and saves.
+
+- Compare first and repeat entries on the same route with identical power mode, driver, RAM saver, resolution and frame cap. Match `front_hitch` to the preceding replay frame. Review `replay_peak`, `exec_slow` and `draw_phases` together. Several timings overlap.
+- Test both fresh Vulkan allocations and reuse after GPU completion. Compare the worker's spare hints with actual reuse. Check cancellation as available RAM falls and confirm that a late or incompatible prediction falls back to the normal allocation path.
+- Verify sparse vertex ranges with slightly shifted offsets, dense overlapping draws and modified source bytes. Compare the results with a full buffer copy. Check that unused, changed or late texture prefixes reduce speculative work and that a verified hit can restore it.
+
+The Y700 Gen 4 tests used synthetic data and the system Qualcomm driver. The low-memory scenario supplied a simulated RAM budget to the policy. Real game transitions and actual memory pressure still need device testing.
+
 ### 1.4 transition checks
 
 Build versionCode 42 with versionName and tag `1.40`. Verify an update over `1.3.9` (41), a clean Android 14 install and the exact public APK URL, digest and literal version through the previous updater. The new launcher and log header display `1.4`. Check both the older milestone aliases and a future `1.4.1` update.

@@ -17,6 +17,7 @@ static int vfmt_direct(int fmt, char t) {
     return (fmt == 1 && t == 'f') || (fmt == 2 && t == 'u');
 }
 #include "../draw_plan.h"
+#include "../vertex_range.h"
 
 static uint32_t seed = 831;
 static uint32_t next_word(void) {
@@ -145,12 +146,85 @@ static void check_sampling(void) {
     s = (draw_phase_stats){0};
     assert(draw_phase_sample(&s) && !draw_phase_sample(&s));
 }
+static void check_vertex_ranges(void) {
+    const uint64_t total = 8u << 20, from = 128u << 10, need = from + (64u << 10);
+    vertex_slice off = vertex_slice_plan(total, from, need, 0);
+    vertex_slice raw = vertex_slice_plan(total, from, need, 1);
+    assert(!off.partial && !off.first && off.count == total);
+    assert(raw.partial && raw.first == from && raw.count == need - from);
+    vertex_slice inset = vertex_slice_plan(total, from + 128, need - 128, 1);
+    assert(inset.partial && inset.first == raw.first && inset.count == raw.count);
+    vertex_slice edge = vertex_slice_plan(total - 81, total - (128u << 10) + 128, total - 129, 1);
+    assert(edge.partial && edge.first + edge.count == total - 81);
+    vertex_slice head = vertex_slice_plan(total, 0, need - 64, 1);
+    assert(head.partial && !head.first && head.count == need);
+    vertex_slice near_max = vertex_slice_plan(UINT64_MAX, UINT64_MAX - 65535, UINT64_MAX, 1);
+    assert(near_max.partial && near_max.first == UINT64_MAX - 65535 && near_max.count == 65535);
+    vertex_slice capped = vertex_slice_plan(64u << 20, 128, 128 + VERTEX_QUOTA_BYTES, 1);
+    assert(capped.partial && capped.first == 128 && capped.count == VERTEX_QUOTA_BYTES);
+    vertex_slice converted = vertex_slice_units(65536, 4099, 6140, 1, 32, 16);
+    assert(converted.partial && converted.first == 4096 && converted.count == 2048);
+    assert(!vertex_slice_units(65536, 1, 2, 1, 0, 16).partial);
+    assert(!vertex_slice_plan(total, from, from + total / 4, 1).partial);
+    assert(vertex_slice_plan(total, from, from + total / 4 - 1, 1).partial);
+    assert(!vertex_slice_plan(1024, 0, 128, 1).partial);
+    assert(!vertex_slice_plan(total, 0, total - 1, 1).partial);
+    assert(!vertex_slice_plan(total, 90, 90, 1).partial);
+    assert(!vertex_slice_plan(total, 90, 40, 1).partial);
+    assert(!vertex_slice_plan(total, 90, total + 1, 1).partial);
+    // A shader reading the original vertex ID keeps a zero start, even
+    // when the first index fetched by the draw is much larger.
+    vertex_slice vid = vertex_slice_plan(total, 0, need, 1);
+    assert(vid.partial && vid.first == 0 && vid.count == need);
+    uint64_t start, span;
+    assert(vertex_slice_source((vertex_slice){0, 1, 0}, 12, 0, 12, &start, &span));
+    assert(!start && span == 12);
+    assert(!vertex_slice_source((vertex_slice){0, 1, 0}, 11, 0, 12, &start, &span));
+    assert(!vertex_slice_source((vertex_slice){1, 1, 1}, 12, 0, 12, &start, &span));
+    assert(!vertex_slice_source((vertex_slice){0, 0, 1}, 32, 4, 4, &start, &span));
+    assert(!vertex_slice_source((vertex_slice){UINT64_MAX, 3, 1}, UINT64_MAX, 2, 4, &start, &span));
+    assert(!vertex_slice_source((vertex_slice){2, UINT64_MAX, 1}, UINT64_MAX, 1, 1, &start, &span));
+    for (unsigned i = 0; i < 8192; ++i) {
+        uint64_t stride = 1 + next_word() % 256, end = 1 + next_word() % 320;
+        uint64_t count = 1 + next_word() % 65536;
+        uint64_t bytes = (count - 1) * stride + end + next_word() % stride;
+        uint64_t first = i % 3 ? next_word() % count : 0;
+        uint64_t last = first + 1 + next_word() % (count - first);
+        vertex_slice s = vertex_slice_units(count, first, last, i % 5 != 0, stride, 16);
+        assert(s.first <= first && s.first + s.count >= last);
+        assert(vertex_slice_source(s, bytes, stride, end, &start, &span));
+        assert(start + span <= bytes && start + span >= (last - 1) * stride + end);
+        assert(s.count == (span - end) / stride + 1); // cache key implies packed output length
+        uint64_t bound = first - s.first;
+        assert(start + bound * stride == first * stride);
+        assert(start + (bound + last - first - 1) * stride + end == (last - 1) * stride + end);
+        if (s.partial) {
+            assert(bound * stride <= 4096 && (s.first + s.count - last) * stride <= 4096);
+            assert(bound * 16 <= 4096 && (s.first + s.count - last) * 16 <= 4096);
+            assert(s.count <= (last - first) + (last - first) / 4);
+            assert(!vertex_slice_source(s, start + span - 1, stride, end, &start, &span));
+        } else {
+            assert(!start && span == bytes);
+        }
+    }
+    vertex_quota q = {0};
+    assert(!vertex_quota_take(&q, 0, 0));
+    assert(vertex_quota_take(&q, 0, VERTEX_QUOTA_BYTES));
+    assert(!vertex_quota_take(&q, 0, 1));
+    assert(!vertex_quota_take(&q, 1, UINT64_MAX));
+    for (unsigned i = 0; i < VERTEX_QUOTA_FILLS; ++i) assert(vertex_quota_take(&q, 1, 256));
+    assert(!vertex_quota_take(&q, 1, 256) && q.bytes == VERTEX_QUOTA_FILLS * 256);
+    assert(vertex_quota_take(&q, 2, VERTEX_QUOTA_BYTES) && q.fills == 1);
+}
 int main(void) {
     check_plan();
     check_history();
     check_bind_runs();
     check_sampling();
+    check_vertex_ranges();
     puts("PASS: 4096 vertex plans, binding order, invalidation and sparse to dense draw sampling");
     puts("PASS: 65536 vertex binding masks, ordered groups and draw emit breakdown");
+    puts("PASS: 8192 vertex ranges, strided dirty spans, vertex IDs and promotion quotas");
+    puts("PASS: coalesced sparse vertex windows, dense sharing guard and overflow bounds");
     return 0;
 }

@@ -16,6 +16,21 @@ static spare_mem **g_spare; static uint32_t g_spare_n, g_spare_cap; static uint6
 static uint64_t g_ia_n, g_ia_ns;   // images' vkAllocateMemory calls and their time (under g_bk)
 static uint64_t g_ia_sn[4], g_ia_sns[4];   // the same by size: under 256 KB, under 1 MB, under 8 MB, larger
 static int spare_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_IMAGE_SPARE"); v = !(e && *e == '0'); } return v; }
+// Query only fully retired, unbound allocations. Do not reserve or move
+// them on a prediction. Replay retains first choice and checks the live
+// requirements again. A busy list defers allocation to normal replay.
+static int ia_probe_retired(void *unused,uint64_t bytes,uint32_t type) {
+    (void)unused;
+    if (type>=32 || !bytes) return 0;
+    if (pthread_mutex_trylock(&g_spare_mu)) return -1;
+    int available=0;
+    for (uint32_t i=0;i<g_spare_n;i++) {
+        const spare_mem *s=g_spare[i];
+        if (s->size==bytes && s->type==type) { available=1; break; }
+    }
+    pthread_mutex_unlock(&g_spare_mu);
+    return available;
+}
 static uint64_t spare_cap(void) {
     static uint64_t c;
     if (!c) {
@@ -87,7 +102,6 @@ static void vt_mem_drop(vtex *v) {
 static void spare_sweep_(uint64_t now);
 static void spare_sweep(uint64_t now) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); spare_sweep_(now); ih_sweep(now); atomic_fetch_add(&g_imf_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); }
 static void spare_sweep_(uint64_t now) {   // under g_bk, at a present: spares unused for SPARE_AGE presents, then the oldest while over the cap
-    if (!g_spare_n) return;
     const uint64_t age = SPARE_AGE;
     pthread_mutex_lock(&g_spare_mu);
     for (uint32_t i = 0; i < g_spare_n;) {
