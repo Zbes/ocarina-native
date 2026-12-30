@@ -31,7 +31,7 @@ typedef struct {
 typedef struct {
     nvn_row_layout rows[UP_MIP_LIMIT];
     size_t offset[UP_MIP_LIMIT], stride[UP_MIP_LIMIT];
-    uint32_t levels, layers;
+    uint32_t levels, layers, prepared_layers;
     size_t src_stride;
     const up_layer_group *group;
     int tail_first;
@@ -410,6 +410,7 @@ static int up_array_take(up_stripes *j, uint64_t *copied) {
             end = p->layers - first > j->step ? first + j->step : p->layers;
         }
         for (uint32_t y = first; y < end; y++) {
+            if (y < p->prepared_layers) continue;
             const uint8_t *src = (const uint8_t *)j->src + y * j->src_stride;
             const up_layer_group *g = p->group;
             if (g) while (y >= g->first + g->count) ++g;
@@ -528,7 +529,12 @@ static int up_strip_offer(up_stripes *j) {
 }
 
 static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *stats) {
-    atomic_init(&job->next, 0);
+    uint32_t first = 0;
+    if (job->array && job->array->prepared_layers) {
+        uint32_t n = job->array->prepared_layers;
+        first = job->per_layer ? n * job->per_layer : n / job->step;
+    }
+    atomic_init(&job->next, first);
     if (!up_strip_offer(job)) return up_strip_take(job, NULL);
     int error = up_strip_take(job, NULL);
     uint64_t join_start = up_strip_clock();
@@ -624,6 +630,9 @@ static int up_bulk_enabled(void) {
 static int up_dispatch_array(const up_array_plan *plan, const void *src, void *dst, size_t total,
                              up_strip_stats *stats, up_chain_budget *share) {
     uint32_t layers = plan->layers;
+    if (plan->prepared_layers && (layers < 2 || plan->prepared_layers > layers ||
+        (plan->group && plan->prepared_layers > plan->group[0].count))) return -1;
+    if (layers && plan->prepared_layers == layers) return 1;
     up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)plan->src_stride, .array=plan};
     if (layers == 1) {
         if (plan->rows[0].row_bytes < 64 || plan->stride[0] >= UP_SERIAL_BYTES) return 0;
@@ -669,15 +678,16 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
         job.count = layers * job.per_layer;
     }
     uint64_t before = stats->wait_ns;
-    if (up_strip_dispatch(&job, total, stats)) return -1;
+    size_t work = total - total / layers * plan->prepared_layers;
+    if (up_strip_dispatch(&job, work, stats)) return -1;
     if (job.per_layer) {
         ++stats->bulk_arrays;
-        stats->bulk_tickets += job.count;
+        stats->bulk_tickets += job.count - job.per_layer * plan->prepared_layers;
         stats->bulk_join_ns += stats->wait_ns - before;
     }
     stats->wide_jobs += wide;
     stats->array_jobs++;
-    stats->array_bytes += total;
+    stats->array_bytes += work;
     return 1;
 }
 

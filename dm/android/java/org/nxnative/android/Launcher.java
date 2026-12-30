@@ -511,7 +511,7 @@ public class Launcher extends Activity {
     static String nearest(Setting s, String v) {
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
-        if (s.key.equals("DM_LANG")) return s.def;   // the saved language may be absent in a new pack
+        if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER")) return s.def;
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
         String best = null; float bd = Float.MAX_VALUE;
         for (String c : s.values) {   // (a choice that is not a number, as the 3D resolution's Dynamic, is never the nearest)
@@ -658,6 +658,7 @@ public class Launcher extends Activity {
                   "렌더링 스레드 두 개에 빠른 코어를 사용합니다. 30 FPS에서 지연이 반복되면 게임 작업 하나에도 허용하고, 발열이 높거나 효과가 없으면 추가 배정을 해제합니다. 전력 소모가 늘 수 있습니다."));
             s.def = defaults.containsKey("DM_FAST_CORES") ? defaults.get("DM_FAST_CORES") : "0"; settings.add(s);
         }
+        settings.add(ramSaverSetting(deviceMemory()));
         if (AUTOTDP_ROW && AutoTdp.seen == 1) {   // an AYN handheld: its root helper, PServerBinder (AutoTdp.java), lets the game set the CPU and GPU clocks itself while it is in front (autotdp.c);
                                    // looked up at the launcher's start on a thread of its own, the list drawn again when it answers (AutoTdp.lookup)
             s = new Setting("DM_AUTOTDP", "toggle", "Game", t("CPU/GPU AutoTDP for AYN devices", "AYN 기기 CPU·GPU 자동 전력 조절"),
@@ -687,6 +688,29 @@ public class Launcher extends Activity {
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
         for (Setting t : settings) if (defaults.containsKey(t.key)) t.def = defaults.get(t.key);
+    }
+
+    // Preview Auto using total physical RAM, not the free RAM of this launch.
+    // Keep "auto" in preferences. The separate game process resolves it on start.
+    private long deviceMemory() {
+        ActivityManager am = (ActivityManager)getSystemService(ACTIVITY_SERVICE);
+        if (am == null) return 0;
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(info);
+        return info.totalMem;
+    }
+    static Setting ramSaverSetting(long bytes) {
+        Setting s = new Setting("DM_VK_RAM_SAVER", "choice", "Game", t("RAM saver", "RAM 절약 모드"),
+            t("Auto uses Saver up to 12 GB and Strong up to 8 GB. Smaller caches keep the same resolution but may cause pauses when revisiting areas. Applies on the next game start.",
+              "자동은 12GB 이하에서 절약, 8GB 이하에서 강력 절약을 적용합니다. 해상도는 유지되지만 캐시가 줄어 재방문 시 잠시 끊길 수 있습니다. 다음 게임 시작부터 적용됩니다."));
+        s.values = new String[] {"auto", "0", "1", "2"};
+        s.labels = new String[] {t("Auto", "자동"), t("Off", "끄기"), t("Saver", "절약"), t("Strong", "강력 절약")};
+        if (bytes > 0) {
+            int index = bytes > (12L << 30) ? 1 : bytes > (8L << 30) ? 2 : 3;
+            s.labels[0] += " (" + s.labels[index] + ")";
+        }
+        s.def = "auto";
+        return s;
     }
 
     // Qualcomm's kernel GPU driver (KGSL), the one whose clock floor the host can ask for: its device node, as vk_driver.c adreno() tests it (there, or there but not

@@ -1477,9 +1477,10 @@ static uint64_t gc_budget(int *fixed) {
     static uint64_t v; static int fx;
     if (!v) {
         const char *e = getenv("DM_VK_GC_MB"); uint64_t mb = e && *e ? strtoull(e, NULL, 10) : 0;
-        fx = mb != 0; mb = !mb ? GC_MAX_MB : mb < 32 ? 32 : mb > GC_MAX_MB ? GC_MAX_MB : mb;
+        fx = mb != 0; mb = !mb ? ram_gc_mib(ram_level()) : mb < 32 ? 32 : mb > GC_MAX_MB ? GC_MAX_MB : mb;
         v = (mb / 32) << 25;
         if (fx) LOG("[vk] geometry cache: up to %llu MB in blocks of %u MB (DM_VK_GC_MB)", (unsigned long long)(v >> 20), GC_BLOCK >> 20);
+        else if (ram_level()) LOG("[vk] geometry cache: RAM saver level %d, up to %llu MiB", ram_level(), (unsigned long long)(v >> 20));
         else LOG("[vk] geometry cache: %u MB, up to %llu MB while MemAvailable is at least %u MiB, in blocks of %u MB (DM_VK_GC_MB)", GC_BASE_MB, (unsigned long long)(v >> 20), GC_GROW_MIB, GC_BLOCK >> 20);
     }
     if (fixed) *fixed = fx;
@@ -1821,7 +1822,7 @@ static void reg_tex(int id, const tex_t *t, const view_t *v) {
     pthread_mutex_unlock(&g_reg_mu);
     // Second opportunity when initialization preceded file backing or the
     // old budget window was full. Never retain a pointer into g_treg.
-    if (fresh && up_queue_texture(t,atomic_load(&g_presents))) atomic_fetch_add(&g_async_reg,1);
+    if (fresh && up_queue_texture(t,atomic_load(&g_presents),1)) atomic_fetch_add(&g_async_reg,1);
 }
 static void reg_samp(int id, const samp_par *p) {
     if (id < 0) return;

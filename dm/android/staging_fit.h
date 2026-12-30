@@ -147,5 +147,28 @@ static inline int sp_array_borrow(unsigned idle, unsigned keep, uint64_t total,
 // Leave at least three for small uploads. If the pool is busy, keep all
 // layers in one private buffer and still share the CPU copy work.
 static inline int sp_surface_room(unsigned idle, uint64_t avail, int pressure) {
-    return !pressure && avail >= SP_BURST_MIN_MIB && idle >= 5;
+    // Reuse already mapped blocks during a scene change. Two borrowed
+    // blocks leave at least three available for nearby small uploads.
+    return !pressure && avail >= 2304 && idle >= 5;
+}
+
+// Only the completion owner moves a private buffer. All write-backs have
+// consumed it and its Vulkan fence has signalled. Free after publication
+// in this same completion, before advancing to another chunk.
+enum { SP_RETIRE_MAX = 16 };
+typedef struct {
+    stg_t owned[SP_RETIRE_MAX];
+    unsigned count;
+    uint64_t bytes;
+} sp_retire;
+static inline int sp_retire_take(sp_retire *r, stg_t *s, int saver, int pressure) {
+    const uint64_t cap = (uint64_t)(saver >= 2 ? 16 : saver ? 32 : 64) << 20;
+    if (pressure || r->count >= SP_RETIRE_MAX || !s->n || s->n > cap || r->bytes > cap - s->n) return 0;
+    r->bytes += s->n;
+    r->owned[r->count++] = *s;
+    *s = (stg_t){0};
+    return 1;
+}
+static inline unsigned sp_idle_window(unsigned base, int saver, int pressure) {
+    return pressure ? base/8 : saver >= 2 ? base/4 : saver ? base/2 : base;
 }

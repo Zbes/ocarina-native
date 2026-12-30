@@ -35,15 +35,15 @@ static void mem_free_drain(void) {   // the completion thread, after a chunk's d
 static uint64_t ih_block(void) { static uint64_t b; if (!b) { const char *e = getenv("DM_VK_IMAGE_HEAP_MB"); long m = e ? atol(e) : 0; b = (uint64_t)(m >= 4 && m <= 1024 ? m : IH_BLOCK_MB) << 20; } return b; }   // DM_VK_IMAGE_HEAP_MB
 #define IH_BLOCK ih_block()
 #define IH_MAX (IH_BLOCK / 2)
-#define IH_EMPTY_AGE 120
+#define IH_EMPTY_AGE ram_empty_frames(ram_level())
 // IH_RESERVE: the empty blocks of each type and kind the grower keeps ready (ih_grow_main), and IH_EMPTY_KEEP the empty ones the sweep leaves (at least IH_RESERVE).
 // Two by default (DM_VK_IMAGE_HEAP_RESERVE, 1 to 4; 1: as before): with one, a scene whose render targets need two blocks at once took the second on the replay's thread.
 // In Ocarina of Time's Castle Town market on the Ayn Odin 3 (the game resident at 7.5 GB) a block's vkAllocateMemory took the grower 23 ms on average and the replay
 // 55-68 ms, each time one frame of about 100 ms, three times in 50 s of a camera route
-static int ih_reserve(void) { static int v; if (!v) { const char *e = getenv("DM_VK_IMAGE_HEAP_RESERVE"); int n = e ? atoi(e) : 2; v = n >= 1 && n <= 4 ? n : 2;
+static int ih_reserve(void) { static int v; if (!v) { const char *e = getenv("DM_VK_IMAGE_HEAP_RESERVE"); v = ram_reserve_blocks(ram_level(), e ? atoi(e) : 0);
     if (e) LOG("[vk] DM_VK_IMAGE_HEAP_RESERVE=%d: the image heap's grower keeps %d empty block%s of each kind ready%s", v, v, v == 1 ? "" : "s", v == 1 ? ", as before" : ""); } return v; }
 #define IH_RESERVE ih_reserve()
-#define IH_EMPTY_KEEP (IH_RESERVE > 2 ? IH_RESERVE : 2)
+#define IH_EMPTY_KEEP ram_keep_blocks(ram_level(), IH_RESERVE)
 // While the device's memory is low (gfx_vk_mpress.inc) the grower keeps one block ready and the sweep one empty block of each kind, and an empty block goes after
 // IH_LOW_EMPTY_AGE presents (critical: at the next sweep)
 #define IH_LOW_EMPTY_AGE 30
@@ -243,8 +243,9 @@ static void ih_drain_end(ih_blk *b) { pthread_mutex_lock(&g_ih_mu); b->drain = 0
 // (at least IH_RESERVE: the grower would make them again)
 static void ih_sweep(uint64_t now) {
     if (!g_ih_n) return;
-    uint32_t ng = 0; uint64_t age = ih_age_now(); uint32_t keep = (uint32_t)ih_keep_now();
+    uint32_t ng = 0; uint64_t age = ih_age_now();
     pthread_mutex_lock(&g_ih_mu);
+    uint32_t keep = (uint32_t)ih_keep_now();
     for (;;) {
         int o = -1;   // the longest empty block past the age whose type and kind keep IH_EMPTY_KEEP others (fewer and sooner under memory pressure: ih_keep_now, ih_age_now)
         for (uint32_t i = 0; i < g_ih_n; i++) {

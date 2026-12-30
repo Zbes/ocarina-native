@@ -26,7 +26,7 @@
 // line comes every 300 frames, and a scene's targets come and go in less)
 #include "img_evict.h"   // the rules, checked on the host (dm/tools/tests/test_img_evict.py)
 #include "texture_retention.h"
-#define EV_AGE 600
+#define EV_AGE ram_idle_frames(ram_level())
 #define EV_ALIAS_AGE 30
 #define EV_EVERY 30
 #define EV_EVERY_PRESSED 10
@@ -55,7 +55,8 @@ static int ev_keep_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("DM_VK_IMAGE_RETAIN");
-        on = !vk_safe() && !(e && *e == '0') && !getenv("DM_VK_IMAGE_EVICT_AGE");
+        on = !vk_safe() && !getenv("DM_VK_IMAGE_EVICT_AGE") &&
+             (e && *e ? *e != '0' : ram_level() == 0);
     }
     return on;
 }

@@ -23,6 +23,26 @@ static int replay(int reuse) {
 }
 
 int main(void) {
+    {
+    sp_retire r = {0};
+    stg_t b = {32u*MIB, 17};
+    assert(!sp_retire_take(&r,&b,0,1) && b.n && !r.count);
+    assert(!sp_retire_take(&r,&b,2,0) && b.n);
+    assert(sp_retire_take(&r,&b,1,0) && !b.n && r.owned[0].used == 17);
+    assert(!sp_retire_take(&r,&b,0,0));
+    b.n = 32u*MIB;
+    assert(!sp_retire_take(&r,&b,1,0) && b.n);
+    assert(sp_retire_take(&r,&b,0,0) && r.bytes == 64u*MIB);
+    r = (sp_retire){0};
+    for (unsigned i=0; i<SP_RETIRE_MAX; ++i) {
+        b.n=4096;
+        assert(sp_retire_take(&r,&b,2,0) && !b.n);
+    }
+    b.n=1;
+    assert(!sp_retire_take(&r,&b,0,0) && b.n==1);
+    assert(sp_idle_window(4096,0,0)==4096 && sp_idle_window(4096,1,0)==2048 &&
+           sp_idle_window(4096,2,0)==1024 && sp_idle_window(4096,0,1)==512);
+    }
     assert(!sp_warm_room(2, 8, 0, 3071, 0));
     assert(!sp_warm_room(2, 8, 0, 8192, 1));
     assert(!sp_warm_room(2, 2, 0, 8192, 0));
@@ -84,7 +104,8 @@ int main(void) {
     assert(!sp_array_borrow(7, 7, bytes, 5120, 0)); // already free
     assert(sp_surface_room(5, 5120, 0));
     assert(!sp_surface_room(4, 5120, 0));
-    assert(!sp_surface_room(6, 5119, 0));
+    assert(sp_surface_room(6, 2511, 0));
+    assert(!sp_surface_room(6, 2303, 0));
     assert(!sp_surface_room(8, 8192, 1));
     puts("PASS: two-slice staging preserves three spare blocks under the pool cap");
     puts("PASS: grouped staging borrows only idle surplus for large arrays");

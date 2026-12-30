@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <pthread.h>
 
 // gm_seg_giveback restores sparse anonymous backing after the GPU is
 // idle and the pool frozen. Test a word first for dense data, then use
@@ -65,4 +66,76 @@ static inline int gm_cancel_build(_Atomic int *state) {
 static inline int gm_publish_build(_Atomic int *state, int ok) {
     int expected = GM_BUILDING;
     return atomic_compare_exchange_strong(state, &expected, ok ? GM_READY : GM_FAILED);
+}
+
+// After preparation the idle allocator can copy part of a large, frozen
+// pool into the very same buffer. The replay starts copying immediately.
+// Both threads pull disjoint stripes. Leave a tail to the replay so the
+// helper can retire early, including when the two cores differ in speed.
+enum { GM_STRIPE_BYTES = 512u << 10, GM_STRIPE_TAIL = 2u << 20, GM_STRIPE_MIN = 16u << 20 };
+enum { GM_STRIPE_IDLE, GM_STRIPE_OFFER, GM_STRIPE_ACTIVE, GM_STRIPE_DONE };
+typedef struct {
+    unsigned char *dst;
+    const unsigned char *src;
+    size_t bytes, helped;
+    _Atomic size_t next;
+    int state;   // preparation mutex, including the lifetime of src and dst
+} gm_stripes;
+
+static inline int gm_stripes_ok(gm_prep_key k, int prepared, int frozen, int pressure) {
+    return prepared && frozen && !pressure && k.owner && !k.offset &&
+           k.n == k.total && k.n >= GM_STRIPE_MIN && k.n <= (256u << 20);
+}
+static inline int gm_stripes_offer(gm_stripes *g, pthread_mutex_t *mu, pthread_cond_t *cv,
+                                   void *dst, const void *src, size_t bytes) {
+    if (bytes < GM_STRIPE_MIN || bytes > (256u << 20) || pthread_mutex_trylock(mu)) return 0;
+    int ok = g->state == GM_STRIPE_IDLE;
+    if (ok) {
+        g->dst = dst;
+        g->src = src;
+        g->bytes = bytes;
+        g->helped = 0;
+        atomic_store_explicit(&g->next, 0, memory_order_relaxed);
+        g->state = GM_STRIPE_OFFER;
+        pthread_cond_signal(cv);
+    }
+    pthread_mutex_unlock(mu);
+    return ok;
+}
+static inline size_t gm_stripes_run(gm_stripes *g, int helper) {
+    size_t end = g->bytes - (helper ? GM_STRIPE_TAIL : 0), copied = 0;
+    size_t off = atomic_load_explicit(&g->next, memory_order_relaxed);
+    while (off < end) {
+        size_t n = end - off < GM_STRIPE_BYTES ? end - off : GM_STRIPE_BYTES;
+        if (!atomic_compare_exchange_weak_explicit(&g->next, &off, off+n,
+                                                    memory_order_relaxed, memory_order_relaxed)) continue;
+        memcpy(g->dst+off, g->src+off, n);
+        copied += n;
+        off += n;
+    }
+    return copied;
+}
+// Enter and leave with the preparation mutex held. No allocation,
+// pool lock, driver call or signal-handler work in this path.
+static inline void gm_stripes_help_locked(gm_stripes *g, pthread_mutex_t *mu, pthread_cond_t *cv) {
+    if (g->state != GM_STRIPE_OFFER) return;
+    g->state = GM_STRIPE_ACTIVE;
+    pthread_mutex_unlock(mu);
+    size_t n = gm_stripes_run(g,1);
+    pthread_mutex_lock(mu);
+    g->helped = n;
+    g->state = GM_STRIPE_DONE;
+    pthread_cond_signal(cv);
+}
+// Revoke an unclaimed job outright. A claimed job must return all
+// borrowed addresses before the replay imports or replaces the mapping.
+static inline size_t gm_stripes_finish(gm_stripes *g, pthread_mutex_t *mu, pthread_cond_t *cv) {
+    pthread_mutex_lock(mu);
+    while (g->state == GM_STRIPE_ACTIVE) pthread_cond_wait(cv,mu);
+    size_t n = g->helped;
+    g->dst = NULL;
+    g->src = NULL;
+    g->state = GM_STRIPE_IDLE;
+    pthread_mutex_unlock(mu);
+    return n;
 }

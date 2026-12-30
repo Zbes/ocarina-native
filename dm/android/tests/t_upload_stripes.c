@@ -230,7 +230,24 @@ static void compare_array(nvn_texdesc d, int exclusive) {
             assert(out == n);
             assert(up_dispatch_array(&plan, src, NULL, n, &stats, NULL) == 1);
             assert(!memcmp(ref, got, n+64));
+            // Seed a validated prefix of complete layers in each mip of
+            // group zero. Poison those source layers to detect double work.
+            unsigned prefix = g[0].count > 3 ? 3 : 1;
+            memset(got, 0xcd, n + 64);
+            size_t at = 31;
+            for (unsigned l = 0; l < plan.levels; ++l) {
+                memcpy(got + at, ref + at, plan.stride[l] * prefix);
+                at += plan.stride[l] * g[0].count;
+            }
+            memset(src, 0xff, prefix * t.layer_size);
+            plan.prepared_layers = g[0].count + 1;
+            assert(up_dispatch_array(&plan, src, NULL, n, &stats, NULL) < 0);
+            plan.prepared_layers = prefix;
+            assert(up_dispatch_array(&plan, src, NULL, n, &stats, NULL) == 1);
+            assert(!memcmp(ref, got, n+64));
+            plan.prepared_layers = 0;
         }
+        puts("PASS: validated prefix layers survive striped and grouped upload");
         puts("PASS: grouped large arrays match serial reference across every mip and layer");
     }
     free(src); free(ref); free(got);

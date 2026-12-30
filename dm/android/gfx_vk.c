@@ -86,6 +86,7 @@
 #include "nvn_fstep.h"   // FSTEP_FIT: the performance hint's target (hint_frame)
 #include "nvn_queue.h"   // the queue scheduler (hle_nvn.c nvn_queue.inc): event publication and GPU progress
 #include <stdatomic.h>
+#include "ram_saver.h"
 #include "format_cache.h"
 #include <math.h>
 #define BCDEC_IMPLEMENTATION
@@ -844,6 +845,8 @@ static pthread_mutex_t g_sp_mu = PTHREAD_MUTEX_INITIALIZER; static stg_t g_sp_fr
 static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full; static _Atomic uint64_t g_sp_trimmed, g_sp_made;   // slices cut, requests over SP_MAXREQ, requests with the pool at its cap, blocks trimmed / made
 #include "staging_fit.h"
 static int g_sp_reuse;
+static int g_sp_post;
+static _Atomic uint64_t g_sp_post_count, g_sp_post_bytes, g_sp_post_ns;
 static unsigned g_sp_grace; // under g_sp_mu
 static int g_sp_reserve_on, g_sp_wide_on;
 static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces, surface_reused; } g_wide_uploads;
@@ -861,16 +864,18 @@ static int stg_pool_on(void) {
     if (g_sp_on < 0) { const char *e = getenv("DM_VK_STG_POOL"); g_sp_on = !(e && *e == '0');
         e = getenv("DM_VK_STG_REUSE");
         g_sp_reuse = g_sp_on && !getenv("DM_VK_SAFE") && !(e && *e == '0');
+        e = getenv("DM_VK_STG_POST");
+        g_sp_post = g_sp_reuse && !(e && *e == '0');
         e = getenv("DM_VK_STG_RESERVE");
         g_sp_reserve_on = g_sp_reuse && !(e && *e == '0');
         e = getenv("DM_VK_STG_WARM");
         g_sp_warm_on = g_sp_reserve_on && !(e && *e == '0');
         e = getenv("DM_VK_STG_BURST");
-        g_sp_burst_on = g_sp_warm_on && !(e && *e == '0');
+        g_sp_burst_on = g_sp_warm_on && (e ? *e != '0' : ram_level() == 0);
         e = getenv("DM_VK_UPLOAD_GROUPS");
         g_sp_wide_on = g_sp_reuse && !(e && *e == '0');
         e = getenv("DM_VK_STG_BORROW");
-        g_sp_borrow_on = g_sp_wide_on && g_sp_burst_on && !(e && *e == '0');
+        g_sp_borrow_on = g_sp_wide_on && g_sp_warm_on && !(e && *e == '0');
         if (g_sp_on) LOG("[vk] staging: slices of %u MB blocks for requests up to %u MB, at most %u MB of blocks (DM_VK_STG_POOL=0: a buffer per request)", SP_BLOCK >> 20, SP_MAXREQ >> 20, SP_KEEP >> 20);
         else LOG("[vk] DM_VK_STG_POOL=0: a staging buffer per request"); }
     return g_sp_on;
@@ -892,7 +897,8 @@ static void sp_warm_start(void) {
         uint64_t avail = atomic_load(&g_sp_avail);
         int pressure = atomic_load(&g_sp_pressure);
         int extra = !sp_warm_room(g_sp_nblk, SP_NBLK, g_sp_warm.made, avail, pressure);
-        if (!sp_burst_room(g_sp_nblk, SP_NBLK, g_sp_warm.made, avail, pressure,
+        if ((ram_level() && g_sp_warm.made >= (ram_level() == 2 ? 1u : 2u)) ||
+            !sp_burst_room(g_sp_nblk, SP_NBLK, g_sp_warm.made, avail, pressure,
                            g_sp_burst_on, g_sp_warm.ns)) {
             pthread_mutex_unlock(&g_sp_mu);
             return;
@@ -1015,7 +1021,7 @@ static void sp_done(chunk *c) {
 static void sp_trim(void) {
     static stg_t gone[SP_NBLK]; static int ngone; static unsigned win;   // completion thread only: blocks taken off the free list, not freed yet (still in g_sp_nblk, so at most SP_NBLK exist)
     if (g_sp_on <= 0) return;
-    if (++win >= SP_TRIM) { win = 0;
+    if (++win >= sp_idle_window(SP_TRIM,ram_level(),atomic_load_explicit(&g_sp_pressure,memory_order_relaxed))) { win = 0;
         pthread_mutex_lock(&g_sp_mu);
         int trim = g_sp_reserve_on
             ? sp_reserve_trim(&g_sp_reserve, g_sp_low, &g_sp_grace, atomic_load_explicit(&g_sp_pressure, memory_order_relaxed))
@@ -1602,7 +1608,7 @@ typedef struct spare_mem spare_mem; static void spare_put(spare_mem *s);   // gf
 static void ih_put_rel_(void *r); static void mem_free_drain(void);   // gfx_vk_iheap.inc: dead kind 8, image memory let go at a present
 static void prof_collect(chunk *c);   // gfx_vk_draw.inc
 static void ub_inpl_verify(chunk *c);   // gfx_vk_gmem_inplace.inc (DM_VK_UB_INPLACE_CHECK)
-static void chunk_done(chunk *c) {
+static void chunk_done(chunk *c, sp_retire *retire) {
     if (c->nubk) ub_inpl_verify(c);   // before any write of the chunk lands
     for (int i = 0; i < c->ncop; i++) {   // queued before any write-back of the chunk (a copy is queued only once the GPU's writes before it have landed)
         const cop_t *o = &c->cop[i]; dm_guest_write_prepare((void *)(uintptr_t)o->dst, o->n);
@@ -1638,7 +1644,11 @@ static void chunk_done(chunk *c) {
             o->q1 = nvn_timestamp_from_ns(back < base ? base - back : base); }
         c->ntq = 0; }
     for (int i = 0; i < c->npost; i++) post_apply(&c->post[i]);
-    for (int i = 0; i < c->nstg; i++) stg_free(&c->stg[i]);
+    // Only detach private staging after completed writes. Keep pooled
+    // slices, live resource destruction and all fence ordering unchanged.
+    for (int i = 0; i < c->nstg; i++)
+        if (!retire || !sp_retire_take(retire,&c->stg[i],ram_level(),atomic_load(&g_sp_pressure)))
+            stg_free(&c->stg[i]);
     if (c->ngml) gm_chunk_done(c);   // its raw stores' write logs, before its dead objects (a table they index may be one)
     sp_done(c);   // after the write-backs, which read its blocks
     for (int i = 0; i < c->ndead; i++) {
@@ -1813,7 +1823,10 @@ static void *chunk_thread(void *arg) {
         fault_watch(c, w0 + waited);   // (its crumbs, before chunk_done)
         int had_wb = c->nwb != 0 || (c->gm_st && gm_store_wait()), had_cop = c->ncop != 0, had_fwd = c->nfwd != 0, had_ipw = c->nipw != 0;   // (gm_st: chunk_done clears it)
         uint64_t cp0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        chunk_done(c); c->nwb = c->ncop = c->nfwd = c->nipw = 0;
+        sp_retire retire;
+        retire.count = 0; retire.bytes = 0;
+        chunk_done(c, g_sp_post && fr == VK_SUCCESS ? &retire : NULL);
+        c->nwb = c->ncop = c->nfwd = c->nipw = 0;
         if (c->nvn_fence) { pthread_mutex_lock(&g_fmu);
                             if (atomic_load(&g_done) < c->nvn_fence) atomic_store(&g_done, c->nvn_fence);
                             if (fence_publish(&g_notify, atomic_load(&g_done), notify_ready)) pthread_cond_broadcast(&g_fcv);
@@ -1838,6 +1851,14 @@ static void *chunk_thread(void *arg) {
         for (int i = 0; i < g_nchunk; i++) if (g_ch[i].held && g_ch[i].hold <= g_seq_done) { g_ch[i].held = 0; g_ch[i].hold = 0; g_ch[i].busy = 0; }
         pthread_cond_broadcast(&g_ccv);
         pthread_mutex_unlock(&g_cmu);
+        // The chunk can be reissued immediately. Only touch local copies.
+        if (retire.count) {
+            uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+            for (unsigned i=0; i<retire.count; ++i) stg_free(&retire.owned[i]);
+            atomic_fetch_add(&g_sp_post_ns,clock_gettime_nsec_np(CLOCK_MONOTONIC)-start);
+            atomic_fetch_add(&g_sp_post_count,retire.count);
+            atomic_fetch_add(&g_sp_post_bytes,retire.bytes);
+        }
         sp_trim();   // after the fence and g_seq_done: no sync waits for a trim's frees
     }
     return NULL;
@@ -2386,7 +2407,7 @@ static int upload_batch_on(void) {
 #include "texture_async.h"
 static up_async g_async = UP_ASYNC_INIT;
 static _Atomic unsigned g_async_reg;
-static int up_queue_texture(const tex_t *t, uint64_t frame);
+static int up_queue_texture(const tex_t *t, uint64_t frame, int registration);
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
@@ -2615,6 +2636,12 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
         atomic_exchange(&g_cold_kib, 0));
     up_async_stats ua = up_async_read(&g_async);
+    if (ua.ready) LOG("[perf] tex_prefix large_queued=%u large_prepared=%u large_reused=%u prefix_kib=%u cancelled=%u promoted=%u duplicates=%u stale_hits=%u budget_skip=%u slots_busy=%u allocated_kib=%u limit_kib=%u",
+        ua.large_queued,ua.large_prepared,ua.large_reused,ua.prefix_kib,ua.cancelled,ua.promoted,
+        ua.duplicates,ua.stale_hits,ua.budget_skip,ua.slots_busy,ua.allocated_kib,ua.limit_kib);
+    LOG("[perf] stage_retire enabled=%d buffers_total=%llu deferred_kib_total=%llu free_ms_total=%.3f",
+        g_sp_post,(unsigned long long)atomic_load(&g_sp_post_count),
+        (unsigned long long)(atomic_load(&g_sp_post_bytes)>>10),atomic_load(&g_sp_post_ns)/1e6);
     if (ua.ready) LOG("[perf] tex_async queued=%u cold=%u predicted=%u registered=%u prepared=%u reused=%u reused_kib=%u late=%u changed=%u failed=%u replaced=%u refused=%u learned=%u loaded=%u saved=%u store_errors=%u",
         ua.queued, ua.cold, ua.predicted, atomic_load(&g_async_reg), ua.prepared, ua.reused, ua.reused_kib,
         ua.late, ua.changed, ua.failed, ua.replaced, ua.refused, ua.learned, ua.loaded, ua.saved, ua.store_errors);
@@ -2671,6 +2698,7 @@ static void up_async_boot(void) {
         const char *v = getenv(flags[i]);
         if (v && !strcmp(v,"0")) return;
     }
+    up_async_set_saver(&g_async,ram_level());
     if (!up_async_start(&g_async,dm_android_int_dir(),up_history_id("ocarina-native",dm_build_commit())))
         LOG("[vk] texture preparation unavailable, continuing with normal uploads");
 #endif
@@ -3091,7 +3119,15 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     times->sampled = probe && !getrusage(RUSAGE_THREAD, &times->before_copy);
     if (!detail && times->sampled) g_watch_stats.probes++;
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int candidate = track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
+        v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
+        v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels;
     if (grouped) {
+        if (candidate) {
+            up_layer_group *first = &wide.group[0];
+            wide.plan.prepared_layers = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
+                atomic_load(&g_presents),src,first->dst,first->bytes,first->count);
+        }
         if (!up_wide_copy(&wide, v, src, total, c, &copies, times)) {
             RED_ONCE(21, "grouped upload failed format %#x target %d", t->d.format, t->d.target);
             free(sp); return 0;
@@ -3101,11 +3137,21 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     }
     // Only replace CPU tiling work. Channel swaps, copy regions and GPU
     // synchronization below are common to the fast and fallback paths.
-    int array_batch = track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
-        v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
-        v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels &&
-        up_async_take(&g_async,&t->d,t->L.size,t->serial,atomic_load(&g_presents),src,s.p,total);
-    if (!array_batch && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
+    unsigned prepared = 0;
+    if (candidate) {
+        if (v->layers > 1) prepared = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
+            atomic_load(&g_presents),src,s.p,total,v->layers);
+        else prepared = up_async_take(&g_async,&t->d,t->L.size,t->serial,atomic_load(&g_presents),src,s.p,total);
+    }
+    int array_batch = prepared && prepared == v->layers;
+    if (prepared && !array_batch && upload_array_on() && upload_chain_on()) {
+        up_array_plan plan;
+        if (up_plan_array(&t->d,v->layers,t->L.size,total,1,1,&times->strips,&plan)) {
+            plan.prepared_layers = prepared;
+            array_batch = up_dispatch_array(&plan,src,s.p,total,&times->strips,NULL);
+        }
+    }
+    if (!prepared && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
         !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels) {
         static _Thread_local up_chain_budget budget;
@@ -3124,7 +3170,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         // Decode contiguous array/cube layers together. Conversion reuses
         // one temporary surface, so it keeps its layer-at-a-time ordering.
         int batch = array_batch;
-        if (!batch && v->layers > 1 && !v->conv && !is_linear(t))
+        if (!batch && !prepared && v->layers > 1 && !v->conv && !is_linear(t))
             batch = up_strip_layers(&t->d, l, v->layers, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips);
         for (unsigned y = 0; y < v->layers; y++) {
             if (v->conv) {
@@ -3154,7 +3200,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
                     for (size_t r = 0; r < rows; r++) { size_t at = r * srow, k = at < left ? (left - at < pitch ? left - at : pitch) : 0;
                         memcpy(s.p + off + r * pitch, src + at, k); memset(s.p + off + r * pitch + k, 0, pitch - k); }
                 } else up_copy_rows(s.p + off, src, rows, pitch, srow);
-            } else if (batch < 0 || (!batch && (mip
+            } else if (batch < 0 || (!batch && y >= prepared && (mip
                        ? nvn_deswizzle_rows(mip, src, s.p + off, pitch, 0, mip->rows)
                        : up_strip_decode(&t->d, l, y, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips)))) {
                 RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target);
@@ -3465,7 +3511,7 @@ void mtl_tex_init(const tex_t *t) {
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
-    if (up_queue_texture(t,frame)) return;
+    if (up_queue_texture(t,frame,0)) return;
     int fine = frame < until && t->L.size < UP_HINT_LIMIT &&
         up_fine_chain(atomic_load_explicit(&g_pages_enabled, memory_order_relaxed),
                       t->L.size, t->d.target, t->d.levels, t->d.samples) &&
@@ -3907,21 +3953,22 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
     atomic_fetch_add(&g_hint_ok, 1);
 }
 
-// The file remains open for the process. Never schedule a partial range,
-// a guest pointer, a pool pointer, or a mapping that spans multiple pieces.
-static int up_queue_texture(const tex_t *t, uint64_t frame) {
+// The process owns the backing fd. Require the entire read (including
+// every mip of each selected layer) to fit in a single live file piece.
+static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
     if (!g_async.ready || g_async.pressure || !t || !t->serial || !t->has_layout ||
         !t->pool || !t->mem || !ua_shape(&t->d,t->L.size) ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ||
         (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) ||
         atomic_load_explicit(&g_reload_pressure,memory_order_relaxed) ||
-        atomic_load_explicit(&g_sp_pressure,memory_order_relaxed) ||
-        pthread_mutex_trylock(&g_fb_mu)) return 0;
+        atomic_load_explicit(&g_sp_pressure,memory_order_relaxed)) return 0;
+    size_t span = ua_span(&g_async,&t->d,t->L.size,t->L.layer_size);
+    if (!span || pthread_mutex_trylock(&g_fb_mu)) return 0;
     int fd = -1;
     uint64_t off = 0;
     uintptr_t addr = (uintptr_t)t->mem;
     if (g_fb_fd >= 0 && g_fb) for (uint32_t i=0; i<g_fb_n; ++i) {
-        if (addr<g_fb[i].lo || addr>=g_fb[i].hi || t->L.size>g_fb[i].hi-addr) continue;
+        if (addr<g_fb[i].lo || addr>=g_fb[i].hi || span>g_fb[i].hi-addr) continue;
         uint64_t delta = addr-g_fb[i].lo;
         if (delta>UINT64_MAX-g_fb[i].off) break;
         off = g_fb[i].off + delta;
@@ -3929,7 +3976,7 @@ static int up_queue_texture(const tex_t *t, uint64_t frame) {
         break;
     }
     pthread_mutex_unlock(&g_fb_mu);
-    return fd>=0 && up_async_offer(&g_async,&t->d,t->L.size,t->L.layer_size,t->serial,frame,fd,off);
+    return fd>=0 && up_async_offer_ex(&g_async,&t->d,t->L.size,t->L.layer_size,t->serial,frame,fd,off,registration);
 }
 
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units) {
@@ -4914,6 +4961,26 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     (unsigned long long)atomic_load(&g_lwb_whole), (unsigned long long)atomic_load(&g_lwb_diff), (unsigned long long)(atomic_load(&g_lwb_bytes) >> 10), (unsigned long long)atomic_load(&g_lwb_same),
     atomic_load(&g_lwb_ns) / 1e6);
     ev_stat(); ph_stat(); spare_stat(); ih_stat(); fb_stat(); mp_stat();
+    // The platform already sampled resident pages from /proc/self/statm.
+    // Image and heap counters overlap. Report separately, never sum them.
+    {
+        uint64_t spare, heap_free = 0;
+        pthread_mutex_lock(&g_spare_mu);
+        spare = g_spare_bytes;
+        pthread_mutex_unlock(&g_spare_mu);
+        pthread_mutex_lock(&g_ih_mu);
+        unsigned heap_blocks = g_ih_n;
+        for (unsigned i = 0; i < g_ih_n; ++i) heap_free += g_ih[i]->l.free;
+        pthread_mutex_unlock(&g_ih_mu);
+        pthread_mutex_lock(&g_sp_mu);
+        int blocks = g_sp_nblk, idle = g_sp_nfree;
+        pthread_mutex_unlock(&g_sp_mu);
+        LOG("[perf] ram_saver level=%d total_mib=%llu available_mib=%llu rss_mib=%llu pressure=%d "
+            "geometry_mib=%u staging_mib=%u staging_idle_mib=%u spare_mib=%llu heap_blocks=%u heap_free_mib=%llu",
+            ram_level(),(unsigned long long)(ram_total_bytes()>>20),(unsigned long long)g_mp_avail,mb,g_mp_level,
+            (unsigned)g_gc_nblk * (GC_BLOCK >> 20),(unsigned)blocks * (SP_BLOCK >> 20),
+            (unsigned)idle * (SP_BLOCK >> 20),(unsigned long long)(spare>>20),heap_blocks,(unsigned long long)(heap_free>>20));
+    }
     if (wb_revert_on()) rv_stat(frame);
     cg_stat(frame);
     rt_early_stat(frame);
@@ -5183,11 +5250,13 @@ static void tex_drop(uint64_t serial) {   // g_bk held
     // pins are stable. Destruction can call Vulkan and must not block pins.
     pthread_mutex_lock(&g_pin_mu);
     vtex *v = NULL;
-    if (!tex_mark_released(serial)) {
+    int detached = !tex_mark_released(serial);
+    if (detached) {
         v = nvn_hm_del(&g_tex, &serial);
         nvn_hm_del(&g_cpuw, &serial);
     }
     pthread_mutex_unlock(&g_pin_mu);
+    if (detached) up_async_cancel(&g_async,serial);
     if (v) { g_vt_gen++; vt_unref(v); }
 }
 // NVN's bound state carries over to the next submission, but a job's snapshots go once it is replayed: at each commit the bound programs and render targets are copied into

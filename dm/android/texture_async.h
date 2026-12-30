@@ -3,7 +3,8 @@
 // objects on that worker. A pool can be torn down while a read is in flight:
 // pread from the process-wide backing fd can yield stale bytes or holes.
 // Consequently serial/shape only locate a candidate. After dirty protection
-// the *entire* live storage must match before any result reaches staging.
+// all storage backing the prepared layers must match before any of their
+// bytes reach staging. Remaining layers of a large array are decoded as usual.
 #pragma once
 #include <pthread.h>
 #include <stdatomic.h>
@@ -21,8 +22,11 @@ typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
     nvn_texdesc d;
     uint64_t serial, frame, offset;
-    size_t bytes, total;
-    int fd, cancelled;
+    size_t bytes, total, span, capacity;
+    unsigned layers;
+    size_t stride[16];
+    int fd;
+    _Atomic int cancelled;
     unsigned rank;
     uint8_t *data;
 } up_async_slot;
@@ -31,6 +35,9 @@ typedef struct {
     unsigned ready, loaded, saved, queued, predicted, prepared, learned, late;
     unsigned cold, failed, replaced, refused, store_errors;
     unsigned reused, changed, reused_kib;
+    unsigned large_queued, large_prepared, large_reused, prefix_kib;
+    unsigned cancelled, promoted, duplicates, stale_hits, budget_skip, slots_busy;
+    unsigned allocated_kib, limit_kib;
 } up_async_stats;
 
 typedef struct {
@@ -39,7 +46,9 @@ typedef struct {
     pthread_t thread;
     _Atomic int ready, pressure;
     _Atomic unsigned reused, changed, reused_kib;
+    _Atomic unsigned large_reused, prefix_kib, stale_hits;
     int started, stop, dirty, purge;
+    unsigned saver;
     uint64_t id, base, next_probe;
     size_t spent;
     unsigned offers;
@@ -50,16 +59,36 @@ typedef struct {
 } up_async;
 #define UP_ASYNC_INIT { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER }
 
-static inline size_t ua_cap(unsigned i) {
-    // Two buffers each, allocated lazily. Hard upper bound 31 MiB.
-    static const unsigned kib[UA_N]={768,768,1024,1024,4096,8192};
-    return kib[i]*1024u;
+static inline void up_async_set_saver(up_async *a, int saver) {
+    if (!a->started) a->saver = saver==2 ? 2u : saver==1 ? 1u : 0u;
+}
+static inline size_t ua_slot_limit(const up_async *a, unsigned i) {
+    // Raw + mip-major copies together use at most 31, 16 or 8 MiB.
+    static const unsigned kib[3][UA_N]={
+        {768,768,1024,1024,4096,8192},
+        {512,512,512,512,2048,4096},
+        {256,256,256,256,1024,2048}
+    };
+    return kib[a->saver][i]*1024u;
 }
 static inline int ua_shape(const nvn_texdesc *d, size_t bytes) {
-    return bytes >= 32768 && bytes <= UA_MAX && ((d->target == 1 && d->depth == 1) ||
-        (d->target == 4 && d->depth && d->depth <= 16)) && d->samples >= 0 && d->samples <= 1 && !(d->flags & 0x50) &&
+    return bytes >= 32768 && bytes <= (128u<<20) &&
+        ((d->target == 1 && d->depth == 1 && bytes<=UA_MAX) ||
+         (d->target == 4 && d->depth && d->depth <= 2048)) &&
+        d->samples >= 0 && d->samples <= 1 && !(d->flags & 0x50) &&
         d->width && d->width <= 8192 && d->height && d->height <= 8192 &&
         d->levels && d->levels <= 16 && d->pkg_block_h >= 0 && d->pkg_block_h <= 6;
+}
+// Match the grouped dispatch families. Never split a layer or pass
+// a partial mip to the deswizzler, even when a single layer is too large.
+static inline size_t ua_span(const up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t layer) {
+    size_t max = ua_slot_limit(a,UA_N-1);
+    if (!layer || layer>max || !d->depth || layer*d->depth!=bytes) return 0;
+    if (bytes<=max) return bytes;
+    if (d->target!=4 || !(d->levels>1 ? (d->depth>=64 && layer<=(1u<<20)) :
+        (d->depth>=8 && d->depth<=32 && bytes>(16u<<20) && bytes<=(33u<<20)))) return 0;
+    size_t prefix = max/2;
+    return layer>prefix ? (size_t)layer : prefix/(size_t)layer*(size_t)layer;
 }
 static inline uint64_t ua_key(const nvn_texdesc *d, size_t bytes, uint64_t layer_size) {
     return up_history_key(d->width,d->height,d->depth,d->format,d->target,d->levels,bytes,layer_size);
@@ -74,27 +103,44 @@ static inline int ua_expired(const up_async_slot *s, uint64_t frame) {
     return frame < s->frame || frame - s->frame > UA_TTL;
 }
 
-static int ua_prepare(up_async_slot *s, size_t cap) {
+static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
     nvn_tex_layout(&s->d, &lay);
-    if (s->bytes > cap || lay.size != s->bytes || lay.layers != s->d.depth || !lay.bpb) return 0;
-    if (!s->data && !(s->data = malloc(2*cap))) return 0;
-    size_t n = 0;
-    while (n < s->bytes) {
-        ssize_t got = pread(s->fd, s->data+n, s->bytes-n, (off_t)(s->offset+n));
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) return 0;
-        n += (size_t)got;
+    if (s->span>ua_slot_limit(a,index) || lay.size!=s->bytes || !lay.bpb ||
+        lay.layers!=s->d.depth || !lay.layer_size || lay.layer_size>s->span ||
+        !s->layers || s->layers>lay.layers || lay.layer_size*s->layers!=s->span) return 0;
+    if (s->capacity<s->span) {
+        free(s->data);
+        s->capacity=0;
+        s->data=malloc(2*s->span);
+        if (!s->data) return 0;
+        s->capacity=s->span;
     }
-    size_t total = 0;
-    for (unsigned l=0; l<s->d.levels; ++l) for (unsigned y=0; y<lay.layers; ++y) {
+    for (size_t n=0; n<s->span;) {
+        if (s->cancelled || a->pressure) return -1;
+        size_t chunk=s->span-n;
+        if (chunk>(256u<<10)) chunk=256u<<10;
+        ssize_t got=pread(s->fd,s->data+n,chunk,(off_t)(s->offset+n));
+        if (got<0 && errno==EINTR) continue;
+        if (got<=0) return 0;
+        n+=(size_t)got;
+    }
+    size_t total=0;
+    for (unsigned l=0; l<s->d.levels; ++l) {
         nvn_row_layout r;
-        if (nvn_prepare_rows(&s->d,l,y,&r) || r.slices != 1 || r.base >= n ||
-            !r.row_bytes || !r.rows || r.rows > (cap-total)/r.row_bytes ||
-            nvn_deswizzle_rows(&r,s->data,s->data+cap+total,r.row_bytes,0,r.rows)) return 0;
-        total += (size_t)r.row_bytes*r.rows;
+        if (nvn_prepare_rows(&s->d,l,0,&r) || r.slices!=1 || r.base>=lay.layer_size ||
+            !r.row_bytes || !r.rows || r.rows>(lay.layer_size-r.base)/r.row_bytes) return 0;
+        size_t stride=(size_t)r.row_bytes*r.rows;
+        if (stride>(s->span-total)/s->layers) return 0;
+        s->stride[l]=stride;
+        for (unsigned y=0; y<s->layers; ++y) {
+            if (s->cancelled || a->pressure) return -1;
+            if (nvn_deswizzle_rows(&r,s->data+y*lay.layer_size,s->data+s->capacity+total,
+                                    r.row_bytes,0,r.rows)) return 0;
+            total+=stride;
+        }
     }
-    s->total = total;
+    s->total=total;
     return 1;
 }
 static void *ua_run(void *arg) {
@@ -107,6 +153,7 @@ static void *ua_run(void *arg) {
     pthread_mutex_lock(&a->mu);
     a->history = snapshot;
     a->stats.loaded = loaded ? snapshot.count : 0;
+    for (unsigned i=0; i<UA_N; ++i) a->stats.limit_kib+=(unsigned)(2*ua_slot_limit(a,i)>>10);
     a->stats.ready = 1;
     atomic_store(&a->ready,1);
     for (;;) {
@@ -117,6 +164,7 @@ static void *ua_run(void *arg) {
                 if (s->state == UA_BORROWED) continue;
                 uint8_t *p = s->data;
                 s->data = NULL;
+                s->capacity = 0;
                 s->state = UA_FREE;
                 // Offers are suspended until this whole pass finishes.
                 if (p) {
@@ -125,6 +173,8 @@ static void *ua_run(void *arg) {
                     pthread_mutex_lock(&a->mu);
                 }
             }
+            a->stats.allocated_kib=0;
+            for (unsigned i=0;i<UA_N;++i) a->stats.allocated_kib+=(unsigned)(2*a->slots[i].capacity>>10);
             a->purge = 0;
         }
         unsigned best = UA_N;
@@ -136,11 +186,21 @@ static void *ua_run(void *arg) {
             up_async_slot *s = &a->slots[best];
             s->state = UA_WORKING;
             pthread_mutex_unlock(&a->mu);
-            int ok = ua_prepare(s,ua_cap(best));
+            int ok = ua_prepare(a,s,best);
             pthread_mutex_lock(&a->mu);
-            if (!ok) a->stats.failed++;
-            if (!ok || s->cancelled || a->pressure || a->purge) s->state=UA_FREE;
-            else { s->state=UA_DONE; a->stats.prepared++; }
+            a->stats.allocated_kib=0;
+            for (unsigned i=0;i<UA_N;++i) a->stats.allocated_kib+=(unsigned)(2*a->slots[i].capacity>>10);
+            if (ok<0 || s->cancelled || a->pressure || a->purge) {
+                a->stats.cancelled++;
+                s->state=UA_FREE;
+            } else if (!ok) {
+                a->stats.failed++;
+                s->state=UA_FREE;
+            } else {
+                s->state=UA_DONE;
+                a->stats.prepared++;
+                if (s->span<s->bytes) a->stats.large_prepared++;
+            }
         } else if (a->dirty) {
             snapshot = a->history;
             a->dirty = 0;
@@ -169,6 +229,7 @@ static inline void up_async_stop(up_async *a) {
     if (!a->started) return;
     pthread_mutex_lock(&a->mu);
     a->stop=1;
+    for (unsigned i=0;i<UA_N;++i) if (a->slots[i].state==UA_WORKING) a->slots[i].cancelled=1;
     pthread_cond_signal(&a->cv);
     pthread_mutex_unlock(&a->mu);
     pthread_join(a->thread,NULL);
@@ -210,46 +271,92 @@ static inline unsigned ua_cold_rank(const nvn_texdesc *d, size_t bytes) {
     if (bytes>=1024*1024) return 4;
     return bytes>=128*1024 ? 1 : 0;
 }
-static inline int up_async_offer(up_async *a, const nvn_texdesc *d, size_t bytes,
-                                 uint64_t layer_size, uint64_t serial, uint64_t frame,
-                                 int fd, uint64_t offset) {
+// Drop speculative work on final release. The worker alone owns its file
+// read and allocation. Borrowed staging data cannot be invalidated here.
+static inline int up_async_cancel(up_async *a, uint64_t serial) {
+    if (!serial || !a->ready || pthread_mutex_trylock(&a->mu)) return 0;
+    int found=0;
+    for (unsigned i=0; i<UA_N; ++i) {
+        up_async_slot *s=&a->slots[i];
+        int state=s->state;
+        if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
+        if (state==UA_WORKING) s->cancelled=1;
+        else { s->state=UA_FREE; a->stats.cancelled++; }
+        found=1;
+        break;
+    }
+    pthread_mutex_unlock(&a->mu);
+    return found;
+}
+static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                    uint64_t layer_size, uint64_t serial, uint64_t frame,
+                                    int fd, uint64_t offset, int registered) {
     if (!a->ready || a->pressure || fd<0 || !serial || !ua_shape(d,bytes) ||
-        offset > INT64_MAX-bytes || pthread_mutex_trylock(&a->mu)) return 0;
-    unsigned score = up_history_score(&a->history,ua_key(d,bytes,layer_size));
-    unsigned rank = score>=2 ? 6+score : ua_cold_rank(d,bytes);
-    int ok = 0;
-    if (frame < a->base) goto out;
+        offset > INT64_MAX-bytes) return 0;
+    size_t span=ua_span(a,d,bytes,layer_size);
+    if (!span || pthread_mutex_trylock(&a->mu)) return 0;
+    unsigned score=up_history_score(&a->history,ua_key(d,bytes,layer_size));
+    unsigned rank=score>=2 ? 6+score : ua_cold_rank(d,bytes);
+    if (span<bytes) rank+=24;
+    if (registered && rank) rank+=24;
+    int ok=0;
+    if (frame<a->base || a->purge || a->pressure) goto out;
     if (frame-a->base>=30) {
         a->base=frame;
         a->spent=0;
         a->offers=0;
         a->next_probe=0;
     }
-    if (!rank || a->purge || a->pressure || (rank==1 && frame<a->next_probe)) goto out;
-    if (a->offers>=12 || a->spent+bytes>12*1024*1024) goto full;
+    if (!rank || (rank==1 && frame<a->next_probe)) goto out;
     unsigned best=UA_N, victim=UA_N;
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
-        if (state!=UA_FREE && s->serial==serial) goto out;
-        if (bytes>ua_cap(i) || state==UA_WORKING || state==UA_BORROWED) continue;
+        if (state!=UA_FREE && s->serial==serial) {
+            // Registration is a stronger signal than construction. Reuse
+            // the work already under way without paying for a second read.
+            a->stats.duplicates++;
+            if (registered && state!=UA_BORROWED && !s->cancelled && s->fd==fd &&
+                s->offset==offset && s->bytes==bytes && ua_same(d,&s->d) &&
+                frame>=s->frame && (s->rank<rank || ua_expired(s,frame))) {
+                if (s->rank<rank) s->rank=rank;
+                s->frame=frame;
+                a->stats.promoted++;
+            }
+            goto out;
+        }
+        if (span>ua_slot_limit(a,i) || state==UA_WORKING || state==UA_BORROWED) continue;
         if (state==UA_FREE || ua_expired(s,frame)) {
             if (best==UA_N) best=i;
-        } else if (s->rank<rank || (s->rank==rank && frame-s->frame>=8)) {
+        } else if (s->rank<rank || (s->rank==rank && frame-s->frame>=16)) {
             if (victim==UA_N || s->rank<a->slots[victim].rank ||
                 (s->rank==a->slots[victim].rank && s->frame<a->slots[victim].frame)) victim=i;
         }
     }
+    // Set aside tickets for registration and wide arrays. Unregistered
+    // texture probes cannot exhaust the whole window on scene entry.
+    unsigned tickets=12-3*a->saver;
+    size_t budget=(size_t)(12-4*a->saver)<<20;
+    if (!registered && span==bytes) {
+        tickets-=2;
+        budget-=(2u<<20)>>a->saver;
+    }
+    if (a->offers>=tickets || a->spent+span>budget) {
+        a->stats.budget_skip++;
+        goto full;
+    }
     if (best==UA_N) best=victim;
-    if (best==UA_N) goto full;
+    if (best==UA_N) { a->stats.slots_busy++; goto full; }
     up_async_slot *s=&a->slots[best];
     if (s->state!=UA_FREE) a->stats.replaced++;
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
+    s->span=span; s->layers=(unsigned)(span/layer_size);
     s->offset=offset; s->fd=fd; s->cancelled=0; s->state=UA_PENDING;
-    a->spent+=bytes;
+    a->spent+=span;
     a->offers++;
     if (rank==1) a->next_probe=frame+6;
     a->stats.queued++;
+    if (span<bytes) a->stats.large_queued++;
     if (score>=2) a->stats.predicted++; else a->stats.cold++;
     pthread_cond_signal(&a->cv);
     ok=1;
@@ -260,35 +367,75 @@ out:
     pthread_mutex_unlock(&a->mu);
     return ok;
 }
+static inline int up_async_offer(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                 uint64_t layer_size, uint64_t serial, uint64_t frame,
+                                 int fd, uint64_t offset) {
+    return up_async_offer_ex(a,d,bytes,layer_size,serial,frame,fd,offset,0);
+}
 
-static inline int up_async_take(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
-                                uint64_t frame, const void *src, void *dst, size_t total) {
+// The first destination group is packed mip-major. For each mip the
+// remaining layers stay untouched for the ordinary replay stripe workers.
+// Verify *every* bound and source byte before the first destination write.
+static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
+                               uint64_t frame, const void *src, void *dst, size_t total,
+                               unsigned group_layers, int partial) {
     if (!a->ready || a->pressure || !src || !dst || !serial ||
-        !ua_shape(d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
+        !ua_shape(d,bytes) || !group_layers || group_layers>d->depth ||
+        pthread_mutex_trylock(&a->mu)) return 0;
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
         if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
         if (state==UA_PENDING || state==UA_WORKING) {
-            if (state==UA_PENDING) s->state=UA_FREE; else s->cancelled=1;
+            if (state==UA_PENDING) { s->state=UA_FREE; a->stats.cancelled++; }
+            else s->cancelled=1;
             a->stats.late++;
             break;
         }
-        if (ua_expired(s,frame) || s->bytes!=bytes || s->total!=total ||
+        if (frame<s->frame || s->bytes!=bytes || !s->layers || s->layers>group_layers ||
+            (!partial && s->span!=bytes) || s->total%s->layers ||
+            (s->total/s->layers)*group_layers!=total ||
             !ua_same(d,&s->d) || a->pressure || a->purge) { s->state=UA_FREE; break; }
         s->state=UA_BORROWED;
         pthread_mutex_unlock(&a->mu);
-        int same = !memcmp(src,s->data,bytes);
-        if (same) {
-            memcpy(dst,s->data+ua_cap(i),total);
+        unsigned taken=0;
+        if (!memcmp(src,s->data,s->span)) {
+            const uint8_t *from=s->data+s->capacity;
+            if (s->layers==group_layers) memcpy(dst,from,total);
+            else {
+                uint8_t *to=dst;
+                for (unsigned l=0; l<d->levels; ++l) {
+                    size_t n=s->stride[l]*s->layers;
+                    memcpy(to,from,n);
+                    from+=n;
+                    to+=s->stride[l]*group_layers;
+                }
+            }
+            taken=s->layers;
             atomic_fetch_add(&a->reused,1);
-            atomic_fetch_add(&a->reused_kib,(unsigned)(total>>10));
+            atomic_fetch_add(&a->reused_kib,(unsigned)(s->total>>10));
+            if (s->span<bytes) {
+                atomic_fetch_add(&a->large_reused,1);
+                atomic_fetch_add(&a->prefix_kib,(unsigned)(s->total>>10));
+            }
+            // TTL chooses replacement victims, never overrides a successful
+            // serial + geometry + current byte-for-byte validation.
+            if (ua_expired(s,frame)) atomic_fetch_add(&a->stale_hits,1);
         } else atomic_fetch_add(&a->changed,1);
         atomic_store(&s->state,UA_FREE);
-        return same;
+        return taken;
     }
     pthread_mutex_unlock(&a->mu);
     return 0;
+}
+static inline unsigned up_async_take_prefix(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                           uint64_t serial, uint64_t frame, const void *src,
+                                           void *first_dst, size_t first_dst_bytes, unsigned first_group_layers) {
+    return ua_take(a,d,bytes,serial,frame,src,first_dst,first_dst_bytes,first_group_layers,1);
+}
+static inline int up_async_take(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
+                                uint64_t frame, const void *src, void *dst, size_t total) {
+    return ua_take(a,d,bytes,serial,frame,src,dst,total,d->depth,0)!=0;
 }
 static inline up_async_stats up_async_read(up_async *a) {
     up_async_stats r={0};
@@ -297,6 +444,9 @@ static inline up_async_stats up_async_read(up_async *a) {
         r.reused=a->reused;
         r.reused_kib=a->reused_kib;
         r.changed=a->changed;
+        r.large_reused=a->large_reused;
+        r.prefix_kib=a->prefix_kib;
+        r.stale_hits=a->stale_hits;
         pthread_mutex_unlock(&a->mu);
     }
     return r;

@@ -236,6 +236,8 @@ static void gm_lz_merge(gm_lz *L) {
     uint64_t t2 = gm_now();
     gm_note fail = {0}, probe = {0}; int r = 0; memset(g_gp_ns, 0, sizeof g_gp_ns); g_gp_majflt = 0; g_fb_punch_ns = 0; uint64_t pre0 = g_prep_used;
     uint64_t kib0 = g_prep_kib, tails0 = g_prep_tails, ready0 = g_prep_tail_used;
+    g_prep_copy_kib = g_prep_join_ns = 0;
+    g_prep_copy_major = 0;
     if (!kept) r = gm_swap(L->pool, L->lo, size, 0, 1, 1, 1, &fail, &probe);   // GPU idle and tracker open
     gm_prep_discard((uintptr_t)L->pool, L->lo, size);   // failed restore, import, or a late tail
     uint64_t t3 = gm_now();
@@ -245,11 +247,13 @@ static void gm_lz_merge(gm_lz *L) {
     for (uint32_t k = 0; k < L->nch; k++) L->st[k] = gm_lz_end(L, k) <= done ? LZ_PLACED : LZ_REFUSED;
     if (t3 - t0 >= 4000000 || size > g_gm_piece) {
         LOG("[perf] pool_merge kib=%llu prep=%d drain_ms=%.3f restore_ms=%.3f place_ms=%.3f copy_ms=%.3f "
-            "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f",
+            "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f "
+            "copy_helper_kib=%llu copy_join_ms=%.3f copy_backoff=%d",
             (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
             (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6, r,
             (unsigned long long)(g_prep_kib-kib0), (unsigned long long)(g_prep_tails-tails0),
-            (unsigned long long)(g_prep_tail_used-ready0), g_gp_ns[0]*1e-6);
+            (unsigned long long)(g_prep_tail_used-ready0), g_gp_ns[0]*1e-6,
+            (unsigned long long)g_prep_copy_kib, g_prep_join_ns*1e-6, g_prep_backoff);
     }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
     if (kept) LOG("[RED] [vk] raw global memory: merging pool %#lx+%#zx: %d pieces could not be given back, so its chunks are left as they are", (unsigned long)L->lo, size, kept);

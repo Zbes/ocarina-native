@@ -45,7 +45,7 @@ static int make_file(uint32_t seed, size_t offset) {
         seed=seed*1664525u+1013904223u;
         source[i]=(unsigned char)(seed>>24);
     }
-    nvn_row_layout rows[10];
+    nvn_row_layout rows[16];
     for (unsigned l=0; l<desc.levels; ++l) {
         assert(!nvn_prepare_rows(&desc,l,0,&rows[l]) && rows[l].slices==1);
         total+=(size_t)rows[l].row_bytes*rows[l].rows*layout.layers;
@@ -91,6 +91,9 @@ static void release_file(int fd) {
     free(buffer); free(reference); free(source);
 }
 
+static int registered(up_async *a, int fd, uint64_t serial, uint64_t frame) {
+    return up_async_offer_ex(a,&desc,layout.size,layout.layer_size,serial,frame,fd,prefix,1);
+}
 static void check_cold_transfer(int fd, uint64_t serial, uint64_t frame, unsigned expected) {
     memset(buffer,FILL,total+2*GUARD);
     WAIT_FOR(offer(&cold,fd,serial,frame));
@@ -106,8 +109,17 @@ static void check_cold(const char *dir, uint64_t id) {
     desc=(nvn_texdesc){.target=4,.format=0x4d,.width=256,.height=256,.depth=7,.levels=9};
     int fd=make_file(76,16384);
     assert(layout.size<=(1u<<20));
-    for (unsigned i=0; i<12; ++i) check_cold_transfer(fd,22+i,100,1+i);
-    WAIT_FOR((assert(!offer(&cold,fd,34,100)), up_async_read(&cold).refused>=1));
+    for (unsigned i=0; i<10; ++i) check_cold_transfer(fd,22+i,100,1+i);
+    WAIT_FOR((assert(!offer(&cold,fd,32,100)), up_async_read(&cold).budget_skip>=1));
+    // A full speculative queue still leaves budget for registration.
+    for (unsigned i=10; i<12; ++i) {
+        WAIT_FOR(registered(&cold,fd,22+i,100));
+        WAIT_FOR(up_async_read(&cold).prepared>=1+i);
+        memset(buffer,FILL,total+2*GUARD);
+        WAIT_FOR(up_async_take_prefix(&cold,&desc,layout.size,22+i,100,source,buffer+GUARD,total,7)==7);
+        assert(!memcmp(buffer,reference,total+2*GUARD));
+    }
+    WAIT_FOR((assert(!registered(&cold,fd,34,100)), up_async_read(&cold).refused>=2));
     release_file(fd);
 
     // Two GOBs per block, as in the tightly packed 7.37 MiB surface.
@@ -119,11 +131,99 @@ static void check_cold(const char *dir, uint64_t id) {
     check_cold_transfer(fd,40,200,13);
     // The first result is consumed, so rejection must not rely on the
     // duplicate-serial check or a full queue. The window then refills.
-    WAIT_FOR((assert(!offer(&cold,fd,41,200)), up_async_read(&cold).refused>=2));
+    WAIT_FOR((assert(!offer(&cold,fd,41,200)), up_async_read(&cold).refused>=3));
     check_cold_transfer(fd,41,240,14);
     assert(!up_async_read(&cold).predicted);
     up_async_stop(&cold);
     release_file(fd);
+}
+
+// Mimic the upload partition. Compare the prefix of *each* packed mip
+// with the full reference and enforce that no suffix layer was modified.
+static void check_group(unsigned group, unsigned layers) {
+    size_t pos=GUARD, ref=GUARD;
+    for (size_t j=0; j<GUARD; ++j) assert(buffer[j]==FILL);
+    for (unsigned l=0; l<desc.levels; ++l) {
+        nvn_row_layout row;
+        assert(!nvn_prepare_rows(&desc,l,0,&row));
+        size_t stride=(size_t)row.row_bytes*row.rows;
+        assert(!memcmp(buffer+pos,reference+ref,stride*layers));
+        for (size_t j=stride*layers;j<stride*group;++j) assert(buffer[pos+j]==FILL);
+        pos+=stride*group;
+        ref+=stride*layout.layers;
+    }
+    assert(ref==total+GUARD);
+    for (;pos<total+2*GUARD;++pos) assert(buffer[pos]==FILL);
+}
+static void check_split(int fd, unsigned mode, unsigned group) {
+    up_async a=UP_ASYNC_INIT;
+    up_async_set_saver(&a,(int)mode);
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    size_t span=ua_span(&a,&desc,layout.size,layout.layer_size);
+    unsigned layers=(unsigned)(span/layout.layer_size);
+    assert(layers && layers<group && group<=layout.layers && span<layout.size);
+    size_t group_bytes=total/layout.layers*group;
+    WAIT_FOR(offer(&a,fd,101,0));
+    WAIT_FOR(up_async_read(&a).large_prepared==1);
+    // An expired candidate can still be reused after registration.
+    WAIT_FOR((assert(!registered(&a,fd,101,150)),up_async_read(&a).promoted==1));
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,layout.size,101,151,source,buffer+GUARD,group_bytes,group)==layers);
+    check_group(group,layers);
+    up_async_stats stats;
+    WAIT_FOR((stats=up_async_read(&a)).large_reused==1);
+    assert(stats.large_queued==1 && stats.queued==1 && stats.duplicates>=1);
+    assert(stats.limit_kib==(mode==2?8192u:mode==1?16384u:31744u));
+    assert(stats.allocated_kib==(2*span>>10) && stats.allocated_kib<=stats.limit_kib);
+    assert(stats.prefix_kib==((total/layout.layers*layers)>>10));
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(offer(&a,fd,102,200));
+    WAIT_FOR(up_async_read(&a).large_prepared==2);
+    source[span-1]^=1;
+    WAIT_FOR((assert(!up_async_take_prefix(&a,&desc,layout.size,102,201,source,buffer+GUARD,group_bytes,group)),
+              up_async_read(&a).changed!=0));
+    source[span-1]^=1;
+    untouched();
+    WAIT_FOR(offer(&a,fd,103,300));
+    WAIT_FOR(up_async_read(&a).large_prepared==3);
+    assert(!up_async_take_prefix(&a,&desc,layout.size,103,301,source,buffer+GUARD,group_bytes-1,group));
+    untouched();
+    WAIT_FOR(offer(&a,fd,104,400));
+    WAIT_FOR(up_async_cancel(&a,104));
+    WAIT_FOR(up_async_read(&a).cancelled>=1);
+    assert(!up_async_take_prefix(&a,&desc,layout.size,104,401,source,buffer+GUARD,group_bytes,group));
+    untouched();
+    up_async_stop(&a);
+}
+static void check_large(void) {
+    // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
+    desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
+                       .levels=11,.pkg_block_h=2};
+    int fd=make_file(11,4096);
+    assert(layout.size>48u*1024*1024 && layout.layer_size<=(1u<<20));
+    for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
+    release_file(fd);
+    desc=(nvn_texdesc){.target=4,.format=6,.width=1775,.height=1175,.depth=8,.levels=1,
+                       .pkg_block_h=2};
+    fd=make_file(37,8192);
+    assert(layout.size>(16u<<20) && layout.size<=(33u<<20));
+    check_split(fd,0,4);
+    release_file(fd);
+    desc=(nvn_texdesc){.target=4,.format=0x4b,.width=128,.height=128,.depth=200,.levels=8};
+    fd=make_file(12,4096);
+    assert(layout.size<=(8u<<20));
+    up_async a=UP_ASYNC_INIT;
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    WAIT_FOR(offer(&a,fd,301,0));
+    WAIT_FOR(up_async_read(&a).prepared==1);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,layout.size,301,1,source,buffer+GUARD,total,200)==200);
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    up_async_stop(&a);
+    release_file(fd);
+    puts("PASS: cold 90-layer mip prefix, 8-layer split surface, 200-layer full reuse, RAM tiers and cancellation");
 }
 
 int main(void) {
@@ -175,8 +275,10 @@ int main(void) {
     assert(!take(a,&desc,11,701,total-1));
     WAIT_FOR(offer(a,fd,12,900));
     WAIT_FOR(up_async_read(a).prepared>=5);
-    assert(!take(a,&desc,12,1021,total));
-    untouched();
+    WAIT_FOR(take(a,&desc,12,1021,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    WAIT_FOR(up_async_read(a).stale_hits==1);
+    memset(buffer,FILL,total+2*GUARD);
 
     // A real EOF must count as a failed read. No partial buffer may
     // satisfy replay, even when the final page contains mostly padding.
@@ -209,6 +311,7 @@ int main(void) {
     release_file(fd);
     assert(up_history_path(path,dir,"") && !unlink(path));
     check_cold(dir,id);
+    check_large();
     if (unlink(path)) assert(errno==ENOENT);
     assert(!rmdir(cache) && !rmdir(dir));
     puts("PASS: async mip bytes, dirty fallback, expiry, short reads, pressure and learned priorities");

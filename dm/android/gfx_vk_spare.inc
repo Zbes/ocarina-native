@@ -8,7 +8,7 @@
 // (mem_free_later, gfx_vk_iheap.inc). With the image heap (gfx_vk_iheap.inc) only images over 16 MB, and those the driver wants memory of their own for, come here. DM_VK_IMAGE_SPARE=0: freed as
 // before. The periodic memory line gives image allocations and their time, and the spares taken, kept and let go. nx2android's e3b16fdf's idea, written anew
 #include "img_spare.h"   // the rules, checked on the host (dm/tools/tests/test_img_spare.py)
-#define SPARE_AGE 120
+#define SPARE_AGE ram_empty_frames(ram_level())
 #define SPARE_MIN (256u << 10)
 struct spare_mem { VkDeviceMemory mem; uint64_t size, freed_present; uint32_t type; };   // (typedef at chunk_done)
 static pthread_mutex_t g_spare_mu = PTHREAD_MUTEX_INITIALIZER;   // the list: pushed on the completion thread, taken and swept under g_bk
@@ -16,7 +16,15 @@ static spare_mem **g_spare; static uint32_t g_spare_n, g_spare_cap; static uint6
 static uint64_t g_ia_n, g_ia_ns;   // images' vkAllocateMemory calls and their time (under g_bk)
 static uint64_t g_ia_sn[4], g_ia_sns[4];   // the same by size: under 256 KB, under 1 MB, under 8 MB, larger
 static int spare_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_IMAGE_SPARE"); v = !(e && *e == '0'); } return v; }
-static uint64_t spare_cap(void) { static uint64_t c; if (!c) { const char *e = getenv("DM_VK_IMAGE_SPARE_MB"); long m = e ? atol(e) : 256; c = (uint64_t)(m > 0 ? m : 256) << 20; } return c; }
+static uint64_t spare_cap(void) {
+    static uint64_t c;
+    if (!c) {
+        const char *e = getenv("DM_VK_IMAGE_SPARE_MB");
+        long m = e ? atol(e) : 0;
+        c = (m > 0 ? (uint64_t)m : ram_spare_mib(ram_level())) << 20;
+    }
+    return c;
+}
 // An image's memory: a range of a heap block (gfx_vk_iheap.inc), else a spare that fits, else vkAllocateMemory (timed). The memory, the offset to bind the image at, its
 // size and type, and its block (NULL: memory of its own) through the pointers; VK_NULL_HANDLE when none could be had
 static VkDeviceMemory img_mem(VkImage img, int dedicated, const VkMemoryRequirements *mr, uint64_t *size, uint32_t *type, uint64_t *off, ih_blk **blk) {
@@ -80,9 +88,10 @@ static void spare_sweep_(uint64_t now);
 static void spare_sweep(uint64_t now) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); spare_sweep_(now); ih_sweep(now); atomic_fetch_add(&g_imf_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); }
 static void spare_sweep_(uint64_t now) {   // under g_bk, at a present: spares unused for SPARE_AGE presents, then the oldest while over the cap
     if (!g_spare_n) return;
+    const uint64_t age = SPARE_AGE;
     pthread_mutex_lock(&g_spare_mu);
     for (uint32_t i = 0; i < g_spare_n;) {
-        if (!spare_expired(g_spare[i]->freed_present, now, SPARE_AGE)) { i++; continue; }
+        if (!spare_expired(g_spare[i]->freed_present, now, age)) { i++; continue; }
         spare_mem *s = g_spare[i]; g_spare[i] = g_spare[--g_spare_n]; g_spare_bytes -= s->size; g_spare_expired++; mem_free_later(s->mem); free(s);
     }
     while (g_spare_bytes > spare_cap() && g_spare_n) {

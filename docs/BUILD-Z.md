@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.8 large uploads and RAM saver
+
+Build versionCode 40 with versionName and tag `1.30.8`. Check Android 14 clean install and upgrade from 1.30.7. Exercise both launcher languages, all RAM choices, grouped upload parity, pressure guards, pool copy cancellation, and first registration with no saved history.
+
+- `DM_VK_RAM_SAVER=auto` selects the tier using reported physical memory. Manual values 0, 1 and 2 override the tier at launch. Default upper bounds for geometry are 512/256/128 MiB, spare images 256/96/64 MiB, asynchronous texture buffers 31/16/8 MiB. The normal pressure guards still apply. These are limits, not measured savings. Check `ram_saver` RSS separately from device availability and overlapping allocator counts.
+- `tex_prefix` reports cumulative large jobs and actually consumed prefix bytes. Compare large_reused and prefix_kib with large_prepared. Reuse requires a matching descriptor, serial and complete byte validation of every selected layer. Late or changed data uses the ordinary path. Registration and large arrays share reserved capacity within the 12/8/4 MiB per 30 presents limit.
+- Check `pool_merge` copy_helper_kib and copy_join_ms on eligible prepared and frozen merges. Set `DM_VK_RAW_GMEM_SPLIT=0` to disable. For staging, `DM_VK_STG_POST=0` restores inline cleanup. `stage_retire` counts private buffers and destruction time after completion, not time saved.
+- On a device, repeat the same route with the same power mode and driver. Compare scene-entry gaps, GPU waits, memory, and revisits. Neither the host tests nor the Android emulator establish real hardware performance or low-RAM stability.
+
 ### 1.3.7 first-use texture preparation
 
 Build versionCode 39 with versionName and tag `1.30.7`. Verify a signed upgrade from 1.30.6 and a clean install. Run the render and upload tests on the host and ARM64. Use the same route and tablet power mode on two launches. Include first entry into a new area, a return visit and a repeat after restart.

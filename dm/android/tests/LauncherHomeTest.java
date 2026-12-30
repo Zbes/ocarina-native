@@ -36,6 +36,16 @@ public class LauncherHomeTest {
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
         check(Launcher.gsrLabels().length == 4, "GSR sharpness presets");
+        long[] classes = {16L << 30, 12L << 30, 8L << 30};
+        for (int i = 1; i <= classes.length; i++) {
+            Launcher.Setting ram = Launcher.ramSaverSetting(classes[i-1]);
+            check("auto".equals(ram.def) && "DM_VK_RAM_SAVER".equals(ram.key), "RAM saver defaults to auto");
+            check(ram.labels[0].equals((ko ? "자동" : "Auto") + " (" + ram.labels[i] + ")"), "RAM class preview");
+            check(Integer.toString(i-1).equals(ram.values[i]), "RAM saver mode order");
+            for (String mode : ram.values) check(mode.equals(Launcher.nearest(ram, mode)), "RAM setting roundtrip");
+            check("auto".equals(Launcher.nearest(ram, "9")), "invalid RAM setting");
+        }
+        check(Launcher.ramSaverSetting(0).labels[0].equals(ko ? "자동" : "Auto"), "unknown RAM class");
         for (int i = 0; i < Launcher.GSR_LEVELS.length; i++)
             check(Math.round(10 * Float.parseFloat(Launcher.GSR_SHARP_VALUES[i])) == Launcher.GSR_LEVELS[i], "SGSR panel roundtrip");
         check(LiveSettings.hudMode("wide", "1") == 3, "wide HUD beats a legacy FPS preference");
