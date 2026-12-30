@@ -1,0 +1,202 @@
+name: Android 1.3.9 build and verification
+on:
+  push:
+    branches: [ci-1.3.9]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NDK_VERSION: 28.2.13676358   # build_android_from_nsp.py check()'s
+  CMAKE_VERSION: 3.22.1
+  GAME: 0400486024DEC000   # Ocarina of Time: the profile the host is built for
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    name: Android host build and packing tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Python modules the packing script imports
+        run: python -m pip install lz4 capstone fonttools zbic
+      - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
+        run: |
+          opts=(-o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+          sudo timeout 180 apt-get "${opts[@]}" update -qq
+          sudo timeout 240 apt-get "${opts[@]}" install -y -qq --no-install-recommends spirv-tools glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          spirv-opt --version
+      - name: Validate 1.3.9 array sources, scene prediction, adaptive caches and rendering on host and ARM64
+        run: CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh
+      - name: Test ARM64 index and texture paths, descriptor logic and prewarm policy
+        run: bash dm/android/tests/run_arm_replay.sh
+      - name: Check texture upload batches and pipeline restoration
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie dm/android/tests/t_upload_regions.c -o /tmp/t_upload_regions
+          /tmp/t_upload_regions
+          bash dm/android/tests/run_upload_stripes.sh
+          DM_VK_TEX_BULK=0 DM_VK_TEX_BURST=0 bash dm/android/tests/run_upload_stripes.sh
+          CC=clang sh dm/android/tests/run_aprestore.sh
+      - name: Validate frame interpolation on software Vulkan
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_bind_pair.c -o /tmp/t_bind_pair
+          /tmp/t_bind_pair
+          bash dm/android/tests/run_fg.sh
+          bash dm/android/tests/run_compose.sh
+          bash dm/android/tests/run_fg_ab.sh ci/base
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread dm/android/tests/t_pw_order.c -o /tmp/t_pw_order
+          /tmp/t_pw_order
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread dm/android/tests/t_format_cache.c -o /tmp/t_format_cache
+          /tmp/t_format_cache
+          cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_rt_early.c -o /tmp/t_rt_early && /tmp/t_rt_early
+          cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_front_hitch.c -o /tmp/t_front_hitch && /tmp/t_front_hitch
+          (
+              set -euo pipefail
+              cd dm/android
+              d=$(mktemp -d)
+              trap 'rm -rf "$d"' EXIT
+              for shader in sgsr fxaa; do
+                  for variant in tiled reference; do
+                      args=()
+                      if [[ "$variant" == reference ]]; then args=(-DUP_UNTILED=1); fi
+                      glslc --target-env=vulkan1.1 -O "${args[@]}" "shaders/up_$shader.comp" -o "$d/run.spv"
+                      spirv-val --target-env vulkan1.1 "$d/run.spv"
+                      spirv-dis "$d/run.spv" -o "$d/dis"
+                      barriers=$(grep -c OpControlBarrier "$d/dis" || true)
+                      echo "$shader $variant static SPIR-V instructions: texture=$(grep -Ec 'OpImage(Gather|SampleExplicitLod)' "$d/dis") barrier=$barriers dot=$(grep -c OpDot "$d/dis" || true)"
+                      if [[ "$variant" == tiled ]]; then
+                          test "$barriers" -eq 1
+                          grep -q 'OpVariable .* Workgroup' "$d/dis"
+                      else
+                          test "$barriers" -eq 0
+                      fi
+                  done
+              done
+          )
+          bash dm/android/tests/run_sgsr.sh ci/base
+      - name: Check launcher, locale, telemetry and preferences
+        run: |
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p /tmp/launcher-jvm
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar:$ANDROID_HOME/build-tools/36.0.0/core-lambda-stubs.jar" -d /tmp/launcher-jvm $(find dm/android/java -name '*.java') dm/android/tests/{GameLanguageTest,LauncherHomeTest,UpdateReleaseTest,RunLogTest,HudStatsTest}.java
+          for t in UpdateReleaseTest RunLogTest HudStatsTest GameLanguageTest; do java -ea -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.$t; done
+          for l in en ko; do java -ea -Duser.language=$l -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.LauncherHomeTest; done
+      - name: Collect external icon and verified preparation toolchain
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -Fx 'DM_RENDER_SIZES=1707x960:1.18519,1440x810:1.0,1280x720:0.88889,1120x630:0.77778' dm/games/0400486024DEC000/android_defaults.txt
+          mkdir -p inputs/{pack/lib,pack/assets,selftest}
+          test "$(gh api repos/Zbes/ocarina-native/releases/latest --jq .tag_name)" = "1.30.8"
+          gh api repos/Zbes/ocarina-native/git/blobs/c100490548cb9c59040626c6ab8f1081012c8aa4 --jq .content | base64 -d > inputs/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  inputs/icon.webp' | sha256sum -c -
+          set -euo pipefail
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/steinpdh/ocarina-native/releases/download/v0.1.1/ocarina-native-0.1.1.apk' -o "$RUNNER_TEMP/upstream.apk"
+          echo "f9a341f003a3b4fbf27f43eb01658fc80b8d134bcb87f81d8c58ac9f108e25c6  $RUNNER_TEMP/upstream.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/upstream.apk" | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 1eae8ea19c9e688b66bb70e0e7b8813afd8d6bf49af4a7fcde2964193255a089' /tmp/cert
+          python - <<'PY'
+          from pathlib import Path
+          import os,zipfile
+          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"])/"upstream.apk") as upstream:
+              for lib in "capstone crypto_python dmsh_xlate ocn_pack ocn_spirv ocn_unpack python3.14 sqlite3_python ssl_python".split():
+                  name=f"lib{lib}.so"
+                  Path("inputs/pack/lib",name).write_bytes(upstream.read("lib/arm64-v8a/"+name))
+              for path in upstream.namelist():
+                  if path.startswith("assets/pack/") or path.startswith("assets/selftest/main."):
+                      name=Path("inputs/pack/assets",path[12:]) if path.startswith("assets/pack/") else Path("inputs/selftest",Path(path).name)
+                      name.parent.mkdir(exist_ok=True,parents=True);name.write_bytes(upstream.read(path))
+          PY
+      - name: NDK and CMake
+        if: ${{ !cancelled() }}
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdk" --licenses > /dev/null   # yes ends on a broken pipe once the licences are taken, which pipefail would count as a failure
+          "$sdk" --install "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
+      - name: Check shader input defaults and host tools
+        working-directory: dm/tools/tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc" && ln -sf "$(command -v clang)" "$RUNNER_TEMP/cc/cc"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
+          PATH="$RUNNER_TEMP/cc:$PATH" python -m unittest -v test_spv_dropin test_android_cli test_android_shaders
+      - name: Build the Android host (the game library, the loader and libadrenotools with its hooks)
+        if: ${{ !cancelled() }}
+        run: |
+          echo '1.3.9' > VERSION
+          CM="$ANDROID_HOME/cmake/$CMAKE_VERSION/bin"
+          "$CM/cmake" -G Ninja -S dm/android -B build -DCMAKE_MAKE_PROGRAM="$CM/ninja" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DGAME="$GAME" -DPython3_EXECUTABLE="$(command -v python)"
+          "$CM/ninja" -C build dmhost_app nxloader adrenotools hook_impl main_hook file_redirect_hook binder36_hook ocn_cdsp_on
+          python - <<'PY'
+          import json, shlex
+          commands=json.load(open("build/compile_commands.json"))
+          for src in ["nvn_tex.c","nvn_deswizzle.c","gfx_vk.c","front_android.c","hle_nvn.c"]:
+              calls=[x for x in commands if x['file'].endswith('/'+src) and ('dmcore.dir' in x['command'] or 'dmhost_app.dir' in x['command'])]
+              assert calls, src
+              for c in calls:
+                  opts=[o for o in shlex.split(c['command']) if o.startswith('-O')]
+                  assert opts[-1]=='-O2', (src, opts)
+              print("PASS: Android arm64",src,opts[-1])
+          PY
+      - name: Build the 1.3.9 unsigned release with its own application ID
+        env:
+          NXNATIVE_ANDROID_PACKAGE: dev.ocarinanative.zbes
+        run: |
+          mkdir out
+          libs=()
+          for lib in adrenotools binder36_hook file_redirect_hook hook_impl main_hook; do libs+=(--lib "build/lib$lib.so"); done
+          python dm/android/tools/build_apk.py --sdk "$ANDROID_HOME" --platform android-36 --selftest inputs/selftest --loader build/libnxloader.so \
+            --so "build/libdmhost_$GAME.so" "${libs[@]}" --pack inputs/pack --npu-module build/ocn_cdsp_on.ko \
+            --icon inputs/icon.webp --icon-aspect 1.63934 --version-name 1.3.9 --label 'Ocarina Android' --unsigned -o out/port.bin
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/aapt" dump badging out/port.bin > /tmp/id
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='41' versionName='1.3.9'" /tmp/id
+          grep -F "application-label:'Ocarina Android'" /tmp/id
+          "$bt/aapt" dump xmltree out/port.bin AndroidManifest.xml > /tmp/xml
+          grep -F 'dev.ocarinanative.zbes.diagnostics' /tmp/xml
+          grep -F 'org.nxnative.android.LogShareProvider' /tmp/xml
+          grep -F 'dev.ocarinanative.zbes.update' /tmp/xml
+          grep -F 'android.permission.REQUEST_INSTALL_PACKAGES' /tmp/xml
+          grep -F "org.nxnative.android.OcarinaWidget" /tmp/xml
+          "$bt/aapt" dump xmltree out/port.bin res/drawable/launcher.xml > /tmp/mark
+          grep -F 'E: inset' /tmp/mark
+          ! grep -F 'E: adaptive-icon' /tmp/mark
+          "$bt/zipalign" -P 16 -c 4 out/port.bin
+          python - <<'PY'
+          import zipfile,pathlib
+          with zipfile.ZipFile('out/port.bin') as apk:
+              assert {'res/drawable/launcher.xml','res/layout/ocarina_widget.xml','res/xml/ocarina_widget.xml'} <= set(apk.namelist())
+              assert b'OcarinaWidget' in apk.read('classes.dex')
+              assert apk.read('res/drawable/icon.webp') == pathlib.Path('inputs/icon.webp').read_bytes()
+              assert apk.read('assets/pack/tools.zip') and apk.read('assets/pack/NOTICES.txt') and apk.read('lib/arm64-v8a/libocn_pack.so')
+              assert not any(n.endswith(('.nup','.keys','.jks','.pem','.pfx')) for n in apk.namelist())
+              assert b'DM_VK_FG' in apk.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
+              host = apk.read('lib/arm64-v8a/libdmhost_0400486024DEC000.so')
+              for removed in ('DM_13_BASELINE','DM_WORKER_CORES','성능 비교 · 1.2.1 기준','new_minus_base'):
+                  assert removed.encode() not in host and removed.encode() not in apk.read('classes.dex'),removed
+              for opt in ('tex_scene windows=', 'tex_large init=', 'index_lookup_ms=', 'trial_deferrals_total=', 'ram_saver level=', 'stage_retire enabled=', 'tex_prefix large_queued=', 'copy_helper_kib=', 'DM_VK_RAM_SAVER', 'tex_async queued=', 'tex_retain frame=', 'plan_hits=', 'latch_ms=', 'stage_pairs matched=', 'alternating_trials=', 'surface_sent=', 'multi_direct=', 'stalled_senders=', 'DM_FAST_CORES','candidate_tid=','game_workers frame=','surface_jobs=','multi_hits=','multi_rechecks=','upload_checks=','upload_prefix=','source_checks=', 'DM_VK_SOURCE_WAIT','source_prefix=','game_window ms=', 'queue_opt frame=', 'draw_batch enabled=', 'pipeline_priority=', 'prewarm_priority=', 'fine_attempts=', 'DM_VK_TEX_PAGES','DM_VK_STG_BORROW','wake_tid=','wake_total_ms=','wake_lost=','page_single=','page_tail=','array_borrow=','sparse_try=','sparse_even=','DM_ADDRESS_BINS','address_before_ms=','address_long_ms=','DM_VK_STG_BURST','burst_made=','DM_VK_TEX_FEEDBACK','medium_used=','DM_VK_FG_HEADROOM','lead_hint=','credit_pair=','DM_VK_TEX_BULK','bulk_arrays=','DM_VK_TEX_MEDIUM','medium_sent=','DM_VK_VB_BATCH','vb_saved=','index_ms=','vertex_ms=','DM_VK_FG_CREDIT','clock_credit=','DM_ADDRESS_PICK','address_resume_ms=', 'DM_NVN_EVENT_RETIRE','event_order=', 'DM_VK_TEX_PRIME', 'prime_sent=', 'DM_VK_FG_MATCH', 'ready_short=', 'game_thread frame=', 'main_offcpu_ms=', 'DM_GAME_CLOCK', 'page_objs=', 'DM_NVN_SNAPSHOT_PAGES', 'burst_plans=', 'DM_VK_TEX_BURST', 'ctrl_even=', 'DM_VK_FG_TRIAL', 'rollbacks=', 'map_hits=', 'tex_lookup=', 'img_pending=', 'DM_VK_TEX_LOOKUP', 'history_hits=', 'DM_VK_SET_HISTORY', 'subslot=', 'adjusted_even=', 'vertex_plan frame=', 'draw_phases frame=', 'DM_VK_VERTEX_PLAN', 'DM_VK_DRAW_PHASES', 'stage_warm enabled=', 'DM_VK_STG_WARM', 'capture_fast frame=', 'DM_NVN_CAPTURE_FAST', 'fg_phase enabled=', 'DM_VK_FG_PHASE', 'fg_timing samples=', 'fg_cadence gap_1=', 'DM_VK_FG_SLACK', 'tex_small faults=', 'DM_VK_TEX_SMALL', 'sync_hitch frame=', 'fence_notify frame=', 'DM_VK_FENCE_NOTIFY', 'fg_margin samples=', 'DM_VK_FG_MARGIN', 'tex_reload eligible=', 'DM_VK_TEX_RELOAD', 'upload_groups arrays=', 'DM_VK_UPLOAD_GROUPS', 'cmd_producer frame=', 'DM_NVN_PRODUCER', 'fg_spacing samples=', 'DM_VK_FG_SPACING', 'tex_cold init_sent=', 'DM_VK_TEX_COLD', 'cmd_cache frame=', 'DM_NVN_CMD_CACHE', 'stage_reserve enabled=', 'DM_VK_STG_RESERVE', 'fg_delivery guarded=', 'DM_VK_FG_RELOCK', 'DM_VK_FG_GUARD', 'draw_run_ms=', 'target_run_ms=', 'upload_in_ms=', 'wait_in_ms=', 'fast_binds=', 'vertex_updates=', 'tex_lead early_faults=', 'DM_VK_TEX_LEAD', 'exec_ops', 'exec_slow', 'image_reuse fast=', 'tex_stage reuse=', 'stage_path=', 'gpu_room', 'gpu_recovered', 'replay_phases frame=', 'replay_peak queued_frame=', 'rt_gap frame=', 'mapped_wake frame=', 'tex_fault_watch late_probes=', 'tex_chain wide_jobs=', 'tex_ahead init_attempts=', 'mapped_multi frame=', 'hitch_slot=', 'hitch_source=', 'event_handoff frame=', 'tex_array jobs=', 'rec_pack_frames=', 'mapped_events frame=', 'tex_prefetch slow_faults=', 'rec_feed_frames=', 'repeat_load', 'DM_VK_FG_WAIT','fg_fence instant=','dynamic_reused=','small_chains=','replay_offcpu_ms=','mapped_ms=','poll_timeouts=','caller_hitch','caller_window','outside_cpu_ms=', 'capture_lock=1', 'layout_hits=', 'bc_jobs=', 'submit_frames=', 'copy_cpu_ms_per_frame=', 'prewarm_complete=', 'graphics_yields=', 'join_ms=', 'DM_VK_DRAW_LAYOUT','draw_window','prewarm_history','pipeline_save','temporal_probe','DM_VK_REC_SMALL','DM_VK_REC_FOLD','stage_window','pressure30=','c2_full_fills','read_updates_saved','DM_VK_UPLOAD_PARALLEL','DM_VK_UP_DEP','DM_VK_UP_TILES','DM_VK_FG_ADAPTIVE','fxaa_light','DM_VK_ASYNC_RESTORE','DM_VK_UPLOAD_BATCH','DM_VK_IDX_NEON','DM_VK_SET_REPEAT','DM_VK_REC_BATCH','DM_VK_PW_LOAD'):
+                  assert opt.encode() in host, opt
+              for key in ('업데이트 있음','DM_FAST_CORES','update_checked','고성능 CPU 코어 활용','Google Drive로 공유','갱신할 로그 파일 연결','연결한 로그 파일 갱신','com.google.android.apps.docs','약한 FXAA','fxaa_light','원본 30 FPS 우선','DM_VK_FG_ADAPTIVE','android_game_mode=', 'thermal_status=', '진동 테스트','GSR 선명도','nativeFrameGeneration','가로형','게임을 종료할까요?','DM_VK_FG','quick_play','게임 파일 선택','런처','로그 내보내기','업데이트 확인','https://api.github.com/repos/Zbes/ocarina-native/releases/latest'):
+                  assert key.encode() in apk.read('classes.dex'),key
+          print('PASS: byte-exact supplied icon, native interpolation, launcher options and preparation tools')
+          PY
+          sha256sum out/port.bin
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.30.8/ocarina-native-z-1.30.8.apk' -o /tmp/previous.apk
+          echo '5336f1184b2cafef899f78a97f23cc3a85e9ffdf76587298187473a9e511750b  /tmp/previous.apk' | sha256sum -c -
+          javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
+          java -cp "$bt/lib/apksigner.jar:/tmp/offline" OfflineApk /tmp/previous.apk out/port.bin /tmp/request.apk
+      - uses: actions/cache/save@v4
+        with:
+          path: out
+          key: ocn-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
