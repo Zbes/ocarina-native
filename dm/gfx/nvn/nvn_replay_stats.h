@@ -39,16 +39,24 @@ typedef struct {
     uint64_t wake_ns, wake_count;
     uint64_t multi_ns, multi_parks, multi_heads, multi_timeouts, multi_relaxed;
     uint64_t multi_wakes, multi_submits, multi_wake_ns;
-    uint64_t multi_rechecks, multi_hits;
+    uint64_t multi_rechecks, multi_hits, multi_direct;
 } nq_replay_frame;
 
-// The worker owns dequeue and GPU issue. Only an unmodified, mapped-only
-// head set without pending writers can be rechecked directly on timeout.
+// The worker owns dequeue and GPU issue. Only a mapped-only head set
+// without pending writers can be reused. A callback may latch one or
+// several of those heads. A newly runnable queue can precede all of them.
 enum { NQ_RECHECK_MAX = 8 };
+static inline int nq_same_heads(unsigned heads, int known, int held, uint64_t before, uint64_t now) {
+    return heads > 1 && heads <= NQ_RECHECK_MAX && known && !held &&
+           before == now && now != UINT64_MAX;
+}
 static inline int nq_can_recheck(unsigned heads, int known, int timeout, int held,
                                  uint64_t published, uint64_t before, uint64_t now) {
-    return heads > 1 && heads <= NQ_RECHECK_MAX && known && timeout && !held &&
-           !published && before == now && now != UINT64_MAX;
+    return timeout && !published && nq_same_heads(heads,known,held,before,now);
+}
+static inline int nq_can_dispatch(unsigned heads, int known, int held, uint64_t published,
+                                  int added, uint64_t before, uint64_t now) {
+    return published && !added && nq_same_heads(heads,known,held,before,now);
 }
 
 // Unsignalled stores can release a mapped word. Give short waits two
@@ -305,6 +313,7 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.multi_wake_ns += f->multi_wake_ns;
         w->sum.multi_rechecks += f->multi_rechecks;
         w->sum.multi_hits += f->multi_hits;
+        w->sum.multi_direct += f->multi_direct;
     }
     s->end = now;
     s->epoch = epoch;

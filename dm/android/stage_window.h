@@ -11,6 +11,46 @@
 #define SW_LOAD_MS 250.0
 #define SW_GPU_LAG 8
 
+// A producer interval runs from acquire(f) to acquire(f+1). Its GPU
+// timestamps arrive on a different thread, usually several frames later.
+// Retain only the observed interval and the pacer's game-time estimate.
+// The recorder CPU clock covers concurrent work and has no per-frame ID.
+enum { SW_MATCH_N = 32 };
+typedef struct {
+    uint64_t id;
+    double shown, game;
+    int valid;
+} sw_interval;
+typedef struct { sw_interval slot[SW_MATCH_N]; } sw_pending;
+typedef struct {
+    unsigned matched, slow, game, gpu, both, neither, missing;
+} sw_pair_counts;
+
+static inline void sw_remember(sw_pending *p, uint64_t producer, double shown, double game) {
+    if (!producer) return;
+    uint64_t id=producer-1;
+    p->slot[id%SW_MATCH_N]=(sw_interval){id,shown,game,1};
+}
+
+// Preserve independent stage histograms. Only compare complete observations
+// with the same ID. A slow interval below both budgets may include a wait,
+// pacing or preemption, and is not evidence of CPU or GPU saturation.
+static inline void sw_pair(sw_pending *p, sw_pair_counts *c, uint64_t id, double gpu) {
+    sw_interval *s=&p->slot[id%SW_MATCH_N];
+    if (!s->valid || s->id!=id) { ++c->missing; return; }
+    s->valid=0;
+    if (!(gpu>0 && isfinite(gpu) && s->game>0 && isfinite(s->game) &&
+          s->shown>0 && isfinite(s->shown))) { ++c->missing; return; }
+    ++c->matched;
+    if (s->shown<=SW_SLOW_MS) return;
+    ++c->slow;
+    int g=s->game>1000.0/30, v=gpu>1000.0/30;
+    if (g && v) ++c->both;
+    else if (g) ++c->game;
+    else if (v) ++c->gpu;
+    else ++c->neither;
+}
+
 typedef struct {
     uint32_t n, below, hitch;
     double ms;

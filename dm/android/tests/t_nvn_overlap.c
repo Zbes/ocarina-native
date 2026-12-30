@@ -503,6 +503,8 @@ static void test_progress_probe(void) {
         q[k].first=&j[k];
         q[k].checked_issue=nq_issue;
     }
+    nq_queue *watch[2]={&q[0],&q[1]};
+    assert(nq_watch_ready(watch,2)==2);
     assert(!nq_still_mapped(q));    // no suppression for one head
     q[0].next=q+1;
     assert(nq_still_mapped(q));
@@ -521,6 +523,23 @@ static void test_progress_probe(void) {
     q[1].next=NULL;
     n[1].event=NULL;
     assert(!nq_still_mapped(q));    // latched callback
+    assert(nq_watch_ready(watch,2)==1);
+    atomic_store_explicit(&words[0],1,memory_order_release);
+    assert(nq_watch_ready(watch,2)==0);   // earlier raw store wins
+    n[0].event=NULL;
+    assert(nq_watch_ready(watch,2)==0);   // multiple latches retain order
+
+    // Both notifications fit under one lock. Keep the first timestamp,
+    // but invalidate direct dispatch when the second adds a new head.
+    assert(!nq_multi_parked && !nq_multi_added && !nq_multi_published);
+    nq_multi_parked=1;
+    nq_multi_notify(0);
+    uint64_t first=nq_multi_published;
+    assert(first && !nq_multi_submit && !nq_multi_added);
+    nq_multi_notify(1);
+    assert(nq_multi_published==first && !nq_multi_submit && nq_multi_added);
+    nq_multi_parked=nq_multi_added=0;
+    nq_multi_published=0;
     pthread_mutex_unlock(&nq_mu);
     puts("PASS: guarded progress probes preserve stores, latches and writer changes");
 }

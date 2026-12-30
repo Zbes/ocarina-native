@@ -3,13 +3,13 @@
 // much CPU work. Its elapsed wake time on its own never qualifies it.
 #pragma once
 #include <stdint.h>
-enum { GW_FRAMES = 150 };
+enum { GW_FRAMES = 150, GW_TRIAL_PAIRS = 3 };
 typedef struct {
     uint64_t id, cpu_ns, wake_ns, wakes;
 } gw_cost;
 typedef struct {
     uint64_t last;
-    unsigned streak, reference, trial, cooldown, bridged;
+    unsigned streak, reference, trial, cooldown, bridged, pairs;
 } gw_policy;
 
 static inline uint64_t gw_delta(uint64_t previous, uint64_t now, uint64_t frames, uint64_t wall) {
@@ -29,6 +29,23 @@ static inline int gw_recurrent(unsigned late, unsigned slow) {
     // Count a sender at most once per late frame. A high wake count
     // during loading or unrelated late frames must not trigger a trial.
     return late >= 3 && late * 4 >= slow;
+}
+
+// A signal may finish a wait that began during a loading stall. If the
+// attributed excess alone averages more than a whole 30 Hz frame on the
+// late samples, do not use that sender for an affinity decision. Keep the
+// original timing in the diagnostics.
+static inline int gw_stalled(unsigned late, uint64_t late_ns) {
+    return late && late_ns > UINT64_C(33333334) * late;
+}
+
+// For ranking only: combine the observed late-frame burden with what we
+// would expect on that many frames at the sender's window average. An
+// often-used signal on *healthy* frames must not crowd out a worker that
+// repeatedly delays late ones. Eligibility still uses unweighted totals.
+static inline gw_cost gw_rank(gw_cost c, unsigned slow, uint64_t late_ns) {
+    c.wake_ns = late_ns + (c.wake_ns / GW_FRAMES) * slow;
+    return c;
 }
 
 static inline int gw_prefer(gw_cost c, gw_cost best, uint64_t last) {
@@ -79,6 +96,13 @@ static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
         if (++p->streak == 4) {
             if (p->trial * 10 > p->reference * 9) {
                 *p = (gw_policy){.cooldown = 6};
+                return 0;
+            }
+            // A reference taken in a loading burst can make every later
+            // scene look faster. After three passing pairs (~30 s), restore
+            // the original mask for two fresh control windows.
+            if (++p->pairs == GW_TRIAL_PAIRS) {
+                *p = (gw_policy){0};
                 return 0;
             }
             p->streak = 2;

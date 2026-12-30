@@ -636,7 +636,19 @@ static void check_preroll(void) {
     assert(fg_preroll_wake(next,t,period,2*r,t+10000000)==next);
     assert(fg_preroll_wake(next,t,5*r,r,t+10000000)==next);
     assert(fg_preroll_wake(next,next,period,r,next+10000000)==next);
-    assert(fg_preroll_wake(next,next-3499999,period,r,next+10000000)==next);
+    assert(fg_preroll_wake(next,next-3500000,period,r,next+10000000)==next-3000000);
+    assert(fg_preroll_wake(next,next-3499999,period,r,next+10000000)==next-2999998);
+    assert(fg_preroll_wake(next,next-2000001,period,r,next+10000000)==next-2);
+    assert(fg_preroll_wake(next,next-2000000,period,r,next+10000000)==next);
+    assert(fg_preroll_wake(next,next-1999999,period,r,next+10000000)==next);
+    for (uint64_t refresh=6000000;refresh<=14000000;refresh+=250000) {
+        uint64_t last=next;
+        for (uint64_t left=1500000;left<=4000000;left+=1000) {
+            uint64_t wake=fg_preroll_wake(next,next-left,4*refresh,refresh,next+10000000);
+            assert(wake<=last && last-wake<=3000 && wake>=next-left+500000);
+            last=wake;
+        }
+    }
     for (unsigned j=0;j<10;j++) {
         fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1,.latest=t};
         h.early.start=t-1;
@@ -653,6 +665,46 @@ static void check_preroll(void) {
         assert(!h.early.start);
     }
     puts("PASS: 6000 30/120 source wakes, unchanged real targets, wrap, stale feedback and no-gain rollback");
+}
+
+static void check_alternating_wakes(void) {
+    const uint64_t r=8333333, t=1000000000;
+    for (int mode=0;mode<9;mode++) {
+        fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1};
+        // Two late intermediates separated by exactly one clean pair.
+        for (unsigned i=0;i<3;i++) {
+            uint64_t at=t+i*4*r;
+            fg_present_record m={.id=UINT32_MAX-2u+2*i,.target=at,
+                                 .actual=at+r/2+(i==1 ? 0 : r)};
+            fg_present_record p={.target=at+2*r,.original=at+2*r,
+                                 .actual=at+2*r+r/2,.refresh=r};
+            h.latest=p.actual;
+            if (i==1) {
+                if (mode==2) m.id+=2;
+                if (mode==3) m.preroll=1;
+                if (mode==4) p.target++;
+                if (mode==5) m.from_credit=1;
+                if (mode==6) m.original=at;
+                if (mode==7) h.guarded=1;
+                if (mode==8) m.actual+=r;
+            } else h.guarded=0;
+            fg_preroll_score(&h,&m,&p,i==1 ? 2 : 3,i==1 ? 2 : 1);
+            if (i<2) assert(!h.early.start);
+        }
+        if (mode>=2) { assert(!h.early.start && !h.count.alternating_trials); continue; }
+        assert(h.early.start && h.count.alternating_trials==1);
+        for (unsigned i=0;i<12;i++) {
+            h.latest+=4*r;
+            fg_present_record m={.preroll=1,.target=h.latest-2*r};
+            fg_present_record p={.refresh=r};
+            int good=i<(mode ? 7u : 8u);
+            fg_preroll_score(&h,&m,&p,good ? 2 : 3,good ? 2 : 1);
+        }
+        assert(h.count.alternating_seen==12 && h.count.alternating_even==(mode ? 7u : 8u));
+        assert((h.early.start!=0)==!mode);
+        if (mode) assert(h.count.preroll_backoff==1 && h.early.until>h.latest);
+    }
+    puts("PASS: alternating late latches, short sleeps, feedback isolation and rollback");
 }
 
 // Different panels can expose an identical source period with a different
@@ -771,6 +823,7 @@ int main(void) {
     check_refresh_modes();
     check_refresh_train();
     check_preroll();
+    check_alternating_wakes();
     check_sparse_mid();
     check_mid_headroom();
     check_clock_credit();

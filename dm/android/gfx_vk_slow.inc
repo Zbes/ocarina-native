@@ -23,6 +23,8 @@
 double mtl_gpu_ms(uint64_t f);
 _Static_assert(SW_FRAME_BINS == 4000, "frame bins must cover [0,1000) ms");
 static sw_cursor g_sw_cursor;
+static sw_pending g_sw_pending;
+static sw_pair_counts g_sw_pairs;
 static uint32_t g_sw_frame[SW_FRAME_BINS];
 #define SW_WIN_MS 10000.0
 #define SW_SLOW_SHARE 0.10
@@ -104,6 +106,9 @@ static void sw_window_end(uint64_t now) {
         char line[640];
         sw_summary(w, g_sw_frame, line, sizeof line);
         LOG("[perf] %s", line);
+        LOG("[perf] stage_pairs matched=%u missing=%u slow=%u game_only=%u gpu_only=%u both=%u neither=%u",
+            g_sw_pairs.matched, g_sw_pairs.missing, g_sw_pairs.slow, g_sw_pairs.game,
+            g_sw_pairs.gpu, g_sw_pairs.both, g_sw_pairs.neither);
         sw_merge(&g_sw_vis, w);
         if (slow) {
             if (!g_sw_open) { g_sw_open = 1; memset(&g_sw_str, 0, sizeof g_sw_str); g_sw_str_t0 = now - (uint64_t)(w->ms * 1e6);
@@ -114,6 +119,7 @@ static void sw_window_end(uint64_t now) {
         if (g_sw_vis.ms - g_sw_vis_rep >= SW_VISIT_MS) { sw_visit_write(now, 1); g_sw_vis_rep = g_sw_vis.ms; }
     }
     memset(g_sw_frame, 0, sizeof g_sw_frame);
+    g_sw_pairs=(sw_pair_counts){0};
     memset(w, 0, sizeof *w);
 }
 static void sw_leave(uint64_t now) {   // the game left the place (a new one was taken): what is open of it is written
@@ -160,7 +166,16 @@ static void sw_frame(double shown_ms, double hold_ms, double game_ms, double rep
     if (shown_ms >= SW_GAP_MS) { g_sw_cursor.active = 0; sw_window_end(now); g_sw_load_at = now; return; }   // a load, or the game held in the background: the window so far is judged alone
     if (!(shown_ms > 0.0) || shown_ms >= SW_FRAME_BINS / 4.0) return;
     uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
-    gpu_ms = sw_sample_due(&g_sw_cursor, frame) ? mtl_gpu_ms(frame - SW_GPU_LAG) : -1.0;
+    // The previous acquire interval belongs to the producer's preceding
+    // NVN frame. Replay can be behind. Never use the latest available GPU
+    // duration as a substitute for that ID or wait for a missing timestamp.
+    uint64_t dm_nvn_frame_count(void);
+    if (!g_sw_cursor.active || frame<g_sw_cursor.last)
+        memset(&g_sw_pending,0,sizeof g_sw_pending);
+    int due=sw_sample_due(&g_sw_cursor,frame);
+    gpu_ms = due ? mtl_gpu_ms(frame - SW_GPU_LAG) : -1.0;
+    if (due) sw_pair(&g_sw_pending,&g_sw_pairs,frame-SW_GPU_LAG,gpu_ms);
+    sw_remember(&g_sw_pending,dm_nvn_frame_count(),shown_ms,game_ms);
     double st[4] = {game_ms, replay_ms, gpu_ms, hold_ms};
     g_sw_frame[(unsigned)(shown_ms * 4)]++;   // 0 < shown_ms < SW_GAP_MS
     sw_add(&g_sw_win, shown_ms, st);

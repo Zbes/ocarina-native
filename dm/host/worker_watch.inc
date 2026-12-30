@@ -109,9 +109,9 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     const gc_sender *top = &s->senders[s->top];
     gw_cost first = {.id = top->tid, .wake_ns = top->ns, .wakes = top->n};
     gw_cost other = {0}, busy = {0}, candidate = {0};
-    gw_cost incumbent = {0};
+    gw_cost incumbent = {0}, rank = {0};
     gw_slot *sender = NULL, *selected = NULL, *prior = NULL;
-    unsigned count = 0, index = 0, prior_index = 0;
+    unsigned count = 0, index = 0, prior_index = 0, stalled = 0;
     for (gw_slot *w = gw_list; w; w = w->next) {
         uint64_t cpu = gc_time_ns(w->clock);
         uint64_t ns = gw_delta(w->previous, cpu, frames, wall);
@@ -128,12 +128,18 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
             // Rank only recurrent senders doing measurable CPU work.
             if (requested && gw_recurrent(s->slow_frames[j], s->slow) &&
                     gw_eligible(cost, GW_FRAMES)) {
+                if (gw_stalled(s->slow_frames[j], s->slow_excess[j])) {
+                    ++stalled;
+                    break;
+                }
+                gw_cost score = gw_rank(cost, s->slow, s->slow_excess[j]);
                 if (w->id == gw_choice.last) {
                     incumbent = cost;
                     prior = w;
                     prior_index = j;
                 }
-                if (gw_prefer(cost, candidate, 0)) {
+                if (gw_prefer(score, rank, 0)) {
+                    rank = score;
                     candidate = cost;
                     selected = w;
                     index = j;
@@ -147,8 +153,9 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     uint64_t leader = candidate.id;
     int bridge = 0;
     if (prior && prior != selected) {
-        int tied = gw_prefer(incumbent, candidate, gw_choice.last);
-        bridge = !tied && gw_bridge(&gw_choice, incumbent, candidate,
+        gw_cost old = gw_rank(incumbent, s->slow, s->slow_excess[prior_index]);
+        int tied = gw_prefer(old, rank, gw_choice.last);
+        bridge = !tied && gw_bridge(&gw_choice, old, rank,
                                      s->slow_excess[prior_index], s->slow_excess[index]);
         if (tied || bridge) {
             candidate = incumbent;
@@ -170,7 +177,8 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     uint64_t active_mask = !gw_active ? 0 :
         gw_active == sender ? after : dm_worker_affinity(gw_active->tid);
     int refused = gw_refused;
-    unsigned cooldown = gw_choice.cooldown;
+    unsigned cooldown = gw_choice.cooldown, pairs = gw_choice.pairs;
+    unsigned reference = gw_choice.reference;
     pthread_mutex_unlock(&gw_lock);
     const double ms = 1e-6 / GW_FRAMES;
     LOG("[perf] game_workers frame=%llu cap=%d measured=%u span=%llu busy_tid=%llu busy_cpu_ms=%.3f "
@@ -178,7 +186,8 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
         "mask_before=%llx mask_after=%llx requested=%d extra=%llx active_tid=%llu refused=%d "
         "thermal=%d forecast=%.2f gpu_ms=%.2f cooldown=%u wake_slow_frames=%u "
         "candidate_tid=%llu candidate_cpu_ms=%.3f candidate_late=%u "
-        "leader_tid=%llu prev_active_tid=%llu active_mask=%llx bridged=%d candidate_late_ms=%.3f",
+        "leader_tid=%llu prev_active_tid=%llu active_mask=%llx bridged=%d candidate_late_ms=%.3f "
+        "stalled_senders=%u trial_pairs=%u reference_slow=%u",
         (unsigned long long)frame, cap, count, (unsigned long long)frames,
         (unsigned long long)busy.id, busy.cpu_ns*ms, (unsigned long long)first.id, first.cpu_ns*ms,
         (unsigned long long)other.id, other.cpu_ns*ms, other.wake_ns*ms,
@@ -186,5 +195,6 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
         (unsigned long long)active, refused, thermal, (double)heat, gpu_ms, cooldown, late,
         (unsigned long long)candidate.id, candidate.cpu_ns*ms, selected_late,
         (unsigned long long)leader, (unsigned long long)previous, (unsigned long long)active_mask,
-        bridge && chosen, selected_late ? excess * 1e-6 / selected_late : 0.0);
+        bridge && chosen, selected_late ? excess * 1e-6 / selected_late : 0.0,
+        stalled, pairs, reference);
 }

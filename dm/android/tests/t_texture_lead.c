@@ -4,6 +4,41 @@
 enum { UP_HINT_LIMIT = 128u << 10, UP_HINT_MIN = 32u << 10, UP_MIP_LIMIT = 16 };
 #include "../texture_lead.h"
 
+static void test_surface(void) {
+    const uint64_t k = 1024, layer = 1888 * k, limit = 8 * 1024 * k;
+    assert(up_surface_range(7552 * k, 7552 * k, 1, 1, 1, 1));
+    assert(up_surface_range(3 * layer, layer, 4, 3, 1, 0));
+    assert(up_surface_range(15 * 344 * k, 344 * k, 4, 15, 10, 1));
+    assert(up_surface_range(limit, limit / 16, 4, 16, UP_MIP_LIMIT, 1));
+    assert(!up_surface_range(UP_MEDIUM_MAX, 0, 1, 1, 1, 1));
+    assert(!up_surface_range(limit + 1, 0, 1, 1, 1, 1));
+    assert(!up_surface_range(limit, 0, 1, 1, 2, 1));
+    assert(!up_surface_range(limit, 0, 1, 2, 1, 1));
+    assert(!up_surface_range(limit, 0, 1, 1, 1, 2));
+    assert(!up_surface_range(3 * layer, layer, 2, 3, 1, 1));
+    assert(!up_surface_range(3 * layer, layer, 4, 3, 1, 4));
+    assert(!up_surface_range(3 * layer, layer, 4, 3, 7, 1));
+    assert(!up_surface_range(3 * layer, layer, 4, 3, UP_MIP_LIMIT + 1, 1));
+    assert(!up_surface_range(3 * layer, layer, 4, 4, 1, 1));
+    assert(!up_surface_range(3 * layer, UINT64_MAX, 4, 3, 1, 1));
+    assert(!up_surface_range(17 * 256 * k, 256 * k, 4, 17, 1, 1));
+    // Three at once, then at most one additional attempt every 15 presents.
+    _Atomic uint64_t next = 0;
+    for (unsigned frame = 0; frame < 125; frame++) {
+        unsigned expected = frame == 0 ? 3 : (frame % 15 == 0);
+        assert(!up_surface_ticket(&next, frame, 1));
+        for (unsigned i = 0; i < expected; i++) assert(up_surface_ticket(&next, frame, 0));
+        assert(!up_surface_ticket(&next, frame, 0));
+        assert(!up_surface_ticket(&next, 0, 0));
+    }
+    assert(up_surface_ticket(&next, 300, 0));
+    assert(!up_surface_ticket(&next, 124, 0));
+    assert(!up_surface_ticket(&next, UINT64_MAX, 0));
+    for (size_t page = 4096; page <= 16384; page *= 2)
+        assert(up_lead_pages(3*layer, 1, page, page, UP_HINT_LIMIT, UP_MEDIUM_UNITS) == 512*k);
+    puts("PASS: bounded surface prefix advice, short arrays and burst refill");
+}
+
 static void test_cold(void) {
     const uint64_t stride = 0xa0a00, size = 90 * stride;
     const size_t n = UP_HINT_LIMIT;
@@ -280,6 +315,7 @@ int main(void) {
     test_prime();
     test_medium();
     test_small();
+    test_surface();
     test_cold();
     test_reload();
     up_lead_state s = {0};

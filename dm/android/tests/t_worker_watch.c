@@ -13,6 +13,7 @@ static uint64_t elapsed, cpu[3], masks[3];
 static int reject, restrict_mask, fast, thermal, alternate, lost;
 static double gpu = 26.0;
 static uint64_t first_cpu = 405000000, runner_wait = 150000000;
+static uint64_t first_late = 60000000, runner_late = 44000000;
 static unsigned probes;
 static unsigned logs;
 static uint64_t fake_ns(clockid_t id) {
@@ -52,8 +53,8 @@ static void tick(uint64_t sender) {
     s.wake_lost = lost;
     s.senders[0] = (gc_sender){sender,350000000,60};
     s.senders[1] = (gc_sender){sender == 41 ? 42 : 41,runner_wait,30};
-    s.slow_excess[0] = 60000000;
-    s.slow_excess[1] = alternate ? 44000000 : 0;
+    s.slow_excess[0] = first_late;
+    s.slow_excess[1] = alternate ? runner_late : 0;
     dm_guest_worker_window(&s,frame,30,gpu);
 }
 int main(void) {
@@ -99,6 +100,18 @@ int main(void) {
     tick(41); tick(41);
     thermal=2; tick(42); assert(!gw_active && !gw_choice.last && !gw_choice.bridged);
     thermal=0; runner_wait=150000000;
+    dm_guest_workers_pause(-1);
+    // A worker with fewer total waits but more late-frame burden wins.
+    // A loading stall must then release its mask rather than extend it.
+    first_late=15000000; runner_late=80000000;
+    tick(41); tick(41); tick(41);
+    assert(gw_active==&second && masks[1]==0xff && masks[0]==0x3e);
+    runner_wait=250000000; runner_late=220000000;
+    tick(41);
+    assert(!gw_active && gw_choice.last==41 && masks[1]==0x3f);
+    first_late=300000000; tick(41);
+    assert(!gw_active && !gw_choice.last && masks[0]==0x3e && masks[1]==0x3f);
+    first_late=60000000; runner_late=44000000; runner_wait=150000000;
     dm_guest_workers_pause(-1);
     // A relay remains the largest source of delay. Only the secondary
     // sender has enough CPU work to move, and only while the switch is on.

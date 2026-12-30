@@ -26,6 +26,33 @@ static void window(int over, int missing, unsigned stages, const char *expected)
 }
 
 int main(void) {
+    sw_pending pending={0};
+    sw_pair_counts pairs={0};
+    sw_remember(&pending,0,50,46);
+    sw_remember(&pending,1,50,46);
+    sw_remember(&pending,2,50,18);
+    sw_remember(&pending,3,55,36);
+    sw_remember(&pending,4,42,18);
+    sw_remember(&pending,5,33,17);
+    sw_pair(&pending,&pairs,1,41);
+    sw_pair(&pending,&pairs,0,20);
+    sw_pair(&pending,&pairs,3,24);
+    sw_pair(&pending,&pairs,2,39);
+    sw_pair(&pending,&pairs,4,23);
+    assert(pairs.matched==5 && pairs.slow==4 && pairs.game==1 && pairs.gpu==1);
+    assert(pairs.both==1 && pairs.neither==1 && !pairs.missing);
+    sw_pair(&pending,&pairs,1,35);
+    sw_remember(&pending,6,51,45);
+    sw_pair(&pending,&pairs,5,-1);
+    sw_remember(&pending,7,49,44);
+    sw_remember(&pending,7+SW_MATCH_N,52,19);
+    sw_pair(&pending,&pairs,6,19);
+    sw_pair(&pending,&pairs,6+SW_MATCH_N,41);
+    assert(pairs.missing==3 && pairs.matched==6 && pairs.gpu==2 && pairs.game==1);
+    memset(&pending,0,sizeof pending);
+    sw_pair(&pending,&pairs,8,50);
+    assert(pairs.missing==4 && pairs.slow==5);
+    puts("PASS: matched NVN producer and GPU frame IDs, late, overwritten and missing samples");
     sw_cursor c = {0};
     assert(!sw_sample_due(&c, 25) && !sw_sample_due(&c, 32));
     assert(sw_sample_due(&c, 33) && !sw_sample_due(&c, 33));

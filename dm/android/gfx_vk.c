@@ -2426,6 +2426,9 @@ static _Atomic unsigned g_prime_attempts, g_prime_sent;
 static _Atomic int g_medium_enabled;
 static _Atomic uint64_t g_medium_next;
 static _Atomic unsigned g_medium_attempts, g_medium_sent, g_medium_arrays, g_medium_kib;
+static _Atomic int g_surface_ahead;
+static _Atomic uint64_t g_surface_next;
+static _Atomic unsigned g_surface_attempts, g_surface_sent, g_surface_busy;
 static _Atomic int g_feedback_enabled;
 static up_medium_feedback g_medium_feedback;
 static _Atomic unsigned g_medium_used, g_medium_expired, g_medium_skip;
@@ -2581,9 +2584,12 @@ static void upload_stat(void) {
         (unsigned long long)g_up_window.strips.chain_backoff,
         (unsigned long long)g_up_window.strips.chain_split,
         (unsigned long long)g_up_window.strips.chain_relief);
-    LOG("[perf] tex_stream parked=%u no_major=%u buffered=%u drained=%u expired=%u",
+    LOG("[perf] tex_stream parked=%u no_major=%u buffered=%u drained=%u expired=%u "
+        "surface_attempts=%u surface_sent=%u surface_busy=%u",
         g_stream_stalls, g_stream_no_fault, atomic_exchange(&up_hint_buffered, 0),
-        atomic_exchange(&up_hint_drained, 0), atomic_exchange(&up_hint_expired, 0));
+        atomic_exchange(&up_hint_drained, 0), atomic_exchange(&up_hint_expired, 0),
+        atomic_exchange(&g_surface_attempts, 0), atomic_exchange(&g_surface_sent, 0),
+        atomic_exchange(&g_surface_busy, 0));
     g_stream_stalls = g_stream_no_fault = 0;
     // A successful advice call only means the kernel accepted the request.
     // A completion can land in the following reporting window.
@@ -2819,6 +2825,8 @@ static void tex_willneed(const tex_t *t) {
         atomic_store_explicit(&g_feedback_enabled, medium_on && g_small_enabled && (!prime || strcmp(prime, "0")) &&
                               (!feedback || strcmp(feedback, "0")), memory_order_relaxed);
         atomic_store_explicit(&g_medium_enabled, medium_on, memory_order_relaxed);
+        const char *surface = getenv("DM_VK_TEX_SURFACE");
+        atomic_store_explicit(&g_surface_ahead, !surface || strcmp(surface, "0"), memory_order_relaxed);
         const char *pages = getenv("DM_VK_TEX_PAGES");
         const char *fine = getenv("DM_VK_TEX_FINE");
         int policy = (fine && *fine == '0') ? UP_PAGES_LEGACY : UP_PAGES_FINE;
@@ -3434,7 +3442,13 @@ void mtl_tex_init(const tex_t *t) {
         up_medium_ticket(&g_medium_next, frame, t->L.size, t->L.layer_size, t->d.target,
                          t->d.depth, t->d.levels, t->d.samples,
                          atomic_load_explicit(&g_reload_pressure, memory_order_relaxed));
-    if (!until && !prime && !medium) return;
+    int surface = prime_on && up_surface_range(t->L.size, t->L.layer_size, t->d.target,
+                                               t->d.depth, t->d.levels, t->d.samples) &&
+        atomic_load_explicit(&g_surface_ahead, memory_order_relaxed) &&
+        up_surface_ticket(&g_surface_next, frame,
+                          atomic_load_explicit(&g_reload_pressure, memory_order_relaxed) ||
+                          atomic_load_explicit(&g_sp_pressure, memory_order_relaxed));
+    if (!until && !prime && !medium && !surface) return;
     int feedback = medium && atomic_load_explicit(&g_feedback_enabled, memory_order_relaxed);
     int page = up_pages_for(t, frame, until);
     if (feedback && up_medium_skip(&g_medium_feedback, frame,
@@ -3453,6 +3467,12 @@ void mtl_tex_init(const tex_t *t) {
         atomic_fetch_add(&g_fine_attempts, 1);
         atomic_fetch_add(&g_ahead_attempts, 1);
         if (!up_file_advice(t, &h, 0, 0)) return;
+    } else if (surface) {
+        // No fault signal is available for the first surface in a group.
+        // Validate the complete texture but request only its first 512 KiB.
+        atomic_fetch_add(&g_surface_attempts, 1);
+        atomic_fetch_add(&g_ahead_attempts, 1);
+        if (!up_file_advice(t, &h, 0, UP_MEDIUM_UNITS)) return;
     } else if (medium) {
         // Charge misses too. Validate the full texture against a single
         // file piece. A fault window can cover up to 768 KiB instead of
@@ -3470,16 +3490,16 @@ void mtl_tex_init(const tex_t *t) {
         prep = up_prepare_file(t, &h, frame, cold, 1, until, prime);
         if (!prep) return;
     }
-    // Only buffer validated, bounded file offsets for multi-mip 2D
-    // textures during a stall or fault window. All admission tickets
-    // above are still charged. No I/O or additional locks on replay.
+    // Surface bursts can use the same two slots as fault-window mip
+    // chains. All tickets above are charged even when the queue is full.
     uint64_t stream = atomic_load_explicit(&g_stream_until, memory_order_relaxed);
-    int buffer = prime_on && t->d.target == 1 && t->d.samples <= 1 &&
+    int buffer = surface || (prime_on && t->d.target == 1 && t->d.samples <= 1 &&
         up_stream_accept(frame, stream > until ? stream : until,
                          atomic_load_explicit(&g_reload_pressure, memory_order_relaxed) ||
                          atomic_load_explicit(&g_sp_pressure, memory_order_relaxed),
-                         h.bytes, t->d.levels);
+                         h.bytes, t->d.levels));
     int result = up_hint_send(h, frame, 1, buffer);
+    if (surface && result == UP_HINT_BUSY) atomic_fetch_add(&g_surface_busy, 1);
     if (prep == UP_PREP_SMALL) up_small_result(result, 1, h.bytes);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
@@ -3489,7 +3509,8 @@ void mtl_tex_init(const tex_t *t) {
             atomic_fetch_add(&g_fine_kib, (unsigned)(h.bytes >> 10));
         }
         if (prime) atomic_fetch_add(&g_prime_sent, 1);
-        if (medium) {
+        if (surface) atomic_fetch_add(&g_surface_sent, 1);
+        else if (medium) {
             if (feedback && up_medium_queued(&g_medium_feedback, frame, t->serial))
                 atomic_fetch_add(&g_medium_expired, 1);
             atomic_fetch_add(&g_medium_sent, 1);

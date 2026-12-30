@@ -1553,10 +1553,12 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         }
         LOG("[perf] fg_cadence gap_1=%u gap_2=%u gap_3=%u gap_4plus=%u "
             "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f "
-            "preroll_trials=%u preroll_used=%u preroll_seen=%u preroll_even=%u preroll_backoff=%u",
+            "preroll_trials=%u preroll_used=%u preroll_seen=%u preroll_even=%u preroll_backoff=%u "
+            "alternating_trials=%u alternating_seen=%u alternating_even=%u",
             c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
             c->tight_late,c->trimmed,reports.reserve_ns*1e-6,
-            c->preroll_trials,c->preroll_used,c->preroll_seen,c->preroll_even,c->preroll_backoff);
+            c->preroll_trials,c->preroll_used,c->preroll_seen,c->preroll_even,c->preroll_backoff,
+            c->alternating_trials,c->alternating_seen,c->alternating_even);
         LOG("[perf] fg_phase enabled=%d gap_13=%u gap_22=%u gap_31=%u other=%u "
             "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
             "blocked=%u adjusted_seen=%u adjusted_even=%u "

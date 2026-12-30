@@ -268,7 +268,7 @@ static int nq_handoff;
 static nq_node *nq_single_park;
 static uint64_t nq_single_published;
 static unsigned nq_park_reasons;
-static int nq_multi_parked, nq_multi_submit;
+static int nq_multi_parked, nq_multi_submit, nq_multi_added;
 static uint64_t nq_multi_published;
 static nq_wake_state nq_wake;
 static void nq_ready_signal(int progress) {
@@ -279,7 +279,11 @@ static void nq_ready_signal(int progress) {
 // First matching publication or newly runnable queue, under nq_mu. An
 // append behind a blocked head cannot make that queue runnable by itself.
 static void nq_multi_notify(int submit) {
-    if (nq_multi_parked && !nq_multi_published) {
+    if (!nq_multi_parked) return;
+    // Keep the first wake for attribution. A later enqueue can invalidate
+    // the saved order even when the first notification was a callback.
+    if (submit) nq_multi_added=1;
+    if (!nq_multi_published) {
         nq_multi_published = now_ns();
         nq_multi_submit = submit;
     }
@@ -437,6 +441,17 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(!s->fenced) return 0; *fence=s->fence; return 1;
 }
 #if DM_ANDROID
+// Under nq_mu, only after verifying that the saved replay order still
+// covers every nonempty queue. A plain store can satisfy a head before
+// the first latched one. Always reload its word with acquire semantics.
+static unsigned nq_watch_ready(nq_queue *const *watch, unsigned count) {
+    for (unsigned i=0; i<count; ++i) {
+        const nq_node *n=watch[i]->first->first;
+        if (!n->event || nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,
+                memory_order_acquire),n->mode,n->value)) return i;
+    }
+    return count;
+}
 // A trained multi-queue park has no runnable work. Under nq_mu, only the
 // parked worker could dequeue a head or issue another GPU writer. A progress
 // callback may still expose a plain store: check each actual word, never just
@@ -562,12 +577,13 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)s->wake_count, s->wake_count ? s->wake_ns*1e-3/s->wake_count : 0.0);
     LOG("[perf] mapped_multi frame=%llu multi_ms=%.3f multi_parks=%llu multi_heads=%llu "
         "multi_timeouts=%llu multi_relaxed=%llu multi_wakes=%llu multi_submits=%llu multi_wake_us=%.1f "
-        "multi_rechecks=%llu multi_hits=%llu",
+        "multi_rechecks=%llu multi_hits=%llu multi_direct=%llu",
         (unsigned long long)frame, s->multi_ns*ms, (unsigned long long)s->multi_parks,
         (unsigned long long)s->multi_heads, (unsigned long long)s->multi_timeouts,
         (unsigned long long)s->multi_relaxed, (unsigned long long)s->multi_wakes,
         (unsigned long long)s->multi_submits, s->multi_wakes ? s->multi_wake_ns*1e-3/s->multi_wakes : 0.0,
-        (unsigned long long)s->multi_rechecks, (unsigned long long)s->multi_hits);
+        (unsigned long long)s->multi_rechecks, (unsigned long long)s->multi_hits,
+        (unsigned long long)s->multi_direct);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -714,14 +730,17 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
             uint64_t resumed=now_ns();
             nq_replay_park(&replay.frame,reasons,resumed-parked,rc==ETIMEDOUT);
-            int recheck=nq_multi_parked && nq_can_recheck(mapped_count,known,rc==ETIMEDOUT,
+            int recheck=nq_multi_parked && !nq_multi_added && nq_can_recheck(mapped_count,known,rc==ETIMEDOUT,
                 nq_test_held,nq_multi_published,watch_issue,nq_issue);
+            int direct=nq_multi_parked && nq_can_dispatch(mapped_count,known,nq_test_held,
+                nq_multi_published,nq_multi_added,watch_issue,nq_issue);
             if(nq_multi_parked) {
                 nq_wake_stats(&replay.frame,&nq_wake);
                 nq_multi_park(&replay.frame,mapped_count,parked,resumed,rc==ETIMEDOUT,
                               nq_multi_published,nq_multi_submit);
                 nq_multi_parked=0;
                 nq_multi_published=0;
+                nq_multi_added=0;
             }
             if(nq_single_park) {
                 nq_single_park->mapped_wait_ns+=resumed-parked;
@@ -735,20 +754,20 @@ static void *nq_worker(void *unused) {
             // The only consumer is this worker. No head can be retired
             // while the worker sleeps. Attribute only unambiguous timeouts.
             expired_head = rc==ETIMEDOUT && mapped_count==1 ? mapped_head : NULL;
-            // Under nq_mu, a matching callback or a job on a previously
-            // empty queue marked the sleep published. Appends behind a
-            // blocked head leave it intact. Keep the original poll deadlines
-            // and read every word anew in replay order, including plain stores.
-            if (recheck) {
-                ++replay.frame.multi_rechecks;
-                unsigned i=0;
-                for (;i<mapped_count;++i) {
-                    q=watch[i]; j=q->first; n=j->first;
-                    if (!n->event || nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,
-                            memory_order_acquire),n->mode,n->value)) break;
+            // A matching callback preserves the saved queue order unless
+            // a previously empty queue was populated before we got the
+            // mutex back. Reuse the scan on that wake as well as timeout.
+            // Keep receipt, wait_fence, rotation and GPU barriers below.
+            if (recheck || direct) {
+                if (recheck) ++replay.frame.multi_rechecks;
+                unsigned i=nq_watch_ready(watch,mapped_count);
+                if (i==mapped_count) {
+                    if (recheck) goto repark;
+                    continue;   // unexpected wake, rebuild the full scan
                 }
-                if (i==mapped_count) goto repark;
-                ++replay.frame.multi_hits;
+                q=watch[i]; j=q->first; n=j->first;
+                if (direct) ++replay.frame.multi_direct;
+                else ++replay.frame.multi_hits;
                 break;
             }
 #else

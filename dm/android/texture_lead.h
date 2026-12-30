@@ -63,6 +63,32 @@ static inline int up_prime_ticket(_Atomic uint64_t *next, uint64_t frame,
 // per present, independent of the small-chain and bulk-array budgets.
 enum { UP_MEDIUM_MAX = 1536u << 10, UP_MEDIUM_UNITS = 4 };
 
+// A single-level surface and its short arrays can be initialized together
+// well before replay. They fall between the medium mip and bulk array
+// policies. Admit only a prefix, using the existing four-window limit.
+static inline int up_surface_range(uint64_t size, uint64_t stride, unsigned target,
+                                    unsigned layers, unsigned levels, unsigned samples) {
+    if (size <= UP_MEDIUM_MAX || size > (8u << 20) || samples > 1) return 0;
+    if (target == 1) return levels == 1 && layers <= 1;
+    return target == 4 && layers >= 2 && layers <= 16 && stride && stride <= size &&
+           stride * layers == size &&
+           (levels == 1 || (levels >= 8 && levels <= UP_MIP_LIMIT));
+}
+
+// One idle helper plus its two deferred slots can take a burst of three.
+// Refill one attempt every 15 presents. Charge even a missed lookup or a
+// busy helper. Older frames cannot reset debt and contention never spins.
+enum { UP_SURFACE_REFILL = 15, UP_SURFACE_BURST = 3 };
+static inline int up_surface_ticket(_Atomic uint64_t *next, uint64_t frame, int pressure) {
+    const unsigned debt = UP_SURFACE_REFILL * UP_SURFACE_BURST;
+    if (pressure || frame > UINT64_MAX - debt) return 0;
+    uint64_t old = atomic_load_explicit(next, memory_order_relaxed);
+    uint64_t start = old > frame ? old : frame;
+    return start <= frame + debt - UP_SURFACE_REFILL &&
+           atomic_compare_exchange_strong_explicit(next, &old, start + UP_SURFACE_REFILL,
+                                                   memory_order_relaxed, memory_order_relaxed);
+}
+
 // During the existing fault window cover the last pages of long chains
 // just over 512 KiB, plus single-level surfaces too small for prime.
 // Only full pages validated against one file piece are ever requested.

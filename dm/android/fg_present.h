@@ -98,6 +98,7 @@ typedef struct {
     unsigned timed, original_late, final_late, moved, tight_late, trimmed;
     unsigned gaps[4];
     unsigned preroll_trials, preroll_used, preroll_seen, preroll_even, preroll_backoff;
+    unsigned alternating_trials, alternating_seen, alternating_even;
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
     unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
     unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
@@ -118,7 +119,7 @@ typedef struct {
 typedef struct {
     uint64_t start, until;
     uint32_t id;
-    unsigned late, seen, even, early;
+    unsigned late, seen, even, early, bridge, alternating;
 } fg_preroll;
 typedef struct {
     fg_present_record slot[FG_RECORDS];
@@ -297,7 +298,12 @@ static inline uint64_t fg_preroll_wake(uint64_t next, uint64_t now, uint64_t per
     // most 3/8 of a display period, never more than 3 ms in total.
     uint64_t early = 3*refresh/8;
     if (early > 3000000) early = 3000000;
-    return next-now >= early+500000 ? next-early : next;
+    if (next-now >= early+500000) return next-early;
+    // Ramp continuously from zero at 2 ms to the full advance. Even at
+    // the upper edge the remaining sleep is at least 0.5 ms. The shortest
+    // eligible refresh gives early >= 2.25 ms, so the divisor is positive.
+    return next-now <= 2000000 ? next :
+           next-early*(next-now-2000000)/(early-1500000);
 }
 
 static inline void fg_preroll_stop(fg_tracker *t, uint64_t until) {
@@ -310,7 +316,9 @@ static inline int fg_preroll_allowed(const fg_tracker *t) {
 }
 
 // An observation is a previous original, a midpoint and its original.
-// Require two consecutive late 3/1 pairs before asking for earlier work.
+// A late midpoint can alternate with an even pair when GPU work is close
+// to the latch. Allow one intact 2/2 bridge between two measured misses.
+// This trial must beat the alternating baseline before it is renewed.
 // Grade only source IDs whose replay wait really was shortened. Reject
 // stale reports, starts without useful slack, or runs that remain uneven.
 static inline void fg_preroll_score(fg_tracker *t, const fg_present_record *m,
@@ -321,14 +329,21 @@ static inline void fg_preroll_score(fg_tracker *t, const fg_present_record *m,
         ++t->count.preroll_seen;
         t->count.preroll_even += even;
     }
-    if (!fg_preroll_allowed(t) || t->latest < q->until) return;
+    if (!fg_preroll_allowed(t) || t->latest < q->until) {
+        q->late=q->bridge=0;
+        return;
+    }
     if (q->start) {
         if (!m->preroll || m->target <= q->start) return;
         ++q->seen;
         q->even += even;
         q->early += first <= 1;
+        if (q->alternating) {
+            ++t->count.alternating_seen;
+            t->count.alternating_even += even;
+        }
         if (q->early >= 2 || (q->seen >= 6 && q->even <= 1) ||
-            (q->seen == 12 && q->even < 6)) {
+            (q->seen == 12 && q->even < (q->alternating ? 8u : 6u))) {
             ++t->count.preroll_backoff;
             fg_preroll_stop(t,t->latest+2000000000ull);
         } else if (q->seen == 12) {
@@ -337,13 +352,17 @@ static inline void fg_preroll_score(fg_tracker *t, const fg_present_record *m,
         }
         return;
     }
-    if (m->id != q->id+2u) q->late=0;
+    if (m->id != q->id+2u) q->late=q->bridge=0;
     q->id=m->id;
-    if (m->preroll || m->from_credit || m->original || first!=3 || second!=1 ||
-        m->actual <= m->target+p->refresh || p->target!=p->original ||
-        p->actual > p->target+p->refresh) {
-        q->late=0;
+    int clean = !m->preroll && !m->from_credit && !m->original &&
+                p->target==p->original && p->actual<=p->target+p->refresh;
+    if (clean && even && q->late && !q->bridge && m->actual<=m->target+p->refresh) {
+        q->bridge=1;
+    } else if (!clean || first!=3 || second!=1 || m->actual<=m->target+p->refresh) {
+        q->late=q->bridge=0;
     } else if (++q->late >= 2) {
+        q->alternating=q->bridge;
+        t->count.alternating_trials += q->alternating;
         q->start=t->latest;
         ++t->count.preroll_trials;
     }

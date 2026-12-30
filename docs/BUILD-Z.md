@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.6 balancing game work and display timing
+
+Build versionCode 38 with versionName and tag `1.30.6`. Test the signed upgrade over 1.30.5, the Android launcher in both languages, the host and ARM64 render tests, Vulkan output checks and diagnostic export.
+
+Use the same route, driver, resolution, anti-aliasing and tablet power mode for both runs. Let the device cool before repeating. Exclude loading, settings changes and resume windows from steady-state comparisons and inspect those transitions separately.
+
+- In `game_workers`, check stalled_senders, trial_pairs and reference_slow against wake_slow_frames and candidate_late_ms. An allowed CPU mask does not prove actual core residency.
+- In `mapped_multi`, multi_direct counts dispatches on callback wakes that reused an intact ordered scan. Compare mapped_ms separately. In `tex_stream`, surface_sent counts accepted hints. Compare slow uploads and expired hints to assess I/O.
+- With 2× interpolation at 30 FPS on 120 Hz, check alternating_trials, alternating_seen and alternating_even in `fg_cadence`. Compare the overall fraction of gap_2 intervals and final_late / samples at the same source FPS. Do not infer input latency from scanout reports.
+- `stage_pairs` matches a producer interval to a completed GPU measurement by NVN frame ID. Slow means over 37.5 ms. game_only, gpu_only and both count which estimates exceeded 33.33 ms. neither can include pacing and scheduler waits. missing counts unmatched or invalid GPU probes. Samples are counted when the delayed measurement arrives and may cross a log window. Game time excludes measured waits but can still include preemption. Counts are diagnostic, never used to gate rendering.
+
 ### 1.3.5 display-aware pacing
 
 Build versionCode 37 with tag and versionName `1.30.5`. Test the signed upgrade over 1.30.4. Run the native render tests on host and ARM64 and LauncherHomeTest in both languages.
