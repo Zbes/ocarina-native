@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,12 +74,22 @@ static int ort_err(OrtStatus *s, char *why, size_t n, const char *what) {   // 1
     why_set(why, n, "%s: %s", what, g_ort->GetErrorMessage(s)); g_ort->ReleaseStatus(s); return 0;
 }
 
+// Read from the render thread while initialization runs on the NPU worker.
+static _Atomic(const char *) g_load_status = "idle";
+const char *npu_rt_load_status(void) {
+    return atomic_load_explicit(&g_load_status, memory_order_relaxed);
+}
+
 int npu_rt_load(const char *dir, const char *ext, char *why, size_t nwhy) {
     static int state; static char said[200];   // 1 loaded, -1 failed (said why)
     if (state) { if (state < 0) why_set(why, nwhy, "%s", said); return state > 0; }
     state = -1;
+    atomic_store(&g_load_status, "loading");
     if (access("/dev/fastrpc-cdsp", R_OK | W_OK)) {   // the compute DSP's FastRPC device: an Odin 3 has none until root switches the NPU on (it is off after every restart)
-        why_set(said, sizeof said, "no NPU device (/dev/fastrpc-cdsp: %s): the NPU is off", strerror(errno)); why_set(why, nwhy, "%s", said); return 0; }
+        int err = errno;
+        atomic_store(&g_load_status, err == ENOENT ? "device_missing" :
+                     err == EACCES || err == EPERM ? "device_denied" : "device_unavailable");
+        why_set(said, sizeof said, "no NPU device (/dev/fastrpc-cdsp: %s): the NPU is off", strerror(err)); why_set(why, nwhy, "%s", said); return 0; }
     mkdir(dir, 0700);
     char p[700], q[700];
     for (size_t i = 0; i < NPU_NFILES; i++) {
@@ -86,6 +97,7 @@ int npu_rt_load(const char *dir, const char *ext, char *why, size_t nwhy) {
         if (file_size_is(p, k_npu_files[i].size)) continue;
         if (ext) { snprintf(q, sizeof q, "%s/%s", ext, k_npu_files[i].name);
             if (file_size_is(q, k_npu_files[i].size) && copy_checked(q, p, k_npu_files[i].sha)) { NLOG("[npu] %s taken from %s (its SHA-256 the pinned one)", k_npu_files[i].name, ext); continue; } }
+        atomic_store(&g_load_status, "runtime_files");
         why_set(said, sizeof said, "%s is not in %s (the launcher's NPU section downloads it)", k_npu_files[i].name, dir); why_set(why, nwhy, "%s", said); return 0;
     }
     // the DSP's loader reads the skel from the folders in ADSP_LIBRARY_PATH (FastRPC's apps_std), which front_android.c sets at the start (no setenv beside other threads)
@@ -95,14 +107,15 @@ int npu_rt_load(const char *dir, const char *ext, char *why, size_t nwhy) {
     for (int i = 0; i < NPU_NLOAD; i++) {
         snprintf(p, sizeof p, "%s/%s", dir, k_npu_files[i].name);
         h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { const char *e = dlerror(); why_set(said, sizeof said, "dlopen %s: %s", k_npu_files[i].name, e ? e : "?"); why_set(why, nwhy, "%s", said); return 0; }
+        if (!h) { atomic_store(&g_load_status, "library_load"); const char *e = dlerror(); why_set(said, sizeof said, "dlopen %s: %s", k_npu_files[i].name, e ? e : "?"); why_set(why, nwhy, "%s", said); return 0; }
     }
     const OrtApiBase *(*base)(void) = (const OrtApiBase *(*)(void))dlsym(h, "OrtGetApiBase");
     g_ort = base ? base()->GetApi(ORT_API_VERSION) : NULL;
-    if (!g_ort) { why_set(said, sizeof said, "libonnxruntime.so has no API version %d", ORT_API_VERSION); why_set(why, nwhy, "%s", said); return 0; }
-    if (!ort_err(g_ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "dm_npu", &g_env), said, sizeof said, "CreateEnv")) { why_set(why, nwhy, "%s", said); return 0; }
+    if (!g_ort) { atomic_store(&g_load_status, "ort_api"); why_set(said, sizeof said, "libonnxruntime.so has no API version %d", ORT_API_VERSION); why_set(why, nwhy, "%s", said); return 0; }
+    if (!ort_err(g_ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "dm_npu", &g_env), said, sizeof said, "CreateEnv")) { atomic_store(&g_load_status, "ort_env"); why_set(why, nwhy, "%s", said); return 0; }
     snprintf(g_dir, sizeof g_dir, "%s", dir);
     NLOG("[npu] ONNX Runtime %s and QNN's HTP backend loaded from %s", base()->GetVersionString(), dir);
+    atomic_store(&g_load_status, "ready");
     state = 1; return 1;
 }
 

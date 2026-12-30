@@ -5252,11 +5252,14 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if (tk % 150 == 0 || requested_up != last_up || requested_npu != last_npu) {
         last_up = requested_up; last_npu = requested_npu;
         LOG("[perf] upscale_activity frame=%llu requested_id=%d npu_requested=%d sgsr_dispatches=%llu compact_dispatches=%llu "
-            "npu_success=%llu npu_failure=%llu npu_no_slot=%llu npu_skipped=%llu",
+            "npu_success=%llu npu_failure=%llu npu_no_slot=%llu npu_skipped=%llu "
+            "npu_runtime=%s npu_graph_ok=%llu npu_graph_fail=%llu npu_watchdog=%d",
             (unsigned long long)tk, requested_up, requested_npu == NPU_NPU,
             (unsigned long long)g_sgsr_dispatches, (unsigned long long)g_sgsr_compact,
             (unsigned long long)atomic_load(&g_npu_success), (unsigned long long)atomic_load(&g_npu_failure),
-            (unsigned long long)atomic_load(&g_npu_whole), (unsigned long long)atomic_load(&g_npu_skipped));
+            (unsigned long long)atomic_load(&g_npu_whole), (unsigned long long)atomic_load(&g_npu_skipped),
+            npu_rt_load_status(), (unsigned long long)atomic_load(&g_npu_graph_ok),
+            (unsigned long long)atomic_load(&g_npu_graph_fail), (int)atomic_load(&g_npu_gave_up));
     }
     pres_fence_put(tk, atomic_load(&g_fence));   // the commits before this present (mtl_present_wait)
     return tk;

@@ -249,7 +249,7 @@ typedef struct { int kind, slot, read; npu_net *e; npu_size *z; uint64_t seq; ui
 #define NPU_JOBS 16
 static npu_job g_npu_q[NPU_JOBS]; static unsigned g_npu_qh, g_npu_qt;   // g_npu_mx's
 static pthread_mutex_t g_npu_mx = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_npu_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic uint64_t g_npu_success, g_npu_failure;
+static _Atomic uint64_t g_npu_success, g_npu_failure, g_npu_graph_ok, g_npu_graph_fail;
 static _Atomic uint64_t g_npu_done, g_npu_skipped, g_npu_whole;   // runs on the NPU; runs whose chunk completed unseen; dispatches run whole for want of a slot
 static void npu_nap(void) { struct timespec t = {0, 40000}; nanosleep(&t, NULL); }   // 40 us asked; Android's timer slack makes it about 100
 // The thread's polls of event a began at the job, which the replay queues when it records the dispatch: about 11.6 ms before the GPU reached the in-part in Castle Town on the
@@ -325,8 +325,9 @@ static void *npu_thread(void *arg) {
             if (!npu_rt_load(g_npu_dir, g_npu_ext, why, sizeof why)) LOG("[RED] [npu] the NPU's runtime: %s: upscaler network %s runs whole on the GPU", why, e->key);
             else if (!(ss = npu_rt_make(g_npu_dir, e->key, e->w, 4096, &e->sh, e->in_step * j.rows + e->in_extra, e->in_x * j.gx + e->in_x_extra, e->out_step * j.rows, e->out_x * j.gx, why, sizeof why)))
                 LOG("[RED] [npu] upscaler network %s, %ux%u groups: %s: it runs whole on the GPU at that size", e->key, j.gx, j.rows, why);
-            if (!ss) { atomic_store(&j.z->st, -1); dm_render_rows_busy(-1); continue; }
+            if (!ss) { atomic_fetch_add(&g_npu_graph_fail, 1); atomic_store(&j.z->st, -1); dm_render_rows_busy(-1); continue; }
             npu_selftest(e, ss, j.gx, j.rows);
+            atomic_fetch_add(&g_npu_graph_ok, 1);
             j.z->sess = ss; atomic_store(&j.z->st, 2); dm_render_rows_busy(-1);
             LOG("[npu] upscaler network %s on the NPU at %ux%u groups (its graph %d of the network's, ready %.0f ms after it was asked for)", e->key, j.gx, j.rows, (int)(j.z - e->sz) + 1, npu_ms() - t0);
             continue;
