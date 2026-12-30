@@ -41,6 +41,7 @@
 #include <mach/thread_policy.h>
 #include <assert.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 
@@ -137,10 +138,14 @@ NVN(nvnDeviceBuilderSetFlags, void, NVNdeviceBuilder *b, int f) { ((dev_builder_
 // turned the picture upside down. When the first is finalized, the next device initialized takes its place
 static dev_t_ *g_main_dev;
 static int dev_main(const NVNdevice *d) { return (const dev_t_ *)d == g_main_dev; }
+// The tiling mode is process-wide. A second device must not write it
+// while an existing replay or background texture worker is decoding.
+static pthread_once_t nvn_gob_once = PTHREAD_ONCE_INIT;
+static void nvn_gob_init(void) { nvn_gob_switch2 = dm_sdk_ounce(); }
 NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
     dev_t_ *o = (dev_t_ *)d; memset(o, 0, sizeof *o);
     o->magic = MAGIC('D', 'E', 'V', 0); o->flags = ((const dev_builder_t *)b)->flags;
-    nvn_gob_switch2 = dm_sdk_ounce();   // the Switch 2's order inside a GOB, for the textures the game tiled itself (nvn_deswizzle.h)
+    pthread_once(&nvn_gob_once, nvn_gob_init);
     o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
     if (!g_main_dev) { g_main_dev = o; mtl_set_origin_lower_left(1); mtl_set_depth_zero(0); }   // NVN's default depth mode: near = -w (GL)
     else LOG("[nvn] DeviceInitialize %p: a second device (the first, %p, is live): its window origin and depth mode stay its own", (void *)d, (void *)g_main_dev);

@@ -44,7 +44,7 @@ typedef struct {
     size_t spent;
     unsigned offers;
     char dir[UP_HISTORY_PATH];
-    up_history history;
+    up_shape_history history;
     up_async_stats stats;
     up_async_slot slots[UA_N];
 } up_async;
@@ -102,7 +102,7 @@ static void *ua_run(void *arg) {
 #ifdef __ANDROID__
     (void)setpriority(PRIO_PROCESS,0,6);
 #endif
-    up_history snapshot;
+    up_shape_history snapshot;
     int loaded = up_history_load(&snapshot,a->dir,a->id);
     pthread_mutex_lock(&a->mu);
     a->history = snapshot;
