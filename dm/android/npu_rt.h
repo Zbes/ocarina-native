@@ -6,6 +6,8 @@
 typedef struct npu_sess npu_sess;
 // The runtime the player downloaded (the launcher's NPU section) in dir, loaded once: 1 when ONNX Runtime and QNN's HTP backend are loaded and the NPU's device is there;
 // 0 with why filled. ext: a folder whose copies of the files (checked against their pinned SHA-256) are taken into dir first (a tester's adb push), or NULL
+// Fixed, export-safe status for the renderer. Never includes file paths.
+const char *npu_rt_load_status(void);
 int npu_rt_load(const char *dir, const char *ext, char *why, size_t nwhy);
 // The network's shape (its <key>.npu.json, spv_npu_split.py): stages (3 or 6) of two-branch 16x16 matrix products, the patches' stride in pixels, each patch's output
 // block (block x block), and whether the block holds the last stage's result transposed (output row = its column: the 3-stage network's)
