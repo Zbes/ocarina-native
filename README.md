@@ -1,8 +1,8 @@
-# Ocarina Android · 1.5.1
+# Ocarina Android · 1.5.2
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.5.1/ocarina-native-z-1.5.1.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.5.1) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.5.2/ocarina-native-z-1.5.2.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.5.2) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.5(1.50)에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.5.1에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -12,7 +12,7 @@
 
 **Y700 4세대 권장 시작 설정**은 퀄컴 시스템 드라이버, 720p, 그림자 낮음, Snapdragon GSR, 30 FPS 제한입니다. 먼저 프레임 생성을 끈 상태로 확인하세요. 120Hz에서는 실험 기능인 2배 프레임 생성과 원본 30 FPS 우선 모드를 함께 시도할 수 있습니다.
 
-1.5까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.5.1의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.5.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.5.2의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -22,6 +22,16 @@
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
 
+## 1.5.2 변경 사항
+
+- 작은 텍스처도 처음 사용할 때 파일에서 미리 읽도록 범위를 넓혔습니다. 메모리가 부족하거나 RAM 절약 모드이면 추가 읽기를 중단합니다.
+- 같은 파일 매핑에서 바로 이어진 읽기 요청을 최대 8개씩 묶습니다. 한 번에 읽는 크기는 최대 128 KiB입니다.
+- 게임 스레드가 신호를 기다릴 때 관련된 대기열만 검색합니다. 긴 멈춤이 발생하면 신호를 보낸 시점과 실제로 스레드가 깨어난 시점을 구분해 기록합니다.
+- 630p와 720p를 1080p로 키우는 GSR 1 공유 메모리 경로에서 8×8 블록당 녹색 채널을 읽는 명령을 36회에서 25회로 줄였습니다. 내부 해상도와 필터는 유지합니다.
+- 프레임 생성 시 중간 프레임의 표시 시점을 이미 넘겼다면 조건에 따라 원본 프레임을 먼저 표시합니다.
+
+**NPU 확인 방법**  업스케일러에서 **게임 기본**을 선택한 뒤 NPU를 켜세요. Snapdragon GSR 1을 쓰는 동안에는 게임의 신경망 연산을 건너뜁니다. 내보낸 로그의 `upscale_activity`에서 `npu_success`가 늘어야 NPU 연산이 성공한 것입니다. 이 수치는 화면에 표시된 프레임 수와 다릅니다.
+
 ## 1.5.1 변경 사항
 
 새 지역에서 큰 이미지와 텍스처가 한꺼번에 필요할 때 생기는 멈춤을 줄이기 위한 변경입니다. 기존 해상도, GSR 선명도, 그림자와 프레임 제한 설정은 유지됩니다.
@@ -30,7 +40,7 @@
 - 메모리 여유가 있는 고용량 기기에서 GPU가 사용을 끝낸 대형 이미지 메모리 한 개를 보관해 크기와 종류가 맞을 때 재사용합니다. RAM 절약 모드나 메모리 압박 시에는 이 보관 기능을 끕니다.
 - 큰 텍스처의 복사를 기존 작업 스레드에 나누고, 파일에 연결된 배열 텍스처의 다음 구간을 미리 읽습니다. 화면에 필요한 데이터는 그리기 전에 모두 준비합니다.
 
-**업데이트** 1.5(1.50)에서 앱을 삭제하지 않고 업데이트하세요. 이번 버전은 런처, Android 앱 정보와 GitHub 태그가 모두 **1.5.1**입니다.
+**업데이트** 1.5(1.50)에서 앱을 삭제하지 않고 업데이트하세요. 1.5.1부터 런처, Android 앱 정보와 GitHub 태그가 같은 버전을 표시합니다.
 
 ## 1.5 변경 사항
 
@@ -466,9 +476,11 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.5.1](https://github.com/Zbes/ocarina-native/releases/download/1.5.1/ocarina-native-z-1.5.1.apk). Install over versions 0.1 through 1.5 (1.50) without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.5.2](https://github.com/Zbes/ocarina-native/releases/download/1.5.2/ocarina-native-z-1.5.2.apk). Install over versions 0.1 through 1.5.1 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-Builds through 1.5 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.5.1 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+Builds through 1.5.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.5.2 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+
+Version **1.5.2** adds bounded read-ahead for small textures, merges adjacent file reads, shortens the search for waiting game threads and prioritizes the real frame when a generated midpoint is overdue. The tiled GSR 1 shader loads a smaller green-channel patch at 630p and 720p with 1080p output. To test NPU inference, select the game's own upscaler and enable NPU. Check for an increasing `npu_success` count in `upscale_activity`.
 
 Version **1.5.1** prepares eligible 2D images at first use without waiting for a previous encounter. When there is enough free RAM, the renderer can retain one compatible large allocation after the GPU finishes with it. RAM saver disables this reserve. The renderer spreads large uploads across its existing workers and can read file-backed data ahead of demand. These changes preserve image quality and resolution. No game files are included.
 

@@ -538,6 +538,88 @@ static void check_large(void) {
     puts("PASS: cold 90-layer mip prefix, 8-layer split surface, 200-layer full reuse, RAM tiers and cancellation");
 }
 
+// Hold back worker creation until all neighbours are queued. Exercise the
+// actual reader under its normal mutex, with no dependency on thread timing.
+static void check_tiny(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    nvn_texdesc d=desc;
+    d.width=d.height=128;
+    d.levels=8;
+    size_t n=16384;
+    uint64_t lo=prefix, hi=prefix+layout.size;
+    assert(layout.size>=16*n && ua_tiny_shape(&d,n) && !ua_shape(&d,n));
+    assert(ua_tiny_shape(&desc,1u<<20));
+    d.width=769;
+    assert(!ua_tiny_shape(&d,n));
+    d.width=128;
+    assert(!scene_small_budget(5000,1,1) && !scene_small_budget(5000,0,0));
+    assert(!scene_small_budget(2047,1,0) && scene_small_budget(2500,1,0)==(2u<<20));
+    assert(set_headroom(&a,1,2500));
+    assert(!up_async_tiny(&a,&d,1,1,fd,lo,hi,lo,n));
+    a.stats.stream_on=1;
+    assert(!up_async_tiny(&a,&d,1,1,-1,lo,hi,lo,n));
+    assert(!up_async_tiny(&a,&d,1,1,fd,lo,hi,lo-1,n));
+    assert(!up_async_tiny(&a,&d,1,1,fd,lo,hi,hi-n+1,n));
+    assert(!up_async_tiny(&a,&d,1,1,fd,lo,UINT64_MAX,lo,n));
+    pthread_mutex_lock(&a.mu);
+    assert(!up_async_tiny(&a,&d,1,1,fd,lo,hi,lo,n));
+    pthread_mutex_unlock(&a.mu);
+    for (int i=3;i>=1;--i)
+        assert(up_async_tiny(&a,&d,i,1,fd,lo,lo+3*n,lo+(i-1)*n,n));
+    assert(!up_async_tiny(&a,&d,2,1,fd,lo,lo+3*n,lo+n,n));
+    // Next offset but a distinct mapping. A further job uses a different
+    // descriptor even though it names the same bytes in the test file.
+    int other=dup(fd);
+    assert(other>=0);
+    assert(up_async_tiny(&a,&d,4,1,fd,lo+3*n,hi,lo+3*n,n));
+    assert(up_async_tiny(&a,&d,5,1,other,lo+3*n,hi,lo+4*n,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a));
+    assert(a.stats.tiny_done==3 && a.stats.tiny_joined==2 && a.stats.tiny_kib==48);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==4);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==5 && !ua_read_tiny(&a));
+    pthread_mutex_unlock(&a.mu);
+    assert(!close(other));
+    assert(!up_async_take(&a,&d,n,1,2,source,buffer,total));
+    assert(a.stats.tiny_matched==1 && a.stats.tiny_before_kib==16 && !a.stats.reused);
+    // Partial completion, cancellation between chunks and a short file.
+    assert(up_async_tiny(&a,&d,6,2,fd,lo,hi,lo,9*n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==5 && a.stats.tiny_kib==208);
+    pthread_mutex_unlock(&a.mu);
+    assert(up_async_cancel(&a,6) && a.stats.tiny_cancel==1);
+    assert(up_async_tiny(&a,&d,7,2,fd,lo,hi+n,hi-n/2,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && a.stats.tiny_kib==216);
+    assert(ua_read_tiny(&a) && a.stats.tiny_errors==1 && !ua_read_tiny(&a));
+    pthread_mutex_unlock(&a.mu);
+    assert(up_async_tiny(&a,&d,8,2,fd,lo,hi,lo,n));
+    assert(set_headroom(&a,3,1900) && a.stats.tiny_cancel==2);
+    assert(!up_async_tiny(&a,&d,9,3,fd,lo,hi,lo,n));
+    assert(set_headroom(&a,31,2048));
+    assert(up_async_tiny(&a,&desc,10,31,fd,lo,lo+(1u<<20),lo,1u<<20));
+    assert(!up_async_tiny(&a,&d,11,31,fd,lo,hi,lo,n));
+    assert(set_headroom(&a,31+SCENE_RECENT+1,2048));
+    pthread_mutex_lock(&a.mu);
+    assert(!ua_read_tiny(&a) && a.stats.tiny_cancel==3);
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+
+    up_async live=UP_ASYNC_INIT;
+    assert(!setenv("DM_VK_SCENE_PREP","1",1));
+    assert(up_async_start(&live,NULL,0));
+    WAIT_FOR(up_async_read(&live).stream_on);
+    WAIT_FOR(set_headroom(&live,2,2500));
+    WAIT_FOR(up_async_tiny(&live,&d,12,2,fd,lo,hi,lo,n));
+    WAIT_FOR(up_async_read(&live).tiny_done==1);
+    up_async_pressure(&live,1);
+    assert(!up_async_tiny(&live,&d,13,3,fd,lo,hi,lo,n));
+    up_async_stop(&live);
+    assert(!unsetenv("DM_VK_SCENE_PREP"));
+    puts("PASS: small source reader, mapping boundaries, coalescing, cancellation, pressure and EOF");
+}
 int main(void) {
     assert(!unsetenv("DM_VK_SCENE_PREP"));
     char dir[]="/tmp/ocarina-history-XXXXXX", cache[128], path[UP_HISTORY_PATH];
@@ -546,6 +628,7 @@ int main(void) {
     uint64_t id=up_history_id("synthetic","test");
     nvn_gob_switch2=1;
     int fd=make_file(9,16384);
+    check_tiny(fd);
     up_async *a=&first;
     assert(up_async_start(a,dir,id));
     WAIT_FOR(up_async_read(a).ready);

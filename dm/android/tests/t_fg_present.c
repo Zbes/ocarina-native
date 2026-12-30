@@ -819,7 +819,72 @@ static void check_refresh_train(void) {
     puts("PASS: four-slot learning across 90/120/144/165 Hz with uneven-ratio rejection");
 }
 
+static void check_late_sources(void) {
+    const uint64_t r=8333333, mid=1000000000, real=mid+2*r;
+    fg_tracker t={.latest=mid-r,.source_refresh=r,.source_cap=30};
+    fg_grid g={.refresh=r,.last_real=mid-2*r};
+    // Recover only after the earliest possible midpoint would have
+    // crossed the original's nominal slot. A solo clears the old grid.
+    uint64_t edge=real-r/2;
+    assert(!fg_late_seed(&t,&g,mid-r,mid,r,2*r));
+    assert(!fg_late_seed(&t,&g,edge,mid,r,2*r));
+    assert(fg_late_seed(&t,&g,edge+1,mid,r,2*r));
+    assert(!fg_late_seed(&t,&g,mid+4*r+1,mid,r,2*r));
+    assert(!fg_late_seed(&t,&g,edge+1,0,r,2*r));
+    assert(!fg_late_seed(&t,&g,edge+1,mid,r,3*r));
+    g=(fg_grid){0};
+    assert(!fg_late_seed(&t,&g,edge+1,mid,r,2*r));
+    assert(t.count.late_seed==1);
+    assert(fg_grid_mid(&g,mid+4*r,mid+3*r,r,2*r,30)==mid+4*r);
+
+    // An already accepted midpoint still gets its original. No added
+    // host half-step, no accelerated overdue decision, no timing debt.
+    uint64_t queued=real+r/4;
+    fg_slot slot=fg_plan(queued,mid,2*r), old=slot;
+    assert(slot.acquire==queued+2*r);
+    assert(fg_late_acquire(&t,&slot,queued,mid,r,2*r)==real);
+    assert(slot.acquire==queued && slot.target==old.target);
+    assert(!fg_overdue(slot,queued+2*r-1,2*r,1));
+    assert(!fg_overdue(slot,queued+4*r-1,2*r,0));
+    assert(fg_grid_real(&g,real,queued)==real+r);
+    assert(fg_grid_mid(&g,mid+4*r,mid+3*r,r,2*r,30)==mid+4*r);
+    slot=fg_plan(real-1,mid,2*r);
+    assert(!fg_late_acquire(&t,&slot,real-1,mid,r,2*r));
+    assert(!fg_late_acquire(&t,&old,queued,0,r,2*r));
+    assert(t.count.submit_late==1);
+
+    // Wake jitter near the latch can retain the existing real slot
+    // only if a completed midpoint still has its own display opportunity.
+    uint64_t wake=real-r/4;
+    assert(fg_grid_real(&g,real,wake)==real+r);
+    assert(fg_keep_real(&t,&g,real,wake,mid)==real && g.last_real==real);
+    assert(fg_keep_real(&t,&g,real,wake+1,mid)==real+r);
+    assert(fg_keep_real(&t,&g,real,wake,mid+1)==real+r);
+    assert(fg_keep_real(&t,&g,real,wake,0)==real+r);
+    assert(fg_keep_real(&t,&g,real,edge,mid)==real);
+    assert(t.count.slot_kept==1);
+
+    // Stale, untrusted or replaced clocks must use the old policy.
+    for (int i=0;i<8;i++) {
+        fg_tracker u=t;
+        if (i==0) u.guarded=1;
+        if (i==1) u.suspect=1;
+        if (i==2) u.latest=0;
+        if (i==3) u.latest=queued+1;
+        if (i==4) u.latest=mid-16*r;
+        if (i==5) u.source_cap=0;
+        if (i==6) u.source_cap=40;
+        if (i==7) u.source_refresh=11111111;
+        g=(fg_grid){.refresh=r,.last_real=mid-2*r};
+        slot=old;
+        assert(!fg_late_seed(&u,&g,edge+1,mid,r,2*r));
+        assert(!fg_late_acquire(&u,&slot,queued,mid,r,2*r) && slot.acquire==old.acquire);
+        assert(fg_keep_real(&u,&g,real,wake,mid)==real+r);
+    }
+}
+
 int main(void) {
+    check_late_sources();
     check_refresh_modes();
     check_refresh_train();
     check_preroll();

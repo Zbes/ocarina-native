@@ -92,6 +92,7 @@ typedef struct {
     unsigned zero, same, older, unknown, expired, partial, rebased, adjusted;
     unsigned missed[FG_KINDS], deferred, mid_pending, mid_returned, relocks, stale;
     unsigned samples, late_ready, tight_pairs, spaced, capped;
+    unsigned late_seed, submit_late, slot_kept;
     uint64_t delay_ns;
     unsigned margin_n, shaved, shifted;
     uint64_t wake_ns, prep_ns;
@@ -139,6 +140,61 @@ typedef struct {
     uint64_t mid_start, ready_cost, ready_at;
     fg_trial trial;
 } fg_tracker;
+
+// All three recovery decisions require a recent display report and the
+// same four-refresh clock. A reset, mode change, or missing midpoint
+// feedback leaves the regular delivery guard in control.
+static inline int fg_recovery_live(const fg_tracker *t, uint64_t now, uint64_t r) {
+    uint64_t was = t->source_refresh;
+    return fg_four_period(r) && fg_source_slots(t->source_cap,r) == 4 &&
+           (was > r ? was-r : r-was) <= r/64 &&
+           t->latest && t->latest <= now && now-t->latest <= 16*r &&
+           !t->guarded && !t->suspect;
+}
+
+// A midpoint which would first become eligible *after* its original's
+// nominal slot buys no useful lead. Capture this source as a fresh seed
+// and present it directly. A solo clears the grid, so even a run of late
+// sources cannot suppress generation on consecutive pairs here.
+static inline int fg_late_seed(fg_tracker *t, const fg_grid *g, uint64_t now,
+                               uint64_t at, uint64_t r, uint64_t half) {
+    if (!at || now <= at || !g->last_real || g->last_real > now ||
+        !fg_four_sample(r,half) || now-at <= 2*r-r/2 || now-at > 4*r ||
+        !fg_recovery_live(t,now,r) || g->refresh+r/64 < r || g->refresh > r+r/64)
+        return 0;
+    ++t->count.late_seed;
+    return 1;
+}
+
+// A stalled submit can outlive BOTH scheduled images. fg_plan then
+// falls back to a host wait of another half-step. Let the normal fence
+// and fg_grid_real choose the next reachable slot immediately. Keep the
+// fallback slot.target for fg_overdue so this never shortens the window
+// in which the pending original can still be acquired.
+static inline uint64_t fg_late_acquire(fg_tracker *t, fg_slot *slot, uint64_t now,
+                                       uint64_t mid, uint64_t r, uint64_t half) {
+    if (!mid || now <= mid || slot->acquire <= now || !fg_recovery_live(t,now,r) ||
+        half != 2*r || now-mid < half || now-mid > 4*r) return 0;
+    slot->acquire = now;
+    ++t->count.submit_late;
+    return mid+half;
+}
+
+// The original normally reserves half a refresh before its target
+// (itself half a refresh before scanout). If the midpoint fence was
+// already signalled by its target, tolerate up to a quarter refresh of
+// wake/record jitter. Never take time from a late midpoint or a retry.
+static inline uint64_t fg_keep_real(fg_tracker *t, fg_grid *g, uint64_t at,
+                                    uint64_t now, uint64_t done) {
+    uint64_t r = g->refresh;
+    if (done && done <= now && at > now && at-done >= 2*r &&
+        at-now >= r/4 && at-now < r/2 && fg_recovery_live(t,now,r)) {
+        ++t->count.slot_kept;
+        g->last_real = at;
+        return at;
+    }
+    return fg_grid_real(g,at,now);
+}
 
 // A single seven-slot target (58 ms at 120 Hz), or a source arriving
 // just past the 62 ms cutoff, normally loses three consecutive pairs.

@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.5.2 texture reads, waits and 720p presentation
+
+Use versionCode 45 and versionName/tag 1.5.2. Verify clean install and update from 1.5.1 (44), including launcher discovery, signature continuity and save retention. Run the host sanitizer and ARM64 suites, texture worker tests and both tiled and plain Vulkan comparisons. Include the exact 3/4 boundary and a ratio just above it.
+
+On device, use the same save, route, driver, display rate, power mode, shadow setting and frame cap. Repeat 720p with frame generation off and on. Separate cold loads from repeat runs. Compare source intervals over 50 and 100 ms, worst frame and generated cadence. Inspect `tex_small_read` completions, joins and demand matches, `caller_wait` at hitches, `fg_delivery` and changes in cumulative `upscale_activity` counters. SGSR dispatches record commands, and NPU successes count successful runtime returns before watchdog expiry. Neither measures displayed frames or power. Compare the game's upscaler with NPU disabled and enabled separately from GSR 1.
+
 ### 1.5.1 first scene and streaming checks
 
 Use versionCode 44, versionName and tag 1.5.1. Check the signed package over versionCode 43 (1.50), as a clean install, and with the previous launcher's public update parser.

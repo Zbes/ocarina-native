@@ -1345,6 +1345,10 @@ static void fg_display_change(uint64_t now) {
     reports=(fg_tracker){0};
     scan=(struct display_samples){.since=now};
 }
+static int fg_recovery_enabled(void) {
+    return g_fg_adaptive && g_fg_recover && g_display_grid &&
+           vkb()->has_display_timing && vs_lead_fixed()==0 && !atomic_load(&g_vs_lead);
+}
 static int fg_begin(vkb_frame *fr) {
     if (!(atomic_load(&g_fg_active)&1u) || atomic_load(&g_bg)) return 0;
     uint32_t w=(uint32_t)fr->crop[2], h=(uint32_t)fr->crop[3];
@@ -1402,6 +1406,11 @@ static int fg_begin(vkb_frame *fr) {
             w,h,(int)fr->fmt,fg.compact ? 4 : 8,fr->w,fr->h,fr->crop[0],fr->crop[1],fr->flip);
     }
     fg_state.candidate_w=fg_state.candidate_h=0;
+    // The normal seed path still copies this image and draws the real
+    // source. Do not interpolate across a missed display opportunity.
+    if (fg.valid && fg_recovery_enabled() &&
+        fg_late_seed(&reports,&fg_state.grid,now,fr->show_at,refresh,fg_state.half))
+        fg.valid=0;
     if (!fg_record(fr->img,fr->w,fr->h,fr->crop,fr->flip)) return 0;
     fr->w=w; fr->h=h;
     return 1;
@@ -1429,6 +1438,8 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     fr.img=fg.history[fg.index].img;
     fg_state.slot=fg_plan(now, vkb()->has_display_timing ? fr.show_at : 0, half);
     int timed=fg_state.slot.acquire==now;
+    uint64_t expired=!timed && fg_recovery_enabled() ?
+        fg_late_acquire(&reports,&fg_state.slot,now,fr.show_at,fg_state.grid.refresh,half) : 0;
     if (g_fg_guard && fg_state.grid.refresh && timed)
         fg_state.slot.acquire=fg_guard_acquire(&reports,now,fr.show_at,fg_state.grid.refresh);
     // An explicit presentation lead uses shifted targets. Leave it to
@@ -1437,7 +1448,7 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
                          !atomic_load(&g_vs_lead) ? fr.show_at : 0;
     fg_state.mid_done=0;
     reports.wake_at=0;
-    fr.show_at=timed ? fg_state.slot.target : 0;
+    fr.show_at=timed ? fg_state.slot.target : expired;
     fg_state.real=fr;
     fg_state.refused=0;
     fg_state.prompt=1;
@@ -1531,9 +1542,11 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             c->seen[FG_MID],c->seen[FG_REAL],c->seen[FG_SOLO],
             c->late[FG_MID],c->late[FG_REAL],c->late[FG_SOLO],
             c->zero,c->same,c->older,c->unknown,c->expired,c->partial,c->rebased,c->adjusted);
-        LOG("[perf] fg_delivery guarded=%u deferred=%u mid_pending=%u mid_expired=%u real_expired=%u solo_expired=%u relocks=%u stale_reports=%u mid_returned=%u",
+        LOG("[perf] fg_delivery guarded=%u deferred=%u mid_pending=%u mid_expired=%u real_expired=%u solo_expired=%u relocks=%u stale_reports=%u mid_returned=%u "
+            "late_seed=%u submit_late=%u slot_kept=%u",
             (unsigned)(g_fg_guard && reports.guarded),c->deferred,c->mid_pending,c->missed[FG_MID],
-            c->missed[FG_REAL],c->missed[FG_SOLO],c->relocks,c->stale,c->mid_returned);
+            c->missed[FG_REAL],c->missed[FG_SOLO],c->relocks,c->stale,c->mid_returned,
+            c->late_seed,c->submit_late,c->slot_kept);
         LOG("[perf] fg_spacing samples=%u late_ready=%u tight_pairs=%u spaced=%u capped=%u delay_ms=%.3f",
             c->samples,c->late_ready,c->tight_pairs,c->spaced,c->capped,
             c->spaced ? c->delay_ns*1e-6/c->spaced : 0.0);
@@ -1773,7 +1786,9 @@ static int frame_draw(void) {
     } else if (extra && g_display_grid && vkb()->has_display_timing) {
         uint64_t requested=fr.show_at;
         uint64_t prepared=mono_ns();
-        fr.show_at=fg_grid_real(&fg_state.grid,requested,prepared);
+        fr.show_at=!fg_state.refused && fg_recovery_enabled() ?
+            fg_keep_real(&reports,&fg_state.grid,requested,prepared,fg_state.mid_done) :
+            fg_grid_real(&fg_state.grid,requested,prepared);
         display_target=fr.show_at;
         // A refused swap image is a retry, not a late looper wake.
         if (reports.wake_at && !fg_state.refused)

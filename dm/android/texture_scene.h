@@ -98,6 +98,12 @@ static inline size_t scene_file_span(uint64_t remaining, size_t want, size_t byt
 static inline int scene_high_end(int saver, uint64_t physical) {
     return !saver && physical>=(UINT64_C(14)<<30);
 }
+// Warm small surfaces even below the decode-slot minimum. Abandoned
+// reads stay charged until the budget resets after 30 presents.
+static inline size_t scene_small_budget(uint64_t available, int high_end, unsigned saver) {
+    if (!high_end || saver || available<2048) return 0;
+    return (size_t)(available>=3072 ? 4 : available>=2304 ? 2 : 1)<<20;
+}
 // Soft page-cache reads are separate from the fixed decoded slots. Keep
 // the first part of an array hot even when there is no room to decode a
 // whole layer. Charge the entire requested range, even if replay arrives

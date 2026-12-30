@@ -2805,6 +2805,10 @@ static void upload_stat(void) {
         LOG("[perf] tex_source jobs=%u completed=%u cancelled=%u errors=%u read_kib=%u reserve_queued=%u matched=%u before_kib=%u",
             ua.read_jobs,ua.read_done,ua.read_cancel,ua.read_errors,ua.read_kib,ua.reserved_prefix,
             ua.read_matched,ua.read_before_kib);
+    if (ua.stream_on)
+        LOG("[perf] tex_small_read queued=%u completed=%u calls=%u joined=%u read_kib=%u matched=%u before_kib=%u cancelled=%u skipped=%u errors=%u",
+            ua.tiny_queued,ua.tiny_done,ua.tiny_reads,ua.tiny_joined,ua.tiny_kib,ua.tiny_matched,
+            ua.tiny_before_kib,ua.tiny_cancel,ua.tiny_skipped,ua.tiny_errors);
     if (atomic_load(&g_image_ahead.active) && !pthread_mutex_trylock(&g_image_ahead.mu)) {
         ia_stats st=g_image_ahead.stats;
         uint64_t limit=atomic_load(&g_image_ahead.limit), held=g_image_ahead.reserved;
@@ -4246,7 +4250,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         return -1;
     }
     int fd=-1, found=0;
-    uint64_t off=0, remaining=0;
+    uint64_t off=0, remaining=0, piece=0;
     size_t span=0;
     if (g_fb_fd>=0 && g_fb) for (uint32_t i=0;i<g_fb_n;i++) {
         if (r->addr<g_fb[i].lo || r->addr>=g_fb[i].hi) continue;
@@ -4256,6 +4260,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         uint64_t delta=r->addr-g_fb[i].lo;
         if (delta>UINT64_MAX-g_fb[i].off) break;
         off=g_fb[i].off+delta;
+        piece=g_fb[i].off;
         remaining=g_fb[i].hi-r->addr;
         fd=g_fb_fd;
         break;
@@ -4273,6 +4278,8 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
     if (large) up_async_lead(&g_async,r->serial,frame,fd,off,r->bytes,remaining);
+    else if (!ok && remaining<=INT64_MAX && off<=INT64_MAX-remaining)
+        return up_async_tiny(&g_async,&r->desc,r->serial,frame,fd,piece,off+remaining,off,r->bytes);
     if (large && ok) {
         atomic_fetch_add(&g_early.accepted,1);
         if (r->file_only) atomic_fetch_add(&g_early.file_queued,1);
@@ -4334,7 +4341,8 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
         if (large) atomic_fetch_add(&g_early.flags,1);
         return 0;
     }
-    if (!ua_shape(&t->d,t->L.size)) {
+    if (!ua_shape(&t->d,t->L.size) && !(g_async.stats.stream_on && !g_async.saver &&
+          ua_tiny_shape(&t->d,t->L.size))) {
         if (large) atomic_fetch_add(&g_early.shape,1);
         return 0;
     }
@@ -5236,6 +5244,20 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     // DM_HITCH_DUMP (hle_thread.c) times stalls from this; only nvn_mtl.m's present set it, so on Android the dump never fired
     extern _Atomic uint64_t dm_present_ns; atomic_store(&dm_present_ns, now_ns());
     uint64_t tk = atomic_fetch_add(&g_presents, 1) + 1;
+    // Cumulative activity, independent of what the settings menu requests.
+    // NPU returns are counted after the watchdog check, not as displayed frames.
+    static int last_up = -2, last_npu = -2;
+    int requested_up = atomic_load_explicit(&g_up_mode, memory_order_relaxed);
+    int requested_npu = atomic_load_explicit(&g_npu_m, memory_order_relaxed);
+    if (tk % 150 == 0 || requested_up != last_up || requested_npu != last_npu) {
+        last_up = requested_up; last_npu = requested_npu;
+        LOG("[perf] upscale_activity frame=%llu requested_id=%d npu_requested=%d sgsr_dispatches=%llu compact_dispatches=%llu "
+            "npu_success=%llu npu_failure=%llu npu_no_slot=%llu npu_skipped=%llu",
+            (unsigned long long)tk, requested_up, requested_npu == NPU_NPU,
+            (unsigned long long)g_sgsr_dispatches, (unsigned long long)g_sgsr_compact,
+            (unsigned long long)atomic_load(&g_npu_success), (unsigned long long)atomic_load(&g_npu_failure),
+            (unsigned long long)atomic_load(&g_npu_whole), (unsigned long long)atomic_load(&g_npu_skipped));
+    }
     pres_fence_put(tk, atomic_load(&g_fence));   // the commits before this present (mtl_present_wait)
     return tk;
 }

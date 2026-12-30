@@ -65,6 +65,8 @@ typedef struct thr {
     int wkind, woke; uint64_t waddr, wkey; uint32_t wtag; int64_t wres;
 #if defined(__ANDROID__)
     int track_address; // Only while the main thread blocks, protected by G.
+    int track_present;
+    uint64_t present_signal, present_sender; // Protected by G until block returns.
 #endif
     _Atomic int sleeping;      // inside SleepThread's timed sleep (not runnable; used by dm_yield_to_core_peers)
     int yield_pending;         // this caller woke a higher-priority thread pinned to its core: hand off before returning to guest code
@@ -121,7 +123,8 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
-static thr_t *g_wait;          // Lock, condition, synchronization and unbinned address waits
+static thr_t *g_wait;          // Lock, condition and unbinned address waits
+static thr_t *g_sync_wait;     // WaitSynchronization only, also protected by G
 
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
@@ -204,6 +207,13 @@ void dm_thread_service_request(void) {
     pthread_mutex_unlock(&G);
     if (back) { struct timespec ts = {0, SERVICE_ROUND_TRIP_NS}; nanosleep(&ts, 0); }
 }
+#if defined(__ANDROID__)
+#include "game_clock.h"
+#include "present_wait.h"
+static __thread pw_stats *t_present_wait;
+void dm_guest_track_waits(pw_stats *out) { t_present_wait = out; }
+#endif
+
 // A native HLE condition wait is a guest blocking boundary, like a kernel wait.
 // Called with the HLE's condition mutex held: the waiter cannot miss a signal
 // between publishing its blocked state and pthread_cond_wait releasing that
@@ -212,6 +222,12 @@ void dm_thread_native_wait(int entering) {
     thr_t *t = pthread_getspecific(g_keythr);
     if (!t) return;
     pthread_mutex_lock(&G);
+#if defined(__ANDROID__)
+    if (entering && !t->native_wait && pw_active(t_present_wait))
+        t_present_wait->native_start = gc_time_ns(CLOCK_MONOTONIC);
+    if (!entering && t->native_wait == 1 && t_present_wait && t_present_wait->native_start)
+        pw_native_end(t_present_wait, gc_time_ns(CLOCK_MONOTONIC));
+#endif
     if (entering) { t->native_wait++; hand_leave(t); gave_core(t, 0); }
     else { if (!t->native_wait) die("unbalanced native HLE wait"); t->native_wait--; }
     pthread_mutex_unlock(&G);
@@ -253,11 +269,13 @@ void dm_host_lock(pthread_mutex_t *m) {
 
 // ---------- Wait primitives (called holding G) ----------
 #include "address_pick.h"
+#include "sync_wait.h"
 static thr_t *g_addr_wait[ADDRESS_BINS];
 static int g_address_bins;    // Fixed before guest code starts.
 // An address waiter never changes kind before unlink. Condition waiters
 // can turn into lock waiters and always share the original chain.
 static inline thr_t **wait_head(int kind, uint64_t addr) {
+    if (kind == 4) return &g_sync_wait;
     return kind == 3 && g_address_bins ? &g_addr_wait[address_bin(addr)] : &g_wait;
 }
 static void wait_unlink(thr_t *t) {
@@ -339,7 +357,6 @@ static void wake_defer(thr_t *t) {   // holding G (released while it waits)
     }
 }
 #if defined(__ANDROID__)
-#include "game_clock.h"
 static gc_source g_guest_clock;
 static __thread int g_clock_owner;
 int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
@@ -347,9 +364,11 @@ int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
 static int g_address_pick;
 static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
 #if defined(__ANDROID__)
-    if (t->track_address && t->wkind == 3) {
+    if (t->track_present || (t->track_address && t->wkind == 3)) {
         uint64_t at = gc_time_ns(CLOCK_MONOTONIC);
-        gc_signal_from(&g_guest_clock, at, sender ? sender->id : 0);
+        uint64_t tid = sender ? sender->id : 0;
+        if (t->track_address && t->wkind == 3) gc_signal_from(&g_guest_clock, at, tid);
+        if (t->track_present) { t->present_signal = at; t->present_sender = tid; }
     }
 #endif
     t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
@@ -393,12 +412,19 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
 
 static int64_t block(thr_t *t, int kind, int64_t ns) {
 #if defined(__ANDROID__)
-    if (g_clock_owner && ns != 0) {
-        t->track_address = kind == 3;
-        gc_enter(&g_guest_clock, (unsigned)kind, gc_time_ns(CLOCK_MONOTONIC));
+    if (ns != 0 && (g_clock_owner || pw_active(t_present_wait))) {
+        t->track_address = g_clock_owner && kind == 3;
+        t->track_present = pw_active(t_present_wait);
+        if (t->track_present) t->present_signal = t->present_sender = 0;
+        uint64_t start = gc_time_ns(CLOCK_MONOTONIC);
+        if (g_clock_owner) gc_enter(&g_guest_clock, (unsigned)kind, start);
         int64_t result = block_inner(t, kind, ns);
-        gc_finish(&g_guest_clock, gc_time_ns(CLOCK_MONOTONIC), result == R_TIMEOUT);
-        t->track_address = 0;
+        uint64_t end = gc_time_ns(CLOCK_MONOTONIC);
+        if (g_clock_owner) gc_finish(&g_guest_clock, end, result == R_TIMEOUT);
+        if (t->track_present)
+            pw_record(t_present_wait, kind, start, end, t->present_signal, t->present_sender,
+                      result == R_TIMEOUT ? PW_TIMEOUT : result == R_CANCELLED ? PW_CANCEL : PW_RETURN);
+        t->track_present = t->track_address = 0;
         return result;
     }
 #endif
@@ -784,17 +810,22 @@ static int sync_signaled(sync_ref_t ref) {   // holding G
 // Complete each registered wait under G: a clear before the waiter resumes
 // must not erase the notification that already made it runnable.
 static void wake_sync_waiters(const void *obj) {
-    for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
-        if (w->wkind == 4)
-            for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
-                w->widx = i; wake(w, 0); break;
-            }
-        w = n; }
+    sync_walk walk = { &g_sync_wait };
+    thr_t *w;
+    while ((w = sync_take_next(&walk, obj))) wake_unlinked(w, 0);
+}
+static void signal_event_locked(event_t *e) {
+    // Registration first tests readiness under this same mutex. While set,
+    // no new waiter can have registered for this event.
+    if (e->signaled) return;
+    e->signaled = 1;
+    wake_sync_waiters(e);
 }
 void dm_guest_clock_advanced(void) {
     if (!dm_detclock_enabled()) return;
     pthread_mutex_lock(&G);
     for (thr_t *t = g_wait; t; t = t->next) if (t->wkind) pthread_cond_signal(&t->cv);
+    for (thr_t *t = g_sync_wait; t; t = t->next) pthread_cond_signal(&t->cv);
     if (g_address_bins) for (unsigned i = 0; i < ADDRESS_BINS; ++i)
         for (thr_t *t = g_addr_wait[i]; t; t = t->next) pthread_cond_signal(&t->cv);
     pthread_mutex_unlock(&G);
@@ -1293,7 +1324,15 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // A sleep, and YieldToAnyThread (-2), which takes the thread off its core so that lower-priority threads run there, end its part in a handoff;
         // the other yields (0, -1) pass the core only to threads of its own priority or higher
         if (ns > 0 || ns == -2) { thr_t *me = pthread_getspecific(g_keythr); if (me && me->nhand) { pthread_mutex_lock(&G); hand_leave(me); pthread_mutex_unlock(&G); } if (me) gave_core(me, 1); }
-        if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) dm_guest_sleep_ns(ns);
+        if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) {
+#if defined(__ANDROID__)
+            uint64_t start = pw_active(t_present_wait) ? gc_time_ns(CLOCK_MONOTONIC) : 0;
+#endif
+            dm_guest_sleep_ns(ns);
+#if defined(__ANDROID__)
+            if (start) pw_record(t_present_wait, PW_SLEEP, start, gc_time_ns(CLOCK_MONOTONIC), 0, 0, PW_RETURN);
+#endif
+        }
         // Yield (0 / -1 / -2), and sleeps shorter than 20 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),
         // which kept a core at 100% (1.4 billion calls in 200 s); as yields they get the back-off below.
         // Count and time of the main thread's yields are recorded: a render task graph's "wait for everything to finish" is often pure polling + yield; measure how much of a frame it takes
@@ -1482,7 +1521,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                    : (h_peek(h, O_EVENT_W) ? h_peek(h, O_EVENT_W) : h_peek(h, O_EVENT_R));
         int64_t r = 0;
         if (!e) { r = R_BAD_HANDLE; LOG("event SVC %#x invalid handle %#x", num, h); }
-        else if (num == 0x11) { e->signaled = 1; wake_sync_waiters(e); }
+        else if (num == 0x11) { signal_event_locked(e); }
         else if (num == 0x17 && !e->signaled) r = R_BAD_STATE;
         else e->signaled = 0;
         pthread_mutex_unlock(&G);
@@ -1583,7 +1622,7 @@ int hle_signal_system_event_binding(uint64_t binding) {
     for (int i = 0; i < g_nse; i++) if (g_se[i].id == binding) { wh = g_se[i].wh; break; }
     pthread_mutex_unlock(&g_se_lock);
     event_t *e = wh ? h_get(wh, O_EVENT_W) : NULL;
-    if (e) { e->signaled = 1; wake_sync_waiters(e); }
+    if (e) { signal_event_locked(e); }
     pthread_mutex_unlock(&G);
     return e != NULL;
 }
@@ -1595,7 +1634,7 @@ void hle_signal_system_event(void *ev) {   // An unbound one is bound on the spo
         if (wh) {
             event_t *e = h_get(wh, O_EVENT_W);
             if (!e) die("SystemEvent write-end handle invalid %#x", wh);
-            e->signaled = 1; wake_sync_waiters(e);
+            signal_event_locked(e);
             pthread_mutex_unlock(&G);
             return;
         }

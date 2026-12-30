@@ -72,6 +72,8 @@ static const char *const k_up_what[UP_N] = {"the game's network", "bicubic (Catm
 static VkShaderModule g_upsq_m; static VkDescriptorSetLayout g_upsq_dsl; static VkPipelineLayout g_upsq_pl; static VkPipeline g_upsq_p; static VkSampler g_upsq_smp;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h; VkFormat format; } up_img;
 static up_img g_upsq_tmp, g_up_mid;   // intermediates keyed by size and format: the passes write them in turn, and the last one written is blitted into the output
+static int g_up_tiled[UP_PIPE_COUNT];
+static uint64_t g_sgsr_dispatches, g_sgsr_compact;   // replay thread, like g_dispatches
 static VkPipeline g_up_p[UP_PIPE_COUNT]; static int g_up_failed[UP_PIPE_COUNT];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
 enum { AA_GAME, AA_FXAA, AA_LIGHT, AA_N };   // DM_ANTIALIAS's values in this order
 static const char *const k_aa_name[AA_N] = {"game", "fxaa", "fxaa_light"};
@@ -213,6 +215,7 @@ static VkPipeline up_pipe(int k) {   // UP_BICUBIC, UP_SGSR, UP_FSR (EASU), UP_R
             tiled = 0;
             ok = up_compile(k, plain[k]);
         }
+        if (ok) g_up_tiled[k] = tiled;
         if (ok) LOG("[vk] upscaler: stage=%s direct=%d tiles=%d",
             k == UP_SGSR || k == UP_SGSR_DIRECT ? "SGSR" : "FXAA", k >= UP_SGSR_DIRECT, tiled);
     }
@@ -270,6 +273,7 @@ static VkDescriptorSet upsq_set_to(VkImageView src, VkImageView dst) {   // one 
     return set;
 }
 #include "up_dependency.h"
+#include "sgsr_patch.h"
 static int up_pass(VkCommandBuffer c, VkPipeline p, VkImageView src, VkImageView dst, const up_pc *pc, int after_gsr) {
     VkDescriptorSet set = upsq_set_to(src, dst); if (!set) return 0;
     if (after_gsr) up_compute_dependency(c);
@@ -325,8 +329,10 @@ static int upsq_run(const vshader *sh) {
         VkPipeline direct = up_pipe(UP_SGSR_DIRECT);
         VkImageView dst = direct ? storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt) : VK_NULL_HANDLE;
         VkCommandBuffer cmd = dst ? cb() : VK_NULL_HANDLE;
-        up_pc pc = {.w = d->w, .h = d->h, .sharp = up_sgsr_sharp(), .flags = 1};
+        up_pc pc = {.w = d->w, .h = d->h, .sharp = up_sgsr_sharp(), .flags = 1u | sgsr_patch_flag(s->w,s->h,d->w,d->h)};
         if (cmd && up_pass(cmd, direct, siv, dst, &pc, 0)) {
+            g_sgsr_dispatches++;
+            if (g_up_tiled[UP_SGSR_DIRECT] && (pc.flags & SGSR_COMPACT_PATCH)) g_sgsr_compact++;
             cb_barrier(); bf_reset();
             crumb('c', k_up_name[m], "direct", (d->w+7)/8, (d->h+7)/8);
             if (direct_last != 1) LOG("[vk] upscaler: SGSR direct=1 input=%ux%u output=%ux%u", s->w,s->h,d->w,d->h);
@@ -383,7 +389,10 @@ static int upsq_run(const vshader *sh) {
     VkPipeline pass[3]; up_pc pc[3]; int n = 0;
     memset(pc, 0, sizeof pc);
     pass[n] = p1; pc[n].w = d->w; pc[n].h = d->h;
-    if (m == UP_SGSR) pc[n].sharp = up_sgsr_sharp();
+    if (m == UP_SGSR) {
+        pc[n].sharp = up_sgsr_sharp();
+        pc[n].flags |= sgsr_patch_flag(s->w,s->h,d->w,d->h);
+    }
     if (m == UP_FSR) {   // AMD's FsrEasuCon for the whole image (the input texture's size is the scene's)
         float sx = (float)s->w / d->w, sy = (float)s->h / d->h, rw = 1.0f / s->w, rh = 1.0f / s->h;
         float con[16] = {sx, sy, 0.5f * sx - 0.5f, 0.5f * sy - 0.5f, rw, rh, rw, -rh, -rw, 2 * rh, rw, 2 * rh, 0, 4 * rh, 0, 0};
@@ -419,6 +428,10 @@ static int upsq_run(const vshader *sh) {
         vkCmdBlitImage(c, last->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
     }
     cb_barrier(); bf_reset();   // the next draw or dispatch binds its own state again (a compute pipeline and push constants through another layout)
+    if (m == UP_SGSR) {
+        g_sgsr_dispatches++;
+        if (g_up_tiled[packed ? UP_SGSR_DIRECT : UP_SGSR] && (pc[0].flags & SGSR_COMPACT_PATCH)) g_sgsr_compact++;
+    }
     static int last_final = -1;
     int route = (pf ? 4 : p2 ? 2 : 0) + wrote_final + (packed << 3) + (aa << 4) + (gsr_pair << 6);
     if (route != last_final && (pf || p2))

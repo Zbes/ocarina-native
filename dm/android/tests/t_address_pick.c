@@ -6,18 +6,62 @@ typedef struct thr {
     int wkind, prio;
     uint64_t waddr, wseq;
     struct thr *next;
+    int wn, widx;
+    struct { const void *obj; } wobjs[3];
 } thr_t;
 #include "../../host/address_pick.h"
+#include "../../host/sync_wait.h"
+
+// Compare every subset against the previous registration traversal. Include
+// zero-handle waits, duplicate handles, and unlink on cancel or timeout.
+static void check_sync(void) {
+    int event_a = 0, event_b = 0;
+    for (unsigned mask = 0; mask < 256; ++mask) {
+        thr_t list[9] = {0};
+        thr_t *head = NULL;
+        for (int i = 8; i >= 0; --i) {
+            thr_t *t = &list[i];
+            t->next = head;
+            head = t;
+            t->wkind = 4;
+            t->widx = -1;
+            t->wn = i == 8 ? 0 : 3;
+            t->wobjs[0].obj = &event_b;
+            t->wobjs[1].obj = t->wobjs[2].obj = mask & (1u << i) ? &event_a : &event_b;
+        }
+        address_unlink(&head, &list[3]);
+        sync_walk walk = { &head };
+        for (int i = 0; i < 8; ++i) {
+            if (i == 3 || !(mask & (1u << i))) continue;
+            thr_t *w = sync_take_next(&walk, &event_a);
+            assert(w == &list[i] && w->widx == 1 && !w->next);
+        }
+        assert(!sync_take_next(&walk, &event_a));
+        walk.link = &head;
+        assert(!sync_take_next(&walk, &event_a)); // repeated signal
+        walk.link = &head;
+        for (int i = 0; i < 8; ++i) {
+            if (i == 3 || (mask & (1u << i))) continue;
+            thr_t *w = sync_take_next(&walk, &event_b);
+            assert(w == &list[i] && !w->widx && !w->next);
+        }
+        assert(!sync_take_next(&walk, &event_b));
+        assert(list[3].widx == -1 && !list[3].next);
+        assert(head == &list[8] && head->widx == -1 && !head->next);
+        address_unlink(&head, &list[8]);
+        assert(!head);
+    }
+}
 
 static void check_locks(void) {
     const uint64_t addr = UINT64_C(0x100000004);
     thr_t list[] = {
-        {1, 42, addr, 1, NULL},
-        {1, 39, addr, 2, NULL},
-        {2, 10, addr, 3, NULL},
-        {1, 39, addr, 4, NULL},
-        {3,  0, addr, 5, NULL},
-        {1,  5, addr + 4, 6, NULL}
+        {1, 42, addr, 1, .next = NULL},
+        {1, 39, addr, 2, .next = NULL},
+        {2, 10, addr, 3, .next = NULL},
+        {1, 39, addr, 4, .next = NULL},
+        {3,  0, addr, 5, .next = NULL},
+        {1,  5, addr + 4, 6, .next = NULL}
     };
     thr_t *head = NULL;
     for (unsigned i = 0; i < sizeof list / sizeof *list; ++i) {
@@ -51,7 +95,7 @@ static void check_wake_all(void) {
             int kind = mode >= 2 && j % 4 == 0 ? 1 + (j / 4) % 2 : 3;
             int priority = mode == 0 ? 44 : (37 * j) % 9;
             uint64_t key = mode >= 2 && j % 5 == 1 ? other : addr;
-            a[j] = (thr_t){kind, priority, key, (uint64_t)j + 1, ref};
+            a[j] = (thr_t){kind, priority, key, (uint64_t)j + 1, .next = ref};
             b[j] = a[j];
             b[j].next = head;
             ref = &a[j];
@@ -90,7 +134,7 @@ static void check_bins(void) {
     for (unsigned j = 0; j < 256; ++j) {
         uint64_t addr = (UINT64_C(1) << (32 + (j / 16) % 2)) + 4 * (j % 16);
         thr_t **bin = &bins[address_bin(addr)];
-        a[j] = (thr_t){3, (int)(j % 3), addr, j, all};
+        a[j] = (thr_t){3, (int)(j % 3), addr, j, .next = all};
         b[j] = a[j];
         b[j].next = *bin;
         all = &a[j];
@@ -117,6 +161,7 @@ static void check_bins(void) {
 }
 
 int main(void) {
+    check_sync();
     check_locks();
     for (int cnt = -1; cnt <= 3; ++cnt) {
         assert(address_direct_all(0, cnt) == (cnt <= 0));
@@ -129,7 +174,7 @@ int main(void) {
     for (int n = 0; n < 64; ++n) for (int key = 0; key < 7; ++key) {
         thr_t a[64], *head = NULL;
         for (int j = 0; j < n; ++j) {
-            a[j] = (thr_t){j % 5 ? 3 : 1, j % 3, 0x100000000ull + j%6, (uint64_t)j, head};
+            a[j] = (thr_t){j % 5 ? 3 : 1, j % 3, 0x100000000ull + j%6, (uint64_t)j, .next = head};
             head = &a[j];
         }
         uint64_t addr = 0x100000000ull + key;

@@ -4,12 +4,14 @@
 // are subsets of submit time. None of this feeds the pacer.
 #pragma once
 #include <stdint.h>
+#include "../../host/present_wait.h"
 
 typedef struct { uint64_t wall, cpu; } nc_clock;
 typedef enum { NC_SUBMIT, NC_ACQUIRE, NC_WAIT, NC_KINDS } nc_kind;
 typedef struct {
     uint64_t wall, cpu, api[NC_KINDS], api_cpu, lock, copy, copy_cpu;
     unsigned submits;
+    pw_stats waits; // Per-frame only. A window has no unique wake source.
 } nc_sample;
 typedef struct {
     nc_clock start;

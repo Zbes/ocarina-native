@@ -249,6 +249,7 @@ typedef struct { int kind, slot, read; npu_net *e; npu_size *z; uint64_t seq; ui
 #define NPU_JOBS 16
 static npu_job g_npu_q[NPU_JOBS]; static unsigned g_npu_qh, g_npu_qt;   // g_npu_mx's
 static pthread_mutex_t g_npu_mx = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_npu_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic uint64_t g_npu_success, g_npu_failure;
 static _Atomic uint64_t g_npu_done, g_npu_skipped, g_npu_whole;   // runs on the NPU; runs whose chunk completed unseen; dispatches run whole for want of a slot
 static void npu_nap(void) { struct timespec t = {0, 40000}; nanosleep(&t, NULL); }   // 40 us asked; Android's timer slack makes it about 100
 // The thread's polls of event a began at the job, which the replay queues when it records the dispatch: about 11.6 ms before the GPU reached the in-part in Castle Town on the
@@ -352,11 +353,13 @@ static void *npu_thread(void *arg) {
         atomic_store(&g_npu_run_sz, j.z); atomic_store(&g_npu_run_t0, (uint64_t)t1); atomic_store(&g_npu_in_run, j.slot + 1);
         static long stall = -2; if (stall == -2) { const char *v = getenv("DM_VK_NPU_STALL"); stall = v && *v ? atol(v) : 0; }
         if (stall > 0 && atomic_load(&g_npu_done) + 1 == (uint64_t)stall) { LOG("[npu] DM_VK_NPU_STALL=%ld: this run held 1 s (the watchdog's test)", stall); sleep(1); }
-        if (!npu_rt_run(j.z->sess, j.dump, j.res, why, sizeof why)) { LOG("[RED] [npu] upscaler network %s, %ux%u groups: %s: it runs whole on the GPU at that size from the next frame", e->key, j.gx, j.rows, why); atomic_store(&j.z->st, -1); }
+        int ran_ok = npu_rt_run(j.z->sess, j.dump, j.res, why, sizeof why);
+        if (!ran_ok) { LOG("[RED] [npu] upscaler network %s, %ux%u groups: %s: it runs whole on the GPU at that size from the next frame", e->key, j.gx, j.rows, why); atomic_store(&j.z->st, -1); }
         double t2 = npu_ms();
         if (atomic_exchange(&g_npu_in_run, 0) == 0) { LOG("[npu] the run the watchdog gave up on returned after %.0f ms", t2 - t1); continue; }   // its b set by the watchdog
         vkSetEvent(g_vk.dev, sl->b);   // (also after a failed run: the GPU waits on it)
         atomic_store(&sl->busy, 0); atomic_fetch_add(&g_npu_done, 1);
+        atomic_fetch_add_explicit(ran_ok ? &g_npu_success : &g_npu_failure, 1, memory_order_relaxed);
         atomic_fetch_add(&g_npu_hud_us, (uint64_t)((t2 - t1) * 1e3)); atomic_fetch_add(&g_npu_hud_n, 1);
         wait_sum += t1 - t0; run_sum += t2 - t1; if (t2 - t1 > run_max) run_max = t2 - t1;
         if (++nwin == 300) {

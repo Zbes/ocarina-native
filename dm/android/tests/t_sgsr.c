@@ -4,6 +4,7 @@
 #include "../up_dependency.h"
 #include <stdio.h>
 #include <stdint.h>
+#include "../sgsr_patch.h"
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
@@ -120,6 +121,7 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     if (TEST_MODE!=SGSR) { iw=w; ih=h; }
     // Cover the bilinear upscaler's linear input as well as perceptual values.
     uint32_t flags=chain ? 0 : ((TEST_MODE==FXAA && pattern==2)?3u:1u) | (light ? 4u : 0u);
+    if (TEST_MODE==SGSR) flags |= sgsr_patch_flag(iw,ih,w,h);
     if (TEST_MODE==RCAS) sharp=pattern==2?0.0f:0.25f;
     // Single coherent buffer, non-overlapping upload and readback ranges.
     int n=w*h;
@@ -318,6 +320,14 @@ int main(void) {
                 .stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=m,.pName="main"}};
         CHECK(vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&pi,NULL,&pipes[i]));
         vkDestroyShaderModule(dev,m,NULL);
+    }
+    if (TEST_MODE==SGSR) {
+        if (sgsr_patch_flag(1280,720,1920,1080)!=8u || sgsr_patch_flag(1120,630,1920,1080)!=8u ||
+            sgsr_patch_flag(96,60,128,80)!=8u || sgsr_patch_flag(97,60,128,80) ||
+            sgsr_patch_flag(96,61,128,80) || sgsr_patch_flag(0,60,128,80)) return 1;
+        scenario(1120,630,1920,1080,2,2.0f);
+        scenario(96,60,128,80,1,2.0f);
+        scenario(97,60,128,80,2,2.0f);
     }
     scenario(128,72,192,108,0,2.0f);
     scenario(128,80,192,120,1,2.0f);

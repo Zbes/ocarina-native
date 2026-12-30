@@ -20,6 +20,12 @@
 enum { UA_BASE=6, UA_N=8, UA_STREAM_KEYS=128, UA_EXTRA=6*1024*1024, UA_MAX=8*1024*1024, UA_TTL=120 };
 enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
 enum { UA_LEADS=4, UA_READ_CHUNK=64*1024 };
+enum { UA_SMALL_N=32, UA_SMALL_READ=128*1024 };
+typedef struct {
+    uint64_t serial, frame, lo, hi, pos, ticket;
+    size_t left, read;
+    int fd;
+} ua_small_job;
 typedef struct {
     uint64_t serial, frame, offset;
     size_t bytes, read;
@@ -52,6 +58,8 @@ typedef struct {
     unsigned stream_kib, stream_fallback, stream_deferred;
     unsigned read_jobs, read_done, read_errors, read_cancel, read_kib, reserved_prefix;
     unsigned read_matched, read_before_kib;
+    unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
+    unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
 } up_async_stats;
 
 typedef struct {
@@ -69,6 +77,10 @@ typedef struct {
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
     uint64_t stream_quiet_until, stream_mib; // protected by mu
     ua_file_lead lead[UA_LEADS];
+    ua_small_job tiny[UA_SMALL_N];
+    uint64_t tiny_frame, tiny_counter;
+    size_t tiny_spent;
+    unsigned tiny_offers;
     uint64_t lead_frame;
     size_t lead_spent;
     unsigned high_end, used_reserve;
@@ -153,6 +165,128 @@ static inline int ua_expired(const up_async_slot *s, uint64_t frame) {
 // File offsets belong to the process-lifetime texture backing file and
 // are never recycled. A staging slot is unnecessary to warm its cache.
 // The worker discards these bytes, including stale reads and holes.
+static inline int ua_tiny_shape(const nvn_texdesc *d, size_t bytes) {
+    return bytes>=4096 && bytes<=(1u<<20) && d->target==1 && d->depth==1 &&
+        d->width>=128 && d->width<=768 && d->height>=128 && d->height<=768 &&
+        d->levels && d->levels<=16 && d->samples>=0 && d->samples<=1 &&
+        !(d->flags&0x50) && d->pkg_block_h>=0 && d->pkg_block_h<=6;
+}
+static inline size_t ua_tiny_limit(const up_async *a) {
+    return scene_small_budget(a->stream_mib,a->high_end,a->saver);
+}
+static inline int ua_tiny_drop(up_async *a, uint64_t serial, uint64_t frame, int demand) {
+    if (!a->tiny_counter) return 0;
+    int found=0;
+    for (unsigned i=0;i<UA_SMALL_N;++i) {
+        ua_small_job *p=&a->tiny[i];
+        if (!p->serial || (serial && p->serial!=serial)) continue;
+        if (demand && p->read && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
+            ++a->stats.tiny_matched;
+            a->stats.tiny_before_kib+=(unsigned)(p->read>>10);
+        }
+        if (p->left) ++a->stats.tiny_cancel;
+        *p=(ua_small_job){0};
+        found=1;
+    }
+    return found;
+}
+// Queue only a range wholly inside one live file piece. No replay I/O,
+// no guest pointer, and no consumption of the large decode-slot budget.
+static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t serial,
+                                uint64_t frame, int fd, uint64_t lo, uint64_t hi,
+                                uint64_t offset, size_t bytes) {
+    if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial ||
+        fd<0 || hi>INT64_MAX || offset<lo || offset>=hi || bytes>hi-offset ||
+        !ua_tiny_shape(d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
+    size_t budget=ua_tiny_limit(a);
+    if (!budget || a->stop || a->purge || a->pressure || frame<a->tiny_frame ||
+        (a->last_frame>frame && a->last_frame-frame>SCENE_RECENT)) goto skip;
+    if (frame-a->tiny_frame>=30) {
+        a->tiny_frame=frame;
+        a->tiny_spent=a->tiny_offers=0;
+    }
+    if (a->tiny_offers>=64 || a->tiny_spent+bytes>budget) goto skip;
+    for (unsigned i=0;i<UA_N;++i) {
+        up_async_slot *s=&a->slots[i];
+        if (s->state!=UA_FREE && !s->cancelled && s->serial==serial) goto skip;
+    }
+    ua_small_job *pick=NULL;
+    for (unsigned i=0;i<UA_SMALL_N;++i) {
+        ua_small_job *p=&a->tiny[i];
+        if (p->serial==serial) goto skip;
+        if (!p->left && (!pick || p->ticket<pick->ticket)) pick=p;
+    }
+    if (!pick) goto skip;
+    *pick=(ua_small_job){.serial=serial,.frame=frame,.lo=lo,.hi=hi,.pos=offset,
+                         .ticket=++a->tiny_counter,.left=bytes,.fd=fd};
+    ++a->stats.tiny_queued;
+    ++a->tiny_offers;
+    a->tiny_spent+=bytes;
+    pthread_cond_signal(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    return 1;
+skip:
+    ++a->stats.tiny_skipped;
+    pthread_mutex_unlock(&a->mu);
+    return 0;
+}
+// Called with mu held. Reconsider decode jobs after each bounded read.
+// Join exact neighbours only, irrespective of their registration order.
+static inline int ua_read_tiny(up_async *a) {
+    if (!a->tiny_counter || !ua_tiny_limit(a) || a->pressure || a->purge || a->stop) return 0;
+    ua_small_job *first=NULL;
+    for (unsigned i=0;i<UA_SMALL_N;++i) {
+        ua_small_job *p=&a->tiny[i];
+        if (!p->serial) continue;
+        if (a->last_frame>p->frame && a->last_frame-p->frame>SCENE_RECENT) {
+            if (p->left) ++a->stats.tiny_cancel;
+            *p=(ua_small_job){0};
+        } else if (p->left && (!first || p->frame<first->frame ||
+                   (p->frame==first->frame && p->pos<first->pos))) first=p;
+    }
+    if (!first) return 0;
+    ua_small_job *batch[8], *next=first;
+    uint64_t ticket[8], start=first->pos, end=start;
+    unsigned count=0;
+    int fd=first->fd;
+    while (next) {
+        batch[count]=next;
+        ticket[count++]=next->ticket;
+        size_t room=UA_SMALL_READ-(size_t)(end-start);
+        end+=next->left<room ? next->left : room;
+        if (count==8 || end-start==UA_SMALL_READ) break;
+        next=NULL;
+        for (unsigned i=0;i<UA_SMALL_N;++i) {
+            ua_small_job *p=&a->tiny[i];
+            if (p->left && p->pos==end && p->fd==fd && p->lo==first->lo &&
+                p->hi==first->hi) { next=p; break; }
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+    uint8_t scratch[UA_SMALL_READ];
+    ssize_t got=pread(fd,scratch,(size_t)(end-start),(off_t)start);
+    int retry=got<0 && errno==EINTR;
+    pthread_mutex_lock(&a->mu);
+    if (retry) return 1;
+    ++a->stats.tiny_reads;
+    if (got>0) a->stats.tiny_kib+=(unsigned)(got>>10);
+    else ++a->stats.tiny_errors;
+    for (unsigned i=0;i<count;++i) {
+        ua_small_job *p=batch[i];
+        // A demand, cancellation or replacement may have raced pread.
+        if (p->ticket!=ticket[i]) continue;
+        if (got<=0) { *p=(ua_small_job){0}; continue; }
+        if (start+(uint64_t)got<=p->pos) continue;
+        size_t n=(size_t)(start+(uint64_t)got-p->pos);
+        if (n>p->left) n=p->left;
+        if (i) ++a->stats.tiny_joined;
+        p->pos+=n;
+        p->read+=n;
+        p->left-=n;
+        if (!p->left) ++a->stats.tiny_done;
+    }
+    return 1;
+}
 static inline void ua_drop_lead(up_async *a, uint64_t serial) {
     for (unsigned i=0;i<UA_LEADS;++i) {
         ua_file_lead *p=&a->lead[i];
@@ -306,7 +440,10 @@ static void *ua_run(void *arg) {
     for (;;) {
         if (a->purge || a->stop || a->trim) {
             unsigned first=(a->purge || a->stop) ? 0 : UA_BASE;
-            if (!first) ua_drop_lead(a,0);
+            if (!first) {
+                ua_drop_lead(a,0);
+                ua_tiny_drop(a,0,0,0);
+            }
             // A concurrent pressure request during a trim must still
             // trigger a full pass. Extra slots stay disabled until done.
             for (unsigned i=first; i<UA_N; ++i) {
@@ -353,7 +490,7 @@ static void *ua_run(void *arg) {
                 a->stats.prepared++;
                 if (s->span<s->bytes) a->stats.large_prepared++;
             }
-        } else if (!a->stop && !a->pressure && ua_read_chunk(a)) {
+        } else if (!a->stop && !a->pressure && (ua_read_tiny(a) || ua_read_chunk(a))) {
             continue;
         } else if (a->dirty) {
             snapshot = a->history;
@@ -415,10 +552,11 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
                                    int high_end, int busy_loading) {
     if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
     if (a->last_frame<=frame) {
-        size_t previous=ua_lead_limit(a);
+        size_t previous=ua_lead_limit(a), small=ua_tiny_limit(a);
         a->stream_mib=available_mib;
         a->high_end=!!high_end;
         if (ua_lead_limit(a)<previous) ua_drop_lead(a,0);
+        if (ua_tiny_limit(a)<small) ua_tiny_drop(a,0,0,0);
     }
     if (a->last_frame<frame) a->last_frame=frame;
     unsigned enabled=!a->saver && high_end && busy_loading && !a->pressure &&
@@ -497,7 +635,7 @@ static inline void ua_unused(up_async *a, up_async_slot *s) {
 static inline int up_async_cancel(up_async *a, uint64_t serial) {
     if (!serial || !a->ready || pthread_mutex_trylock(&a->mu)) return 0;
     ua_drop_lead(a,serial);
-    int found=0;
+    int found=ua_tiny_drop(a,serial,0,0);
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
@@ -675,6 +813,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     // slot search. Drain this slot before overwriting its old shape key.
     ua_credit(a,s);
     ua_unused(a,s);
+    if (ua_tiny_shape(d,bytes)) ua_tiny_drop(a,serial,0,0);
     if (!wide || stream) up_yield_probe(&a->yield_table,yield_key,frame);
     s->streaming=stream;
     if (stream) {
@@ -734,8 +873,13 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                                uint64_t frame, const void *src, void *dst, size_t total,
                                unsigned group_layers, int partial) {
     if (!a->ready || a->pressure || !src || !dst || !serial ||
-        !ua_shape(d,bytes) || !group_layers || group_layers>d->depth ||
+        (!ua_shape(d,bytes) && !ua_tiny_shape(d,bytes)) || !group_layers || group_layers>d->depth ||
         pthread_mutex_trylock(&a->mu)) return 0;
+    if (ua_tiny_shape(d,bytes)) ua_tiny_drop(a,serial,frame,1);
+    if (bytes<32768) {
+        pthread_mutex_unlock(&a->mu);
+        return 0;
+    }
     if (bytes>UA_MAX) {
         // Count only bytes already read when replay asks for that serial.
         // This measures a head start, not cache residency or time saved.

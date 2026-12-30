@@ -1001,6 +1001,15 @@ static __thread uint64_t t_host_wait;
 #if DM_ANDROID
 #include "nvn_caller.h"
 static __thread nc_caller t_caller;
+#if defined(__ANDROID__)
+// Graphics-only tests may link without the guest scheduler.
+extern void dm_guest_track_waits(pw_stats *) __attribute__((weak));
+static void caller_watch(pw_stats *out) {
+    if (dm_guest_track_waits) dm_guest_track_waits(out);
+}
+#else
+static void caller_watch(pw_stats *out) { (void)out; }
+#endif
 static _Atomic uint64_t g_caller_epoch;
 #if defined(__ANDROID__)
 #include "../../host/game_clock.h"
@@ -1055,10 +1064,30 @@ static nc_clock caller_clock(void) {
 }
 // Avoid per-draw instrumentation. Sample only bulk submissions, acquires,
 // blocking SyncWait and QueueFinish on a thread that presents frames.
-#define CALLER_START() nc_clock caller_at = t_caller.start.cpu ? caller_clock() : (nc_clock){0}
-#define CALLER_END(kind) do { if (t_caller.start.cpu) nc_api(&t_caller, kind, caller_at, caller_clock()); } while (0)
+// Exclude host waits already counted by nc_api. Each entered region is
+// paired on this same thread, including nested waits.
+#define CALLER_START() nc_clock caller_at = t_caller.start.cpu ? caller_clock() : (nc_clock){0}; \
+    do { if (t_caller.start.cpu) ++t_caller.s.waits.api_depth; } while (0)
+#define CALLER_END(kind) do { if (t_caller.start.cpu) { \
+    --t_caller.s.waits.api_depth; nc_api(&t_caller, kind, caller_at, caller_clock()); \
+} } while (0)
 static void dm_android_submit_note(uint64_t lock, uint64_t wall, uint64_t cpu) {
     if (t_caller.start.cpu) nc_copy(&t_caller, lock, wall, cpu);
+}
+// Durations are wall time, including scheduler delay and reacquiring G.
+// The interval after notification can also include a guest handoff. Do not
+// subtract these durations from off-CPU time or the pacing budget.
+static void caller_wait_log(uint64_t f, const nc_sample *s) {
+    static const char *const names[] = {"none", "lock", "condition", "address", "sync", "sleep", "native"};
+    const pw_stats *p = &s->waits;
+    LOG("[perf] caller_wait frame=%llu n=%u timeouts=%u lock_ms=%.3f cond_ms=%.3f address_ms=%.3f "
+        "sync_ms=%.3f sleep_ms=%.3f native_ms=%.3f longest=%s peak_ms=%.3f result=%s "
+        "sender=%llu before_signal_ms=%.3f after_signal_ms=%.3f",
+        (unsigned long long)f, p->n, p->timeouts, p->ns[PW_LOCK]*1e-6, p->ns[PW_COND]*1e-6,
+        p->ns[PW_ADDRESS]*1e-6, p->ns[PW_SYNC]*1e-6, p->ns[PW_SLEEP]*1e-6, p->ns[PW_NATIVE]*1e-6,
+        names[p->kind], p->peak*1e-6, !p->n ? "none" : p->reason == PW_CANCEL ? "cancel" :
+        p->reason == PW_TIMEOUT ? "timeout" : "return",
+        (unsigned long long)p->sender, p->before_signal*1e-6, p->after_signal*1e-6);
 }
 static void caller_log(const char *event, uint64_t f, const nc_sample *s, unsigned count, unsigned missed) {
     if (!count) {
@@ -2955,6 +2984,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
 #if DM_ANDROID
     nc_sample caller = nc_end(&t_caller, atomic_load_explicit(&g_frame, memory_order_relaxed),
                               atomic_load_explicit(&g_caller_epoch, memory_order_relaxed), caller_clock());
+    caller_watch(NULL);
 #endif
     (void)q; win_t *o = (win_t *)w; o->presents++;
     if (fps_high()) high_cap_tick();
@@ -3123,6 +3153,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                   (unsigned long long)r->f, (unsigned long long)r->sync.calls, r->sync.receipt*1e-6,
                   r->sync.physical*1e-6, r->sync.direct*1e-6, r->sync.acquire*1e-6, r->sync.peak*1e-6);
               caller_log("caller_hitch", r->f, &r->caller, !!r->caller.wall, !r->caller.wall);
+              if (r->caller.wall) caller_wait_log(r->f, &r->caller);
 #endif
           }
 #endif
@@ -3163,6 +3194,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     // dump_frame advanced g_frame. Keep only consecutive presents by this thread.
     nc_begin(&t_caller, atomic_load_explicit(&g_frame, memory_order_relaxed),
              atomic_load_explicit(&g_caller_epoch, memory_order_relaxed), caller_clock());
+    caller_watch(t_caller.start.cpu ? &t_caller.s.waits : NULL);
 #endif
 }
 

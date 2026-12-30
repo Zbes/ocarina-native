@@ -2,7 +2,42 @@
 #include <stdio.h>
 #include "../../gfx/nvn/nvn_caller.h"
 
+static void check_caller_waits(void) {
+    nc_caller c = {0};
+    nc_begin(&c, 101, 8, (nc_clock){100, 100});
+    pw_stats *p = &c.s.waits;
+    assert(!pw_active(NULL) && pw_active(p));
+    pw_record(p, PW_LOCK, 115, 112, 0, 0, PW_RETURN); // broken clocks
+    pw_record(p, PW_SYNC, 0, 125, 0, 0, PW_RETURN);
+    ++p->api_depth;
+    pw_record(p, PW_SYNC, 115, 145, 141, 5, PW_RETURN); // part of an API
+    --p->api_depth;
+    assert(!p->n);
+    p->native_start = 150;
+    pw_record(p, PW_COND, 160, 170, 168, 4, PW_RETURN); // nested
+    pw_native_end(p, 190);
+    pw_record(p, PW_SLEEP, 200, 250, 0, 0, PW_RETURN);
+    pw_record(p, PW_ADDRESS, 260, 800, 730, 51, PW_RETURN);
+    pw_record(p, PW_ADDRESS, 810, 850, 832, 42, PW_RETURN);
+    pw_record(p, PW_LOCK, 880, 900, 890, 24, PW_RETURN);
+    pw_record(p, PW_COND, 910, 980, 0, 0, PW_TIMEOUT);
+    assert(p->n == 6 && p->timeouts == 1 && p->ns[PW_NATIVE] == 40);
+    assert(p->ns[PW_ADDRESS] == 580 && p->ns[PW_SLEEP] == 50 && p->ns[PW_COND] == 70);
+    nc_sample s = nc_end(&c, 101, 8, (nc_clock){1000, 152});
+    assert(s.waits.kind == PW_ADDRESS && s.waits.sender == 51 && s.waits.peak == 540);
+    assert(s.waits.before_signal == 470 && s.waits.after_signal == 70);
+    pw_record(p, PW_SYNC, 1100, 1800, 1600, 99, PW_CANCEL);
+    assert(p->reason == PW_CANCEL && p->sender == 99 && p->after_signal == 200);
+    pw_record(p, PW_SYNC, 1900, 2900, 0, 0, PW_TIMEOUT);
+    assert(p->reason == PW_TIMEOUT && p->timeouts == 2 && !p->sender);
+    assert(!p->before_signal && !p->after_signal);
+    assert(!nc_end(&c, 101, 9, (nc_clock){3000, 200}).waits.n); // resume
+    nc_begin(&c, 102, 9, (nc_clock){3100, 215});
+    assert(!p->n && !p->peak && !p->timeouts && !p->ns[PW_ADDRESS]);
+}
+
 int main(void) {
+    check_caller_waits();
     nc_caller c = {0};
     nc_window w = {0};
     nc_sample empty = nc_end(&c, 1, 0, (nc_clock){1000, 100});
