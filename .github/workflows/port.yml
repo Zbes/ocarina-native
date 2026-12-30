@@ -1,0 +1,98 @@
+name: Publish Ocarina Android 1.3.5
+on:
+  push:
+    branches: [build-1.3.5]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.3.5
+          run-id: 52685618366
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo '9efb53724d8d618fcfe8b81274d6d6132a7cd1d203bc3cd5c6cdf3264b4c2987  ocarina-native-z-1.30.5.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.30.5.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.30.5.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='37' versionName='1.30.5'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = 'ce8fdf44ef5c2a0d6c3b245fe63436f3ebb808e1'
+          test "$(gh api "$base/git/ref/heads/release/1.3.5" --jq .object.sha)" = 'ce8fdf44ef5c2a0d6c3b245fe63436f3ebb808e1'
+          test "$(gh api "$base/actions/runs/52686529150" --jq .head_sha)" = 'ce8fdf44ef5c2a0d6c3b245fe63436f3ebb808e1'
+          test "$(gh api "$base/actions/runs/52686529150" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/52685618366" --jq .head_sha)" = '3e5b3dc8ae9edcd5210cb34a259cde83cdcde2cd'
+          test "$(gh api "$base/actions/runs/52685618366" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18214450613" --jq .digest)" = 'sha256:b66b7ed6a70e577c42d665bf9898ab62b8dfb818b2d64baf20058fdc680497c6'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.30.4'
+          if gh release view 1.30.5 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.30.5")'
+          cat > /tmp/notes.md <<'NOTES'
+          **[Ocarina Android 1.3.5 APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.30.5/ocarina-native-z-1.30.5.apk)** · [사용 가이드](https://github.com/Zbes/ocarina-native/blob/1.30.5/README.md)
+
+          ### 업데이트 방법
+
+          게임을 저장하고 종료한 뒤 런처에서 **업데이트 있음 → 다운로드 → 설치**를 선택하세요. 좁은 화면에는 **NEW**가 표시됩니다. 표시가 늦으면 업데이트 버튼을 직접 눌러 확인하세요. 기존 앱을 삭제하면 저장 데이터가 사라질 수 있습니다. 런처에는 **1.3.5**, 업데이트 호환을 위한 GitHub 태그와 Android 패키지에는 **1.30.5**로 표시됩니다.
+
+          ### 달라진 점
+
+          - 게임 중 주사율이 바뀌면 새 화면의 표시 주기를 확인하고 이전 화면의 프레임 기록을 초기화합니다. 안드로이드와 Vulkan이 서로 다른 주기를 보고하면 안드로이드의 값을 우선 사용합니다.
+          - 런처와 게임 메뉴에서 현재 주사율에 맞는 FPS를 제안합니다. 저장된 요청은 유지하며 적용 한도가 다르면 **30 → 28.8 FPS**처럼 표시합니다. 실제 게임 속도는 부하에 따라 달라집니다.
+          - 프레임 생성은 원본 한 장이 차지하는 화면 갱신 횟수에 맞춰 중간 프레임을 배치합니다. 90Hz에서 30 FPS처럼 갱신 횟수가 홀수면 두 장의 표시 간격이 달라질 수 있습니다.
+          - 제한 해제 시 장면 전환 뒤 부하가 줄면 더 짧은 표시 간격을 시험합니다. 부하가 계속되면 원래 간격으로 돌아가고 재시도를 늦춥니다.
+          - 짧은 지연이 다음 프레임에 이어지지 않도록 원래 예정 시각을 유지합니다. 144·165Hz는 안드로이드와 Vulkan의 주기가 일치할 때 화면 갱신에 맞춰 표시합니다.
+
+          ### 권장 설정
+
+          120Hz에서는 퀄컴 시스템 드라이버, 그림자 낮음, Snapdragon GSR, 30 FPS 제한으로 시작하세요. 720p에서 표시 간격이 자주 흔들리면 630p를 시도해 보세요. 2배 프레임 생성은 선택 사항입니다. 제한값은 게임이 그리는 원본 프레임 기준입니다.
+
+          기존 실기 테스트는 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 진행했습니다. 주사율별 계산과 설치는 자동 검사로 확인했으며 1.3.5의 실기 성능과 전력 변화는 아직 측정하지 않았습니다. 게임 전체를 끝까지 검증하지 않았으며 다른 기기나 진행 구간에서 문제가 발생할 수 있습니다. 게임 파일은 포함하지 않습니다.
+
+          ### English
+
+          Install over 1.3.4 without uninstalling. The launcher shows 1.3.5. The tag and package version are 1.30.5 for compatibility.
+
+          Frame limits now follow the active screen. An arrow indicates the effective limit for a saved request. Mode changes reset frame timing history, and interpolation uses the measured refresh interval. Odd refresh counts cannot yield evenly spaced intermediate frames. Unlocked mode checks for sustained headroom before shortening long intervals.
+
+          Previous device testing was on a Lenovo Legion Y700 Gen 4. Hardware performance of this build and a full playthrough remain unverified. No game content is included.
+
+          SHA-256 `9efb53724d8d618fcfe8b81274d6d6132a7cd1d203bc3cd5c6cdf3264b4c2987`
+          NOTES
+          gh release create 1.30.5 delivery/ocarina-native-z-1.30.5.apk --target ce8fdf44ef5c2a0d6c3b245fe63436f3ebb808e1 --title 'Ocarina Android 1.3.5' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.30.5" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:9efb53724d8d618fcfe8b81274d6d6132a7cd1d203bc3cd5c6cdf3264b4c2987" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.30.5" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:9efb53724d8d618fcfe8b81274d6d6132a7cd1d203bc3cd5c6cdf3264b4c2987" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.30.5 --jq .object.sha)" = 'ce8fdf44ef5c2a0d6c3b245fe63436f3ebb808e1'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.30.5/ocarina-native-z-1.30.5.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.30.5/ocarina-native-z-1.30.5.apk' -o /tmp/public.apk
+          echo '9efb53724d8d618fcfe8b81274d6d6132a7cd1d203bc3cd5c6cdf3264b4c2987  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
