@@ -26,7 +26,8 @@ jobs:
           persist-credentials: false
       - name: Verify the release source and APK version
         run: |
-          test "$(git cat-file -p HEAD | awk '/^parent / {print $2;exit}')" = 'b00dacfb1db42aa7ef29c003267a647b280ce08f'
+          test "$(git cat-file -p HEAD | awk '/^parent / {print $2;exit}')" = 'f22d51e0b0f22a1efeb49a3f290e8958cd8f29ff'
+          test -s ci/base/up_common.h
           grep -F 'android:versionCode="38" android:versionName="1.30.6"' dm/android/apk/AndroidManifest.xml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
