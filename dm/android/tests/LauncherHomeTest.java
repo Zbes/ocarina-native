@@ -60,14 +60,18 @@ public class LauncherHomeTest {
         check(Launcher.scaleFromText("ignore # RENDER_SCALE\t2\n") == 0, "inline value");
         check(Launcher.scaleFromText("# RENDER_SCALE\t1") == 1, "no newline");
         String[][] sizes = Launcher.withDynamic(
-            Launcher.renderSizes("1440x810:1,1280x720:0.88889,1152x648:0.8", 1080, 1), "810,720,540");
+            Launcher.renderSizes("1440x810:1,1280x720:0.88889,1120x630:0.77778", 1080, 1), "810,768,720,672,630,576,540,480");
         check("810".equals(sizes[0][0]) && "dynamic".equals(sizes[0][3]), "preserve render choices");
-        check("1152 × 648 (60 %)".equals(sizes[1][2]), "648p label");
+        check("1120 × 630 (58 %)".equals(sizes[1][2]) && "630".equals(sizes[0][2]), "630p label and rows");
         Launcher.Setting rows = new Launcher.Setting("DM_RENDER_ROWS", "choice", "Game", "", "");
         rows.values = sizes[0];
-        check("648".equals(Launcher.nearest(rows, "540")), "migrate fixed 540p");
+        check("630".equals(Launcher.nearest(rows, "540")), "migrate fixed 540p");
+        check("630".equals(Launcher.nearest(rows, "648")), "migrate fixed 648p");
+        check("630".equals(Launcher.nearest(rows, "630")), "keep 630p");
         check("720".equals(Launcher.nearest(rows, "720")), "keep 720p");
-        check("648".equals(Launcher.rowsOfScale(sizes, "0.66667")), "legacy scale");
+        check("630".equals(Launcher.rowsOfScale(sizes, "0.66667")), "legacy 540p scale");
+        check("630".equals(Launcher.rowsOfScale(sizes, "0.8")), "legacy 648p scale");
+        check("720".equals(Launcher.rowsOfScale(sizes, "0.88889")), "keep 720p scale");
         check("dynamic".equals(Launcher.nearest(rows, "dynamic")), "keep dynamic");
         check(sizes[1][0].endsWith(ko ? "기본)" : "Original)"), "localized resolution");
         String[] limits = {"0", "60", "40", "30", "24", "20"};

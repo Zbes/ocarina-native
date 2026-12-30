@@ -34,6 +34,7 @@ typedef struct {
     uint64_t long_ns, long_signals;
     unsigned n, slow, missed, cpu_over;
     gc_sender senders[GC_SENDERS];
+    unsigned slow_frames[GC_SENDERS];  // at most one vote per sender per late frame
     uint64_t wake_total, wake_lost;
     unsigned top;
 } gc_stats;
@@ -147,7 +148,9 @@ static inline int gc_read(gc_source *s, gc_point *out) {
 // Attribute excess to the guest thread that signalled the wait. This is
 // elapsed wait time, not CPU time spent by that thread. Unlike long_ns
 // (split at frame boundaries), charge each wait only at the signal.
-static inline void gc_attribute(gc_stats *s, const gc_point *p, uint64_t first, uint64_t since) {
+static inline void gc_attribute(gc_stats *s, const gc_point *p, uint64_t first, uint64_t since, int slow) {
+    uint32_t seen = 0;
+    _Static_assert(GC_SENDERS <= 32, "sender bitmap");
     if (p->long_signals - first > GC_HISTORY) {
         s->wake_lost += p->long_signals - first - GC_HISTORY;
         first = p->long_signals - GC_HISTORY;
@@ -159,6 +162,10 @@ static inline void gc_attribute(gc_stats *s, const gc_point *p, uint64_t first, 
         while (i<GC_SENDERS && s->senders[i].tid && s->senders[i].tid != r.tid) ++i;
         if (i==GC_SENDERS) { ++s->wake_lost; continue; }
         gc_sender *v = &s->senders[i];
+        if (slow && !(seen & (UINT32_C(1) << i))) {
+            seen |= UINT32_C(1) << i;
+            ++s->slow_frames[i];
+        }
         v->tid = r.tid;
         v->ns += r.excess;
         ++v->n;
@@ -192,7 +199,7 @@ static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t ep
     if (cpu > wall + 500000) { ++s->missed; return; }
     if (cpu > wall) cpu = wall;
     w->valid_from = since ? since : a.wall;
-    gc_attribute(s, &p, a.long_signals, w->valid_from);
+    gc_attribute(s, &p, a.long_signals, w->valid_from, wall > 37500000);
     for (int i=0; i<GC_WAITS; ++i) s->wait[i] += p.wait[i]-a.wait[i];
     s->after_signal += p.after_signal-a.after_signal;
     s->signals += p.signals-a.signals;

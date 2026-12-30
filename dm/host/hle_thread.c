@@ -20,6 +20,9 @@
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
+#if defined(__ANDROID__)
+#include "worker_watch.inc"
+#endif
 
 #define R_TIMEOUT     0xEA01u   // Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
@@ -144,7 +147,13 @@ static thr_t *cur(void) {
 // the caller's core runs until it blocks before the signalling thread continues.
 // Without it the game's movie player threads crashed around movie changes, about one run in two (a SignalEvent on a freed MultiWait).
 // svc_thread calls it after waking such a thread. Wait for guest blocking, not a host dispatch snapshot or a wall-clock deadline: neither establishes that the work has finished.
-void dm_thread_mark_host(void) { thr_t *t = pthread_getspecific(g_keythr); if (t) t->host_owned = 1; }
+void dm_thread_mark_host(void) {
+    thr_t *t = pthread_getspecific(g_keythr);
+    if (t) t->host_owned = 1;
+#if defined(__ANDROID__)
+    gw_unregister();
+#endif
+}
 // Holding G. wake() clears wkind before the pthread resumes; it must already count as runnable in that window, even if Mach still reports WAITING / STOPPED.
 // Explicit host GPU work and contended native codec locks do not occupy a guest core. Ordinary host dispatch delays and HLE calls do, until a guest wait / sleep / exit or a service request (dm_thread_service_request) says otherwise.
 static int thr_runnable(const thr_t *t) {
@@ -402,11 +411,10 @@ static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic
 
 // Release the lock at addr: hand it to the first thread waiting on it, or clear it to zero (holding G)
 static void lock_handoff(uint64_t addr) {
-    thr_t *w = pick(1, addr); int more = 0;
-    if (!w) { st32(addr, 0); return; }
-    for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
-    st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
-    wake(w, 0);
+    address_pick p = wait_select_addr(&g_wait, addr, 1);
+    if (!p.link) { st32(addr, 0); return; }
+    st32(addr, (*p.link)->wtag | (p.count > 1 ? WAITERS_BIT : 0));
+    wake_unlinked(address_remove(p), 0);
 }
 // Make t take the lock at addr: if free, it gets it directly and is woken, otherwise set the waiters bit and turn into a lock wait (holding G)
 static void lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
@@ -467,6 +475,9 @@ static void *thread_main(void *p) {
     guest_thread_init(); guest_thread_set_id(t->id);
     guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
     pthread_mutex_lock(&G); thr_await_start(t); pthread_mutex_unlock(&G);
+#if defined(__ANDROID__)
+    gw_register(t->id);
+#endif
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
     t->host_sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)15;   // below it only this frame, which is never returned to
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
@@ -486,6 +497,7 @@ static void wake_sync_waiters(const void *obj);
 static void exit_on_host(void) { pthread_exit(NULL); }
 static void thread_exit(thr_t *t) {
 #if defined(__ANDROID__)
+    gw_unregister();
     if (g_clock_owner) { gc_close(&g_guest_clock); g_clock_owner = 0; }
 #endif
     uintptr_t hsp = t->host_sp;   // read before t may be freed below
@@ -690,6 +702,7 @@ uint32_t svc_thread_main_init(void) {
         gc_open(&g_guest_clock, main_id);
         g_clock_owner = 1;
     }
+    gw_init(g_clock_owner);
 #endif
     dm_plat_guest_thread(t->prio, t->mask);
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
@@ -1429,7 +1442,17 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         }
         if (!r && g_address_pick) {
             int left = cnt > 0 && cnt < nw ? cnt : nw;
-            while (first.link && left > 0) {
+            if (left == nw && nw >= 3) {
+                // All checks (including the conditional update) succeeded.
+                // G still protects both lists and the handoffs between them.
+                thr_t *ready = address_take_all(head, addr);
+                while (ready) {
+                    thr_t *w = ready;
+                    ready = w->next;
+                    w->next = NULL;
+                    wake_unlinked(w, 0);
+                }
+            } else while (first.link && left > 0) {
                 wake_unlinked(address_remove(first), 0);
                 if (--left) first = address_select(head, addr);
             }

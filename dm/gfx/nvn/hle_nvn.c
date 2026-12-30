@@ -992,11 +992,25 @@ static _Atomic uint64_t g_caller_epoch;
 #include "../../host/game_clock.h"
 // Graphics-only test binaries may link without the guest scheduler.
 extern int dm_guest_main_point(gc_point *) __attribute__((weak));
+extern void dm_guest_worker_window(const gc_stats *, uint64_t, int, double) __attribute__((weak));
+extern void dm_guest_workers_pause(int) __attribute__((weak));
+int dm_fps_fixed(void);
+static double gc_gpu_window(int reset);
 static void gc_at_present(uint64_t f) {
     static gc_window w;
+    static int last_cap = -1;
+    int cap = dm_fps_fixed();
+    uint64_t epoch = atomic_load_explicit(&g_caller_epoch, memory_order_relaxed);
+    if (w.epoch != epoch || cap != last_cap) {
+        // Never mix a sleep or an in-game cap change into a worker sample.
+        if (last_cap >= 0 && cap != last_cap && dm_guest_workers_pause) dm_guest_workers_pause(-1);
+        w = (gc_window){0};
+        gc_gpu_window(1);
+        last_cap = cap;
+    }
     gc_point p = {0};
     if (dm_guest_main_point) dm_guest_main_point(&p);
-    gc_tick(&w, p, f, atomic_load_explicit(&g_caller_epoch, memory_order_relaxed));
+    gc_tick(&w, p, f, epoch);
     gc_stats *s = &w.stats;
     if (s->n + s->missed < 150) return;
     double ms = s->n ? 1e-6 / s->n : 0.0;
@@ -1018,6 +1032,7 @@ static void gc_at_present(uint64_t f) {
         (s->slow_address-s->slow_resume)*slow,
         (unsigned long long)top->tid, (unsigned long long)top->n, top->ns*ms, s->wake_total*ms,
         (unsigned long long)s->wake_lost);
+    if (dm_guest_worker_window) dm_guest_worker_window(s, f, cap, gc_gpu_window(0));
     *s = (gc_stats){0};
 }
 #endif
@@ -1700,6 +1715,9 @@ void dm_gfx_suspend(int on) {
     if (on) while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
     else pthread_cond_broadcast(&g_susp_cv);
     pthread_mutex_unlock(&g_susp_mu);
+#if DM_ANDROID && defined(__ANDROID__)
+    if (dm_guest_workers_pause) dm_guest_workers_pause(on != 0);
+#endif
     if (on) { dm_vk_drain(); dm_gl_drain(); mtl_drain(); mtl_arch_save(0, 0); LOG("[nvn] graphics suspended: in-flight GPU work drained"); } else LOG("[nvn] graphics resumed");   // the Vulkan and GL queues first: presents on the NVN queue wait for their frames;
     // the pipeline archive starts writing what it holds: a process in the background may be ended without a word (iOS), and a prewarm's captures wait for a full period
 }
@@ -1978,6 +1996,19 @@ static void tpush(int k, double v) { g_tw[k][g_tn[k]++ % TWIN] = v; }
 // Thermal attribution (iOS DM_HEAT): per-frame GPU milliseconds are kept in a separate ring, taking the mean / p95 "since the last read" (at most the last HRN frames), without interfering with the timing summary's 300-frame window
 #define HRN 1024
 static double g_hr[HRN]; static uint64_t g_hn, g_hn_read;
+#if DM_ANDROID && defined(__ANDROID__)
+// Use completed GPU timings already gathered by the presenter. Do not
+// poll fences or consume the thermal controller's independent cursor.
+static double gc_gpu_window(int reset) {
+    static uint64_t previous;
+    uint64_t end = g_hn, begin = previous;
+    previous = end;
+    if (reset || end < begin || end - begin < 120 || end - begin > 150) return -1;
+    double sum = 0;
+    for (uint64_t i = begin; i < end; ++i) sum += g_hr[i % HRN];
+    return sum / (double)(end-begin);
+}
+#endif
 static int dcmp(const void *a, const void *b);
 void nvn_gpu_recent(double *avg, double *p95, unsigned *n) {
     uint64_t hi = g_hn, lo = g_hn_read > hi ? hi : g_hn_read; if (hi - lo > HRN) lo = hi - HRN; g_hn_read = hi;

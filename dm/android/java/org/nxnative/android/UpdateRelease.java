@@ -16,7 +16,10 @@ final class UpdateRelease {
 
     // 1.2.x launchers sort it as 1.20.x and check versionName against
     // the tag verbatim. Only shorten the human-facing milestone.
-    static String label(String tag) { return "1.30".equals(tag) ? "1.3" : tag; }
+    static String label(String tag) {
+        if (tag != null && tag.startsWith("1.30.")) return "1.3" + tag.substring(4);
+        return "1.30".equals(tag) ? "1.3" : tag;
+    }
 
     private static int[] numbers(String version) throws IOException {
         if (version == null || !version.matches("[0-9]{1,8}(\\.[0-9]{1,8}){1,2}"))
@@ -39,6 +42,18 @@ final class UpdateRelease {
         int[] a = numbers(candidate), b = numbers(installed);
         for (int i = 0; i < a.length; ++i) if (a[i] != b[i]) return a[i] > b[i];
         return false;
+    }
+
+    static boolean due(String installed, String checkedFor, long checked, long now) {
+        return installed == null || !installed.equals(checkedFor) || checked <= 0 || now < checked
+            || now - checked >= 10 * 60_000L;
+    }
+
+    static boolean showBadge(String installed, String checkedFor, String latest, long checked, long now) {
+        if (installed == null || !installed.equals(checkedFor) || checked <= 0 || now < checked
+                || now - checked >= 24 * 60 * 60_000L) return false;
+        try { return newer(latest, installed); }
+        catch (IOException badVersion) { return false; }
     }
 
     static boolean allowed(URL u) {

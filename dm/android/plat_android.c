@@ -385,6 +385,28 @@ void dm_android_compile_cpus(int begin) {
         t_cc_set = 0; }
 }
 void dm_plat_guest_thread(int prio, uint64_t mask) { (void)mask; pthread_once(&g_cpus_once, cpus_init); if (g_cpus_guest) cpus_set(g_cpus_guest, "guest", prio); }
+// Keep the ordinary CPUs available and leave explicit placements and
+// AutoTDP alone. The guest worker option never forces a clock or core.
+uint64_t dm_worker_extra_cpus(void) {
+    pthread_once(&g_cpus_once, cpus_init);
+    const char *a = getenv("DM_GUEST_CPUS"), *tdp = getenv("DM_AUTOTDP");
+    if (!g_cpus_guest || (a && *a && strcmp(a, "auto")) ||
+        (tdp && *tdp && strcmp(tdp, "0")) || g_fc_test) return 0;
+    return cpus_fast() & ~g_cpus_guest;
+}
+uint64_t dm_worker_affinity(int32_t tid) {
+    cpu_set_t set;
+    if (tid <= 0 || sched_getaffinity(tid, sizeof set, &set)) return 0;
+    uint64_t mask = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) if (CPU_ISSET(i, &set)) {
+        if (i >= 64) return 0;
+        mask |= UINT64_C(1) << i;
+    }
+    return mask;
+}
+int dm_worker_set_cpus(int32_t tid, uint64_t mask) {
+    return tid > 0 && mask && cpus_set_tid(tid, mask) == 0;
+}
 void dm_sprof_thread(const char *who) __attribute__((weak));   // sprof.c (a diagnostic; not in the host tests)
 void dm_android_host_thread_cpus(const char *who) {   // after a pinned creator: its own
     if (dm_sprof_thread) dm_sprof_thread(who);

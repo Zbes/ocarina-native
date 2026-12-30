@@ -35,6 +35,11 @@ static void check_senders(void) {
     gc_sender top = w.stats.senders[w.stats.top];
     assert(w.stats.wake_total==10000000 && !w.stats.wake_lost);
     assert(top.tid==7 && top.n==2 && top.ns==6000000);
+    assert(!w.stats.slow_frames[w.stats.top]);
+    gc_stats late = {0};
+    gc_attribute(&late, &p, 0, 100, 1);
+    assert(late.senders[late.top].n==2 && late.slow_frames[late.top]==1);
+    assert(late.slow_frames[0]==1 && late.slow_frames[1]==1);
     p.wall += 5000000000ull;
     gc_tick(&w, p, 5, 2);
     p.wall += 1000000; p.wait[2] += 1000000; p.long_ns += 1000000;
@@ -47,7 +52,7 @@ static void check_senders(void) {
     gc_stats stats = {0};
     for (unsigned i=0; i<GC_HISTORY; ++i) p.recent[i] = (gc_wake){11, 200, 20};
     p.long_signals = GC_HISTORY + 5;
-    gc_attribute(&stats, &p, 0, 100);
+    gc_attribute(&stats, &p, 0, 100, 1);
     assert(stats.wake_lost==5 && stats.wake_total==GC_HISTORY*20);
     assert(stats.senders[stats.top].n==GC_HISTORY);
     gc_open(&s, CLOCK_MONOTONIC);

@@ -52,7 +52,7 @@ overlay, the NPU, the GPU clock, the fast CPU cores and the face buttons. The ga
 its start: when one of those changed, Play asks whether to restart the game (progress since the last save is lost) or go back to it without them.
 
 - **3D resolution:** the size the 3D scene is drawn at, before the game's upscaler takes it to the screen's 1080 rows. **1440 x 810** is the game's own handheld
-  size (Original, the default); 1707 x 960 is sharper and slower; 1280 x 720 and 960 x 540 are faster and softer. **Dynamic** walks the game's own eight
+  size (Original, the default). 1707 x 960 is sharper and slower. 1280 x 720 and 1120 x 630 are faster and softer. **Dynamic** walks the game's own eight
   handheld sizes, 810 down to 480 rows, frame by frame, to hold the frame rate.
 - **Frame rate:** **30 fps** by default: every frame shown for the same time. The other fixed rates are those the screen's refresh shows evenly (60, 40, 30, 24 and
   20 on a 120 Hz screen); a screen that shows 30 unevenly (144 Hz) starts at the nearest rate it lists. **Unlocked** shows each frame as soon as it is ready.
@@ -66,6 +66,14 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   the battery and the memory. **Overlay transparency** lets the game show through its background: 0 % (the default) a solid block, 100 % the numbers alone,
   with a dark halo that keeps them readable.
 - **Keep the GPU clock up** (Adreno): off by default, the GPU's clock left to the phone. On holds it at its highest clock: faster in some places, warmer, more battery.
+- **Fast cores for a busy game worker** is an experiment for the 30 FPS limit. Restart to apply. The normal CPU set stays available.
+  Two consecutive 150-frame windows must identify the same worker as the leading sender after a long address wait. Each must include
+  at least six frames over 37.5 ms, with this sender seen in at least three of them. The worker needs at least 6 ms of CPU time per frame
+  and the GPU average must be under 31.5 ms. These are trial thresholds. Whole-window CPU time cannot identify the cause of an individual wait.
+  The app restores the worker's previous CPU set on suspend, cap changes, high thermal pressure or incomplete measurements.
+  If slow frames do not decrease across two trial windows, it stops the trial for six windows. Manual guest affinity, AutoTDP and baseline
+  comparisons disable this option. Check `[perf] game_workers` for the actual allowed masks and the active guest ID. A zero span marks
+  a missing baseline. The mask records eligibility and does not report which core actually ran the worker.
 - **Fast CPU cores for rendering** (phones whose cores differ in speed): on by default. The game's two rendering threads run on the fastest cores: about 5 % more
   frames on an Odin 3, for about a fifth more power. Off keeps the phone cooler.
 - **Controls:** the controller's face buttons by position (an Xbox-style controller) or by label (one with Nintendo's letters), and rumble and its strength.
@@ -81,7 +89,7 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 
 | Setting | Variable | Values |
 |---|---|---|
-| 3D resolution | `DM_RENDER_ROWS` | the scene's rows: `960`, `810` (the game's own), `720`, `540`, or any other for tests; `dynamic` the game's own eight sizes, 810 to 480 rows |
+| 3D resolution | `DM_RENDER_ROWS` | `960`, `810` (original), `720`, `630`, or `dynamic` for all eight levels. The game rounds intermediate requests to a supported level. |
 | Frame rate | `DM_FPS_CAP` | a rate in fps (`60`, `40`, `30`, `24`, `20`), `0` unlocked; both on the unlocked frame step, `DM_FPS_UNLOCK=1`, which the game's defaults set |
 | Shadow quality | `DM_SHADOW_TIER` | `0` Low, `1` Medium, `2` High |
 | Upscaler | `DM_VK_UPSCALER` | `game`, `bicubic`, `sgsr`, `fsr` |
@@ -91,6 +99,8 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Game language | `DM_LANG` | a language code such as `ko` (Korean) or `ja` (Japanese). Restart to apply. When the game lists no languages, the launcher offers all standard choices. Only translations present in the game can be used. |
 | Keep the GPU clock up (Adreno) | `DM_VK_GPU_FLOOR` | `100` the highest clock, `0` off; `2` to `99` a floor at that share of it on a GPU whose GMU takes one |
 | Fast CPU cores for rendering | `DM_FAST_CORES` | `1`, `0` |
+| Fast cores for a busy game worker | `DM_WORKER_CORES` | `0` off by default. `1` allows one busy guest worker to use additional CPU cores at 30 FPS after restart. |
+| CPU access to GPU data | `DM_VK_SOURCE_WAIT` | `0` for the previous waits. Otherwise use the latest potentially overlapping completion where the memory coverage is known. |
 | Game's upscaler on the NPU | `DM_VK_NPU` | `npu`, `0`; `gpu` runs the network's three parts on the GPU, a check of the split |
 | GPU driver | `DM_VK_DRIVER` | a driver file in `files/`, for tests ([Another graphics driver](#another-graphics-driver)) |
 | Controller face buttons | `DM_PAD_ABXY` | `position`, `label` |

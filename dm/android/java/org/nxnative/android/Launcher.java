@@ -125,6 +125,29 @@ public class Launcher extends Activity {
     }
 
     private final AppUpdate updates = new AppUpdate(this);
+    String launcherVersion = "";
+    private TextView updateAction;
+    private boolean compactUpdate;
+
+    boolean updatingNotVisible() {
+        return launchQueued || updateAction == null || !updateAction.isShown();
+    }
+
+    void refreshUpdateBadge() {
+        if (updateAction == null) return;
+        String latest = updates.available(launcherVersion);
+        boolean show = latest != null;
+        String hint = show ? t("Update available", "업데이트 있음") + "  v" + UpdateRelease.label(latest)
+                           : t("Check for updates", "업데이트 확인");
+        updateAction.setText(show ? (compactUpdate ? "NEW" : t("Update available", "업데이트 있음"))
+                                  : (compactUpdate ? "↑" : t("Update", "업데이트")));
+        updateAction.setContentDescription(hint);
+        updateAction.setTooltipText(hint);
+        updateAction.setTextSize(compactUpdate && !show ? 20 : (compactUpdate ? 11 : 13));
+        updateAction.setTextColor(show ? Parchment.INK : READY);
+        updateAction.setBackground(show ? new Parchment(dp, Parchment.GOLD) : round(PANEL, 5, LINE));
+    }
+
 
     @Override protected void onDestroy() {
         updates.cancel();
@@ -207,6 +230,11 @@ public class Launcher extends Activity {
         super.onResume();
         saves.incoming();
         quickPlay();
+        updates.foreground();
+    }
+    @Override protected void onPause() {
+        updates.stopProbe();
+        super.onPause();
     }
     @Override public void onBackPressed() { super.onBackPressed(); }   // the game's screen is the first: Back leaves the app (there is no games list behind it)
     @Override protected void onActivityResult(int req, int res, Intent data) {
@@ -307,9 +335,10 @@ public class Launcher extends Activity {
         String version = "";
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
         catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
+        launcherVersion = version;
         LinearLayout.LayoutParams label = new LinearLayout.LayoutParams(-2, -2);
         word.setTypeface(Typeface.create("serif", Typeface.BOLD));
-        word.setMaxWidth(px(Math.max(110, widthDp() - 486)));
+        word.setMaxWidth(px(Math.max(110, widthDp() - 532)));
         if (widthDp() >= 620) bar.addView(word, label);
         if (version != null && !version.isEmpty()) {
             TextView badge = text("v" + UpdateRelease.label(version), 11, READY, 700);
@@ -319,12 +348,13 @@ public class Launcher extends Activity {
         }
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         if (UpdateRelease.ID.equals(getPackageName())) {
-            boolean compact = widthDp() < 600 || getResources().getConfiguration().fontScale > 1.25f;
-            TextView update = barAction(compact ? "↑" : t("Update", "업데이트"), v -> updates.check());
-            update.setContentDescription(t("Check for updates", "업데이트 확인"));
+            compactUpdate = widthDp() < 700 || getResources().getConfiguration().fontScale > 1.25f;
+            TextView update = barAction("", v -> updates.check());
             update.setMinWidth(px(42));
-            update.setTextColor(READY);
-            if (compact) update.setTextSize(20);
+            update.setSingleLine();
+            if (compactUpdate) update.setPadding(px(5), 0, px(5), 0);
+            updateAction = update;
+            refreshUpdateBadge();
             LinearLayout.LayoutParams up = new LinearLayout.LayoutParams(-2, -2);
             up.rightMargin = px(8);
             bar.addView(update, up);
@@ -461,12 +491,15 @@ public class Launcher extends Activity {
         settings.clear(); chosen.clear();
         define(g.nacp);
         mergePanel(g);
-        // Include legacy panel.txt and quick launches in the one-time change.
-        if ("540".equals(prefs.getString("DM_RENDER_ROWS", null)))
-            for (Setting row : settings) if ("DM_RENDER_ROWS".equals(row.key)
-                    && "648".equals(nearest(row, "540")))
-                prefs.edit().putString(row.key, "648").apply();
-        for (Setting s : settings) chosen.put(s.key, LauncherDriver.kept(s, nearest(s, prefs.getString(s.key, s.def))));
+        for (Setting s : settings) {
+            String saved = prefs.getString(s.key, s.def);
+            String kept = LauncherDriver.kept(s, nearest(s, saved));
+            // Resolve old fixed rows after merging the side menu and before quick play. Keep higher
+            // choices saved if this game's current rewrite only supports downscaling.
+            if ("DM_RENDER_ROWS".equals(s.key) && ("540".equals(saved) || "648".equals(saved)) && !saved.equals(kept))
+                prefs.edit().putString(s.key, kept).apply();
+            chosen.put(s.key, kept);
+        }
         setContentView(build(g));
     }
 
@@ -532,7 +565,7 @@ public class Launcher extends Activity {
         if (sz != null) {
             // The game's 3D sizes at its output, from its android_defaults.txt (renderSizes): each in pixels and as a share of the output's rows, the game's own marked
             // Original and the default. The choice is the size's rows (DM_RENDER_ROWS; loader.c takes it over the game's own rows).
-            // Ocarina of Time on the Odin 3: 1707 x 960 (89 %), 1440 x 810 (75 %) the Original, 1280 x 720 and 1152 x 648 (not 1920 x 1080: its android_defaults.txt says why)
+            // Ocarina of Time on the Odin 3: 1707 x 960 (89 %), 1440 x 810 (75 %) the Original, 1280 x 720 and 1120 x 630 (not 1920 x 1080: its android_defaults.txt says why)
             boolean dyn = indexOf(sz[0], "dynamic") >= 0;
             s = new Setting("DM_RENDER_ROWS", "choice", "Game", t("3D resolution", "3D 해상도"),
                 UiLang.ko() ? "게임 화면을 " + out + "p로 확대하기 전의 해상도입니다. 낮추면 성능이 좋아지지만 화면이 흐려질 수 있습니다. HUD 해상도는 유지됩니다."
@@ -560,8 +593,8 @@ public class Launcher extends Activity {
               "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
         s.def = "0"; settings.add(s);
         s = new Setting("DM_13_BASELINE", "toggle", "Game", t("Compare performance · 1.2.1 baseline", "성능 비교 · 1.2.1 기준"),
-            t("Off uses 1.3. Turn on to use the previous rendering paths on the next game start. Repeat the same scene with identical settings in both modes and export logs.",
-              "끄면 1.3 최적화를 사용합니다. 켜면 다음 게임 시작부터 이전 처리 방식을 씁니다. 두 모드에서 같은 설정과 같은 구간으로 플레이한 뒤 로그를 내보내세요."));
+            t("Off uses 1.3.1. Turn on to use the previous rendering paths on the next game start. Repeat the same scene with identical settings in both modes and export logs.",
+              "끄면 1.3.1 최적화를 사용합니다. 켜면 다음 게임 시작부터 이전 처리 방식을 씁니다. 두 모드에서 같은 설정과 같은 구간으로 플레이한 뒤 로그를 내보내세요."));
         s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
@@ -621,7 +654,11 @@ public class Launcher extends Activity {
         }
         if (fastCores()) {   // any game, on a phone whose CPUs are not all as fast (plat_android.c DM_FAST_CORES: the replay and the recorder on the fastest of them); off
                              // unless the profile's android_defaults.txt starts it on (Ocarina of Time's since 2026-12-16)
-            s = new Setting("DM_FAST_CORES", "toggle", "Game", t("Fast CPU cores for rendering", "고성능 CPU 코어 사용"),
+            s = new Setting("DM_WORKER_CORES", "toggle", "Game", t("Fast cores for a busy game worker (experimental)", "게임 작업에 고성능 코어 허용 (실험)"),
+                t("At a 30 FPS limit, allow one CPU-heavy game worker to use faster cores when frames repeatedly run late. Reverts under heat. May increase battery use. Applies at game start.",
+                  "30 FPS 제한에서 프레임이 반복해서 늦어지면 부하가 큰 게임 작업 하나에 빠른 코어를 허용합니다. 발열이 높아지면 원래 배치로 돌아갑니다. 전력 소모가 늘 수 있으며 다음 게임 시작부터 적용됩니다."));
+            s.def = "0"; settings.add(s);
+            s = new Setting("DM_FAST_CORES", "toggle", "Game", t("Fast CPU cores for rendering", "렌더링에 고성능 CPU 코어 사용"),
                 UiLang.ko() ? "렌더링 스레드 두 개를 빠른 코어에 배치합니다. CPU가 느린 장면에서 도움이 되지만 발열과 전력 소모가 늘 수 있습니다." :
                 "Runs the game's two rendering threads on the phone's fastest CPU cores: more frames where the CPU holds the GPU back (Ocarina of Time at Lake Hylia on an Odin 3: 29.8 fps instead of 28.5), for about a fifth more power and a warmer phone.");
             s.def = defaults.containsKey("DM_FAST_CORES") ? defaults.get("DM_FAST_CORES") : "0"; settings.add(s);

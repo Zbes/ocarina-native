@@ -19,7 +19,7 @@ import javax.net.ssl.HttpsURLConnection;
 
 import static org.nxnative.android.UiLang.t;
 
-/** Foreground, user-initiated only. Never restart or close a game to perform an update. */
+/** Only the release metadata is polled. Download and install both require user actions. */
 final class AppUpdate {
     private static final int PERMISSION = 6042;
     private final Launcher a;
@@ -30,11 +30,63 @@ final class AppUpdate {
 
     AppUpdate(Launcher a) { this.a = a; }
 
+    private Thread probe;
+    private final Runnable deferred = this::probeLatest;
+    private static final String FOR = "update_installed", WHEN = "update_checked", TAG = "update_version";
+
+    String available(String installed) {
+        String tag = a.app.getString(TAG, "");
+        return UpdateRelease.showBadge(installed, a.app.getString(FOR, ""), tag,
+                a.app.getLong(WHEN, 0), System.currentTimeMillis()) ? tag : null;
+    }
+
+    private void remember(String installed, UpdateRelease latest) {
+        a.app.edit().putString(FOR, installed).putLong(WHEN, System.currentTimeMillis())
+            .putString(TAG, latest == null ? "" : latest.version).apply();
+        a.refreshUpdateBadge();
+    }
+
+    void foreground() {
+        a.ui.removeCallbacks(deferred);
+        a.refreshUpdateBadge();
+        if (UpdateRelease.ID.equals(a.getPackageName())) a.ui.postDelayed(deferred, 750);
+    }
+
+    void stopProbe() {
+        a.ui.removeCallbacks(deferred);
+        if (probe != null) probe.interrupt();
+        probe = null;
+    }
+
+    private void probeLatest() {
+        if (probe != null || a.isFinishing() || a.isDestroyed() || a.updatingNotVisible()
+                || (worker != null && worker.isAlive())) return;
+        final String installed = a.launcherVersion;
+        if (installed == null || installed.isEmpty() || !UpdateRelease.due(installed,
+                a.app.getString(FOR, ""), a.app.getLong(WHEN, 0), System.currentTimeMillis())) return;
+        probe = new Thread(() -> {
+            Thread self = Thread.currentThread();
+            try {
+                UpdateRelease latest = UpdateRelease.parse(metadata(), installed);
+                a.ui.post(() -> {
+                    if (self != probe) return;
+                    probe = null;
+                    if (!a.isFinishing() && !a.isDestroyed()) remember(installed, latest);
+                });
+            } catch (Exception offline) {
+                // Leave the last known result intact. Manual checks always hit the network.
+                a.ui.post(() -> { if (self == probe) probe = null; });
+            }
+        }, "update-notice");
+        probe.start();
+    }
+
     private boolean active(int id) {
         return generation == id && !a.isFinishing() && !a.isDestroyed();
     }
 
     void cancel() {
+        stopProbe();
         ++generation;
         if (worker != null) worker.interrupt();
         worker = null;
@@ -79,6 +131,7 @@ final class AppUpdate {
                     a.ui.post(() -> {
                         if (!active(id)) return;
                         dialog.dismiss();
+                        remember(installed.versionName, latest);
                         if (latest == null) {
                             message(t("You're up to date.", "최신 버전입니다.") + "  v" + UpdateRelease.label(installed.versionName));
                             return;

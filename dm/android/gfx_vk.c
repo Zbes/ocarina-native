@@ -561,6 +561,7 @@ typedef struct chunk {
     gm_logref *gml; int ngml, cgml, gm_st, ip_wr;   // its raw store write logs; gm_st: a shader with raw stores ran in it (gfx_vk_gmem.inc); ip_wr: one wrote a storage buffer in place
     struct { const char *a, *b; uint32_t n, m; char kind; } cr[CR_MAX]; int ncr;   // what it recorded, the last CR_MAX of ncr (crumb): named when the GPU hangs or is lost in it (gpu_slow)
     wb_filter wf;   // what its write-backs and queued copies cover, made when it is submitted (wbf_build); not read while it is the chunk being recorded (wbf_skip)
+    int wf_posts;   // submitted events and counter reports lie outside wf
     uint8_t *ubk; size_t nubk, cubk;   // DM_VK_UB_INPLACE_CHECK: the uniform buffers it bound in place with their bytes at the bind (gfx_vk_gmem_inplace.inc ubk_note)
     uint64_t t_cont, t_open, t_commit, t_sub[5], idle_ns; uint32_t cont; int ik; uintptr_t why;   // its CPU times for the profiled frame's timeline (tl_chunk below)
     uint32_t rq_back; int rq_slept;   // at its commit: the bytes of records the recorder had still to make (its own among them), and whether it slept (gfx_vk_rec.inc)
@@ -689,6 +690,8 @@ static void fgpu_done(uint64_t f, uint64_t ns) {   // under g_cmu (completion th
     atomic_fetch_add(&g_fgpu[k].ns, ns); atomic_fetch_sub(&g_fgpu[k].pending, 1);
 }
 static int lsnap_on(void), wb_revert_on(void), up_range_on(void), wb_words_on(void);   // the write-back switches (below, before chunk_done): read before the completion thread starts
+static int g_source_wait;
+static uint64_t g_source_disjoint, g_source_prefix, g_source_quiet;
 static int chunks_init(void) {
     static int ok = -1; if (ok >= 0) return ok;
     ok = 0; if (!vkb()) return 0;
@@ -697,6 +700,8 @@ static int chunks_init(void) {
     if (vk_driver_fail("crash")) { LOG("[vk] DM_VK_DRIVER_FAIL=crash: the driver is about to crash, on purpose"); VkSampler s; vkCreateSampler(g_vk.dev, NULL, NULL, &s); }
     if (vk_driver_fail("crash_host")) { LOG("[vk] DM_VK_DRIVER_FAIL=crash_host: the host is about to crash outside the driver, on purpose"); *(volatile int *)16 = 0; }   // crashed elsewhere
     fgpu_on(); stg_pool_on(); lsnap_on(); wb_revert_on(); up_range_on(); wb_words_on(); ds_recycle();   // read before the completion thread starts (sp_done reads g_sp_on, draw_chunk_reset the recycling switch)
+    { const char *base = getenv("DM_13_BASELINE"), *scope = getenv("DM_VK_SOURCE_WAIT");
+      g_source_wait = !(base && *base == '1') && !(scope && *scope == '0') && !getenv("DM_VK_SAFE"); }
     { const char *e = getenv("DM_VK_CHUNKS"); int n = e ? atoi(e) : 0; if (n > 0) { g_nchunk = n < 2 ? 2 : n > NCHUNK_MAX ? NCHUNK_MAX : n; g_nchunk_fixed = 1; }
       LOG("[vk] chunks in flight: up to %d%s", g_nchunk, g_nchunk_fixed ? " (DM_VK_CHUNKS, fixed)" : ", more while the replay waits for a free one (up to 16)"); }
     if (g_vk.props.limits.timestampComputeAndGraphics) { VkQueryPoolCreateInfo qc = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * (uint32_t)NCHUNK_MAX};
@@ -1139,6 +1144,7 @@ static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   /
     C->nvn_fence = nvn_fence;
     chunk *c = C; C = NULL;
     wbf_build(c);   // its lists are complete: before it is in g_fifo, where the lookups find it
+    c->wf_posts = c->npost != 0 || c->gm_st || c->ip_wr || c->nipw;
     c->sub_r = VK_SUCCESS; c->rq_ticket = 0;
     if (deferred) { c->rq_back = (uint32_t)(atomic_load(&g_rq_w) - atomic_load(&g_rq_r)); c->rq_slept = atomic_load(&g_rq_csleep);   // (the timeline)
                     c->rq_ticket = rec_submit(rec ? c->cb : VK_NULL_HANDLE, c->fence, &c->sub_r, c->t_sub); }   // the recorder submits it and keeps what the queue said in sub_r (rq_make R_SUBMIT)
@@ -1152,7 +1158,10 @@ static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   /
     if (c->ts && g_fgpu_on > 0) { c->gf = atomic_load(&g_cur_frame); c->gtag = 1; fgpu_begin(c->gf); }
     g_fifo[g_fifo_n++] = c; uint64_t seq = c->seq; atomic_store(&g_seq_sub_a, seq);
     wbf_union();
-    pthread_cond_broadcast(&g_ccv);
+    // Only vk-done waits for submission, and only when the FIFO was
+    // empty. Completion still wakes all fence, free-slot and drain waiters.
+    if (!g_source_wait || g_fifo_n == 1) pthread_cond_broadcast(&g_ccv);
+    else ++g_source_quiet;
     pthread_mutex_unlock(&g_cmu);
     return seq;
 }
@@ -1254,7 +1263,7 @@ static int chunk_hits(const chunk *c, uintptr_t lo, uintptr_t hi, int write) {  
     for (int i = 0; i < c->ncop; i++) { const cop_t *o = &c->cop[i]; if ((o->dst < hi && lo < o->dst + o->n) || (write && !o->fill && o->src < hi && lo < o->src + o->n)) return 1; }
     return 0;
 }
-typedef struct { uintptr_t lo, hi; } rd_rng;
+#include "source_wait.h"
 // where a small fill of [lo, hi) can go on the GPU, ordered after the writes still pending over it (gfx_vk_gmem_inplace.inc gm_fill_gpu): 0 nowhere (nothing pending, or a write
 // it cannot follow), 1 in the current chunk's newest write over it when that is a plain arena copy holding the whole range and no chunk in flight writes the range (*b / *o:
 // where in the arena; the fill lands with its write-back, against the snapshot guest memory still holds), 2 in place in guest memory when every pending write over it lands in
@@ -1306,7 +1315,28 @@ static void view_log(const char *what, const rd_rng *r, int n, chunk *c, int wri
         break; }
     LOG("[vk] a read waited for %s: site %s, shader %s, %d ranges;%s", what, g_view_site, g_view_key, n, b);
 }
-static void ranges_view_(const rd_rng *r, int n, int write) {
+// Standalone source reads and small CPU copies can proceed as soon as
+// their own dependencies land. Keep the coarse path for an open chunk
+// with side effects, diagnostic checks and incomplete access summaries.
+static void source_view(const rd_rng *r, int n, int site) {
+    if (g_source_wait && up_range_on() && wbf_on() && !wbf_check() && !g_mg_pend &&
+        !(C && (C->nwb || C->gm_st || C->ncop || C->npost || C->ip_wr || C->nipw))) {
+        if (!atomic_load(&g_inflight_wb) && !atomic_load(&g_inflight_cop)) return;
+        pthread_mutex_lock(&g_cmu);
+        int end = source_wait_prefix(g_fifo, g_fifo_n, r, n);
+        uint64_t seq = end > 0 ? g_fifo[end - 1]->seq : 0;
+        if (end > 0 && end < g_fifo_n) ++g_source_prefix;
+        if (!end && g_fifo_n) ++g_source_disjoint;
+        pthread_mutex_unlock(&g_cmu);
+        if (end >= 0) {
+            if (seq) { ++g_vsite[site][1]; seq_wait(seq); }
+            return;
+        }
+    }
+    g_vs = site;
+    cpu_view();
+}
+static void ranges_view_access(const rd_rng *r, int n, int write, int standalone) {
     int cur_hit = 0, fly_hit = 0;
     if (C) for (int i = 0; i < n && !cur_hit; i++) if (r[i].hi > r[i].lo && chunk_hits(C, r[i].lo, r[i].hi, write)) cur_hit = 1;
     if (cur_hit) { g_view_cur++; view_log("the current submission", r, n, C, write); g_view_site = "other"; g_view_key = "-"; g_view_kd = NULL; submit_wait(); return; }
@@ -1319,11 +1349,16 @@ static void ranges_view_(const rd_rng *r, int n, int write) {
     if (fly_hit) { g_view_fly++;
         if (view_log_on()) { pthread_mutex_lock(&g_cmu); chunk *hc = NULL; for (int f = 0; f < g_fifo_n && !hc; f++) for (int i = 0; i < n && !hc; i++) if (r[i].hi > r[i].lo && chunk_hits(g_fifo[f], r[i].lo, r[i].hi, write)) hc = g_fifo[f];
                              pthread_mutex_unlock(&g_cmu); view_log("submissions in flight", r, n, hc, write); }
-        g_view_site = "other"; g_view_key = "-"; g_view_kd = NULL; g_vs = 1; cpu_view(); return; }
+        g_view_site = "other"; g_view_key = "-"; g_view_kd = NULL;
+        if (standalone) source_view(r, n, 1);
+        else { g_vs = 1; cpu_view(); }
+        return; }
     g_view_site = "other"; g_view_key = "-"; g_view_kd = NULL;
     g_view_free++;
 }
+static void ranges_view_(const rd_rng *r, int n, int write) { ranges_view_access(r, n, write, 0); }
 static void ranges_view(const rd_rng *r, int n) { ranges_view_(r, n, 0); }
+static void argument_view(const rd_rng *r, int n) { ranges_view_access(r, n, 0, 1); }
 // whether a write-back or a queued copy not landed yet (in the current chunk or one in flight) writes into [lo, hi): no wait, no count (gfx_vk_draw.inc lsnap_take)
 static int wr_pending(uintptr_t lo, uintptr_t hi) {
     if (C && chunk_hits(C, lo, hi, 0)) return 1;
@@ -1353,8 +1388,8 @@ static void mem_view(uint64_t rd, uint64_t rn, uint64_t wr, uint64_t wn) {
     if (vk_safe()) { cpu_view(); return; }
     uint64_t c = g_view_cur, f = g_view_fly, e = g_view_free;
     rd_rng r[1] = {{(uintptr_t)rd, (uintptr_t)(rd + rn)}}, w[1] = {{(uintptr_t)wr, (uintptr_t)(wr + wn)}};
-    if (rn) ranges_view_(r, 1, 0);
-    if (wn) ranges_view_(w, 1, 1);
+    if (rn) ranges_view_access(r, 1, 0, 1);
+    if (wn) ranges_view_access(w, 1, 1, 1);
     g_mem_cur += g_view_cur - c; g_mem_fly += g_view_fly - f; g_mem_free += g_view_free - e; g_view_cur = c; g_view_fly = f; g_view_free = e;
 }
 // ---------------- Linear render targets' write-backs (gfx_vk_draw.inc lin_writeback) ----------------
@@ -3483,11 +3518,16 @@ static void copy_b2t(const p_copy_b2t *c) {
     vtex *v = vt_get_w(c->tex); if (!v) return;
     unsigned level, layer0; if (!tex_level_layer(v, &c->view, c->has_view, &level, &layer0)) return;
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh); if (!bpb) return;
-    size_t rb = (size_t)((c->r.width + bw - 1) / bw) * bpb, rows = (c->r.height + bh - 1) / bh;
+    if (c->r.width <= 0 || c->r.height <= 0 || bw <= 0 || bh <= 0) return;
+    size_t rb = ((size_t)c->r.width + bw - 1) / bw * bpb, rows = ((size_t)c->r.height + bh - 1) / bh;
     size_t row = S.row ? (size_t)S.row : rb, img = S.img ? (size_t)S.img : row * rows;
     int is3d = v->type == VK_IMAGE_TYPE_3D, nz = c->r.depth ? c->r.depth : 1;
-    if (!mtl_addr(c->src, img * (nz - 1) + row * (rows - 1) + rb, NULL, NULL)) { RED_ONCE(40, "buffer→texture copy source is in no memory pool"); return; }
-    g_vs = 3; cpu_view();
+    rd_rng src_range;
+    if ((!S.img && rows && row > SIZE_MAX / rows) || nz <= 0 ||
+        !source_wait_span(c->src, rb, row, rows, img, (size_t)nz, &src_range) ||
+        !mtl_addr(c->src, src_range.hi - src_range.lo, NULL, NULL)) { RED_ONCE(40, "buffer→texture copy source is in no memory pool"); return; }
+    if (v->conv || v->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { g_vs = 3; cpu_view(); }
+    else source_view(&src_range, 1, 3);
     if (!v->conv && ds_up(v, (uint32_t)c->tex->d.format, level, layer0, &c->r, (const uint8_t *)c->src, row, img)) { cb_barrier(); return; }   // depth / stencil: split into the aspects' planes
     size_t out_row = v->conv ? (size_t)c->r.width * v->px : rb, out_rows = v->conv ? (size_t)c->r.height : rows;
     stg_sl s = stg_take(out_row * out_rows * nz, v->conv ? v->px : bpb); VkCommandBuffer cbuf = cb(); if (!s.p || !cbuf) return;
@@ -4481,12 +4521,15 @@ static void draw_window(uint64_t present) {
     uint64_t builds = atomic_load(&g_pso_made) + atomic_load(&g_cpso_made);
     uint64_t ns = atomic_load(&g_pso_ns) + atomic_load(&g_cpso_ns);
     LOG("[perf] draw_window present=%llu frames=%llu draws_avg=%.1f draws_peak=%llu passes_avg=%.1f "
-        "registry_locks_avoided=%llu vertex_layout_reused=%llu dynamic_reused=%llu pending_waits=%llu pipeline_count=%llu pipeline_total_ms=%.2f",
+        "registry_locks_avoided=%llu vertex_layout_reused=%llu dynamic_reused=%llu pending_waits=%llu pipeline_count=%llu pipeline_total_ms=%.2f "
+        "source_wait=%d source_disjoint=%llu source_prefix=%llu submit_quiet=%llu",
         (unsigned long long)present, (unsigned long long)(present - start),
         (double)(g_draws - draws0) / (present - start), (unsigned long long)peak,
         (double)(g_passes - passes0) / (present - start),
         (unsigned long long)(g_layout_skips - skips0), (unsigned long long)(g_vin_reused - vin0), (unsigned long long)(g_dyn_reused - dyn0),
-        (unsigned long long)(waits - waits0), (unsigned long long)(builds - builds0), (double)(ns - ns0) / 1e6);
+        (unsigned long long)(waits - waits0), (unsigned long long)(builds - builds0), (double)(ns - ns0) / 1e6,
+        g_source_wait, (unsigned long long)g_source_disjoint, (unsigned long long)g_source_prefix, (unsigned long long)g_source_quiet);
+    g_source_disjoint = g_source_prefix = g_source_quiet = 0;
     LOG("[perf] draw_batch enabled=%d stencil_saved=%llu pair_dynamic=%llu pair_reused=%llu",
         draw_batch_on(), (unsigned long long)g_stencil_saved, (unsigned long long)g_pair_dynamic,
         (unsigned long long)g_pair_reused);

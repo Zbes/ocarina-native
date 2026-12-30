@@ -1433,7 +1433,8 @@ static void compare_start(void) {
     static const char *const keys[] = {
         "DM_RENDER_ROWS", "DM_RENDER_SCALE", "DM_OPMODE", "DM_OUTPUT_HEIGHT", "DM_FPS_UNLOCK", "DM_FPS_CAP",
         "DM_VK_FG", "DM_VK_FG_ADAPTIVE", "DM_VK_UPSCALER", "DM_VK_UPSCALER_SGSR_SHARP",
-        "DM_ANTIALIAS", "DM_SHADOW_TIER", "DM_VK_NPU", "DM_VK_GPU_FLOOR", "DM_FAST_CORES", "DM_HUD"
+        "DM_ANTIALIAS", "DM_SHADOW_TIER", "DM_VK_NPU", "DM_VK_GPU_FLOOR", "DM_FAST_CORES", "DM_HUD",
+        "DM_WORKER_CORES", "DM_GUEST_CPUS", "DM_VK_SOURCE_WAIT"
     };
     unsigned config=5381u;
     for (unsigned i=0; i<sizeof keys/sizeof *keys; ++i) {

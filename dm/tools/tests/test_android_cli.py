@@ -65,6 +65,20 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
         compile_probe(out, javas)
         return subprocess.run([java, '-Duser.language=en', '-cp', f'{out}{os.pathsep}{jar}', f'org.nxnative.android.{cls}', *map(str, args)], check=True, capture_output=True, text=True).stdout
 
+    def test_fixed_downscales_are_real_handheld_levels(self):
+        # A request between two levels is rounded by the game before the upscaler sees it.
+        profile = dict(ln.split('=', 1) for ln in (REPO / 'dm/games' / GID / 'android_defaults.txt').read_text(encoding='utf-8').splitlines()
+                       if ln and not ln.startswith('#') and '=' in ln)
+        levels = list(map(int, profile['DM_RENDER_LEVELS'].split(',')))
+        fixed = dict(entry.split(':') for entry in profile['DM_RENDER_SIZES'].split(','))
+        self.assertEqual(levels, [810, 768, 720, 672, 630, 576, 540, 480])
+        self.assertIn('1120x630', fixed)
+        for size, scale in fixed.items():
+            rows = int(size.split('x')[1])
+            if rows <= levels[0]:
+                self.assertIn(rows, levels)
+                self.assertAlmostEqual(float(scale), rows / levels[0], places=5)
+
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_lists_3d_sizes_by_what_the_rewrite_takes(self):
         # The launcher's 3D resolution (Launcher.renderScaleMax, renderSizes, rowsOfScale), run on a JVM over Ocarina of Time's android_defaults.txt: every size for a rewrite
@@ -81,8 +95,8 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
     System.out.println(Launcher.renderScaleMax(null) + " " + (Launcher.renderSizes("1440x810", 1080, 2) == null) + " " + (Launcher.renderSizes("1920x1080:1.33333", 1080, 1) == null) + " " + Launcher.renderSizes("1280x720:0.9,960x540:0.6", 720, 1)[3][0]);
 } }
 """, sizes)
-        own = ['810|1440 x 810 (75 %, Original)|1.0', '720|1280 x 720 (67 %)|0.88889', '648|1152 x 648 (60 %)|0.8']   # fixed choices, distinct from the dynamic range
-        kept = 'default 810, kept 0.88889: 720, 0.75: 648, 1.0: 810, x: 810'
+        own = ['810|1440 x 810 (75 %, Original)|1.0', '720|1280 x 720 (67 %)|0.88889', '630|1120 x 630 (58 %)|0.77778']   # fixed choices, distinct from the dynamic range
+        kept = 'default 810, kept 0.88889: 720, 0.75: 630, 1.0: 810, x: 810'
         self.assertEqual(out.split('\n'), ['max 2', '960|1707 x 960 (89 %)|1.18519', *own, kept,
                                            'max 1', *own, kept, 'max 0', 'max 0',
                                            '0 true true 720', ''])   # no fixups table; an entry without its scale; nothing left for a build that only lowers; no game's own marked: the first
@@ -100,8 +114,8 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
     System.out.println(Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), "810").length + " " + Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), "810,x").length + " " + (Launcher.withDynamic(null, a[1]) == null));
 } }
 """, sizes, levels)
-        self.assertEqual(out.split('\n'), ['960|1707 x 960 (89 %)', '810|1440 x 810 (75 %, Original)', '720|1280 x 720 (67 %)', '648|1152 x 648 (60 %)',
-                                           'dynamic|Dynamic (480 to 810 rows)', 'default 810, range 810-480, kept 0.5: 648, dynamic: 810', '4 4 true', ''])
+        self.assertEqual(out.split('\n'), ['960|1707 x 960 (89 %)', '810|1440 x 810 (75 %, Original)', '720|1280 x 720 (67 %)', '630|1120 x 630 (58 %)',
+                                           'dynamic|Dynamic (480 to 810 rows)', 'default 810, range 810-480, kept 0.5: 630, dynamic: 810', '4 4 true', ''])
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_frame_rate_starts_at_the_profiles_rate(self):

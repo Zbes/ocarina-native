@@ -17,16 +17,24 @@ static inline void address_unlink(thr_t **head, thr_t *t) {
 }
 
 typedef struct { thr_t **link; int count; } address_pick;
-static inline address_pick address_select(thr_t **head, uint64_t address) {
+static inline int wait_precedes(const thr_t *a, const thr_t *b) {
+    return a->prio < b->prio || (a->prio == b->prio && a->wseq < b->wseq);
+}
+
+// Lock and address waiters share waddr. Condition waiters use wkey instead.
+static inline address_pick wait_select_addr(thr_t **head, uint64_t address, int kind) {
     address_pick r = {0};
     for (thr_t **p = head; *p; p = &(*p)->next) {
         thr_t *t = *p;
-        if (t->wkind != 3 || t->waddr != address) continue;
+        if (t->wkind != kind || t->waddr != address) continue;
         ++r.count;
-        if (!r.link || t->prio < (*r.link)->prio ||
-            (t->prio == (*r.link)->prio && t->wseq < (*r.link)->wseq)) r.link = p;
+        if (!r.link || wait_precedes(t, *r.link)) r.link = p;
     }
     return r;
+}
+
+static inline address_pick address_select(thr_t **head, uint64_t address) {
+    return wait_select_addr(head, address, 3);
 }
 
 static inline thr_t *address_remove(address_pick r) {
@@ -34,4 +42,25 @@ static inline thr_t *address_remove(address_pick r) {
     *r.link = t->next;
     t->next = 0;
     return t;
+}
+
+// After a successful signal that wakes ALL matching address waiters, walk
+// the bucket once and order just those waiters by their current priority and
+// registration sequence. When all matches have equal priority, each goes
+// straight to the front because the bucket holds the newest waiter first.
+static inline thr_t *address_take_all(thr_t **head, uint64_t address) {
+    thr_t *ready = 0;
+    for (thr_t **p = head; *p; ) {
+        thr_t *t = *p;
+        if (t->wkind != 3 || t->waddr != address) {
+            p = &t->next;
+            continue;
+        }
+        *p = t->next;
+        thr_t **q = &ready;
+        while (*q && !wait_precedes(t, *q)) q = &(*q)->next;
+        t->next = *q;
+        *q = t;
+    }
+    return ready;
 }

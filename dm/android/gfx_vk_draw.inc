@@ -5999,7 +5999,7 @@ static int ind_again(const vshader *s, uint64_t ind, VkBuffer *ib, VkDeviceSize 
         int f = fwd_find((uintptr_t)ind, (uintptr_t)ind + 12, ib, io) && !(*io % 4); g_fwd_nwb = nwb;
         if (f) r = 1;
         else if (gm_inplace_al(ind, 12, 4, ib, io, &rng_)) r = 2;
-        else { rd_rng q[1] = {{(uintptr_t)ind, (uintptr_t)ind + 12}}; g_view_site = "an indirect dispatch's group counts"; ranges_view(q, 1); r = ind_read(ind, g, 12) ? 0 : -1; } }
+        else { rd_rng q[1] = {{(uintptr_t)ind, (uintptr_t)ind + 12}}; g_view_site = "an indirect dispatch's group counts"; argument_view(q, 1); r = ind_read(ind, g, 12) ? 0 : -1; } }
     if (r >= 0 && r < 3) g_ind_again[r]++;
     if (!g_ind_inpl_copy) g_ind_moved_ar++;
     if (g_ind_moved++ < 8) LOG("[vk] indirect dispatch %s: a sync submitted chunk %llu, which its arguments were found from on the GPU (%s), before it was recorded (in chunk %llu): %s, %u x %u x %u groups",
@@ -6171,7 +6171,7 @@ static void draw_view(vshader *const sh[4], const p_draw_idx *di, int vtx) {   /
 static int vk_draw(const p_draw *dw, const p_draw_idx *di) {
     { uintptr_t ia = dw ? dw->ind : di->ind, ma = dw ? dw->mdi_cnt : di->mdi_cnt; rd_rng r[2]; int n = 0;   // indirect arguments, read on the CPU below
       if (ia) r[n++] = (rd_rng){ia, ia + 20}; if (ma) r[n++] = (rd_rng){ma, ma + 4};
-      if (n) { g_view_site = ma ? "a multi-draw's count and arguments" : "a draw's indirect arguments"; ranges_view(r, n); } }
+      if (n) { g_view_site = ma ? "a multi-draw's count and arguments" : "a draw's indirect arguments"; argument_view(r, n); } }
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     if (mdi) { uint32_t n = 0; if (!ind_read(mdi, &n, 4)) return 0; if ((uint32_t)mdi_i >= n) return 1; }   // past the count the GPU wrote: not drawn
     p_draw d2; p_draw_idx i2;
@@ -6809,7 +6809,7 @@ static int vk_dispatch(const p_dispatch *dp) {
     g_ind_inpl_copy = gpu_args == 1 && g_fwd_inpl;
     if (gpu_args == 1 && ind_sync_test()) submit_wait();
     { vshader *sh[4] = {s, NULL, NULL, NULL}; rd_rng r[1] = {{(uintptr_t)dp->ind, (uintptr_t)dp->ind + 12}};   // what the dispatch reads of guest memory lands first (draw_view), not everything pending
-      if (dp->ind && !gpu_args) { uint64_t w0 = g_view_cur + g_view_fly; g_view_site = "a dispatch's indirect arguments"; ranges_view(r, 1); g_ind_cpu++; g_ind_cpu_wait += g_view_cur + g_view_fly != w0; } draw_view(sh, NULL, 0); }
+      if (dp->ind && !gpu_args) { uint64_t w0 = g_view_cur + g_view_fly; g_view_site = "a dispatch's indirect arguments"; argument_view(r, 1); g_ind_cpu++; g_ind_cpu_wait += g_view_cur + g_view_fly != w0; } draw_view(sh, NULL, 0); }
     if (dp->ind && !gpu_args && !ind_read(dp->ind, g, 12)) return 0;
     if (dp->ind && !gpu_args) ind_log(s->key, g);
     if (!gpu_args && (!g[0] || !g[1] || !g[2])) return 1;

@@ -9,6 +9,80 @@ typedef struct thr {
 } thr_t;
 #include "../../host/address_pick.h"
 
+static void check_locks(void) {
+    const uint64_t addr = UINT64_C(0x100000004);
+    thr_t list[] = {
+        {1, 42, addr, 1, NULL},
+        {1, 39, addr, 2, NULL},
+        {2, 10, addr, 3, NULL},
+        {1, 39, addr, 4, NULL},
+        {3,  0, addr, 5, NULL},
+        {1,  5, addr + 4, 6, NULL}
+    };
+    thr_t *head = NULL;
+    for (unsigned i = 0; i < sizeof list / sizeof *list; ++i) {
+        list[i].next = head;
+        head = &list[i];
+    }
+    // A condition waiter requeued on a contended lock has a new sequence.
+    list[2].wkind = 1;
+    list[2].prio = 39;
+    list[2].wseq = 7;
+    const int order[] = {1, 3, 0, 2};
+    for (int j = 0; j < 4; ++j) {
+        if (j == 2) list[0].prio = 38;
+        address_pick p = wait_select_addr(&head, addr, 1);
+        assert(p.count == 4 - j && p.link && *p.link == &list[order[j]]);
+        thr_t *taken = address_remove(p);
+        assert(!taken->next);
+    }
+    address_pick none = wait_select_addr(&head, addr, 1);
+    assert(!none.link && !none.count);
+    assert(head == &list[5] && head->next == &list[4] && !list[4].next);
+    puts("PASS: lock handoff count, FIFO, live priorities and requeued conditions");
+}
+
+static void check_wake_all(void) {
+    const uint64_t addr = UINT64_C(0x100000004), other = UINT64_C(0x200000004);
+    assert(address_bin(addr) == address_bin(other));
+    for (int mode = 0; mode < 4; ++mode) for (int n = 0; n <= 96; ++n) {
+        thr_t a[96], b[96], *ref = NULL, *head = NULL;
+        for (int j = 0; j < n; ++j) {
+            int kind = mode >= 2 && j % 4 == 0 ? 1 + (j / 4) % 2 : 3;
+            int priority = mode == 0 ? 44 : (37 * j) % 9;
+            uint64_t key = mode >= 2 && j % 5 == 1 ? other : addr;
+            a[j] = (thr_t){kind, priority, key, (uint64_t)j + 1, ref};
+            b[j] = a[j];
+            b[j].next = head;
+            ref = &a[j];
+            head = &b[j];
+        }
+        if (mode == 3) {
+            for (int j = 3; j < n; j += 7) {
+                address_unlink(&ref, &a[j]);
+                address_unlink(&head, &b[j]);
+            }
+            if (n > 5) a[5].prio = b[5].prio = -1;
+        }
+        thr_t *ready = address_take_all(&head, addr);
+        for (;;) {
+            address_pick p = address_select(&ref, addr);
+            if (!p.link) break;
+            thr_t *expected = address_remove(p);
+            assert(ready && ready == &b[expected - a]);
+            ready = ready->next;
+        }
+        assert(!ready);
+        // All non-matching records retain their original list order.
+        for (; ref; ref = ref->next) {
+            assert(head && head == &b[ref - a]);
+            head = head->next;
+        }
+        assert(!head);
+    }
+    puts("PASS: address wake-all matches repeated selection with collisions and mixed wait kinds");
+}
+
 static void check_bins(void) {
     // Paired high words deliberately hash to the same bucket.
     thr_t *bins[ADDRESS_BINS] = {0}, *all = NULL;
@@ -43,6 +117,8 @@ static void check_bins(void) {
 }
 
 int main(void) {
+    check_locks();
+    check_wake_all();
     check_bins();
     for (int n = 0; n < 64; ++n) for (int key = 0; key < 7; ++key) {
         thr_t a[64], *head = NULL;

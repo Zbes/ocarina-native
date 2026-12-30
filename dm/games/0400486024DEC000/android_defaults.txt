@@ -82,14 +82,12 @@ DM_SHADOW_TIER=1
 # output is the screen's 1080 rows and the 3D size a share of them). Console mode drew 2048x1152 into a 2560x1440 frame buffer that the app then shrank to the screen
 DM_OPMODE=0
 # DM_RENDER_SIZES: the launcher's 3D resolution choices, largest first, each with the DM_RENDER_SCALE that picks it (its rows over the 810 of the game's own size, which 1.0 marks:
-# Original, the default). Below it 720 and 648 rows (80% of 810, 75% of 864). Above it one of the
-# sizes its upscaler takes up to the output's (game note, Render scale), 960 rows, which the launcher lists only for a rewrite with the view-size stubs (RENDER_SCALE 2 in its
-# fixups table). Four sizes since 2026-12-14 (the other levels, 768, 672, 630, 576 and 480 rows, and 900 above, were too many to pick from); a choice
-# kept from before reads as the nearest size listed (Launcher.nearest: 768 as 810, 672 through 480 as 648, 900 and 1080 as 960). Not 1920x1080: from
-# 1,054 rows the plants' emulated mesh draws leave slivers in long passes on the Odin 3, so the list ends
-# at 960 rows, where none were seen. DM_RENDER_ROWS in env.txt still draws any size, for tests.
+# Original, the default). The handheld level picker draws 1120x630 when asked for 648 rows. Advertise and request the actual level (630/810).
+# The launcher offers 960 rows only for a rewrite with the view-size stubs (RENDER_SCALE 2 in its fixups table). From 1,054 rows the plants' emulated mesh draws
+# leave slivers in long passes on the Odin 3, so the list ends at 960 rows, where none were seen. Launcher.nearest maps old choices to the nearest listed size
+# (including 648 and 540 to 630). Test requests in env.txt still go through the game's size picker.
 # The launcher sets DM_RENDER_ROWS to the chosen size's rows; DM_OUTPUT_HEIGHT their output's rows, for the share each label shows (810 of 1080: 75 %)
-DM_RENDER_SIZES=1707x960:1.18519,1440x810:1.0,1280x720:0.88889,1152x648:0.8
+DM_RENDER_SIZES=1707x960:1.18519,1440x810:1.0,1280x720:0.88889,1120x630:0.77778
 # DM_RENDER_LEVELS: the game's own eight handheld levels in rows, largest first, which the 3D resolution's Dynamic walks (DM_RENDER_ROWS=dynamic; listed after the sizes
 # above, the launcher's and the in-game menu's last choice: Launcher.withDynamic). Its own load rule asks for a GPU frame under 18 ms (108 % of a 1/60 s frame), which a
 # phone's GPU never meets here, so it would sit at 480 rows; the host's rule (dm/gfx/nvn/dyn_rows.h, hle_nvn.c dyn_tick) picks the level instead, from the GPU's time a

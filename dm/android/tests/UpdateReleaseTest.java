@@ -11,6 +11,19 @@ public final class UpdateReleaseTest {
         } catch (IOException expected) {}
     }
     public static void main(String[] args) throws Exception {
+        long now = 100_000_000L;
+        assert UpdateRelease.due("1.30.1", "", 0, now);
+        assert UpdateRelease.due("1.30.1", "1.30", now, now);
+        assert UpdateRelease.due("1.30", "1.30", now+1, now);
+        assert !UpdateRelease.due("1.30", "1.30", now-599999, now);
+        assert UpdateRelease.due("1.30", "1.30", now-600000, now);
+        assert UpdateRelease.showBadge("1.30", "1.30", "1.30.1", now, now);
+        assert !UpdateRelease.showBadge("1.30.1", "1.30", "1.30.1", now, now);
+        assert !UpdateRelease.showBadge("1.30", "1.30", "1.30", now, now);
+        assert !UpdateRelease.showBadge("1.30", "1.30", "1.2.1", now, now);
+        assert !UpdateRelease.showBadge("1.30", "1.30", "invalid", now, now);
+        assert !UpdateRelease.showBadge("1.30", "1.30", "1.30.1", now-86400000, now);
+        assert !UpdateRelease.showBadge("1.30", "1.30", "1.30.1", now+1, now);
         assert UpdateRelease.newer("1.05", "1.0");
         assert !UpdateRelease.newer("1.05", "1.05");
         assert !UpdateRelease.newer("1.0", "1.05");
@@ -89,6 +102,11 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.newer("1.30", "1.3");
         assert !UpdateRelease.newer("1.3", "1.30");
         assert UpdateRelease.newer("1.3.1", "1.30");
+        assert UpdateRelease.newer("1.30.1", "1.30");
+        assert UpdateRelease.newer("1.30.1", "1.2.1");
+        assert !UpdateRelease.newer("1.30.1", "1.3.1");
+        assert !UpdateRelease.newer("1.30", "1.30.1");
+        assert UpdateRelease.label("1.30.1").equals("1.3.1");
         assert UpdateRelease.newer("1.40", "1.3.1");
         assert UpdateRelease.newer("1.10", "1.4");
         assert !UpdateRelease.newer("1.2.1", "1.30");

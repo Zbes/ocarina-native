@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.1 worker scheduling and update notice
+
+Build versionCode 33 with versionName and tag `1.30.1`. Test the signed upgrade over `1.30` with the same certificate. The launcher displays 1.3.1. Check that a saved 648p preference opens as 1120×630, that 720p still works and that a fresh release notice never starts a download. Test the badge cache, manual refresh, expiry and package change with UpdateReleaseTest.
+
+Run the ARM64 and Vulkan render checks, upload tests and launcher tests. Compare the same warm 30 FPS route twice at a fixed resolution, driver and frame generation setting. Enable DM_WORKER_CORES only for the second pass. Compare game_workers and game_thread with source_prefix, late frames, temperature and battery power. Changing affinity is experimental and off by default. Do not count generated frames as game throughput.
+
 ### 1.3 performance comparison
 
 Use versionCode 32, manifest versionName and tag `1.30`, APK `ocarina-native-z-1.30.apk` and the same signing certificate as 1.2.1. The previous updater maps 1.2.1 to 1.20.1, requires the archive version to equal the tag and rejects a literal 1.3. The new launcher shortens 1.30 for display. Check a signed upgrade, old panel.txt migration, English and Korean settings, both log export paths and an update check from the old parser.
