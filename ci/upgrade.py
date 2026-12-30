@@ -78,7 +78,7 @@ def assert_installed(version,code):
 previous=sys.argv[2] if len(sys.argv)>2 else None
 assert 'Success' in adb('install',previous or apk)
 identity=uid()
-if previous: assert_installed('1.40',42)
+if previous: assert_installed('1.50',43)
 start()
 d=wait('Choose game file','Export logs')
 # A freshly booted emulator can redraw the activity or lose a tap while
@@ -99,7 +99,7 @@ for attempt in range(10):
 assert '게임 파일 선택' in d and '로그 내보내기' in d, list(d)[:20]
 print('PASS: launcher goes from English to Korean on an empty device')
 shell('am','force-stop',pkg)
-# The pending 1.40 side-menu setting must survive installation over the old app.
+# The pending 1.50 side-menu setting must survive installation over the old app.
 base='/sdcard/Android/data/'+pkg+'/files/games/0400486024DEC000'
 def panel(rows):
     shell('mkdir','-p',base)
@@ -108,13 +108,13 @@ def panel(rows):
 panel(648)
 shell('wm','user-rotation','lock','1')
 assert 'Success' in adb('install','-r',apk)
-assert_installed('1.50',43)
+assert_installed('1.5.1',44)
 assert 'DM_RENDER_ROWS=648' in shell('cat',base+'/panel.txt')
 assert uid()==identity
 start()
 shell('wm','user-rotation','lock','1')
 time.sleep(1.7)
-d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v1.5','Ocarina Android')
+d=wait('게임 파일 선택','로그 내보내기','업데이트 확인','v1.5.1','Ocarina Android')
 check_update_height(d)
 screen('home')
 print('PASS: Android install -r retains language and UID and shows the update button')
@@ -163,8 +163,8 @@ def cached_update_badge():
     for node in list(prefs):
         if node.get('name') in ('update_version','update_checked','update_installed'):
             prefs.remove(node)
-    ET.SubElement(prefs,'string',name='update_version').text='1.5.1'
-    ET.SubElement(prefs,'string',name='update_installed').text='1.50'
+    ET.SubElement(prefs,'string',name='update_version').text='1.5.2'
+    ET.SubElement(prefs,'string',name='update_installed').text='1.5.1'
     checked=int(shell('date','+%s'))*1000
     ET.SubElement(prefs,'long',name='update_checked',value=str(checked))
     def write(data):
@@ -180,9 +180,9 @@ def cached_update_badge():
         assert shown(d),list(d)[:24]
         check_update_height(d,True)
         screen('badge')
-        assert any('v1.5.1' in key for key in d)
+        assert any('v1.5.2' in key for key in d)
         assert '앱 업데이트' not in d and '다운로드' not in d
-        print('PASS: cached 1.5.1 update appears without tapping download')
+        print('PASS: cached 1.5.2 update appears without tapping download')
         shell('wm','user-rotation','lock','0')
         time.sleep(2.2)
         compact=wait('게임 파일 선택','로그 내보내기')
@@ -264,7 +264,7 @@ def checklog(value,absent):
         except sh.CalledProcessError:pass
         time.sleep(1)
     else:raise AssertionError('Missing test diagnostic')
-    assert 'Ocarina Android 1.5' in body.splitlines() and 'do-not-copy' not in body and '/private' not in body and absent not in body
+    assert 'Ocarina Android 1.5.1' in body.splitlines() and 'do-not-copy' not in body and '/private' not in body and absent not in body
 checklog('game_window ms=5000.000','compare mode=')
 assert '[compare]' not in shell('cat',path)
 print('PASS: game frame diagnostics without baseline comparison')
