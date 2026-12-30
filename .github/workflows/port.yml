@@ -1,0 +1,102 @@
+name: Check the public 1.30.1 to 1.30.2 update
+on:
+  push:
+    branches: [ci-update-1.3.2]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test the signed release on Android 14
+        run: |
+          set -eu
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then sudo -n setfacl -m "u:$USER:rw" /dev/kvm; fi
+          image="system-images;android-34;google_apis;x86_64"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          timeout 260 sdkmanager --install "$image" emulator platform-tools > /dev/null
+          echo 'Android 14 system image installed'
+          echo no | avdmanager create avd -f -n test -k "$image" --device pixel_5
+          cfg="$ANDROID_AVD_HOME/test.avd/config.ini"
+          sed -i -E '/^hw.lcd.(width|height|density)[[:space:]]*=/d' "$cfg"
+          printf '\nhw.lcd.width=800\nhw.lcd.height=1280\nhw.lcd.density=175\n' >> "$cfg"
+          # Prefer the runner's upstream resolver to a host-only loopback stub.
+          dns=()
+          for config in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
+            if [[ -r "$config" ]]; then
+              upstream=$(awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2;exit}' "$config")
+              if [[ -n "$upstream" ]]; then dns=(-dns-server "$upstream"); break; fi
+            fi
+          done
+          emulator "${dns[@]}" -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu off -feature -Vulkan -no-metrics -memory 3072 >/tmp/avd.log 2>&1 &
+          pid=$!
+          # Fail promptly when the emulator exits instead of waiting on adb.
+          (while kill -0 "$pid" 2>/dev/null; do sleep 5; done; echo 'emulator process ended') &
+          trap 'tail -12 /tmp/avd.log; timeout 7 adb emu kill || true' EXIT
+          for i in {1..100}; do
+            kill -0 "$pid"
+            if adb devices | grep -q '^emulator-'; then break; fi
+            sleep 2
+          done
+          timeout 30 adb wait-for-device
+          for i in {1..120}; do
+            if [[ "$(timeout 6 adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          timeout 25 adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 900000
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell settings put system accelerometer_rotation 0
+          adb shell wm user-rotation lock 0
+          adb shell setprop debug.hwui.renderer skiagl
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.30.1/ocarina-native-z-1.30.1.apk' -o /tmp/previous.apk
+          echo '6b57e8e8089a5a35c54bdd43378125293b32ed9ae562ecfcb8afbef1bddb5f49  /tmp/previous.apk' | sha256sum -c -
+          sleep 18
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p /tmp/j
+          javac -source 8 -target 8 -bootclasspath "$jar" -d /tmp/j ci/UpdateRelease.java ci/PublicCheck.java
+          "$bt/d8" --lib "$jar" --min-api 29 --output /tmp/check.jar /tmp/j/org/nxnative/android/*.class
+          adb push /tmp/check.jar /data/local/tmp/
+          adb shell chmod 444 /data/local/tmp/check.jar
+          for n in {1..60}; do
+            curl -fsSL -H 'Authorization: Bearer ${{ github.token }}' 'https://api.github.com/repos/Zbes/ocarina-native/releases/latest' -o /tmp/latest.json
+            if jq -e '.tag_name=="1.30.2"' /tmp/latest.json > /dev/null; then break; fi
+            sleep 5
+          done
+          jq -e '.tag_name=="1.30.2" and .assets[0].digest=="sha256:c2f1119fec00fb5092af48181a89364fda0c078bf6992d02a3238c98665fe090"' /tmp/latest.json
+          adb push /tmp/latest.json /data/local/tmp/
+          adb shell CLASSPATH=/data/local/tmp/check.jar app_process / org.nxnative.android.PublicCheck /data/local/tmp/latest.json
+          curl -sS -L -A 'Ocarina-Native-Z' -H 'Accept-Encoding: identity' -D /tmp/response https://api.github.com/repos/Zbes/ocarina-native/releases/latest -o /tmp/anon
+          grep -iE '^(HTTP/|x-ratelimit-remaining:|x-ratelimit-reset:)' /tmp/response
+          # A shared runner may have no anonymous requests left for the device.
+          if grep -qi '^x-ratelimit-remaining: 0' /tmp/response; then
+            reset=$(awk 'tolower($1)=="x-ratelimit-reset:" {print int($2)}' /tmp/response | tail -1)
+            if [[ "$reset" =~ ^[0-9]+$ ]]; then
+              seconds=$(( reset - $(date +%s) + 3 ))
+              if (( seconds > 0 && seconds < 180 )); then sleep "$seconds"; fi
+            fi
+          fi
+          adb shell svc wifi enable
+          adb shell svc data enable
+          adb shell date -u
+          for attempt in {1..4}; do
+            if timeout 40 adb shell CLASSPATH=/data/local/tmp/check.jar app_process / org.nxnative.android.PublicCheck; then break; fi
+            sleep 5
+          done
+          timeout 250 python3 -u ci/read_public.py /tmp/previous.apk || {
+            adb logcat -b crash -d | tail -25
+            adb logcat -d -s ActivityTaskManager AndroidRuntime WindowManager | grep -iE 'ocarinanative|error' | tail -16
+            exit 1
+          }
