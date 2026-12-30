@@ -20,7 +20,7 @@
 // host write in gm_frz_prep (a system call writing a read-only page fails rather than faults). This is the design of nx2android's lazy pool backing and its freeze window
 // (vk_pool_of, nvn_dirty_freeze), written anew; it backs a chunk at its first GPU use as well, and backs every addressed pool once a shader uses raw memory, where this
 // places what a binding or a pointer reaches. DM_VK_RAW_GMEM_LAZY=0 (env.txt): whole pools at their first buffer address, as before
-typedef struct { uintptr_t lo, hi; const void *pool; uint8_t *st; uint32_t nch; int merge, want, raw; } gm_lz;   // st: each chunk's state (LZ_*); merge: a binding crossed two of its pieces; raw: a scanned pointer reached it (its written chunks placed too); want: a chunk of it is LZ_WANT (gm_lazy_tick visits only those)
+typedef struct { uintptr_t lo, hi; const void *pool; uint8_t *st; uint32_t nch; int merge, want, raw; uint64_t failed_ns; } gm_lz;   // st: each chunk's state (LZ_*); merge: a binding crossed two of its pieces; raw: a scanned pointer reached it (its written chunks placed too); want: a chunk of it is LZ_WANT (gm_lazy_tick visits only those)
 enum { LZ_NO, LZ_WANT, LZ_PLACED, LZ_REFUSED };
 static gm_lz *g_lz; static int g_nlz, g_clz;   // under g_gm_pl
 static int g_lz_pend;   // under g_gm_pl: a pool may have a wanted chunk or a merge asked (gm_lazy_tick visits the pools only then, or at its 200 ms scan)
@@ -146,6 +146,10 @@ static void gm_lazy_drop(const void *pool) {   // gm_unplace, the pool's Finaliz
 // Caller holds g_gm_pl. Be conservative when a memory cap is in effect.
 static void gm_lz_request(gm_lz *L) {
     if (L->merge) return;
+    // A cross-piece binding can still use its normal copy path. Do not
+    // allocate and drain on every crossing after a failed pool replacement.
+    if (L->failed_ns && !gm_retry_merge(L->failed_ns, gm_now())) return;
+    L->failed_ns = 0;
     L->merge = 1; g_lz_cross++; g_lz_pend = 1;
     size_t n = L->hi - L->lo;
     if (!atomic_load(&g_prep_st) && gm_fits(g_gm_bytes, n, g_gm_cap))
@@ -238,12 +242,23 @@ static void gm_lz_merge(gm_lz *L) {
         if (s->hi > L->lo && (s->pool != L->pool || s->lo < L->lo || s->hi > L->hi)) { overlap = 1; break; }
     }
     pthread_mutex_unlock(&g_gm_mu);
-    if (overlap) { gm_prep_discard((uintptr_t)L->pool, L->lo, size); ++g_lz_overlap; return; }
+    if (overlap) {
+        gm_prep_discard((uintptr_t)L->pool, L->lo, size);
+        L->failed_ns = gm_now(); ++g_lz_overlap; return;
+    }
     uint64_t t0 = gm_now();
     all_wait(); g_gm_waits++;   // the old pieces' last readers (in-place bindings, raw loads) and every pending write done
     uint64_t t1 = gm_now();
     nvn_dirty_open((const void *)L->lo, size);
     int frz = gm_frz_begin(L->lo, L->hi, 1);
+    if (!frz) {
+        // No safe snapshot. Leave the original mappings and owners intact.
+        nvn_dirty_close();
+        gm_prep_discard((uintptr_t)L->pool, L->lo, size);
+        L->failed_ns = gm_now();
+        LOG("[perf] pool_defer reason=freeze kib=%llu", (unsigned long long)(size >> 10));
+        return;
+    }
     static gm_seg *got; static int cap; int n = gm_seg_take(L->pool, L->lo, L->hi, &got, &cap), kept = 0;
     int ahb = n > 0;
     size_t old_bytes = 0;
@@ -298,7 +313,7 @@ static void gm_lz_merge(gm_lz *L) {
             "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f "
             "copy_helper_kib=%llu copy_join_ms=%.3f copy_backoff=%d "
             "direct=%d bypass_kib=%llu warm_kib=%llu warm_retry=%u copy_minflt=%ld copy_majflt=%ld "
-            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f",
+            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f keep_chunks=%d",
             (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
             (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6, r,
             (unsigned long long)(g_prep_kib-kib0), (unsigned long long)(g_prep_tails-tails0),
@@ -306,9 +321,14 @@ static void gm_lz_merge(gm_lz *L) {
             (unsigned long long)g_prep_copy_kib, g_prep_join_ns*1e-6, g_prep_backoff,
             direct, (unsigned long long)(direct && r ? old_bytes >> 10 : 0),
             (unsigned long long)(g_prep_warm >> 10), g_prep_retries, g_gp_minflt, g_gp_majflt,
-            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6);
+            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6, keep_chunks);
     }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
+    if (keep_chunks) {
+        L->failed_ns = gm_now();
+        LOG("[perf] pool_defer reason=import step=%d result=%d keep_chunks=1", fail.what, (int)fail.r);
+        return;
+    }
     if (kept) LOG("[RED] [vk] raw global memory: merging pool %#lx+%#zx: %d pieces could not be given back, so its chunks are left as they are", (unsigned long)L->lo, size, kept);
     if (fail.what) gm_note_log(&fail);
     if (probe.what) gm_note_log(&probe);

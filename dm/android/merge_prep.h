@@ -24,6 +24,9 @@ static inline int gm_queue_merge(int state, int live_owner, uint64_t elapsed, ui
 }
 
 enum { GM_PREP_MIN = 8u << 20, GM_TAIL_LIMIT = 64u << 20 };
+static inline int gm_retry_merge(uint64_t failed, uint64_t now) {
+    return !failed || now < failed || now - failed >= UINT64_C(2000000000);
+}
 enum { GM_EMPTY, GM_BUILDING, GM_READY, GM_FAILED, GM_CANCEL };
 typedef struct {
     uintptr_t owner, lo;
