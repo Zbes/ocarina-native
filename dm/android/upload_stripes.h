@@ -67,7 +67,7 @@ typedef struct {
     _Atomic uint32_t next;
     uint64_t helper_bytes, burst_bytes;
     int helper_error;
-    int share_chain, chain_offered;
+    int share_chain, chain_offered, split_tail, relief, relief_ok;
 } up_stripes;
 
 typedef struct {
@@ -76,7 +76,7 @@ typedef struct {
     uint64_t wide_jobs, single_jobs, single_bytes, single_helper_bytes;
     uint64_t burst_plans, tail_first, burst_join_ns;
     uint64_t bulk_arrays, bulk_tickets, bulk_join_ns;
-    uint64_t chain_offers, chain_second, chain_backoff;
+    uint64_t chain_offers, chain_second, chain_backoff, chain_split, chain_relief;
 } up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
@@ -206,7 +206,7 @@ static inline int up_hint_permit(up_hint_budget *b, uint64_t frame) {
 
 // Keep observing large copies after the verbose slow-upload log is full.
 // Replay owns both budgets. Probing never consumes a file advice ticket.
-enum { UP_SLOW_LOG_LIMIT = 80, UP_WATCH_MIN = 192u << 10,
+enum { UP_SLOW_LOG_LIMIT = 80, UP_WATCH_MIN = 128u << 10,
        UP_WATCH_LARGE = 1u << 20, UP_WATCH_MAX = 8, UP_WATCH_RESERVED = 2 };
 typedef struct { uint64_t frame; unsigned attempts; } up_watch_budget;
 typedef struct { unsigned probes, slow, faults, rearms; } up_watch_stats;
@@ -236,6 +236,42 @@ static inline int up_watch_slow(up_hint_budget *b, up_watch_stats *late, uint64_
 
 static up_file_hint up_hint_pending;
 static int up_hint_active;
+// Early hints arriving during an upload used to get dropped. Keep two
+// bounded offsets (no guest mapping), never a job descriptor. A pending
+// deswizzle takes priority and replay never waits for file advice.
+enum { UP_HINT_DEPTH = 2, UP_HINT_LIFE_NS = 50000000 };
+typedef struct {
+    up_file_hint hint;
+    uint64_t frame, at;
+} up_hint_slot;
+typedef struct { up_hint_slot slot[UP_HINT_DEPTH]; unsigned n; } up_hint_queue;
+static up_hint_queue up_hint_deferred;
+static _Atomic unsigned up_hint_buffered, up_hint_drained, up_hint_expired;
+static inline void up_hint_prune(up_hint_queue *q, uint64_t now) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < q->n; ++i)
+        if (now - q->slot[i].at < UP_HINT_LIFE_NS) q->slot[n++] = q->slot[i];
+    if (n < q->n) atomic_fetch_add_explicit(&up_hint_expired, q->n-n, memory_order_relaxed);
+    q->n = n;
+}
+static inline int up_hint_queued(const up_hint_queue *q, up_file_hint h) {
+    for (unsigned i = 0; i < q->n; ++i) {
+        const up_file_hint *x = &q->slot[i].hint;
+        if (x->fd == h.fd && x->offset == h.offset && x->bytes >= h.bytes) return 1;
+    }
+    return 0;
+}
+static inline int up_hint_push(up_hint_queue *q, up_file_hint h, uint64_t frame, uint64_t now) {
+    if (q->n >= UP_HINT_DEPTH || !h.issue || !h.bytes || h.bytes > 6u * UP_HINT_LIMIT ||
+        up_hint_queued(q, h)) return 0;
+    q->slot[q->n++] = (up_hint_slot){h,frame,now};
+    return 1;
+}
+static inline up_hint_slot up_hint_pop(up_hint_queue *q) {
+    up_hint_slot first = q->slot[0];
+    if (--q->n) q->slot[0] = q->slot[1];
+    return first;
+}
 
 // Cheap admission before looking up a file piece on the initializing thread.
 // No retries on contention, and a late thread cannot reopen an older frame.
@@ -269,22 +305,32 @@ static inline void up_ahead_save(up_ahead_history *a, up_file_hint h, uint64_t f
 // While the helper is issuing a file hint it owns no stripe, so replay
 // can complete a concurrent upload on its own and cancel the offer.
 enum { UP_HINT_BUSY, UP_HINT_SENT, UP_HINT_RECENT };
-static inline int up_hint_submit(up_file_hint h, uint64_t frame, int early) {
-    static up_ahead_history a;
+static up_ahead_history up_history;
+static inline int up_hint_send(up_file_hint h, uint64_t frame, int early, int buffer) {
     if (pthread_mutex_trylock(&up_strip_mu)) return UP_HINT_BUSY;
     int ok = UP_HINT_BUSY;
-    if (a.recent[0].bytes && up_ahead_seen(&a, h, frame)) {
+    uint64_t now = up_hint_deferred.n || buffer ? up_strip_clock() : 0;
+    if (up_hint_deferred.n) up_hint_prune(&up_hint_deferred, now);
+    if (up_ahead_seen(&up_history, h, frame) || up_hint_queued(&up_hint_deferred, h)) {
         ok = UP_HINT_RECENT;
-    } else if (up_strip_started > 0 && !up_strip_busy && !up_hint_active && !up_hint_pending.issue) {
-        ok = UP_HINT_SENT;
-        if (early) up_ahead_save(&a, h, frame);
-        up_hint_pending = h;
-        pthread_cond_signal(&up_strip_work);
+    } else if (up_strip_started > 0) {
+        if (!up_strip_busy && !up_hint_active && !up_hint_pending.issue && !up_hint_deferred.n) {
+            ok = UP_HINT_SENT;
+            if (early) up_ahead_save(&up_history, h, frame);
+            up_hint_pending = h;
+            pthread_cond_signal(&up_strip_work);
+        } else if (early && buffer && up_hint_push(&up_hint_deferred, h, frame, now)) {
+            ok = UP_HINT_SENT;
+            atomic_fetch_add_explicit(&up_hint_buffered, 1, memory_order_relaxed);
+            pthread_cond_signal(&up_strip_work);
+        }
     }
     pthread_mutex_unlock(&up_strip_mu);
     return ok;
 }
-
+static inline int up_hint_submit(up_file_hint h, uint64_t frame, int early) {
+    return up_hint_send(h, frame, early, 0);
+}
 static inline int up_hint_offer(up_file_hint h) {
     return up_hint_submit(h, 0, 0) == UP_HINT_SENT;
 }
@@ -317,9 +363,15 @@ static int up_single_take(up_stripes *j, uint64_t *copied) {
     for (;;) {
         uint32_t ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
         if (ticket >= j->count) return 0;
-        ticket = up_mip_ticket(ticket, j->count, p->tail_first);
-        if (ticket == j->count - 1) {
-            for (unsigned l = 1; l < p->levels; l++) {
+        // Split the large first tail level from the rest. Claim both
+        // before the row stripes so a late helper can still steal work.
+        uint32_t rows = j->count - 1u - j->split_tail;
+        if (j->split_tail) ticket = ticket < 2 ? rows + ticket : ticket - 2;
+        else ticket = up_mip_ticket(ticket, j->count, p->tail_first);
+        if (ticket >= rows) {
+            unsigned first = ticket == rows ? 1 : 2;
+            unsigned end = j->split_tail && first == 1 ? 2 : p->levels;
+            for (unsigned l = first; l < end; l++) {
                 const nvn_row_layout *r = &p->rows[l];
                 uint8_t *dst = (uint8_t *)j->dst + p->offset[l];
                 if (nvn_deswizzle_rows(r, j->src, dst, r->row_bytes, 0, r->rows)) return -1;
@@ -406,7 +458,16 @@ static void *up_strip_thread(void *arg) {
 #endif
     pthread_mutex_lock(&up_strip_mu);
     for (;;) {
-        while (!*pending && (burst || !up_hint_pending.issue)) pthread_cond_wait(work, &up_strip_mu);
+        while (!*pending && (burst || (!up_hint_pending.issue && !up_hint_deferred.n)))
+            pthread_cond_wait(work, &up_strip_mu);
+        if (!*pending && !up_hint_pending.issue) {
+            up_hint_prune(&up_hint_deferred, up_strip_clock());
+            if (!up_hint_deferred.n) continue;
+            up_hint_slot next = up_hint_pop(&up_hint_deferred);
+            up_hint_pending = next.hint;
+            up_ahead_save(&up_history, next.hint, next.frame);
+            atomic_fetch_add_explicit(&up_hint_drained, 1, memory_order_relaxed);
+        }
         if (!*pending) {
             up_file_hint h = up_hint_pending;
             up_hint_pending.issue = NULL;
@@ -442,16 +503,21 @@ static int up_strip_offer(up_stripes *j) {
     int offer = up_strip_started > 0 && !up_strip_busy;
     if (offer) {
         up_strip_busy = 1;
-        up_strip_pending = j;
-        pthread_cond_signal(&up_strip_work);
-        if (j->array && (j->array->layers > 1 || j->share_chain)) {
+        // A helper inside posix_fadvise cannot claim any rows. Borrow
+        // the existing array helper in its place for an admitted burst.
+        j->relief = j->relief_ok && up_hint_active && up_burst_started > 0;
+        if (!j->relief) {
+            up_strip_pending = j;
+            pthread_cond_signal(&up_strip_work);
+        }
+        if (j->array && (j->array->layers > 1 || j->share_chain || j->relief)) {
             if (!up_burst_started && j->array->layers > 1) {
                 pthread_t thread;
                 if (pthread_create(&thread, NULL, up_strip_thread, &up_burst_started)) up_burst_started = -1;
                 else { pthread_detach(thread); up_burst_started = 1; }
             }
             if (up_burst_started > 0) {
-                j->chain_offered = j->share_chain;
+                j->chain_offered = j->share_chain || j->relief;
                 up_burst_pending = j;
                 pthread_cond_signal(&up_burst_work);
             }
@@ -564,13 +630,22 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
         job.step = 8 * (1 + (48 * 1024 - 1) / 8 / plan->rows[0].row_bytes);
         job.count = 2 + (plan->rows[0].rows - 1) / job.step;
         if (job.count < 4) return 0;
+        job.relief_ok = share != NULL;
         job.share_chain = share && job.count >= 6 && total >= (256u << 10);
+        if (job.share_chain && plan->tail_first && plan->levels >= 3 &&
+            plan->stride[1] >= (48u << 10)) {
+            job.step = 8 * (1 + (32 * 1024 - 1) / 8 / plan->rows[0].row_bytes);
+            job.count = 3 + (plan->rows[0].rows - 1) / job.step;
+            job.split_tail = 1;
+            ++stats->chain_split;
+        }
         uint64_t before = stats->wait_ns;
         if (up_strip_dispatch(&job, total, stats)) return -1;
         if (job.chain_offered) {
             ++stats->chain_offers;
             stats->chain_second += job.burst_bytes;
-            stats->chain_backoff += up_chain_feedback(share, job.burst_bytes, stats->wait_ns - before);
+            if (job.relief) ++stats->chain_relief;
+            else stats->chain_backoff += up_chain_feedback(share, job.burst_bytes, stats->wait_ns - before);
         }
         stats->tail_first += plan->tail_first;
         stats->burst_join_ns += stats->wait_ns - before;

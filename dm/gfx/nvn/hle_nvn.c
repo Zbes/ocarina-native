@@ -2348,6 +2348,7 @@ __attribute__((weak)) void dm_frame_costs(double shown_ms, double hold_ms, doubl
 // AutoTDP's shortest hold for the unlocked pacer, in refreshes (0: none, the default): ul_tick holds at least that after its kmax clamp (ul_hold_min.h). Set while AutoTDP
 // settles a frame rate that swings between two holds, cleared at each of its put-backs; neither the game's own fixed step nor fstep_tick reads it
 #include "ul_hold_min.h"
+#include "ul_recover.h"
 static _Atomic int g_ul_hmin;
 void dm_fps_hold_min(int refreshes) { atomic_store(&g_ul_hmin, refreshes > 0 ? refreshes : 0); }
 __attribute__((weak)) uint64_t front_screen_refresh_ns(void) { return 0; }   // the screen's refresh period (Android's front end, from the swapchain; 0 = not known: 60 Hz)
@@ -2466,7 +2467,8 @@ static void ul_tick(int c) {
     uint64_t pe = 0, ps = old ? mtl_present_slept_ns(&pe) : 0;
     if (ps) { uint64_t lim = st > pw ? st - pw : 0, lo = pe - ps > prev ? pe - ps : prev, hi = pe < lim ? pe : lim; ps = prev && hi > lo ? hi - lo : 0; }   // as fstep_tick
     double shown = prev ? (st - prev) / v : 0, gpu = 0; prev = st;
-    for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; break; } }
+    uint64_t completed = 0;
+    for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; completed = f + 1; break; } }
     // The cost: what the slowest stage of the pipeline is busy with a frame. The game's thread, less its pacing wait and its waits on the host; the replay's and the
     // recorder's CPU time (stage_cpu_ns); the GPU's
     double pipe = old ? 0 : stage_cpu_ns() / v, cpu = shown - (pw + (old ? ps : blocked)) / v, cost = cpu > gpu ? cpu : gpu;
@@ -2519,7 +2521,22 @@ static void ul_tick(int c) {
             lt_ns = 0; lt_pre = h;
         }
     }
+    static uint64_t last_gpu;
+#if DM_ANDROID
+    static uint64_t resume_after, repeats;
+#endif
+    const double fresh = ul_late_sample(cpu, pipe, gpu, completed, &last_gpu);
+    double late_cost = cost;
+#if DM_ANDROID
+    if (hz == 120 && !tdp) late_cost = fresh;
+#else
+    (void)fresh;
+#endif
+    if (fix || tdp || c != 60) { lt_end = 0; lt_ns = 0; lt_pre = 0; }
     if (shown > 0 && !fix) {
+#if DM_ANDROID
+        if (cost > h + FSTEP_LATE && late_cost <= h + FSTEP_LATE) repeats++;
+#endif
         int wskip = wtime && shown * v >= 1e9;   // a load's frame, or (below) the frame whose lateness stepped the hold: left out of the window, which starts after it
         if (tr_left > 0) {   // the trial's grace: the GPU busy all the time while the governor raises the clock
             tr_bad = shown > tr_from + 1 ? tr_bad + 1 : 0;
@@ -2527,8 +2544,8 @@ static void ul_tick(int c) {
             else if (--tr_left == 0) { late = 0; nwin = ngw = 0; tr_held_at = tnow + (uint64_t)(UL_TRIAL_HOLD_S * 1e9); }   // the rules judge it from here, on fresh windows
         }
         if (tr_left > 0) late = 0;
-        else if (cost > h + FSTEP_LATE) {
-            lc[late % 3] = cost;
+        else if (late_cost > h + FSTEP_LATE) {
+            lc[late % 3] = late_cost;
             if (++late >= 3) { double m = lc[0] < lc[1] ? lc[0] : lc[1]; if (lc[2] < m) m = lc[2]; int n = (int)ceil(m - FSTEP_LATE); n = n > h ? n : h + 1;
                 // just after a light stretch, with the clock below the top: the hold before it, or the one this frame's GPU time at the top clock fits if that is longer
                 // (a load's fade after the title's 60 fps: hold 2 tried where the GPU took 3.6 refreshes at the top clock), tried from n (above)
@@ -2538,7 +2555,22 @@ static void ul_tick(int c) {
                     tr_left = (int)ceil(UL_TRIAL_GRACE_S * 1e9 / (lt_t * v)); if (tr_left < 8) tr_left = 8;
                     if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: trial of hold %d from %d after a light stretch (%d before it): the GPU at %.0f %% of its top clock took %.2f refreshes (trial %llu)",
                                            lt_t, n, lt_h, sc * 100, gpu, (unsigned long long)tr_n);
-                } else h = n;
+                }
+#if DM_ANDROID
+                else if (ul_resume_trial(hz, kmin, lt_h, n, !tdp && !tr_h && c == 60 && lt_on,
+                                         sc, gpu, tnow, lt_end, resume_after) && !dm_movie_hz()) {
+                    const char *mode = getenv("DM_FPS_UNLOCK_TRIAL");
+                    h = n;
+                    if (!mode || *mode != '0') {
+                        // No change to game time accounting. Three consecutive misses
+                        // beyond the former budget still cancel the trial immediately.
+                        tr_from = n; tr_h = h = 4; tr_bad = 0; tr_left = 18; tr_n++;
+                        resume_after = tnow + 15000000000ull;
+                        if (tr_log++ < 40) LOG("[nvn] unlocked frame rate: resume_trial from=%d hold=4 grace=18 stale_misses=%llu", n, (unsigned long long)repeats);
+                    }
+                }
+#endif
+                else h = n;
                 lt_end = 0; late = 0; nwin = ngw = 0; wskip = wtime; }
         } else late = 0;
         // The trial's outcome: its hold, or one shorter than the old, held UL_TRIAL_HOLD_S; or at once a hold below its own, to which the window rule went (beaten: the

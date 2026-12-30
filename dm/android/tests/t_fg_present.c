@@ -577,77 +577,86 @@ static void check_sparse_mid(void) {
     puts("PASS: intermittent 3/1 headroom, paired baseline, ID continuity and safe fallback");
 }
 
-static void check_late_alignment(void) {
-    const uint64_t r=8333333, t=1000000000;
+// Drive the same eight-present feedback lag as the window thread. The
+// mock GPU only makes its desired latch if work really starts earlier.
+// Delivery can also stay late despite that (rollback), or go missing.
+static void check_preroll(void) {
+    const uint64_t r=8333333, t=1000000000, period=4*r;
     const uint32_t start=UINT32_MAX-8u;
-    fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1};
-    fg_grid g={0};
-    fg_track_submit(&h,start-1u,FG_REAL,t-2*r);
-    fg_real_times(&h,start-1u,t-2*r,t-3*r,t-3*r,t-3*r,t-3*r,r,1);
-    fg_track_report(&h,start-1u,t-2*r+r/2,r);
-    for (unsigned i=0;i<6000;i++) {
-        uint32_t id=start+i*2u;
-        uint64_t at=t+4*i*r, now=at-r/2, done=at+r/2+100000;
-        assert(h.latest<=now);
-        uint64_t mid=fg_grid_mid(&g,at,now,r,2*r,30);
-        assert(mid==at);
-        uint64_t hint=fg_phase_mid(&h,id,mid,now,r);
-        assert(hint==mid);
-        fg_track_mid(&h,id,hint,mid);
-        uint64_t target=mid+2*r;
-        uint64_t acquire=fg_space_real(&h,now,done,done,mid,target,r,1);
-        uint64_t prepared=(acquire>done ? acquire : done)+100000;
-        assert(fg_grid_real(&g,target,prepared)==target);
-        uint64_t real=fg_align_real(&h,id+1u,target,prepared,r);
-        assert(real==target+(i>=5 ? r : 0));
-        if (i==5) {
-            for (unsigned j=0;j<16;j++) {
-                fg_tracker bad=h;
-                fg_present_record *m=&bad.slot[id%FG_RECORDS];
-                if (j==0) bad.phase_on=0;
-                if (j==1) bad.trial_on=0;
-                if (j==2) bad.match_on=0;
-                if (j==3) bad.headroom_on=0;
-                if (j==4) bad.suspect=1;
-                if (j==5) bad.guarded=1;
-                if (j==6) bad.latest=prepared-17*r;
-                if (j==7) bad.ready_at=mid+r/4;
-                if (j==8) bad.align_id-=2u;
-                if (j==9) m->trial_epoch=1;
-                if (j==10) m->original=mid+1;
-                if (j==11) m->from_credit=1;
-                if (j==12) m->id-=FG_RECORDS;
-                if (j==13) bad.align_until=target;
-                if (j==14) bad.slot[(id-1u)%FG_RECORDS].kind=FG_SOLO;
-                if (j==15) fg_track_report(&bad,id,mid+r/2,r);
-                assert(fg_align_real(&bad,id+1u,target,prepared,r)==target);
-            }
-            assert(fg_align_real(&h,id+1u,target,prepared,2*r)==target);
-            assert(fg_align_real(&h,id+1u,target,target,r)==target);
-            assert(fg_align_real(&h,id+1u,target+r,prepared,r)==target+r);
+    for (unsigned mode=0;mode<4;mode++) {
+        fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1};
+        fg_grid g={0};
+        uint64_t until=0;
+        fg_track_submit(&h,start-1u,FG_REAL,t-2*r);
+        fg_real_times(&h,start-1u,t-2*r,t-3*r,t-3*r,t-3*r,t-3*r,r,1);
+        fg_track_report(&h,start-1u,t-2*r+r/2,r);
+        unsigned length=mode ? 28 : 6000;
+        for (unsigned i=0;i<length;i++) {
+            uint32_t id=start+i*2u;
+            uint64_t at=t+i*period, nominal=at-r;
+            uint64_t wake=fg_preroll_wake(nominal,nominal-10000000,period,r,until);
+            uint64_t early=nominal-wake;
+            assert(early==0 || early==3000000);
+            if (i<6) assert(!early);
+            if (i>=6 && !mode) assert(early);
+            uint64_t now=at-r/2-early;
+            assert(h.latest<=now);
+            uint64_t mid=fg_grid_mid(&g,at,now,r,2*r,30);
+            assert(mid==at);
+            fg_track_mid(&h,id,mid,mid);
+            h.slot[id%FG_RECORDS].preroll=!!early;
+            until=fg_preroll_request(&h,now,r);
+            uint64_t real=fg_grid_real(&g,mid+2*r,mid+r);
+            assert(real==at+2*r);
+            fg_track_submit(&h,id+1u,FG_REAL,real);
+            fg_real_times(&h,id+1u,real,mid+r,mid+r,mid+r,mid+r,r,1);
+            if (!(early && mode==2))
+                fg_track_report(&h,id,early && mode!=1 ?
+                    (mode==3 ? mid-r/2 : mid+r/2) : mid+r+r/2,r);
+            fg_track_report(&h,id+1u,real+r/2,r);
         }
-        g.last_real=real;
-        fg_track_submit(&h,id+1u,FG_REAL,real);
-        h.slot[(id+1u)%FG_RECORDS].aligned=real!=target;
-        fg_real_times(&h,id+1u,target,prepared,prepared,prepared,prepared,r,0);
-        fg_track_report(&h,id,mid+r+r/2,r);
-        fg_track_report(&h,id+1u,real+r/2,r);
+        assert(h.count.preroll_trials==1);
+        if (!mode) {
+            assert(h.count.preroll_seen==5990 && h.count.preroll_even==5990);
+            assert(!h.count.preroll_backoff && until);
+        } else if (mode==2) {
+            assert(!h.count.preroll_seen && !until);
+        } else {
+            assert(h.count.preroll_backoff==1 && !until);
+            assert(h.count.preroll_seen && !h.count.preroll_even);
+        }
+        fg_relock(&h);
+        assert(!h.early.start && !h.early.until);
     }
-    assert(h.count.phase_31==5 && h.count.align_seen==5991 && h.count.align_even==5990);
-    // Report an early latch on the last shifted pair. Do not keep the
-    // new phase when its original would now be held for three slots.
-    uint32_t id=start+2u*5999;
-    fg_present_record *m=&h.slot[id%FG_RECORDS];
-    m->actual-=r;
-    fg_track_pair(&h,id+8u);
-    assert(h.count.align_backoff==1 && !h.align_run && h.align_until>h.latest);
-    fg_relock(&h);
-    assert(!h.align_run && !h.align_until && h.count.align_backoff==1);
-    puts("PASS: 6000 late 30/120 pairs, one-slot bound, corrected cadence, stale and early fallback");
+
+    uint64_t next=t+12000000;
+    assert(fg_preroll_wake(next,t,period,r,t+55000000)==next-3000000);
+    assert(fg_preroll_wake(next,t,period,r,t)==next);
+    assert(fg_preroll_wake(next,t,period,r,t+55000001)==next);
+    assert(fg_preroll_wake(next,t,period,2*r,t+10000000)==next);
+    assert(fg_preroll_wake(next,t,5*r,r,t+10000000)==next);
+    assert(fg_preroll_wake(next,next,period,r,next+10000000)==next);
+    assert(fg_preroll_wake(next,next-3499999,period,r,next+10000000)==next);
+    for (unsigned j=0;j<10;j++) {
+        fg_tracker h={.phase_on=1,.trial_on=1,.match_on=1,.headroom_on=1,.latest=t};
+        h.early.start=t-1;
+        if (j==0) h.phase_on=0;
+        if (j==1) h.trial_on=0;
+        if (j==2) h.match_on=0;
+        if (j==3) h.headroom_on=0;
+        if (j==4) h.suspect=1;
+        if (j==5) h.guarded=1;
+        if (j==6) h.latest=t-17*r;
+        if (j==7) h.latest=t+1;
+        if (j==8) h.early.start=t-900000001;
+        assert(!fg_preroll_request(&h,t,j==9 ? 2*r : r));
+        assert(!h.early.start);
+    }
+    puts("PASS: 6000 30/120 source wakes, unchanged real targets, wrap, stale feedback and no-gain rollback");
 }
 
 int main(void) {
-    check_late_alignment();
+    check_preroll();
     check_sparse_mid();
     check_mid_headroom();
     check_clock_credit();

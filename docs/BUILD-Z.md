@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.4 frame deadlines and texture streaming
+
+Build versionCode 36 with tag and versionName `1.30.4`. Verify the signed upgrade over 1.30.3, ARM64 and host renderer tests, Vulkan validation, Java updater, notifications and exported diagnostics.
+
+- At 120 Hz with 30 FPS interpolation, check `fg_phase` and the preroll_trials, preroll_used, preroll_seen, preroll_even and preroll_backoff counters. The original target must not move. Check near_windows and trial_gpu_ms when interpolation is suspended.
+- Watch chain_split and chain_relief for texture jobs, then buffered, drained and expired in `tex_stream`. A queued hint is optional. Confirm bytes against the serial path with the first worker blocked.
+- Check prep_kib, tail_offered, tail_used and pieces for large pool merges. Test insufficient headroom and cancellation. A successful offer alone does not prove overlap.
+- Separately test 120 Hz unlocked after a quiet screen. Look for `resume_trial` when GPU time is available but clock frequency is unknown. Check 18 grace frames, fallback under sustained load and the 15 s cooldown. Compare 5 s source FPS and 10 s stage_window p95/p99 within the same resolution. Exclude transition windows. These times do not measure physical scanout or input latency.
+
 ### 1.3.3 frame pacing and burst handling
 
 Build versionCode 35 with tag and versionName `1.30.3`. Verify the signed upgrade over 1.30.2. Test the ARM64 and host render suites, upload bytes with and without helper dispatch, Vulkan validation, notifications, and Android log export.

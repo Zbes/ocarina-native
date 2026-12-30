@@ -102,7 +102,7 @@ static int gm_lz_run(gm_lz *L, uint32_t c, uint32_t e, int live, int may_wait) {
                 RED_ONCE(164, "raw global memory: chunks %#lx+%#zx of a chunked pool hold a piece of another pool placed already: not placed, raw accesses to the rest read 0", (unsigned long)a, n);
                 return 0; } }
     gm_note fail = {0}, probe = {0};
-    int r = gm_swap(L->pool, a, n, live, live, may_wait, &fail, &probe);
+    int r = gm_swap(L->pool, a, n, live, live, may_wait, 0, &fail, &probe);
     if (r < 0) { g_lz_waited++; return -1; }   // wanted still: the next tick waits for the write
     uintptr_t done = a + (uintptr_t)r * (uintptr_t)g_gm_piece; if (done > a + n) done = a + n;
     for (uint32_t k = c; k < e; k++) { int in = gm_lz_end(L, k) <= done; L->st[k] = in ? LZ_PLACED : LZ_REFUSED; if (in) got++; else g_lz_refused++; }
@@ -137,7 +137,7 @@ static void gm_lazy_add(const void *pool, uintptr_t lo, size_t size, int live) {
 }
 static void gm_lazy_drop(const void *pool) {   // gm_unplace, the pool's Finalize (its placed chunks are segments of the pool and given back with them)
     for (int i = 0; i < g_nlz; i++) if (g_lz[i].pool == pool) {
-        if (atomic_load(&g_prep_st) >= 2 && g_prep.lo == g_lz[i].lo) gm_prep_release();   // a buffer made ahead for its merge, unused
+        gm_prep_discard((uintptr_t)pool, g_lz[i].lo, g_lz[i].hi - g_lz[i].lo);
         free(g_lz[i].st); memmove(g_lz + i, g_lz + i + 1, (size_t)(--g_nlz - i) * sizeof *g_lz); atomic_fetch_add(&g_gm_gen, 1); return; }
 }
 // Start an idle preparation worker at the crossing, before the next
@@ -148,9 +148,8 @@ static void gm_lz_request(gm_lz *L) {
     if (L->merge) return;
     L->merge = 1; g_lz_cross++; g_lz_pend = 1;
     size_t n = L->hi - L->lo;
-    if (!atomic_load(&g_prep_st) && (!g_gm_cap ||
-        (g_gm_bytes <= g_gm_cap && n <= g_gm_cap - g_gm_bytes)))
-        (void)gm_prep_merge(L->lo, n);
+    if (!atomic_load(&g_prep_st) && gm_fits(g_gm_bytes, n, g_gm_cap))
+        (void)gm_prep_merge((uintptr_t)L->pool, L->lo, n);
 }
 // the replay's thread, under g_bk, inside stage_set: a storage buffer [addr, addr + n) in no placed piece. → 1 when the chunks holding it were placed now (as one allocation)
 static int gm_lazy_bind(uint64_t addr, size_t n) {
@@ -211,17 +210,21 @@ static const char *gm_prep_note(void) {   // the merge's log: its buffer made ah
 static void gm_lz_merge(gm_lz *L) {
     size_t size = L->hi - L->lo, add = 0;
     for (uint32_t k = 0; k < L->nch; k++) if (L->st[k] != LZ_PLACED) add += gm_lz_end(L, k) - (L->lo + (uintptr_t)k * GM_CHUNK);
-    if (g_gm_cap && g_gm_bytes + add > g_gm_cap) { L->merge = 0; g_gm_capped++; return; }
+    if (!gm_fits(g_gm_bytes, add, g_gm_cap)) {
+        gm_prep_discard((uintptr_t)L->pool, L->lo, size);
+        L->merge = 0; g_gm_capped++; return;
+    }
     // Multiple crossings can otherwise evict the first pool's ready
     // buffer, or allocate a second one synchronously on the replay thread.
     int prep = atomic_load(&g_prep_st);
-    if (prep && g_gm_mode == 2 && size >= GM_PREP_MIN && size <= g_gm_piece &&
-        (L->lo != g_prep.lo || size != g_prep.n)) {
-        gm_lz *owner = gm_lz_of(g_prep.lo);
-        int live = owner && owner->merge && owner->lo == g_prep.lo && owner->hi - owner->lo == g_prep.n;
+    if (prep && g_gm_mode == 2 && gm_prep_size(size, 0) &&
+        !gm_same_pool(g_prep.key, (uintptr_t)L->pool, L->lo, size)) {
+        gm_lz *owner = gm_lz_of(g_prep.key.lo);
+        int live = owner && owner->merge && gm_same_pool(g_prep.key, (uintptr_t)owner->pool,
+                                                         owner->lo, owner->hi - owner->lo);
         if (gm_queue_merge(prep, live, gm_now() - g_prep.asked, GM_PREP_WAIT_NS)) return;
     }
-    if (gm_prep_merge(L->lo, size)) return;   // its AHardwareBuffer being made ahead (gfx_vk_gmem.inc): at a later submission's start, L->merge still set
+    if (gm_prep_merge((uintptr_t)L->pool, L->lo, size)) return;   // prepare before freezing or draining
     L->merge = 0;
     uint64_t t0 = gm_now();
     all_wait(); g_gm_waits++;   // the old pieces' last readers (in-place bindings, raw loads) and every pending write done
@@ -232,16 +235,21 @@ static void gm_lz_merge(gm_lz *L) {
     for (int k = 0; k < n; k++) kept += !gm_seg_giveback(&got[k]);
     uint64_t t2 = gm_now();
     gm_note fail = {0}, probe = {0}; int r = 0; memset(g_gp_ns, 0, sizeof g_gp_ns); g_gp_majflt = 0; g_fb_punch_ns = 0; uint64_t pre0 = g_prep_used;
-    if (!kept) r = gm_swap(L->pool, L->lo, size, 0, 1, 1, &fail, &probe);   // live 0: the GPU is idle and the tracker open already; it freezes the range again itself
+    uint64_t kib0 = g_prep_kib, tails0 = g_prep_tails, ready0 = g_prep_tail_used;
+    if (!kept) r = gm_swap(L->pool, L->lo, size, 0, 1, 1, 1, &fail, &probe);   // GPU idle and tracker open
+    gm_prep_discard((uintptr_t)L->pool, L->lo, size);   // failed restore, import, or a late tail
     uint64_t t3 = gm_now();
     if (frz) gm_frz_end(L->lo, L->hi);
     nvn_dirty_close();
     uintptr_t done = L->lo + (uintptr_t)r * (uintptr_t)g_gm_piece; if (done > L->hi) done = L->hi;
     for (uint32_t k = 0; k < L->nch; k++) L->st[k] = gm_lz_end(L, k) <= done ? LZ_PLACED : LZ_REFUSED;
-    if (t3 - t0 >= 4000000) {
-        LOG("[perf] pool_merge kib=%llu prep=%d drain_ms=%.3f restore_ms=%.3f place_ms=%.3f copy_ms=%.3f",
+    if (t3 - t0 >= 4000000 || size > g_gm_piece) {
+        LOG("[perf] pool_merge kib=%llu prep=%d drain_ms=%.3f restore_ms=%.3f place_ms=%.3f copy_ms=%.3f "
+            "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f",
             (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
-            (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6);
+            (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6, r,
+            (unsigned long long)(g_prep_kib-kib0), (unsigned long long)(g_prep_tails-tails0),
+            (unsigned long long)(g_prep_tail_used-ready0), g_gp_ns[0]*1e-6);
     }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
     if (kept) LOG("[RED] [vk] raw global memory: merging pool %#lx+%#zx: %d pieces could not be given back, so its chunks are left as they are", (unsigned long)L->lo, size, kept);

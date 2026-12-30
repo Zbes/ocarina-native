@@ -1223,6 +1223,19 @@ static struct {
     uint32_t candidate_w, candidate_h;
     vkb_frame real;
 } fg_state;
+// The window thread publishes a short lease, not a mutable clock. The
+// replay worker records which source actually got a shorter pacing wait.
+// Only atomics cross this boundary, and skipped publications cannot alias.
+static _Atomic uint64_t fg_early_until, fg_early_source[8];
+uint64_t front_fg_wake(uint64_t next, uint64_t now, uint64_t period, uint64_t source) {
+    uint64_t until=atomic_load_explicit(&fg_early_until,memory_order_relaxed);
+    if (!until || !source || atomic_load(&g_side) || atomic_load(&g_bg)) return next;
+    unsigned active=atomic_load(&g_fg_active);
+    if (!(active&1u) || active!=atomic_load(&g_fg_request)) return next;
+    uint64_t wake=fg_preroll_wake(next,now,period,atomic_load(&g_vs_r),until);
+    if (wake!=next) atomic_store(&fg_early_source[source%8],source);
+    return wake;
+}
 static void fg_reset(void) {
     fg_state.real.img=VK_NULL_HANDLE;
     fg_state.load=(fg_load){0};
@@ -1236,8 +1249,8 @@ static void fg_reset(void) {
     reports.pressure=reports.reserve_ns=0;
     reports.phase_on=reports.phase_bias=0;
     reports.phase_history=0;
-    reports.align_run=0;
-    reports.align_until=0;
+    fg_preroll_stop(&reports,0);
+    atomic_store(&fg_early_until,0);
     reports.credit_due=0;
     reports.mid_start=reports.ready_cost=reports.ready_at=0;
     fg_trial_reset(&reports,0);
@@ -1270,6 +1283,7 @@ static void fg_window_down(void) {
 static void fg_relock_display(uint64_t now) {
     fg_epoch=now;
     fg_relock(&reports);
+    atomic_store(&fg_early_until,0);
     fg_state.clock=(fg_clock){0};
     fg_state.grid=(fg_grid){0};
     fg.valid=0;
@@ -1305,8 +1319,8 @@ static int fg_begin(vkb_frame *fr) {
             fg_state.clock=(fg_clock){0}; fg.valid=0;
         }
         if (l->reason)
-            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d",
-                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass);
+            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d trial_gpu_ms=%.2f near_windows=%u",
+                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows);
         if (hold) return 0;
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
@@ -1487,10 +1501,10 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         }
         LOG("[perf] fg_cadence gap_1=%u gap_2=%u gap_3=%u gap_4plus=%u "
             "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f "
-            "align_sent=%u align_seen=%u align_even=%u align_backoff=%u",
+            "preroll_trials=%u preroll_used=%u preroll_seen=%u preroll_even=%u preroll_backoff=%u",
             c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
             c->tight_late,c->trimmed,reports.reserve_ns*1e-6,
-            c->align_sent,c->align_seen,c->align_even,c->align_backoff);
+            c->preroll_trials,c->preroll_used,c->preroll_seen,c->preroll_even,c->preroll_backoff);
         LOG("[perf] fg_phase enabled=%d gap_13=%u gap_22=%u gap_31=%u other=%u "
             "mid_earlier=%u real_earlier=%u bias=%d subslot=%u low_lead=%u "
             "blocked=%u adjusted_seen=%u adjusted_even=%u "
@@ -1669,6 +1683,7 @@ static int frame_draw(void) {
     uint64_t original_target=extra ? fr.show_at : 0;
     int train_slack=extra && g_fg_slack && reports.wake_at && !fg_state.refused;
     uint64_t display_target=fr.show_at;
+    int preroll=0;
     if (generated && vkb()->has_display_timing) {
         int dm_fps_fixed(void);
         uint64_t requested=fr.show_at;
@@ -1684,22 +1699,23 @@ static int frame_draw(void) {
         if (!reports.phase_on) {
             reports.phase_bias=0;
             reports.phase_history=0;
-            reports.align_run=0;
+            fg_preroll_stop(&reports,0);
         }
         // fg_schedule uses fr.show_at to plan the original. Only this
         // midpoint's Vulkan presentation timestamp may advance one slot.
-        display_target=fg_phase_mid(&reports,g_vs_id,fr.show_at,now,fg_state.grid.refresh);
+        preroll=reports.phase_on && fr.n && atomic_load(&fg_early_source[fr.n%8])==fr.n;
+        if (preroll) {
+            // Never combine a work advance with a display-time hint.
+            reports.trial.pending=0;
+            reports.lead_pending=0;
+            reports.mid_start=now;
+            display_target=fr.show_at;
+        } else display_target=fg_phase_mid(&reports,g_vs_id,fr.show_at,now,fg_state.grid.refresh);
     } else if (extra && vkb()->has_display_timing) {
         uint64_t requested=fr.show_at;
         uint64_t prepared=mono_ns();
         fr.show_at=fg_grid_real(&fg_state.grid,requested,prepared);
         display_target=fr.show_at;
-        if (requested == fr.show_at && !fg_state.refused && fg_state.grid.refresh &&
-            fg_state.source_seq == atomic_load_explicit(&g_frames,memory_order_relaxed)) {
-            display_target=fg_align_real(&reports,g_vs_id,requested,prepared,fg_state.grid.refresh);
-            // Protect the following midpoint from colliding with this image.
-            fg_state.grid.last_real=display_target;
-        }
         // A refused swap image is a retry, not a late looper wake.
         if (reports.wake_at && !fg_state.refused)
             fg_margin_sample(&reports,ready,prepared,requested!=fr.show_at);
@@ -1708,7 +1724,8 @@ static int frame_draw(void) {
         fg_state.grid=(fg_grid){0};
         reports.phase_on=reports.phase_bias=0;
         reports.phase_history=0;
-        reports.align_run=0;
+        fg_preroll_stop(&reports,reports.early.until);
+        atomic_store(&fg_early_until,0);
     }
     uint32_t vid = g_vs_id++; VkPresentTimeGOOGLE pt = {vid, vs_show_at(display_target, vid)};
     VkPresentTimesInfoGOOGLE pti = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
@@ -1751,13 +1768,14 @@ static int frame_draw(void) {
                 if (generated) {
                     fg_track_mid(&reports,vid,pt.desiredPresentTime,fr.show_at);
                     fg_credit_submit(&reports,vid,fr.n);
+                    if (preroll) {
+                        reports.slot[vid%FG_RECORDS].preroll=1;
+                        ++reports.count.preroll_used;
+                    }
+                    atomic_store(&fg_early_until,fg_preroll_request(&reports,presented,fg_state.grid.refresh));
                 }
                 else fg_track_submit(&reports,vid,extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
                 if (extra) {
-                    if (display_target!=fr.show_at) {
-                        reports.slot[vid%FG_RECORDS].aligned=1;
-                        ++reports.count.align_sent;
-                    }
                     // The display fit can change by a few ns between the two presents.
                     uint64_t period=fg_state.grid.refresh ? fg_state.grid.refresh : atomic_load(&g_vs_r);
                     fg_real_times(&reports,vid,original_target,submit_start,locked,queued,
@@ -1768,6 +1786,8 @@ static int frame_draw(void) {
             if (generated) fg_schedule(fr,queued);
         } else {
             fg.valid=0;
+            fg_preroll_stop(&reports,0);
+            atomic_store(&fg_early_until,0);
             fg_state.grid=(fg_grid){0};
             if (r==VK_ERROR_OUT_OF_DATE_KHR || r==VK_ERROR_SURFACE_LOST_KHR) g_sc_stale=1;
             else vk_bad("vkQueuePresentKHR",r);

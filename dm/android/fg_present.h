@@ -68,7 +68,7 @@ static inline int fg_poll_ms(int *prompt, int pending, uint64_t acquire, uint64_
 enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
     uint32_t id, trial_epoch;
-    uint8_t used, kind, seen, pending, train, lead_hint, from_credit, aligned;
+    uint8_t used, kind, seen, pending, train, lead_hint, from_credit, preroll;
     uint64_t target, actual;
     uint64_t original, queued, refresh, lock_ns, submit_ns, present_ns;
 } fg_present_record;
@@ -82,7 +82,7 @@ typedef struct {
     uint64_t wake_ns, prep_ns;
     unsigned timed, original_late, final_late, moved, tight_late, trimmed;
     unsigned gaps[4];
-    unsigned align_sent, align_seen, align_even, align_backoff;
+    unsigned preroll_trials, preroll_used, preroll_seen, preroll_even, preroll_backoff;
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
     unsigned phase_trim, phase_low, phase_blocked, phase_seen, phase_even;
     unsigned ctrl_n, ctrl_even, trial_n, trial_even, rollbacks, held;
@@ -101,6 +101,11 @@ typedef struct {
     unsigned controls, baseline, attempts, seen, even, short_first, opportunities;
 } fg_trial;
 typedef struct {
+    uint64_t start, until;
+    uint32_t id;
+    unsigned late, seen, even, early;
+} fg_preroll;
+typedef struct {
     fg_present_record slot[FG_RECORDS];
     fg_counts count;
     uint64_t latest;
@@ -112,9 +117,7 @@ typedef struct {
     int trial_on, match_on, headroom_on, lead_pending;
     uint32_t phase_id;
     unsigned phase_history;
-    uint32_t align_id;
-    unsigned align_run;
-    uint64_t align_until;
+    fg_preroll early;
     uint64_t credit_due;
     uint64_t mid_start, ready_cost, ready_at;
     fg_trial trial;
@@ -240,6 +243,82 @@ static inline void fg_trial_score(fg_tracker *t, const fg_present_record *m,
         fg_trial_reset(t, 0); // refresh the baseline as the scene changes
 }
 
+// A replay wake, not a presentation-time offset. Leave the nominal grid,
+// display targets, and the next period untouched. Borrow only from an
+// existing sleep, never spin or create debt after a missed deadline.
+static inline uint64_t fg_preroll_wake(uint64_t next, uint64_t now, uint64_t period,
+                                        uint64_t refresh, uint64_t until) {
+    if (refresh < 8150000 || refresh > 8500000 || now >= until ||
+        until-now > 55000000 || period < 4*refresh-refresh/8 ||
+        period > 4*refresh+refresh/8 || next <= now ||
+        next-now < 3500000 || next-now > period+refresh/2) return next;
+    return next-3000000;
+}
+
+static inline void fg_preroll_stop(fg_tracker *t, uint64_t until) {
+    t->early = (fg_preroll){.until=until};
+}
+
+static inline int fg_preroll_allowed(const fg_tracker *t) {
+    return t->headroom_on && t->match_on && t->phase_on && t->trial_on &&
+           !t->guarded && !t->suspect;
+}
+
+// An observation is a previous original, a midpoint and its original.
+// Require two consecutive late 3/1 pairs before asking for earlier work.
+// Grade only source IDs whose replay wait really was shortened. Reject
+// stale reports, starts without useful slack, or runs that remain uneven.
+static inline void fg_preroll_score(fg_tracker *t, const fg_present_record *m,
+                                     const fg_present_record *p, uint64_t first, uint64_t second) {
+    fg_preroll *q = &t->early;
+    int even = first==2 && second==2;
+    if (m->preroll) {
+        ++t->count.preroll_seen;
+        t->count.preroll_even += even;
+    }
+    if (!fg_preroll_allowed(t) || t->latest < q->until) return;
+    if (q->start) {
+        if (!m->preroll || m->target <= q->start) return;
+        ++q->seen;
+        q->even += even;
+        q->early += first <= 1;
+        if (q->early >= 2 || (q->seen >= 6 && q->even <= 1) ||
+            (q->seen == 12 && q->even < 6)) {
+            ++t->count.preroll_backoff;
+            fg_preroll_stop(t,t->latest+2000000000ull);
+        } else if (q->seen == 12) {
+            q->seen = q->even = q->early = 0;
+            q->start = t->latest;
+        }
+        return;
+    }
+    if (m->id != q->id+2u) q->late=0;
+    q->id=m->id;
+    if (m->preroll || m->from_credit || m->original || first!=3 || second!=1 ||
+        m->actual <= m->target+p->refresh || p->target!=p->original ||
+        p->actual > p->target+p->refresh) {
+        q->late=0;
+    } else if (++q->late >= 2) {
+        q->start=t->latest;
+        ++t->count.preroll_trials;
+    }
+}
+
+static inline uint64_t fg_preroll_request(fg_tracker *t, uint64_t now, uint64_t r) {
+    if (!fg_preroll_allowed(t) || r < 8150000 || r > 8500000 ||
+        !t->latest || t->latest > now || now-t->latest > 16*r) {
+        fg_preroll_stop(t,t->early.until);
+        return 0;
+    }
+    if (!t->early.start || now < t->early.start) return 0;
+    if (now-t->early.start > 900000000ull) {
+        ++t->count.preroll_backoff;
+        fg_preroll_stop(t,now+2000000000ull);
+        return 0;
+    }
+    return now+55000000ull;
+}
+
 // Record only consecutive, unadjusted 3/1 and 2/2 observations. An
 // intervening 2/2 can separate two late latches in a light scene.
 enum { FG_PATTERN_31_22_31 = (1u << 4) | (2u << 2) | 1u };
@@ -263,31 +342,7 @@ static inline void fg_phase_learn(fg_tracker *t, const fg_present_record *m,
     }
     uint64_t first = (m->actual-a->actual+r/2)/r;
     uint64_t second = (p->actual-m->actual+r/2)/r;
-    // A late GPU midpoint is already beyond an earlier presentation hint.
-    // Learn runs of actual 3/1 with the original still on time. Keep a
-    // successful correction only while its midpoint is still a slot late.
-    if (m->id != t->align_id+2u) t->align_run = 0;
-    t->align_id = m->id;
-    int late = m->actual > m->target+r && m->actual <= m->target+2*r;
-    int keep = first == 3 && second == 1 && p->target == p->original &&
-               p->actual <= p->target+r;
-    if (p->aligned) {
-        ++t->count.align_seen;
-        t->count.align_even += first == 2 && second == 2;
-        // A 3/2 transition can precede a steady run of 2/2. An early
-        // midpoint or a missed original instead calls for a cooldown.
-        keep = (first == 2 || first == 3) && second == 2 && late &&
-               p->actual <= p->target+r;
-        if (!keep && t->latest >= t->align_until) {
-            t->align_until = t->latest+2000000000ull;
-            ++t->count.align_backoff;
-        }
-    }
-    if (!keep || !late || m->original || m->trial_epoch || !t->headroom_on ||
-        !t->phase_on || !t->trial_on || !t->match_on || t->guarded || t->suspect ||
-        t->latest < t->align_until)
-        t->align_run = 0;
-    else if (t->align_run < 2) ++t->align_run;
+    fg_preroll_score(t,m,p,first,second);
     fg_trial_score(t, m, first, second);
     unsigned observation = first == 3 && second == 1 ? 1u :
                            first == 2 && second == 2 ? 2u : 0u;
@@ -407,33 +462,6 @@ static inline uint64_t fg_phase_mid(fg_tracker *t, uint32_t id, uint64_t mid,
     t->count.ready_short += shorter;
     ++t->count.phase_mid;
     return mid-advance;
-}
-
-// The measured 120 Hz scanout is four refreshes per game frame. If the
-// midpoint fence has already missed its normal latch margin and we keep
-// seeing 3/1, request one later latch for the real image only. No waiting,
-// no changes to the source clock, acquisition, or next pair's nominal grid.
-// Do not stack this with rebasing, a midpoint trial or a newer game frame.
-static inline uint64_t fg_align_real(const fg_tracker *t, uint32_t id,
-                                     uint64_t target, uint64_t now, uint64_t r) {
-    if (!t->phase_on || !t->trial_on || !t->headroom_on || !t->match_on ||
-        t->guarded || t->suspect || t->align_run < 2 || t->align_id+9u != id ||
-        r < 8150000 || r > 8500000 || !t->latest || now < t->latest ||
-        now-t->latest > 16*r || now < t->align_until || target <= now ||
-        target-now < r/2 || target > UINT64_MAX-r) return target;
-    const fg_present_record *m = &t->slot[(id-1u)%FG_RECORDS];
-    const fg_present_record *a = &t->slot[(id-2u)%FG_RECORDS];
-    if (m->id != id-1u || m->kind != FG_MID || (!m->used && !m->seen) ||
-        !m->target || m->target >= target || target-m->target != 2*r ||
-        m->original || m->trial_epoch || m->from_credit ||
-        a->id != id-2u || a->kind != FG_REAL || (!a->used && !a->seen) ||
-        !a->original || (a->original != a->target && !a->aligned) ||
-        a->original >= m->target || m->target-a->original < 2*r-r/64 ||
-        m->target-a->original > 2*r+r/64) return target;
-    if (t->ready_at <= m->target+r/4 || t->ready_at > now ||
-        now-t->ready_at >= r || (m->seen && m->actual <= m->target+r))
-        return target;
-    return target+r;
 }
 
 // Look eight submissions back. The matching original MUST have a valid

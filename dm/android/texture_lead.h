@@ -242,3 +242,19 @@ static inline size_t up_lead_bytes(uint64_t size, uint64_t layer, uint64_t start
     if (size > (8u << 20) || (size > (2u << 20) && (!layer || layer > (1u << 20)))) return first;
     return up_lead_range(size, start, aligned, page, first);
 }
+
+// A reader can sleep on in-flight I/O without charging a major fault.
+// Treat this only as a temporary read-ahead signal. Never infer that a
+// page is resident, and exclude CPU work and slow joins from the trigger.
+static inline int up_stream_stall(uint64_t size, unsigned levels, uint64_t wall,
+                                  int64_t cpu_us, long voluntary, uint64_t join) {
+    return size >= UP_HINT_LIMIT && size <= UP_PAGE_CAP &&
+           levels >= 6 && levels <= UP_MIP_LIMIT &&
+           wall >= 16000000 && join < 1000000 && voluntary > 0 &&
+           cpu_us >= 0 && (uint64_t)cpu_us <= wall / 4000;
+}
+static inline int up_stream_accept(uint64_t frame, uint64_t until, int pressure,
+                                   size_t bytes, unsigned levels) {
+    return !pressure && frame < until && levels >= 6 && levels <= UP_MIP_LIMIT &&
+           bytes >= UP_HINT_MIN && bytes <= UP_PAGE_CAP;
+}

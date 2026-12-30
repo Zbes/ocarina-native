@@ -2404,6 +2404,8 @@ static int g_ahead_enabled;  // replay only
 static _Atomic uint64_t g_ahead_until, g_ahead_next;
 static _Atomic unsigned g_ahead_attempts, g_ahead_queued, g_ahead_kib, g_ahead_recent;
 static unsigned g_ahead_matched;
+static _Atomic uint64_t g_stream_until;
+static unsigned g_stream_stalls, g_stream_no_fault;
 static int g_lead_enabled;  // replay only
 static up_lead_state g_lead_state;
 static _Atomic uint64_t g_lead_until;
@@ -2569,14 +2571,20 @@ static void upload_stat(void) {
         (unsigned long long)g_up_window.strips.bulk_tickets, g_up_window.strips.bulk_join_ns / 1e6);
     LOG("[perf] tex_chain wide_jobs=%llu single_jobs=%llu single_mib=%.2f single_helper_mib=%.2f "
         "burst_plans=%llu tail_first=%llu burst_join_ms=%.3f "
-        "chain_offers=%llu chain_second_kib=%llu chain_backoff=%llu",
+        "chain_offers=%llu chain_second_kib=%llu chain_backoff=%llu chain_split=%llu chain_relief=%llu",
         (unsigned long long)g_up_window.strips.wide_jobs, (unsigned long long)g_up_window.strips.single_jobs,
         g_up_window.strips.single_bytes / 1048576.0, g_up_window.strips.single_helper_bytes / 1048576.0,
         (unsigned long long)g_up_window.strips.burst_plans, (unsigned long long)g_up_window.strips.tail_first,
         g_up_window.strips.burst_join_ns / 1e6,
         (unsigned long long)g_up_window.strips.chain_offers,
         (unsigned long long)(g_up_window.strips.chain_second >> 10),
-        (unsigned long long)g_up_window.strips.chain_backoff);
+        (unsigned long long)g_up_window.strips.chain_backoff,
+        (unsigned long long)g_up_window.strips.chain_split,
+        (unsigned long long)g_up_window.strips.chain_relief);
+    LOG("[perf] tex_stream parked=%u no_major=%u buffered=%u drained=%u expired=%u",
+        g_stream_stalls, g_stream_no_fault, atomic_exchange(&up_hint_buffered, 0),
+        atomic_exchange(&up_hint_drained, 0), atomic_exchange(&up_hint_expired, 0));
+    g_stream_stalls = g_stream_no_fault = 0;
     // A successful advice call only means the kernel accepted the request.
     // A completion can land in the following reporting window.
     unsigned hinted = atomic_exchange(&g_hint_ok, 0);
@@ -2688,6 +2696,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.chain_offers += times.strips.chain_offers;
         g_up_window.strips.chain_second += times.strips.chain_second;
         g_up_window.strips.chain_backoff += times.strips.chain_backoff;
+        g_up_window.strips.chain_split += times.strips.chain_split;
+        g_up_window.strips.chain_relief += times.strips.chain_relief;
         g_up_window.strips.bulk_arrays += times.strips.bulk_arrays;
         g_up_window.strips.bulk_tickets += times.strips.bulk_tickets;
         g_up_window.strips.bulk_join_ns += times.strips.bulk_join_ns;
@@ -2732,6 +2742,18 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                         }
                     }
                     if (g_ahead_enabled) atomic_store(&g_ahead_until, now + 240);
+                }
+                if (g_small_enabled && !early && t->d.target == 1 && t->d.samples <= 1 &&
+                    !v->sparse && !is_linear(t) && end > times.copy_start &&
+                    up_stream_stall(t->L.size, t->d.levels, end - times.copy_start,
+                                    up_cpu_us(&after) - up_cpu_us(before),
+                                    after.ru_nvcsw - before->ru_nvcsw, times.strips.wait_ns)) {
+                    ++g_stream_stalls;
+                    g_stream_no_fault += major == 0;
+                    uint64_t until = now > UINT64_MAX - 120 ? UINT64_MAX : now + 120;
+                    atomic_store_explicit(&g_stream_until, until, memory_order_relaxed);
+                    if (until > atomic_load_explicit(&g_small_until, memory_order_relaxed))
+                        atomic_store_explicit(&g_small_until, until, memory_order_relaxed);
                 }
                 if (detail && !early) {
                     cpu = (up_cpu_us(&after) - up_cpu_us(before)) / 1e3;
@@ -3416,7 +3438,8 @@ void mtl_tex_init(const tex_t *t) {
     int feedback = medium && atomic_load_explicit(&g_feedback_enabled, memory_order_relaxed);
     int page = up_pages_for(t, frame, until);
     if (feedback && up_medium_skip(&g_medium_feedback, frame,
-            frame < until || frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed),
+            frame < until || frame < atomic_load_explicit(&g_lead_until, memory_order_relaxed) ||
+            frame < atomic_load_explicit(&g_stream_until, memory_order_relaxed),
             t->d.target == 4)) {
         atomic_fetch_add(&g_medium_skip, 1);
         return;
@@ -3447,7 +3470,16 @@ void mtl_tex_init(const tex_t *t) {
         prep = up_prepare_file(t, &h, frame, cold, 1, until, prime);
         if (!prep) return;
     }
-    int result = up_hint_submit(h, frame, 1);
+    // Only buffer validated, bounded file offsets for multi-mip 2D
+    // textures during a stall or fault window. All admission tickets
+    // above are still charged. No I/O or additional locks on replay.
+    uint64_t stream = atomic_load_explicit(&g_stream_until, memory_order_relaxed);
+    int buffer = prime_on && t->d.target == 1 && t->d.samples <= 1 &&
+        up_stream_accept(frame, stream > until ? stream : until,
+                         atomic_load_explicit(&g_reload_pressure, memory_order_relaxed) ||
+                         atomic_load_explicit(&g_sp_pressure, memory_order_relaxed),
+                         h.bytes, t->d.levels);
+    int result = up_hint_send(h, frame, 1, buffer);
     if (prep == UP_PREP_SMALL) up_small_result(result, 1, h.bytes);
     if (cold) up_cold_result(result, 1, h.bytes);
     if (result == UP_HINT_SENT) {
@@ -4681,7 +4713,16 @@ void mtl_present_pace(void) {
     static int nosleep = -1; if (nosleep < 0) { const char *e = getenv("DM_VK_PACE_SLEEP"); nosleep = e && *e == '0'; if (nosleep) LOG("[vk] DM_VK_PACE_SLEEP=0: the replay does not sleep to its grid after a present (an experiment)"); }
     if (nosleep) { g_psleep_ns = 0; g_vs_start = 0; next = now + g_pace_per; slept = now; return; }
     unsigned tk = (g_tl_np - 1) & 15; g_tl_pres[tk].pace0 = tl_now();   // (the timeline)
-    if (next > now && next - now < 1000000000ull) { mach_wait_until(next); g_psleep_end = clock_gettime_nsec_np(CLOCK_MONOTONIC); g_psleep_ns = g_psleep_end - now; } else { next = now; g_psleep_ns = 0; }
+    if (next > now && next - now < 1000000000ull) {
+        // Only borrow slack from this sleep. Keep the following frame's
+        // nominal time and the original image's display deadline intact.
+        uint64_t front_fg_wake(uint64_t, uint64_t, uint64_t, uint64_t);
+        uint64_t wake = locked ? front_fg_wake(next, now, g_pace_per,
+            atomic_load_explicit(&g_presents, memory_order_relaxed) + 1) : next;
+        mach_wait_until(wake);
+        g_psleep_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        g_psleep_ns = g_psleep_end - now;
+    } else { next = now; g_psleep_ns = 0; }
     g_tl_pres[tk].pace1 = tl_now();
     g_vs_start = locked ? next : 0;   // where the next frame's work starts: on the grid, or now when late
     next += g_pace_per; slept = clock_gettime_nsec_np(CLOCK_MONOTONIC);

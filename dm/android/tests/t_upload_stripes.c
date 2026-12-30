@@ -1,3 +1,4 @@
+static int arrived, leave_hint, left;
 // CPU-only upload tests. Invoke with "fail" in a fresh process for startup failure.
 #include <assert.h>
 #include <errno.h>
@@ -183,7 +184,10 @@ static void compare_array(nvn_texdesc d, int exclusive) {
             assert(!streamed.burst_bytes && streamed.chain_second <= streamed.single_helper_bytes);
             assert(streamed.single_helper_bytes <= n && streamed.chain_backoff <= streamed.chain_offers);
             if (!enabled || up_burst_started <= 0) assert(!streamed.chain_offers && !streamed.chain_second);
-            else if (d.format == 0x25) assert(streamed.chain_offers == 1);
+            else if (d.format == 0x25) {
+                assert(streamed.chain_offers == 1 && streamed.chain_split == 1);
+                assert(streamed.chain_relief == (unsigned)(arrived && !leave_hint));
+            }
         }
         // Same cache bucket, different number of levels, then original key.
         nvn_texdesc alt = d;
@@ -377,7 +381,7 @@ static void small_mip_fallback(void) {
 #include <unistd.h>
 static pthread_mutex_t hint_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t hint_cv = PTHREAD_COND_INITIALIZER;
-static int arrived, leave_hint, left;
+
 static void stalled_advice(int fd, uint64_t off, size_t n) {
     assert(fd == 41 && off == 16384 && n == UP_HINT_LIMIT);
     pthread_mutex_lock(&hint_mu);
@@ -425,7 +429,31 @@ static void test_fault_watch(void) {
     puts("PASS: bounded post-log fault sampling, large-upload reserve and late read-ahead reactivation");
 }
 
+static _Atomic int drained;
+static void count_advice(int fd, uint64_t off, size_t n) {
+    assert(fd == 62 && off == 4096 && n == 131072);
+    atomic_fetch_add(&drained, 1);
+}
+
 static void test_hints(nvn_texdesc rgba) {
+    up_hint_queue q = {0};
+    up_file_hint x = {count_advice, 62, 4096, 131072};
+    up_file_hint y = x;
+    y.offset += x.bytes;
+    assert(up_hint_push(&q, x, 72, 100));
+    assert(!up_hint_push(&q, x, 73, 110));
+    assert(up_hint_push(&q, y, 73, 120));
+    up_file_hint z = y; z.fd++;
+    assert(!up_hint_push(&q, z, 73, 121));
+    up_hint_prune(&q, 100 + UP_HINT_LIFE_NS);
+    assert(q.n == 1 && up_hint_queued(&q, y) && !up_hint_queued(&q, x));
+    assert(up_hint_pop(&q).frame == 73 && !q.n);
+    assert(atomic_exchange(&up_hint_expired, 0) == 1);
+    assert(up_hint_push(&q, y, 75, 1000));
+    assert(up_hint_push(&q, x, 76, 1001));
+    assert(up_hint_pop(&q).frame == 75 && up_hint_pop(&q).frame == 76 && !q.n);
+    z.bytes = 1024*1024;
+    assert(!up_hint_push(&q, z, 80, 1100));
     fb_piece p = {.lo = 0x10000, .hi = 0x110000, .off = 0};
     up_file_hint hint = {.fd = 41, .issue = stalled_advice};
     assert(!up_hint_span(&p, p.lo - 1, 65536, 4096, &hint));
@@ -487,11 +515,27 @@ static void test_hints(nvn_texdesc rgba) {
     puts("PASS: early file advice, bounded attempts, deduplication and expiry");
     compare(rgba, 0, 1, 1);
     compare_array((nvn_texdesc){4, 0x4b, 0, 0, 128, 128, 200, 8, 0}, 1);
+    // While advice is stalled the spare helper can take medium
+    // chains without requiring the first one to return.
+    compare_array((nvn_texdesc){1, 0x25, 0, 0, 256, 256, 1, 9, 0}, 1);
+    while (up_hint_send(x, 80, 1, 1) == UP_HINT_BUSY) usleep(100);
     pthread_mutex_lock(&hint_mu);
     leave_hint = 1;
     pthread_cond_signal(&hint_cv);
     while (!left) pthread_cond_wait(&hint_cv, &hint_mu);
     pthread_mutex_unlock(&hint_mu);
+    // A delayed worker is allowed to drop a stale entry. Either
+    // completion or expiry must be visible and release the queue.
+    for (;;) {
+        pthread_mutex_lock(&up_strip_mu);
+        int done = !up_hint_deferred.n && !up_hint_active;
+        pthread_mutex_unlock(&up_strip_mu);
+        if (done) break;
+        usleep(100);
+    }
+    assert(atomic_load(&up_hint_buffered) == 1);
+    assert(atomic_load(&up_hint_drained) == (unsigned)atomic_load(&drained));
+    assert(atomic_load(&up_hint_drained) + atomic_load(&up_hint_expired) == 1);
     alarm(0);
     puts("PASS: bounded pool file hints, guarded ranges, no upload wait on stalled advice");
 }

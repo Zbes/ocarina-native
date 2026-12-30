@@ -57,8 +57,75 @@ static void check_room(void) {
     puts("PASS: adaptive FG checks GPU room, recovery, renewed pressure and opt-out");
 }
 
+static void check_pressure_episode(void) {
+    fg_load start={0};
+    assert(!fg_load_tick(&start,1,1,1000000000,sample));
+    // Reproduce a near recovery with two equal pressure samples at the
+    // recorded mean. Check both limits and conversion to a genuine gain.
+    fg_load s=start;
+    assert(!window(&s,41.30,32.99));
+    assert(window(&s,41.30,32.99));
+    fg_load trial=s;
+    assert(window(&s,35.65,27.94));
+    assert(s.near_windows==1 && !strcmp(s.reason,"near_check"));
+    fg_load partial=s;
+    assert(window(&s,36.5,28) && !strcmp(s.reason,"near_gain"));
+    assert(!window(&s,35.65,27.94) && !strcmp(s.reason,"near_limit"));
+    assert(s.bypass && !s.recent.failed_at);
+    s=partial;
+    assert(window(&s,34.2,29) && s.helped);
+    assert(window(&s,34.2,26));
+    assert(!window(&s,34.2,26) && !strcmp(s.reason,"headroom"));
+    s=partial;
+    assert(!window(&s,40.9,29) && !s.recent.failed_at);
+    s=trial;
+    assert(!window(&s,35.65,31.0)); // insufficient GPU relief
+    s=trial;
+    assert(!window(&s,35.65,-1)); // missing timestamps
+    s=trial;
+    assert(!window(&s,36.51,27));
+    s=trial;
+    fast=0;
+    assert(!window(&s,35.65,27.94) && !strcmp(s.reason,"no_gain"));
+    fast=1;
+
+    // Strong but falling GPU pressure is not a reason to start a hold.
+    s=start;
+    assert(!window(&s,38,33));
+    assert(!window(&s,38,29) && !strcmp(s.reason,"gpu_room"));
+    // The source actually got slower without interpolation. Do not
+    // duplicate that probe at the same pressure after a short recovery.
+    assert(!window(&s,37.38,32.74));
+    assert(window(&s,37.38,32.74));
+    assert(!window(&s,38.24,30.82) && !strcmp(s.reason,"no_gain"));
+    assert(s.recent.failed_at && s.bypass);
+    fg_load failed=s;
+    recover(&s);
+    assert(!window(&s,37.38,33.5));
+    assert(!window(&s,37.38,33.5) && !strcmp(s.reason,"repeat_load"));
+    assert(!window(&s,37.38,34.5));
+    assert(window(&s,37.38,34.5) && !strcmp(s.reason,"trial"));
+
+    // A worse scene can arrive before any quiet one. One spike does
+    // not cancel bypass. A second failure raises the bar for retrying.
+    s=failed;
+    assert(!window(&s,42,35));
+    assert(!window(&s,42,30));
+    assert(!window(&s,42,35));
+    assert(window(&s,42,35) && !strcmp(s.reason,"gpu_retry"));
+    assert(!s.bypass && s.baseline_ms==42.0 && s.trial_gpu==35.0);
+    assert(!window(&s,42,35));
+    for (int i=0;i<20;i++) assert(!window(&s,42,35) && s.bypass);
+    fast=0;
+    s=failed;
+    for (int i=0;i<5;i++) assert(!window(&s,42,35) && s.bypass);
+    fast=1;
+    puts("PASS: bounded near recovery, falling load, failed probe memory and GPU retry");
+}
+
 int main(void) {
     check_room();
+    check_pressure_episode();
     fg_load s={0};
     assert(!fg_load_tick(&s,1,1,1000000000,sample));
     assert(!window(&s,38.96,30.2));

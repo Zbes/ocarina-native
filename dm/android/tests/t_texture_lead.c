@@ -259,6 +259,21 @@ static void test_pages(void) {
     puts("PASS: fault-window single-level and medium tail coverage, page and pressure limits");
 }
 int main(void) {
+    // Two observed patterns: a parked 170 KiB chain without a major
+    // fault, and a 530 KiB chain with one. Joins and busy CPU do not arm.
+    assert(up_stream_stall(174080, 10, 101530000, 2560, 1, 0));
+    assert(up_stream_stall(542720, 10, 103400000, 530, 5, 0));
+    assert(!up_stream_stall(174080, 10, 100000000, 25001, 1, 0));
+    assert(!up_stream_stall(174080, 10, 100000000, -1, 1, 0));
+    assert(!up_stream_stall(174080, 10, 100000000, 530, 1, 1000000));
+    assert(!up_stream_stall(174080, 10, 100000000, 530, 0, 0));
+    assert(!up_stream_stall(174080, 10, 15999999, 530, 2, 0));
+    assert(up_stream_accept(119, 120, 0, 174080, 10));
+    assert(!up_stream_accept(120, 120, 0, 174080, 10));
+    assert(!up_stream_accept(119, 120, 1, 174080, 10));
+    assert(!up_stream_accept(119, 120, 0, 174080, 1));
+    assert(!up_stream_accept(119, 120, 0, UP_PAGE_CAP+1, 10));
+    puts("PASS: bounded read-ahead for parked readers, pressure and CPU exclusions");
     test_fine();
     test_pages();
     test_feedback();

@@ -10,12 +10,12 @@ enum { FG_LOAD_WINDOW = 16, FG_LOAD_MEMORY_S = 90 };
 // Keep the cost of that probe across rearming, only within this session.
 typedef struct {
     uint64_t failed_at;
-    double gpu_ms;
+    double gpu_ms, source_ms;
     int reported;
 } fg_load_history;
 typedef struct {
     uint64_t last, serial, span, shortest, longest;
-    unsigned n, late, pairs, slow, ready, settle;
+    unsigned n, late, pairs, slow, ready, settle, near_windows;
     int hold, bypass, helped, room_reported;
     double trial_gpu;
     fg_load_history recent;
@@ -44,7 +44,7 @@ static inline void fg_load_resume(fg_load *l, const char *reason) {
     l->settle = 2;
 }
 
-// Only skip a known unhelpful trial when the GPU remains below a
+// Skip a known unhelpful trial when the GPU remains below a
 // 30 Hz period and the source trails it by at least 4 ms. Renewed GPU
 // pressure, a materially different load, or expiry permits another probe.
 static inline int fg_repeat_load(const fg_load *l, uint64_t now) {
@@ -52,6 +52,38 @@ static inline int fg_repeat_load(const fg_load *l, uint64_t now) {
            now - l->recent.failed_at < FG_LOAD_MEMORY_S * 1000000000ull &&
            l->trial_gpu < 1000.0/30 && l->trial_gpu < l->recent.gpu_ms + 2.0 &&
            l->baseline_ms >= l->trial_gpu + 4.0;
+}
+
+// A short CPU/GPU gap is not by itself a reason to keep retrying a
+// failed trial in the same scene. Remember a similar GPU load even when
+// the display is saturated. A new, substantially higher source cost, an
+// extra 1.5 ms of GPU work or expiry can still trigger another test.
+static inline int fg_similar_failure(const fg_load *l, uint64_t now) {
+    double delta = l->baseline_ms - l->recent.source_ms;
+    return l->recent.failed_at && now >= l->recent.failed_at &&
+           now - l->recent.failed_at < FG_LOAD_MEMORY_S * 1000000000ull &&
+           delta >= -1.5 && delta <= 1.5 &&
+           l->trial_gpu >= l->recent.gpu_ms - 1.5 &&
+           l->trial_gpu < l->recent.gpu_ms + 1.5;
+}
+
+static inline void fg_start_probe(fg_load *l, const char *reason) {
+    l->slow = l->ready = l->near_windows = 0;
+    l->bypass = l->room_reported = l->helped = 0;
+    l->recent = (fg_load_history){0};
+    l->hold = 1;
+    l->settle = 2;
+    l->reason = reason;
+}
+
+// A gain from 41 ms to 35.6 ms is meaningful even though the source
+// still missed 35 ms. Require GPU relief too, and never let that near
+// miss alone justify an unlimited original-only run. A source reaching
+// 35 ms goes through the normal sustained-gain and recovery tests.
+static inline int fg_near_gain(const fg_load *l) {
+    return !l->helped && l->mean_ms > 35.0 && l->mean_ms <= 36.5 &&
+           l->baseline_ms - l->mean_ms >= 4.0 && l->trial_gpu >= 30.5 &&
+           l->gpu_ms > 0 && l->trial_gpu - l->gpu_ms >= 2.0;
 }
 
 static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, uint64_t now,
@@ -87,15 +119,32 @@ static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, u
     l->mean_ms = (l->span - l->shortest - l->longest) / ((FG_LOAD_WINDOW - 2) * 1e6);
     l->gpu_ms = read_ms();
     int cool = l->mean_ms <= 34.5 && l->gpu_ms >= 0 && l->gpu_ms <= 26.5;
+    int hot = l->pairs >= 4 && l->late >= 4 && l->mean_ms >= 36.0 && l->gpu_ms >= 28.0;
     if (l->bypass) {
+        // No-gain bypass formerly required an easy scene to end. If GPU
+        // demand grows well beyond the failed probe, allow a fresh trial
+        // after two *consecutive* saturated windows. Requiring a further
+        // rise each time rules out an on/off loop at constant demand.
+        int stronger = fast && hot && l->recent.failed_at && l->gpu_ms >= 34.5 &&
+                       l->gpu_ms >= l->recent.gpu_ms + 2.0;
+        if (!stronger) l->slow = 0;
+        else if (!l->slow) {
+            l->baseline_ms = l->mean_ms;
+            l->trial_gpu = l->gpu_ms;
+            l->slow = 1;
+        } else {
+            l->baseline_ms = (l->baseline_ms + l->mean_ms) * 0.5;
+            l->trial_gpu = (l->trial_gpu + l->gpu_ms) * 0.5;
+            fg_start_probe(l, "gpu_retry");
+        }
         l->ready = cool && l->pairs >= 4 ? l->ready + 1 : 0;
         if (l->ready >= 3) {
             l->ready = 0;
             l->bypass = 0;
+            l->near_windows = 0;
             l->reason = "rearmed";
         }
     } else if (!l->hold) {
-        int hot = l->pairs >= 4 && l->late >= 4 && l->mean_ms >= 36.0 && l->gpu_ms >= 28.0;
         if (!hot) { l->slow = 0; l->room_reported = 0; }
         else if (!l->slow) {
             l->baseline_ms = l->mean_ms;
@@ -105,32 +154,32 @@ static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, u
             l->baseline_ms = (l->baseline_ms + l->mean_ms) * 0.5;
             l->trial_gpu = (l->trial_gpu + l->gpu_ms) * 0.5;
             l->slow = 0;
-            if (fg_repeat_load(l, now)) {
+            if (fg_repeat_load(l, now) || (fast && fg_similar_failure(l, now))) {
                 if (!l->recent.reported) l->reason = "repeat_load";
                 l->recent.reported = 1;
-            } else if (fast && l->gpu_ms < 30.0 && l->trial_gpu < 30.5 &&
-                       l->baseline_ms >= l->trial_gpu + 5.0) {
+            } else if (fast && l->gpu_ms < 30.0 &&
+                       ((l->trial_gpu < 30.5 && l->baseline_ms >= l->trial_gpu + 5.0) ||
+                        (l->trial_gpu >= l->gpu_ms + 1.0 && l->mean_ms >= l->gpu_ms + 5.0))) {
                 // Slow arrivals with spare GPU time. Keep generating and
                 // reconsider after the next two windows, without a bypass.
                 if (!l->room_reported) l->reason = "gpu_room";
                 l->room_reported = 1;
             } else {
-                l->room_reported = 0;
-                l->recent = (fg_load_history){0};
-                l->helped = 0;
-                l->hold = 1;
-                l->settle = 2;
-                l->reason = "trial";
+                fg_start_probe(l, "trial");
             }
         }
     } else {
-        // Completed GPU timestamps lag arrivals. Judge the benefit by
-        // source cadence, and use GPU time only to detect spare capacity.
-        if (l->mean_ms > 35.0 || l->baseline_ms - l->mean_ms < 2.0) {
+        // Completed GPU timestamps lag arrivals. Judge a full recovery by
+        // source cadence. Confirm a partial recovery with GPU relief.
+        if (fast && fg_near_gain(l)) {
+            ++l->near_windows;
+            if (l->near_windows >= 3) fg_load_resume(l, "near_limit");
+            else l->reason = l->near_windows == 1 ? "near_check" : "near_gain";
+        } else if (l->mean_ms > 35.0 || l->baseline_ms - l->mean_ms < 2.0) {
             // Never learn from missing readings, or penalize an earlier
             // gain when the workload changes later in a successful hold.
-            if (!l->helped && l->gpu_ms >= 0 && l->baseline_ms - l->mean_ms < 2.0)
-                l->recent = (fg_load_history){.failed_at=now, .gpu_ms=l->trial_gpu};
+            if (!l->helped && !l->near_windows && l->gpu_ms >= 0 && l->baseline_ms - l->mean_ms < 2.0)
+                l->recent = (fg_load_history){.failed_at=now, .gpu_ms=l->trial_gpu, .source_ms=l->baseline_ms};
             fg_load_resume(l, "no_gain");
         } else if (!(l->gpu_ms >= 0))
             fg_load_resume(l, "no_sample");
