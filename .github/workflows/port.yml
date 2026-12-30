@@ -100,3 +100,29 @@ jobs:
             adb logcat -d -s ActivityTaskManager AndroidRuntime WindowManager | grep -iE 'ocarinanative|error' | tail -16
             exit 1
           }
+          # Also confirm save retention before the EXIT trap shuts down the emulator.
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          curl -fsSL --retry 3 --max-time 180 https://github.com/Zbes/ocarina-native/releases/download/1.5.1/ocarina-native-z-1.5.1.apk -o /tmp/v151.apk
+          echo '3190f28217efd3f684d4ac7de2bbb7d067d4e6f022ff66da6c6e8660058a8a83  /tmp/v151.apk' | sha256sum -c -
+          pkg=dev.ocarinanative.zbes
+          adb shell am force-stop "$pkg"
+          adb shell dumpsys package "$pkg" >/tmp/oldmeta
+          grep -F 'versionName=1.50' /tmp/oldmeta
+          adb root
+          timeout 30 adb wait-for-device
+          save="/data/user/0/$pkg/files/saves/0400486024DEC000"
+          adb shell mkdir -p "$save"
+          printf 'Ocarina Android synthetic upgrade fixture 1.50' >/tmp/marker
+          adb push /tmp/marker "$save/upgrade.marker"
+          owner=$(adb shell stat -c %u "/data/user/0/$pkg" | tr -d '\r')
+          test "$owner" -ge 10000
+          adb shell chown "$owner:$owner" "$save/.." "$save" "$save/upgrade.marker"
+          adb install -r /tmp/v151.apk
+          adb shell dumpsys package "$pkg" >/tmp/newmeta
+          grep -F 'versionName=1.5.1' /tmp/newmeta
+          adb exec-out cat "$save/upgrade.marker" > /tmp/recovered
+          cmp /tmp/marker /tmp/recovered
+          test "$(adb shell stat -c %u "$save/upgrade.marker" | tr -d '\r')" = "$owner"
+          echo 'PASS: public upgrade preserved the synthetic save marker and UID'
