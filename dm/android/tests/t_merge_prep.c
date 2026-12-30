@@ -58,6 +58,9 @@ static void direct_merge(void) {
     assert(gm_direct_result(1, 0) == GM_USE_NEW);
     assert(gm_direct_result(0, 0) == GM_KEEP_OLD);
     assert(gm_direct_result(0, 1) == GM_USE_ANON);
+    assert(gm_retry_merge(0, 1) && gm_retry_merge(50, 49));
+    assert(!gm_retry_merge(50, 50) && !gm_retry_merge(50, 2000000049));
+    assert(gm_retry_merge(50, 2000000050));
     for (int state = GM_EMPTY; state <= GM_CANCEL; ++state) {
         for (unsigned count = 0; count <= GM_WARM_RETRIES + 1; ++count)
             assert(gm_warm_retry(state, count) ==

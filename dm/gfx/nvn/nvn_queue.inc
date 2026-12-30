@@ -494,7 +494,9 @@ static void nq_prompt_client(const nq_queue *q, const nq_job *j) {
     r->fence=q->physical;
     r->encoded=1;
     if (head) ++nq_prompt_head; else ++nq_prompt_end;
-    if (nq_clients) nq_wake_clients();
+    // The worker and queue tail can both own this receipt. Neither is
+    // a CPU waiter. Keep it encoded for any client that arrives later.
+    if (nq_clients && r->refs > 1u + (q->tail == r)) nq_wake_clients();
 }
 #endif
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
