@@ -24,6 +24,35 @@ typedef struct {
     up_history_item slots[UP_HISTORY_CAP];
 } up_shape_history;
 
+// Session-only predictions learn from actual uploads. Never train on
+// speculative registrations, hold a file offset or change the v1 cache.
+enum { UP_ORDER_CAP=128, UP_ORDER_TTL=60 };
+typedef struct { uint64_t from,to; unsigned strength; } up_order_edge;
+typedef struct {
+    up_order_edge edges[UP_ORDER_CAP];
+    uint64_t previous,frame;
+} up_order;
+static inline int up_order_note(up_order *o, uint64_t key, uint64_t frame) {
+    if (!key) return 0;
+    uint64_t prev=o->previous;
+    int paired=prev && prev!=key && frame>=o->frame && frame-o->frame<=UP_ORDER_TTL;
+    if (paired) {
+        up_order_edge *e=&o->edges[prev%UP_ORDER_CAP];
+        if (e->from==prev && e->to==key) {
+            if (e->strength<3) ++e->strength;
+        } else if (e->from==prev && e->strength>1) --e->strength;
+        else *e=(up_order_edge){prev,key,1};
+    }
+    o->previous=key;
+    o->frame=frame;
+    return paired;
+}
+static inline int up_order_predict(const up_order *o, uint64_t key, uint64_t frame) {
+    if (!key || !o->previous || frame<o->frame || frame-o->frame>UP_ORDER_TTL) return 0;
+    const up_order_edge *e=&o->edges[o->previous%UP_ORDER_CAP];
+    return e->from==o->previous && e->to==key;
+}
+
 // Numeric fields only. In particular do not hash a struct with padding,
 // addresses, pool IDs or pointers. No part of this key is used for rendering.
 static inline uint64_t up_history_mix(uint64_t h, uint64_t v) {

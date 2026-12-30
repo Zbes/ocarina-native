@@ -47,7 +47,8 @@ static void ev_made(vtex *v) {
     if (k && g_ev_store.n && nvn_hm_del(&g_ev_store, &k)) {
         ++g_ev_back;
         // Reused storage alone need not be the same texture.
-        vt_keep_return(&g_ev_keep, v->serial, atomic_load_explicit(&g_presents, memory_order_relaxed));
+        if (vt_keep_return(&g_ev_keep, v->serial, atomic_load_explicit(&g_presents, memory_order_relaxed)))
+            g_ev_keep.demand_bytes = v->mem_bytes;
     }
 }
 static int ev_clean(const vtex *v, uint64_t now, uint64_t age) { return v->img && ie_clean(v->gpu_w, v->pool_read, v->pkg, v->shared, v->filled, v->last_present, now, age); }
@@ -67,17 +68,25 @@ static int ev_keep_candidate(const vtex *v) {
 // Look for a later access to each previously deferred image, never at
 // draw time. Re-resolve by serial. A changed dirty stamp or an image
 // removed by a heap drain cannot count as a retained revisit.
-static void ev_keep_begin(int explicit_budget) {
+static void ev_keep_begin(uint64_t now, int explicit_budget) {
+    static int adaptive = -1;
+    if (adaptive < 0) {
+        const char *e = getenv("DM_VK_IMAGE_RETAIN");
+        adaptive = !ram_level() && (!e || !*e);
+    }
     for (unsigned i = 0; i < g_ev_keep.n; ++i) {
         const vt_keep_watch *w = &g_ev_keep.watch[i];
         vt_keep_record *r = vt_keep_slot(&g_ev_keep, w->serial);
-        if (r->serial != w->serial || !r->returned) continue;
+        if (!w->trial && (r->serial != w->serial || !r->returned)) continue;
         uint64_t serial = w->serial;
         vtex *v = nvn_hm_get(&g_tex, &serial);
-        if (v && ev_keep_candidate(v) && vt_keep_revisited(w, v->serial, v->last_present, v->stamp))
+        if (v && ev_keep_candidate(v) && vt_keep_revisited(w, v->serial, v->last_present, v->stamp)) {
             ++g_ev_keep.revisited;
+            if (w->trial) ++g_ev_keep.trial_revisits;
+        }
     }
-    vt_keep_begin(&g_ev_keep, vt_keep_cap(g_mp_avail, g_mp_level, ev_keep_on(), explicit_budget));
+    vt_keep_scan(&g_ev_keep, now, ram_total_bytes() >> 20, g_mp_avail, g_mp_level,
+                 ev_keep_on(), explicit_budget, adaptive);
 }
 // The byte budget, chosen once: DM_VK_IMAGE_BUDGET_MB in MB; none (0) unless it is set, or with DM_VK_IMAGE_EVICT=0. The start's line says which
 static uint64_t ev_budget(void) {
@@ -160,7 +169,7 @@ static void vt_evict(void) {   // under g_bk, at a present
     last = now;
     uint64_t age = mp_age(g_mp_level, ev_age(), EV_LOW_AGE, EV_CRIT_AGE);   // (shorter while the device's memory is low: gfx_vk_mpress.inc)
     if (age < ev_age()) g_ev_press_scans++;
-    ev_keep_begin(ev_budget() != 0);
+    ev_keep_begin(now, ev_budget() != 0);
     for (uint32_t i = 0; i < g_share.cap; i++) { vtex *v = g_share.vals[i]; if (v && !v->evict && ev_clean(v, now, age)) v->evict = age < ev_age() ? 6 : 1; }
     for (uint32_t i = 0; i < g_tex.cap; i++) {
         vtex *v = g_tex.vals[i];
@@ -179,12 +188,15 @@ static void vt_evict(void) {   // under g_bk, at a present
     if (now - reported >= 300) {
         reported = now;
         LOG("[perf] tex_retain frame=%llu available_mib=%llu pressure=%d cap_mib=%llu deferred_now=%u deferred_kib=%llu "
-            "age_drops_total=%llu returns_total=%llu near_total=%llu deferrals_total=%llu revisits_total=%llu storage_returns_total=%llu",
+            "age_drops_total=%llu returns_total=%llu near_total=%llu deferrals_total=%llu revisits_total=%llu storage_returns_total=%llu "
+            "adaptive=%d trial_now=%u trial_deferrals_total=%llu trial_revisits_total=%llu",
             (unsigned long long)now, (unsigned long long)g_mp_avail, g_mp_level,
             (unsigned long long)(g_ev_keep.cap >> 20), g_ev_keep.n, (unsigned long long)(g_ev_keep.bytes >> 10),
             (unsigned long long)g_ev_keep.drops, (unsigned long long)g_ev_keep.returns,
             (unsigned long long)g_ev_keep.near_returns, (unsigned long long)g_ev_keep.deferred,
-            (unsigned long long)g_ev_keep.revisited, (unsigned long long)g_ev_back);
+            (unsigned long long)g_ev_keep.revisited, (unsigned long long)g_ev_back,
+            g_ev_keep.adaptive, g_ev_keep.trials, (unsigned long long)g_ev_keep.trial_deferrals,
+            (unsigned long long)g_ev_keep.trial_revisits);
     }
     size_t nt = 0, ns = 0;
     for (uint32_t i = 0; i < g_tex.cap; i++) { vtex *v = g_tex.vals[i]; if (v && v->evict) nt++; }

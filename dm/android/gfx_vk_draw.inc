@@ -1453,9 +1453,9 @@ static uint8_t *ar_alloc(VkDeviceSize n, VkBuffer *b, VkDeviceSize *off) {
 // Time's Castle Town on the Odin 3, 180 MB of vertex streams, every byte read by the draws, held 253 MB (DM_VK_GC_STATS), all of the 256 MB budget then, and about 800
 // copies a frame found no room (40 to 110 MB), with no copy older than 120 presents to let go; most were index ranges of a few hundred bytes, whose classes had no free region
 // left. A range given back waits in g_gc_pend until the chunks that read it have completed (g_seq_done)
-#include "img_heap.h"
+#include "gc_fit.h"
 enum { GC_BLOCK = 32u << 20, GC_MAXB = 16, GC_MAXN = 8u << 20, GC_RETRY = 600, GC_FORGET = 1800 };
-typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; ih_list l; } gc_blk;
+typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; ih_list l; gc_fit_hint fit; } gc_blk;
 typedef struct gc_pend { int blk; VkDeviceSize off, n; uint64_t seq; struct gc_pend *next; } gc_pend;   // a range given back: free when g_seq_done reaches seq
 typedef struct { uintptr_t src; uint64_t n; uint64_t kind; } gc_key;   // kind 0: vertex bytes as they are; 1 + 2 × index size (+ 32: restart index made 0xffffffff): indices as 32 bits
 // state 0 watched, 1 kept, 2 left to the copy; last: the present a draw last asked for it (gc_forget); miss_at: the last present it found no room; hi: the bytes of a raw copy draws read
@@ -1463,7 +1463,10 @@ typedef struct { gc_key k; const void *span; uint64_t stamp, seq, seen, dyn_at, 
 static gc_blk g_gc_blk[GC_MAXB]; static int g_gc_nblk; static gc_pend *g_gc_pend; static uint64_t g_gc_pend_b;
 static int g_gc_drain = -1; static uint64_t g_gc_shrunk;   // the block being given back under memory pressure (its index: the last; -1 none), blocks given back (gc_shrink)
 static int gc_nlive(void) { return g_gc_drain >= 0 ? g_gc_drain : g_gc_nblk; }   // the blocks copies take room in
-static uint64_t g_gc_lg; static int g_gc_lg_ok;   // the largest free range of any block, when g_gc_lg_ok (a request over it fails at once: about 800 a frame did in Castle Town)
+// A failed request rules out all larger requests until a range is returned
+// or a new block is installed. Successful takes only reduce available space.
+static uint64_t g_gc_no_fit;
+static gc_fit_counts g_gc_search;
 static nvn_hmap g_gc = {.klen = sizeof(gc_key)};
 static uint64_t g_gc_hit, g_gc_made, g_gc_copy, g_gc_bytes, g_gc_forgot;   // draws served from a kept copy, copies kept, draws copied as before, bytes kept, entries dropped (gc_forget)
 static int gc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_GEOCACHE"); v = !(e && *e == '0') && !vk_safe(); } return v; }
@@ -1496,8 +1499,9 @@ static void gc_reclaim(int force) {   // the ranges given back whose chunks have
     last_done = done;
     for (gc_pend **pp = &g_gc_pend; *pp;) { gc_pend *r = *pp; if (r->seq > done) { pp = &r->next; continue; }
         *pp = r->next; g_gc_pend_b -= r->n;
-        if (!ih_put(&g_gc_blk[r->blk].l, r->off, r->n)) RED_ONCE(236, "geometry cache: a range given back could not be joined to its block's free list (%llu bytes): it stays taken", (unsigned long long)r->n);
-        g_gc_lg_ok = 0; free(r); }
+        gc_blk *b = &g_gc_blk[r->blk];
+        if (!gc_fit_put(&b->l, &b->fit, r->off, r->n)) RED_ONCE(236, "geometry cache: a range given back could not be joined to its block's free list (%llu bytes): it stays taken", (unsigned long long)r->n);
+        g_gc_no_fit = 0; free(r); }
 }
 // The kept copies no draw used in the last few seconds are let go when a new one finds no room. The walk covers the whole table (tens of thousands of entries), so it is
 // made at most once a present, and after one that freed nothing only every 60th: Mario Kart World's race asked 16 to 43 times a frame with the cache full, and the walks
@@ -1574,7 +1578,7 @@ static int gcp_get(int past, int install) {
     if (r == 1) {
         gc_blk *d = &g_gc_blk[g_gc_nblk]; *d = b;
         if (!ih_init(&d->l, GC_BLOCK)) { gc_block_free(d); memset(d, 0, sizeof *d); return 0; }
-        g_gc_nblk++; g_gc_lg_ok = 0; g_gcp_used++;
+        g_gc_nblk++; g_gc_no_fit = 0; g_gcp_used++;
         LOG("[vk] geometry cache: block %d of %u MB made ahead in %.2f ms, taken at present %llu (%.1f MB kept)", g_gc_nblk, GC_BLOCK >> 20, ns / 1e6, (unsigned long long)atomic_load(&g_presents), g_gc_bytes / 1048576.0);
     }
     return r;
@@ -1593,7 +1597,7 @@ static int gc_grow(void) {   // one more block: 1 when made or taken, 0 when the
     gc_blk *b = &g_gc_blk[g_gc_nblk];
     if (!gc_block_make(b)) return 0;
     if (!ih_init(&b->l, GC_BLOCK)) { gc_block_free(b); memset(b, 0, sizeof *b); return 0; }
-    g_gc_nblk++; g_gc_lg_ok = 0;
+    g_gc_nblk++; g_gc_no_fit = 0;
     LOG("[vk] geometry cache: block %d of %u MB made in %.2f ms at present %llu (%.1f MB kept)", g_gc_nblk, GC_BLOCK >> 20, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1e6,
         (unsigned long long)atomic_load(&g_presents), g_gc_bytes / 1048576.0);
     return 1;
@@ -1606,13 +1610,21 @@ static void gc_ahead(void) {   // after a copy took its room: the next block ask
 }
 static uint8_t *gc_take(uint64_t n, int *blk, VkDeviceSize *off) {   // the best-fitting free range of any block (but one being drained: gc_shrink)
     int nb = gc_nlive();
-    if (!g_gc_lg_ok) { g_gc_lg = 0; for (int i = 0; i < nb; i++) { uint64_t x = ih_largest(&g_gc_blk[i].l); if (x > g_gc_lg) g_gc_lg = x; } g_gc_lg_ok = 1; }
-    if (n > g_gc_lg) return NULL;
+    g_gc_search.requests++;
+    if (g_gc_no_fit && n >= g_gc_no_fit) return NULL;
     int bb = -1, bi = -1; uint64_t bl = 0;
-    for (int i = 0; i < nb; i++) { uint64_t left; int r = ih_best(&g_gc_blk[i].l, n, 256, &left); if (r >= 0 && (bb < 0 || left < bl)) { bb = i; bi = r; bl = left; } }
-    if (bb < 0) return NULL;
-    uint64_t o = ih_take(&g_gc_blk[bb].l, bi, n, 256); if (o == UINT64_MAX) return NULL;
-    g_gc_lg_ok = 0; *blk = bb; *off = o; return g_gc_blk[bb].p + o;
+    for (int i = 0; i < nb; i++) {
+        gc_blk *b = &g_gc_blk[i]; uint64_t left;
+        int r = gc_fit_probe(&b->l, &b->fit, n, &left, &g_gc_search);
+        if (r >= 0 && (bb < 0 || left < bl)) {
+            bb = i; bi = r; bl = left;
+            if (!left) { g_gc_search.exact++; break; }
+        }
+    }
+    if (bb < 0) { g_gc_no_fit = n; return NULL; }
+    gc_blk *b = &g_gc_blk[bb];
+    uint64_t o = gc_fit_take(&b->l, &b->fit, bi, n); if (o == UINT64_MAX) return NULL;
+    *blk = bb; *off = o; return b->p + o;
 }
 static uint8_t *gc_alloc(uint64_t n, int *blk, VkDeviceSize *off) {   // n bytes (a multiple of 256) of the cache's memory: NULL when there is no room
     gc_reclaim(0);
@@ -1631,7 +1643,7 @@ static void gc_shrink(void) {
         gc_reclaim(1);
         gc_blk *b = &g_gc_blk[g_gc_drain];
         if (b->l.free != b->l.size) return;   // (ranges the chunks in flight still read)
-        gc_block_free(b); ih_done(&b->l); memset(b, 0, sizeof *b); g_gc_nblk--; g_gc_shrunk++; g_gc_lg_ok = 0; g_gc_drain = -1;
+        gc_block_free(b); ih_done(&b->l); memset(b, 0, sizeof *b); g_gc_nblk--; g_gc_shrunk++; g_gc_no_fit = 0; g_gc_drain = -1;
         static int nl; if (nl++ < 8) LOG("[vk] geometry cache: a block given back under memory pressure, %d MB now (%.1f MB kept; DM_VK_MEM_PRESSURE)", g_gc_nblk * (GC_BLOCK >> 20), g_gc_bytes / 1048576.0);
     }
     int fixed; gc_budget(&fixed);
@@ -1639,7 +1651,7 @@ static void gc_shrink(void) {
     pthread_mutex_lock(&g_gcp_mu); int ready = g_gcp_st == 2; gc_blk b; if (ready) { b = g_gcp; g_gcp_st = 0; } pthread_mutex_unlock(&g_gcp_mu);
     if (ready) gc_block_free(&b);   // (made ahead, never taken: nothing reads it)
     if ((uint64_t)g_gc_nblk * GC_BLOCK <= (uint64_t)GC_BASE_MB << 20) return;
-    g_gc_drain = g_gc_nblk - 1; g_gc_lg_ok = 0;
+    g_gc_drain = g_gc_nblk - 1; g_gc_no_fit = 0;
     for (uint32_t i = 0; i < g_gc.cap; i++) { gc_ent *e = g_gc.vals[i]; if (e && e->state == 1 && e->blk == g_gc_drain) { gc_release(e); e->state = 0; e->dirty = 0; } }
 }
 // Entries no draw asked for in GC_FORGET presents (a minute at 30 frames a second) are dropped, a kept one's range given back first: the table had every range ever drawn
@@ -5940,6 +5952,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp);
 // including any texture creation and waits. No timings on ordinary
 // unsampled draws. Recursion belongs to the outer draw's program phase.
 static draw_phase_stats g_draw_phase;
+static uint64_t g_gc_index_ns;  // sampled setup through gc_get, before filling the index buffer
 static int draw_phase_on(void) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -5957,13 +5970,19 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
     if (s->samples && (ns >= 200000000 || (ns >= 50000000 && (!slow || frame - slow >= 30)))) {
         LOG("[perf] draw_phases frame=%llu draws=%u samples=%u dense=%u prog_ms=%.3f view_ms=%.3f "
             "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f "
-            "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f",
+            "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f "
+            "index_lookup_ms=%.3f gc_requests=%llu gc_scans=%llu gc_ranges=%llu gc_reuse=%llu gc_skip=%llu gc_exact=%llu",
             (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
             s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6,
-            s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6);
+            s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6,
+            g_gc_index_ns*1e-6, (unsigned long long)g_gc_search.requests, (unsigned long long)g_gc_search.scans,
+            (unsigned long long)g_gc_search.ranges, (unsigned long long)g_gc_search.reused,
+            (unsigned long long)g_gc_search.skipped, (unsigned long long)g_gc_search.exact);
         slow = frame;
     }
     *s = (draw_phase_stats){0};
+    g_gc_index_ns = 0;
+    g_gc_search = (gc_fit_counts){0};
     if (frame - window >= 300) {
         // Lookup counters cover this window. Heap counters are cumulative.
         pthread_mutex_lock(&g_ih_mu);
@@ -6501,6 +6520,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
     if (g_gm_np) { int gm = 0; for (int i = 0; i < 4; i++) gm |= k.sh[i] && k.sh[i]->gm; if (gm) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl); }   // (gfx_vk_gmem_noptr.inc)
     VkViewport v; VkRect2D sc; draw_dyn_state(c, &v, &sc, rd);
     uint64_t state_end = stamp ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    uint64_t index_lookup_ns = 0;
     // indices: copied, quads made triangles; vertex range for the vertex data copy
     int64_t vlo = 0, vhi = 0; uint32_t count = dw ? (uint32_t)dw->count : (uint32_t)di->count, inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     // More instances than any Switch game draws (2^24): the GPU would work through them until the driver's hang recovery cut the submission short, and the game drew no
@@ -6518,6 +6538,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
         // draw on the GPU, which the far map view is bound by (2.8 million indices a frame); 8-bit ones are widened, as Vulkan takes them only with VK_EXT_index_type_uint8
         int native = isz != 1;
         uint8_t *fill = NULL; gc_ent *ge = quads || qstrip ? NULL : gc_get((uintptr_t)src, (uint64_t)count * isz, 1u + 2u * isz + ((isz == 2 && rv == 0xffff) || (isz == 1 && rv == 0xff) ? 32u : 0u), (uint64_t)count * (native ? isz : 4), &fill);
+        if (stamp && !quads && !qstrip) index_lookup_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - state_end;
         if (ge && fill && native) {   // copied as they are, the vertex range scanned once
             idx_upload(fill, src, count, isz, D.restart.on && rv == 0xffff, &mn, &mx);
             if (mn == UINT32_MAX) mn = mx = 0;
@@ -6588,7 +6609,10 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
         vs_layer_groups(c, pp, ib ? icount : count, inst, ib ? (int32_t)((di ? di->base_vertex : 0) - lo) : (int32_t)(dw->first - lo), base_inst - inst_shift(base_inst), ib != VK_NULL_HANDLE);
     g_draws++; C->ndraw++; crumb((dw ? dw->ind : di->ind) ? 'D' : 'd', k.sh[0]->key, k.sh[1] ? k.sh[1]->key : NULL, ib ? icount : count, inst);
     dsf_end();
-    if (stamp) draw_emit_finish(&g_draw_phase, stamp, state_end, index_end, vertex_end, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+    if (stamp) {
+        draw_emit_finish(&g_draw_phase, stamp, state_end, index_end, vertex_end, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+        g_gc_index_ns += index_lookup_ns;
+    }
     rdump_note_draw(k.sh[0]->key, k.sh[1] ? k.sh[1]->key : NULL);   // DM_VK_RDUMP: the pass's first draw and its draw count
     if (g_prof_cur >= 0) { prof_rec *pr = &g_prof[g_prof_cur]; uint64_t nv = (uint64_t)(ib ? icount : count) * inst; pr->draws++; pr->verts += nv;
         if (nv > pr->big) { pr->big = nv; pr->bigvs = k.sh[0]->key; pr->bigfs = k.sh[1] ? k.sh[1]->key : NULL; } }

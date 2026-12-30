@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.9 scene transitions
+
+Build versionCode 41 with versionName and tag `1.3.9`. Check a fresh Android 14 installation and an upgrade over `1.30.8` (40). Keep the same signer and application ID. Verify the previous launcher parses the live URL and digest and checks the literal APK version.
+
+- Compare `front_hitch` with the following `stage_window` over the same route, separately for first entry and return. Replay, texture upload and sync windows can overlap. Do not add their timings.
+- `tex_large` traces mapping misses, partial layers and owner copies for large arrays. The reader gets a file offset or owned bytes. Dirty tracking and the full selected range comparison remain mandatory.
+- `tex_scene` traces registration and upload bursts, order predictions and successful uses. On high-memory devices the usual 31 MiB preparation limit can temporarily reach 55 MiB. Pressure disables preparation. The 16 and 8 MiB saver caps stay fixed.
+- `tex_retain` reports time-limited holds and subsequent revisits. `draw_phases` tracks geometry searches and their time separately from the remaining index work. Recheck allocation results with `t_gc_fit.c` and exercise the production texture worker with `run_upload_stripes.sh`.
+
 ### 1.3.8 large uploads and RAM saver
 
 Build versionCode 40 with versionName and tag `1.30.8`. Check Android 14 clean install and upgrade from 1.30.7. Exercise both launcher languages, all RAM choices, grouped upload parity, pressure guards, pool copy cancellation, and first registration with no saved history.

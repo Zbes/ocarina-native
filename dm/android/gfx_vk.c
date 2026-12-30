@@ -87,6 +87,7 @@
 #include "nvn_queue.h"   // the queue scheduler (hle_nvn.c nvn_queue.inc): event publication and GPU progress
 #include <stdatomic.h>
 #include "ram_saver.h"
+#include "texture_scene.h"
 #include "format_cache.h"
 #include <math.h>
 #define BCDEC_IMPLEMENTATION
@@ -853,7 +854,7 @@ static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces,
 static _Atomic int g_sp_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
 static int g_sp_warm_on, g_sp_burst_on, g_sp_borrow_on;
-typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used, array_borrow; } sp_warm_stats;
+typedef struct { uint64_t start, ns; unsigned made, used, held, failed, canceled, burst_made, burst_used, array_borrow, touched; uint64_t touch_ns, pages; } sp_warm_stats;
 static sp_warm_stats g_sp_warm; // under g_sp_mu
 static sp_reserve g_sp_reserve; // under g_sp_mu
 enum { SP_CURRENT, SP_TAIL, SP_FREE, SP_NEW, SP_PRIVATE, SP_PATHS };
@@ -892,6 +893,8 @@ static VkDeviceSize stg_align(int texel) {   // a slice's offset alignment: lcm 
 // outside the lock. A demand allocation never waits for this work.
 static void sp_warm_start(void) {
     if (!g_sp_warm_on) return;
+    const long page=sysconf(_SC_PAGESIZE);
+    const int high=scene_high_end(ram_level(),ram_total_bytes());
     for (;;) {
         pthread_mutex_lock(&g_sp_mu);
         uint64_t avail = atomic_load(&g_sp_avail);
@@ -903,13 +906,22 @@ static void sp_warm_start(void) {
             pthread_mutex_unlock(&g_sp_mu);
             return;
         }
+        int touch=scene_first_touch(high,avail,pressure,g_sp_warm.touched,g_sp_warm.touch_ns,page);
         ++g_sp_nblk;
         pthread_mutex_unlock(&g_sp_mu);
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         stg_t b;
         int got = stg_new(&b, SP_BLOCK);
+        uint64_t t1=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        size_t pages=got && touch && !atomic_load(&g_sp_pressure) && atomic_load(&g_sp_avail)>=5120
+            ? scene_touch_pages(b.p,SP_BLOCK,(size_t)page) : 0;
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
         pthread_mutex_lock(&g_sp_mu);
+        if (pages) {
+            ++g_sp_warm.touched;
+            g_sp_warm.pages+=pages;
+            g_sp_warm.touch_ns+=elapsed-(t1-t0);
+        }
         g_sp_warm.ns += elapsed;
         if (!got || atomic_load(&g_sp_pressure) ||
             atomic_load(&g_sp_avail) < (extra ? SP_BURST_MIN_MIB : 3072u)) {
@@ -2408,6 +2420,15 @@ static int upload_batch_on(void) {
 static up_async g_async = UP_ASYNC_INIT;
 static _Atomic unsigned g_async_reg;
 static int up_queue_texture(const tex_t *t, uint64_t frame, int registration);
+static void up_retry_forget(uint64_t serial);
+static void up_retry_tick(uint64_t frame, int pressure);
+static _Atomic unsigned g_scene_inits;
+static _Atomic uint64_t g_scene_pause;
+static scene_window g_scene;
+static struct {
+    _Atomic unsigned large_init, large_reg, flags, layout, shape, span, busy, missing, short_map;
+    _Atomic unsigned partial, snapshot, retried, accepted, demand, eligible;
+} g_early;
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
@@ -2636,6 +2657,15 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
         atomic_exchange(&g_cold_kib, 0));
     up_async_stats ua = up_async_read(&g_async);
+    LOG("[perf] tex_scene windows=%u frames=%u active=%u transitions=%u boosted=%u boost_hits=%u guarded=%u burst_queued=%u trimmed=%u touch_blocks=%u touch_pages=%llu touch_ms=%.3f",
+        g_scene.starts,g_scene.frames,ua.loading,ua.transitions,ua.boosted,ua.boost_hits,ua.guarded,
+        ua.burst_queued,ua.trimmed,sw.touched,(unsigned long long)sw.pages,sw.touch_ns/1e6);
+    LOG("[perf] tex_large init=%u reg=%u flags=%u layout=%u shape=%u span=%u fb_busy=%u fb_missing=%u fb_short=%u partial=%u snapshot=%u retried=%u accepted=%u demand=%u eligible=%u",
+        atomic_load(&g_early.large_init),atomic_load(&g_early.large_reg),atomic_load(&g_early.flags),
+        atomic_load(&g_early.layout),atomic_load(&g_early.shape),atomic_load(&g_early.span),
+        atomic_load(&g_early.busy),atomic_load(&g_early.missing),atomic_load(&g_early.short_map),
+        atomic_load(&g_early.partial),atomic_load(&g_early.snapshot),atomic_load(&g_early.retried),
+        atomic_load(&g_early.accepted),atomic_load(&g_early.demand),atomic_load(&g_early.eligible));
     if (ua.ready) LOG("[perf] tex_prefix large_queued=%u large_prepared=%u large_reused=%u prefix_kib=%u cancelled=%u promoted=%u duplicates=%u stale_hits=%u budget_skip=%u slots_busy=%u allocated_kib=%u limit_kib=%u",
         ua.large_queued,ua.large_prepared,ua.large_reused,ua.prefix_kib,ua.cancelled,ua.promoted,
         ua.duplicates,ua.stale_hits,ua.budget_skip,ua.slots_busy,ua.allocated_kib,ua.limit_kib);
@@ -3122,6 +3152,13 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     int candidate = track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
         v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels;
+    if (track && t->d.target==4 && t->L.size>UA_MAX) {
+        atomic_fetch_add(&g_early.demand,1);
+        if (candidate) atomic_fetch_add(&g_early.eligible,1);
+        up_retry_forget(t->serial);
+    }
+    if (candidate && t->L.size>=32768)
+        up_async_demand(&g_async,&t->d,t->L.size,t->L.layer_size,atomic_load(&g_presents));
     if (grouped) {
         if (candidate) {
             up_layer_group *first = &wide.group[0];
@@ -3502,7 +3539,16 @@ void vt_drop_pool(const void *pool) {
 // Initialization can precede first use by several submissions. Only consider
 // packaged, block-linear textures here. No replay tables, Vulkan calls, reads
 // from guest storage or helper creation on this path. Missing a hint is safe.
-void mtl_tex_init(const tex_t *t) {
+static void tex_init_source(const tex_t *t, int packaged) {
+    if (t && t->d.target==4 && t->L.size>UA_MAX && g_async.ready) {
+        if (!t->has_layout || !t->pool || !t->mem) {
+            atomic_fetch_add(&g_early.large_init,1);
+            atomic_fetch_add(&g_early.layout,1);
+        } else if (is_linear(t) || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+            atomic_fetch_add(&g_early.large_init,1);
+            atomic_fetch_add(&g_early.flags,1);
+        }
+    }
     uint64_t until = atomic_load_explicit(&g_ahead_until, memory_order_relaxed);
     int cold = up_tex_cold(t);
     if (cold) until = UINT64_MAX;   // local only, no general fault window
@@ -3511,7 +3557,13 @@ void mtl_tex_init(const tex_t *t) {
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
-    if (up_queue_texture(t,frame,0)) return;
+    if (g_async.ready && t->L.size>=32768) {
+        unsigned init=atomic_fetch_add_explicit(&g_scene_inits,1,memory_order_relaxed)+1;
+        if ((init==16 || (init<=4 && t->L.size>UA_MAX)) &&
+            frame>=atomic_load_explicit(&g_scene_pause,memory_order_relaxed))
+            up_async_window(&g_async,frame,atomic_load(&g_sp_avail),scene_high_end(ram_level(),ram_total_bytes()),1);
+    }
+    if (up_queue_texture(t,frame,packaged ? 2 : 0)) return;
     int fine = frame < until && t->L.size < UP_HINT_LIMIT &&
         up_fine_chain(atomic_load_explicit(&g_pages_enabled, memory_order_relaxed),
                       t->L.size, t->d.target, t->d.levels, t->d.samples) &&
@@ -3608,7 +3660,10 @@ void mtl_tex_init(const tex_t *t) {
 }
 static void tex_drop(uint64_t serial);   // g_bk held, see the queue scheduler's hooks
 static int tex_pinned_release(uint64_t serial);   // with the queue scheduler's hooks
+void mtl_tex_init(const tex_t *t) { tex_init_source(t,0); }
+void mtl_tex_init_packaged(const tex_t *t) { tex_init_source(t,1); }
 void mtl_tex_release(tex_t *t) {
+    if (t->d.target==4 && t->L.size>UA_MAX) up_retry_forget(t->serial);
     if (!t->serial || tex_pinned_release(t->serial)) return;   // a queued job or the bound targets still name it: dropped at its last unpin
     pthread_mutex_lock(&g_bk); tex_drop(t->serial); pthread_mutex_unlock(&g_bk);
 }
@@ -3955,28 +4010,136 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
 
 // The process owns the backing fd. Require the entire read (including
 // every mip of each selected layer) to fit in a single live file piece.
-static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
-    if (!g_async.ready || g_async.pressure || !t || !t->serial || !t->has_layout ||
-        !t->pool || !t->mem || !ua_shape(&t->d,t->L.size) ||
-        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ||
-        (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) ||
-        atomic_load_explicit(&g_reload_pressure,memory_order_relaxed) ||
-        atomic_load_explicit(&g_sp_pressure,memory_order_relaxed)) return 0;
-    size_t span = ua_span(&g_async,&t->d,t->L.size,t->L.layer_size);
-    if (!span || pthread_mutex_trylock(&g_fb_mu)) return 0;
-    int fd = -1;
-    uint64_t off = 0;
-    uintptr_t addr = (uintptr_t)t->mem;
-    if (g_fb_fd >= 0 && g_fb) for (uint32_t i=0; i<g_fb_n; ++i) {
-        if (addr<g_fb[i].lo || addr>=g_fb[i].hi || span>g_fb[i].hi-addr) continue;
-        uint64_t delta = addr-g_fb[i].lo;
+typedef struct {
+    nvn_texdesc desc;
+    uintptr_t addr;
+    uint64_t serial, frame, layer;
+    size_t bytes, want;
+    unsigned tries;
+} tex_retry;
+static tex_retry g_retry[SCENE_RETRY];
+static pthread_mutex_t g_retry_mu=PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_retry_any;
+
+// Returns -1 on a temporary mapping miss. Only numeric positions in a
+// current live file piece are used. No address escapes to the reader.
+static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
+    int large=r->want<r->bytes;
+    if (pthread_mutex_trylock(&g_fb_mu)) {
+        if (large) atomic_fetch_add(&g_early.busy,1);
+        return -1;
+    }
+    int fd=-1, found=0;
+    uint64_t off=0;
+    size_t span=0;
+    if (g_fb_fd>=0 && g_fb) for (uint32_t i=0;i<g_fb_n;i++) {
+        if (r->addr<g_fb[i].lo || r->addr>=g_fb[i].hi) continue;
+        found=1;
+        span=scene_file_span(g_fb[i].hi-r->addr,r->want,r->bytes,r->layer);
+        if (!span) continue;
+        uint64_t delta=r->addr-g_fb[i].lo;
         if (delta>UINT64_MAX-g_fb[i].off) break;
-        off = g_fb[i].off + delta;
-        fd = g_fb_fd;
+        off=g_fb[i].off+delta;
+        fd=g_fb_fd;
         break;
     }
     pthread_mutex_unlock(&g_fb_mu);
-    return fd>=0 && up_async_offer_ex(&g_async,&t->d,t->L.size,t->L.layer_size,t->serial,frame,fd,off,registration);
+    if (fd<0) {
+        if (large) {
+            if (found) atomic_fetch_add(&g_early.short_map,1);
+            else atomic_fetch_add(&g_early.missing,1);
+        }
+        return -1;
+    }
+    int ok=up_async_offer_span(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
+                               fd,off,registered,span);
+    if (large && ok) {
+        atomic_fetch_add(&g_early.accepted,1);
+        if (span<r->want) atomic_fetch_add(&g_early.partial,1);
+    }
+    return ok;
+}
+
+static void up_retry_forget(uint64_t serial) {
+    if (!atomic_load(&g_retry_any) || pthread_mutex_trylock(&g_retry_mu)) return;
+    for (unsigned i=0;i<SCENE_RETRY;i++) if (g_retry[i].serial==serial) g_retry[i].serial=0;
+    pthread_mutex_unlock(&g_retry_mu);
+}
+static void up_retry_tick(uint64_t frame,int pressure) {
+    if (!atomic_load(&g_retry_any) || pthread_mutex_trylock(&g_retry_mu)) return;
+    unsigned attempts=0,live=0;
+    for (unsigned i=0;i<SCENE_RETRY;i++) {
+        tex_retry *r=&g_retry[i];
+        if (!r->serial) continue;
+        if (pressure || frame<r->frame || frame-r->frame>SCENE_RECENT || r->tries>=SCENE_TRIES) {
+            r->serial=0;
+            continue;
+        }
+        if (attempts<2 && frame>r->frame+r->tries) {
+            ++attempts; ++r->tries;
+            int ok=up_try_piece(r,frame,1);
+            if (ok>0) atomic_fetch_add(&g_early.retried,1);
+            if (ok>=0) r->serial=0;
+        }
+        if (r->serial) ++live;
+    }
+    atomic_store(&g_retry_any,live!=0);
+    pthread_mutex_unlock(&g_retry_mu);
+}
+
+static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
+    if (!g_async.ready || g_async.pressure || !t || !t->serial ||
+        atomic_load_explicit(&g_reload_pressure,memory_order_relaxed) ||
+        atomic_load_explicit(&g_sp_pressure,memory_order_relaxed)) return 0;
+    int large=t->d.target==4 && t->L.size>UA_MAX;
+    if (large) {
+        if (registration==1) atomic_fetch_add(&g_early.large_reg,1);
+        else atomic_fetch_add(&g_early.large_init,1);
+    }
+    if (!t->has_layout || !t->pool || !t->mem) {
+        if (large) atomic_fetch_add(&g_early.layout,1);
+        return 0;
+    }
+    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) {
+        if (large) atomic_fetch_add(&g_early.flags,1);
+        return 0;
+    }
+    if (!ua_shape(&t->d,t->L.size)) {
+        if (large) atomic_fetch_add(&g_early.shape,1);
+        return 0;
+    }
+    size_t span=ua_span(&g_async,&t->d,t->L.size,t->L.layer_size);
+    if (!span) {
+        if (large) atomic_fetch_add(&g_early.span,1);
+        return 0;
+    }
+    tex_retry r={.desc=t->d,.serial=t->serial,.addr=(uintptr_t)t->mem,.frame=frame,
+                 .layer=t->L.layer_size,.bytes=t->L.size,.want=span};
+    int ok=up_try_piece(&r,frame,registration==1);
+    if (ok>=0 || !large) {
+        if (large && ok>0) up_retry_forget(t->serial);
+        return ok>0;
+    }
+    if (registration==2 && r.layer<=(1u<<20) && scene_high_end(ram_level(),ram_total_bytes()) &&
+        atomic_load(&g_sp_avail)>=2560 &&
+        ua_offer_source(&g_async,&r.desc,r.bytes,r.layer,r.serial,frame,-1,0,0,r.layer,t->mem)) {
+        atomic_fetch_add(&g_early.snapshot,1);
+        return 1;
+    }
+    // File backing can be published after registration. Bound the work to
+    // two nonblocking probes per present. A stale hint cannot reach the GPU
+    // without serial, descriptor, layout and full prefix byte validation.
+    if (!pthread_mutex_trylock(&g_retry_mu)) {
+        unsigned slot=0;
+        for (unsigned i=0;i<SCENE_RETRY;i++) {
+            if (g_retry[i].serial==t->serial) { slot=i; break; }
+            if (!g_retry[i].serial || (g_retry[slot].serial && g_retry[i].frame<g_retry[slot].frame)) slot=i;
+        }
+        g_retry[slot]=r;
+        atomic_store(&g_retry_any,1);
+        pthread_mutex_unlock(&g_retry_mu);
+    }
+    return 0;
 }
 
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units) {
@@ -4799,9 +4962,19 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
     draw_window(atomic_load(&g_presents) + 1);
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
-    if (g_sp_warm_on) atomic_store_explicit(&g_sp_avail, g_mp_avail, memory_order_relaxed);
+    atomic_store_explicit(&g_sp_avail, g_mp_avail, memory_order_relaxed);
     atomic_store_explicit(&g_reload_pressure, g_mp_level != 0, memory_order_relaxed);
     up_async_pressure(&g_async,g_mp_level != 0);
+    if (g_async.ready) {
+        static uint64_t draws0,uploads0,bytes0;
+        uint64_t frame=atomic_load(&g_presents), uploads=g_pkg_uploads+g_pkg_reuploads;
+        unsigned init=atomic_exchange_explicit(&g_scene_inits,0,memory_order_relaxed);
+        int loading=scene_tick(&g_scene,frame,g_draws-draws0,init,uploads-uploads0,g_up_bytes-bytes0,g_mp_level!=0);
+        atomic_store_explicit(&g_scene_pause,g_scene.quiet_until,memory_order_relaxed);
+        draws0=g_draws; uploads0=uploads; bytes0=g_up_bytes;
+        up_async_window(&g_async,frame,g_mp_avail,scene_high_end(ram_level(),ram_total_bytes()),loading);
+        up_retry_tick(frame,g_mp_level!=0);
+    }
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass

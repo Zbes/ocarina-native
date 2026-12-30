@@ -1,0 +1,65 @@
+// Admission and timing for first-use array work. A retry keeps numbers only.
+// A mapped address is a lookup key, never dereferenced by the worker.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+enum { SCENE_RECENT=12, SCENE_RETRY=8, SCENE_TRIES=4 };
+typedef struct {
+    uint64_t start, until, quiet_until;
+    unsigned active, frames, starts;
+} scene_window;
+
+// Heavy registration or a burst of real uploads signals a transition.
+// Busy gameplay gets only a short tail, with a cooldown even if uploads
+// remain high. Sparse menus alone never increase the budget.
+static inline int scene_tick(scene_window *w, uint64_t frame, uint64_t draws, unsigned registrations,
+                             uint64_t uploads, uint64_t bytes, int pressure) {
+    if (pressure || frame<w->start) {
+        w->active=0;
+        w->until=0;
+        w->quiet_until=0;
+        w->start=0;
+        return 0;
+    }
+    if (w->active && frame>=w->start+45) {
+        w->active=0;
+        w->quiet_until=frame+45;
+    }
+    if (frame<w->quiet_until) return 0;
+    int burst = registrations>=16 || uploads>=24 || bytes>=(8u<<20) ||
+                (draws<350 && (registrations>=4 || uploads>=8));
+    if (burst) {
+        if (!w->active) { w->start=frame; w->starts++; }
+        w->active=1;
+        w->until=frame+(draws>1400 ? 5u : SCENE_RECENT);
+    } else if (frame>=w->until) w->active=0;
+    w->frames+=w->active;
+    return (int)w->active;
+}
+
+// Partial read-ahead is valid only for an already eligible layered prefix.
+// The normal path still requires every source byte of a single texture.
+static inline size_t scene_file_span(uint64_t remaining, size_t want, size_t bytes, uint64_t layer) {
+    if (!layer || !want || want>bytes || want%layer || bytes%layer) return 0;
+    if (remaining>=want) return want;
+    if (want==bytes || remaining<layer) return 0;
+    return (size_t)((remaining/layer)*layer);
+}
+
+static inline int scene_high_end(int saver, uint64_t physical) {
+    return !saver && physical>=(UINT64_C(14)<<30);
+}
+static inline int scene_first_touch(int high, uint64_t avail, int pressure, unsigned made,
+                                    uint64_t elapsed_ns, long page) {
+    return high && !pressure && avail>=5120 && made<2 && elapsed_ns<4000000 &&
+           (page==4096 || page==16384 || page==65536);
+}
+// Each page belongs exclusively to a newly mapped coherent transfer block.
+// Touch one byte per page before publishing it. Never touch returned blocks.
+static inline size_t scene_touch_pages(uint8_t *p, size_t n, size_t page) {
+    if (!p || !page || n>=(size_t)-1-page) return 0;
+    size_t count=0;
+    for (size_t i=0;i<n;i+=page) { p[i]=0; ++count; }
+    return count;
+}

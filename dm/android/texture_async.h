@@ -16,7 +16,7 @@
 #include "../gfx/tex/nvn_deswizzle.h"
 #include "texture_history.h"
 
-enum { UA_N=6, UA_MAX=8*1024*1024, UA_TTL=120 };
+enum { UA_BASE=6, UA_N=8, UA_EXTRA=6*1024*1024, UA_MAX=8*1024*1024, UA_TTL=120 };
 enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
@@ -27,7 +27,7 @@ typedef struct {
     size_t stride[16];
     int fd;
     _Atomic int cancelled;
-    unsigned rank;
+    unsigned rank, boosted;
     uint8_t *data;
 } up_async_slot;
 
@@ -37,7 +37,8 @@ typedef struct {
     unsigned reused, changed, reused_kib;
     unsigned large_queued, large_prepared, large_reused, prefix_kib;
     unsigned cancelled, promoted, duplicates, stale_hits, budget_skip, slots_busy;
-    unsigned allocated_kib, limit_kib;
+    unsigned transitions, boosted, boost_hits, guarded, burst_queued, trimmed;
+    unsigned allocated_kib, limit_kib, loading;
 } up_async_stats;
 
 typedef struct {
@@ -46,14 +47,15 @@ typedef struct {
     pthread_t thread;
     _Atomic int ready, pressure;
     _Atomic unsigned reused, changed, reused_kib;
-    _Atomic unsigned large_reused, prefix_kib, stale_hits;
-    int started, stop, dirty, purge;
+    _Atomic unsigned large_reused, prefix_kib, stale_hits, boost_hits;
+    int started, stop, dirty, purge, trim;
     unsigned saver;
     uint64_t id, base, next_probe;
     size_t spent;
     unsigned offers;
     char dir[UP_HISTORY_PATH];
     up_shape_history history;
+    up_order order;
     up_async_stats stats;
     up_async_slot slots[UA_N];
 } up_async;
@@ -63,8 +65,10 @@ static inline void up_async_set_saver(up_async *a, int saver) {
     if (!a->started) a->saver = saver==2 ? 2u : saver==1 ? 1u : 0u;
 }
 static inline size_t ua_slot_limit(const up_async *a, unsigned i) {
-    // Raw + mip-major copies together use at most 31, 16 or 8 MiB.
-    static const unsigned kib[3][UA_N]={
+    // Raw + mip-major copies combined. Normal/saver tiers 31/16/8 MiB.
+    // Only the large-device loading window adds two 6+6 MiB slots.
+    if (i>=UA_BASE) return a->stats.loading ? UA_EXTRA : 0;
+    static const unsigned kib[3][UA_BASE]={
         {768,768,1024,1024,4096,8192},
         {512,512,512,512,2048,4096},
         {256,256,256,256,1024,2048}
@@ -77,12 +81,16 @@ static inline int ua_shape(const nvn_texdesc *d, size_t bytes) {
          (d->target == 4 && d->depth && d->depth <= 2048)) &&
         d->samples >= 0 && d->samples <= 1 && !(d->flags & 0x50) &&
         d->width && d->width <= 8192 && d->height && d->height <= 8192 &&
-        d->levels && d->levels <= 16 && d->pkg_block_h >= 0 && d->pkg_block_h <= 6;
+        d->levels && d->levels <= 16 && d->pkg_block_h >= 0 &&
+        // Only the low nibble selects tile height for a 2D array. Retain
+        // the full original descriptor in comparisons and layout validation.
+        (d->pkg_block_h <= 6 || (d->target==4 && d->pkg_block_h<=256 &&
+                                 ((d->pkg_block_h-1)&15)<=5));
 }
 // Match the grouped dispatch families. Never split a layer or pass
 // a partial mip to the deswizzler, even when a single layer is too large.
 static inline size_t ua_span(const up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t layer) {
-    size_t max = ua_slot_limit(a,UA_N-1);
+    size_t max = ua_slot_limit(a,UA_BASE-1);
     if (!layer || layer>max || !d->depth || layer*d->depth!=bytes) return 0;
     if (bytes<=max) return bytes;
     if (d->target!=4 || !(d->levels>1 ? (d->depth>=64 && layer<=(1u<<20)) :
@@ -106,9 +114,12 @@ static inline int ua_expired(const up_async_slot *s, uint64_t frame) {
 static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
     nvn_tex_layout(&s->d, &lay);
-    if (s->span>ua_slot_limit(a,index) || lay.size!=s->bytes || !lay.bpb ||
+    // Loading can end during the read. Only the fixed limit is immutable.
+    size_t max=index<UA_BASE ? ua_slot_limit(a,index) : UA_EXTRA;
+    if (s->span>max || lay.size!=s->bytes || !lay.bpb ||
         lay.layers!=s->d.depth || !lay.layer_size || lay.layer_size>s->span ||
         !s->layers || s->layers>lay.layers || lay.layer_size*s->layers!=s->span) return 0;
+    if (s->fd<0 && (!s->data || s->capacity<s->span)) return 0;
     if (s->capacity<s->span) {
         free(s->data);
         s->capacity=0;
@@ -116,7 +127,7 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         if (!s->data) return 0;
         s->capacity=s->span;
     }
-    for (size_t n=0; n<s->span;) {
+    for (size_t n=0; s->fd>=0 && n<s->span;) {
         if (s->cancelled || a->pressure) return -1;
         size_t chunk=s->span-n;
         if (chunk>(256u<<10)) chunk=256u<<10;
@@ -157,17 +168,19 @@ static void *ua_run(void *arg) {
     a->stats.ready = 1;
     atomic_store(&a->ready,1);
     for (;;) {
-        if (a->purge || a->stop) {
-            a->purge = 1;
-            for (unsigned i=0; i<UA_N; ++i) {
+        if (a->purge || a->stop || a->trim) {
+            unsigned first=(a->purge || a->stop) ? 0 : UA_BASE;
+            // A concurrent pressure request during a trim must still
+            // trigger a full pass. Extra slots stay disabled until done.
+            for (unsigned i=first; i<UA_N; ++i) {
                 up_async_slot *s = &a->slots[i];
                 if (s->state == UA_BORROWED) continue;
                 uint8_t *p = s->data;
                 s->data = NULL;
                 s->capacity = 0;
                 s->state = UA_FREE;
-                // Offers are suspended until this whole pass finishes.
                 if (p) {
+                    if (first) ++a->stats.trimmed;
                     pthread_mutex_unlock(&a->mu);
                     free(p);
                     pthread_mutex_lock(&a->mu);
@@ -175,11 +188,13 @@ static void *ua_run(void *arg) {
             }
             a->stats.allocated_kib=0;
             for (unsigned i=0;i<UA_N;++i) a->stats.allocated_kib+=(unsigned)(2*a->slots[i].capacity>>10);
-            a->purge = 0;
+            a->trim=0;
+            if (!first) a->purge = 0;
+            if (a->purge || (a->stop && first)) continue;
         }
         unsigned best = UA_N;
         if (!a->stop && !a->pressure)
-            for (unsigned i=0; i<UA_N; ++i)
+            for (unsigned i=0; i<(a->stats.loading ? UA_N : UA_BASE); ++i)
                 if (a->slots[i].state == UA_PENDING &&
                     (best == UA_N || a->slots[i].rank > a->slots[best].rank)) best=i;
         if (best < UA_N) {
@@ -210,7 +225,7 @@ static void *ua_run(void *arg) {
             if (ok) a->stats.saved++;
             else a->stats.store_errors++;
         } else if (a->stop) break;
-        else if (!a->purge) pthread_cond_wait(&a->cv,&a->mu);
+        else if (!a->purge && !a->trim) pthread_cond_wait(&a->cv,&a->mu);
     }
     pthread_mutex_unlock(&a->mu);
     return NULL;
@@ -237,12 +252,47 @@ static inline void up_async_stop(up_async *a) {
     pthread_cond_destroy(&a->cv);
     pthread_mutex_destroy(&a->mu);
 }
+// Called under mu. A slot borrowed by replay is never freed until
+// replay publishes UA_FREE. Retry reclamation from the next present.
+static inline void ua_loading(up_async *a, unsigned enabled) {
+    if (a->stats.loading!=enabled) {
+        a->stats.loading=enabled;
+        a->stats.limit_kib=0;
+        for (unsigned i=0;i<UA_N;++i) a->stats.limit_kib+=(unsigned)(2*ua_slot_limit(a,i)>>10);
+    }
+    if (!enabled) for (unsigned i=UA_BASE;i<UA_N;++i) {
+        up_async_slot *s=&a->slots[i];
+        int state=s->state;
+        if (state==UA_WORKING) s->cancelled=1;
+        if (state!=UA_FREE || s->capacity) {
+            a->trim=1;
+            pthread_cond_signal(&a->cv);
+        }
+    }
+}
+static inline void up_async_window(up_async *a, uint64_t frame, uint64_t available_mib,
+                                   int high_end, int busy_loading) {
+    if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
+    unsigned enabled=!a->saver && high_end && busy_loading && !a->pressure &&
+        !a->purge && !a->trim && frame>=a->base &&
+        available_mib>=(a->stats.loading ? 2560u : 2816u);
+    ua_loading(a,enabled);
+    pthread_mutex_unlock(&a->mu);
+}
+static inline void up_async_demand(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                   uint64_t layer_size, uint64_t frame) {
+    if (!a->ready || a->pressure || !ua_shape(d,bytes) || !layer_size ||
+        pthread_mutex_trylock(&a->mu)) return;
+    if (up_order_note(&a->order,ua_key(d,bytes,layer_size),frame)) ++a->stats.transitions;
+    pthread_mutex_unlock(&a->mu);
+}
 static inline void up_async_pressure(up_async *a, int high) {
     if (!a->ready) return;
     if (!high) { atomic_store(&a->pressure,0); return; }
     // Never wait for the worker. Retry the purge at the next pressure poll.
     atomic_store(&a->pressure,1);
     if (pthread_mutex_trylock(&a->mu)) return;
+    ua_loading(a,0);
     a->purge=1;
     pthread_cond_signal(&a->cv);
     pthread_mutex_unlock(&a->mu);
@@ -288,16 +338,21 @@ static inline int up_async_cancel(up_async *a, uint64_t serial) {
     pthread_mutex_unlock(&a->mu);
     return found;
 }
-static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t bytes,
+static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t bytes,
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,
-                                    int fd, uint64_t offset, int registered) {
-    if (!a->ready || a->pressure || fd<0 || !serial || !ua_shape(d,bytes) ||
+                                    int fd, uint64_t offset, int registered, size_t span, const void *owned_source) {
+    if (owned_source && (fd!=-1 || d->target!=4 || span!=layer_size ||
+        span>(1u<<20) || bytes<=UA_MAX || a->saver)) return 0;
+    if (!a->ready || a->pressure || (!owned_source && fd<0) || !serial || !ua_shape(d,bytes) ||
         offset > INT64_MAX-bytes) return 0;
-    size_t span=ua_span(a,d,bytes,layer_size);
-    if (!span || pthread_mutex_trylock(&a->mu)) return 0;
-    unsigned score=up_history_score(&a->history,ua_key(d,bytes,layer_size));
+    size_t max=ua_span(a,d,bytes,layer_size);
+    if (!span || span>max || span%layer_size || pthread_mutex_trylock(&a->mu)) return 0;
+    uint64_t key=ua_key(d,bytes,layer_size);
+    unsigned score=up_history_score(&a->history,key);
+    unsigned boosted=up_order_predict(&a->order,key,frame);
     unsigned rank=score>=2 ? 6+score : ua_cold_rank(d,bytes);
     if (span<bytes) rank+=24;
+    if (boosted) rank+=40;
     if (registered && rank) rank+=24;
     int ok=0;
     if (frame<a->base || a->purge || a->pressure) goto out;
@@ -308,7 +363,7 @@ static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t by
         a->next_probe=0;
     }
     if (!rank || (rank==1 && frame<a->next_probe)) goto out;
-    unsigned best=UA_N, victim=UA_N;
+    unsigned best=UA_N, victim=UA_N, guarded=0;
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
@@ -316,10 +371,11 @@ static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t by
             // Registration is a stronger signal than construction. Reuse
             // the work already under way without paying for a second read.
             a->stats.duplicates++;
-            if (registered && state!=UA_BORROWED && !s->cancelled && s->fd==fd &&
+            if ((registered || boosted) && state!=UA_BORROWED && !s->cancelled && s->fd==fd &&
                 s->offset==offset && s->bytes==bytes && ua_same(d,&s->d) &&
                 frame>=s->frame && (s->rank<rank || ua_expired(s,frame))) {
                 if (s->rank<rank) s->rank=rank;
+                if (boosted && !s->boosted) { ++a->stats.boosted; s->boosted=1; }
                 s->frame=frame;
                 a->stats.promoted++;
             }
@@ -329,15 +385,20 @@ static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t by
         if (state==UA_FREE || ua_expired(s,frame)) {
             if (best==UA_N) best=i;
         } else if (s->rank<rank || (s->rank==rank && frame-s->frame>=16)) {
+            // Bursts of unrelated registrations used to evict reads that
+            // just finished. Give replay a chance before replacing them.
+            if (state==UA_DONE && !boosted && span==bytes &&
+                frame-s->frame < (s->boosted ? 30u : 8u)) { guarded=1; continue; }
             if (victim==UA_N || s->rank<a->slots[victim].rank ||
                 (s->rank==a->slots[victim].rank && s->frame<a->slots[victim].frame)) victim=i;
         }
     }
     // Set aside tickets for registration and wide arrays. Unregistered
     // texture probes cannot exhaust the whole window on scene entry.
-    unsigned tickets=12-3*a->saver;
-    size_t budget=(size_t)(12-4*a->saver)<<20;
-    if (!registered && span==bytes) {
+    unsigned extra=a->stats.loading ? 8u : 0;
+    unsigned tickets=12-3*a->saver+extra;
+    size_t budget=(size_t)(12-4*a->saver+extra)<<20;
+    if (!registered && !boosted && span==bytes) {
         tickets-=2;
         budget-=(2u<<20)>>a->saver;
     }
@@ -346,10 +407,31 @@ static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t by
         goto full;
     }
     if (best==UA_N) best=victim;
-    if (best==UA_N) { a->stats.slots_busy++; goto full; }
+    if (best==UA_N) {
+        if (guarded) ++a->stats.guarded;
+        a->stats.slots_busy++;
+        goto full;
+    }
     up_async_slot *s=&a->slots[best];
+    if (owned_source) {
+        // Only a just-written packaged source can enter here. Copy at most
+        // one whole layer before returning to the builder. Never publish
+        // guest addresses. Slots in use by replay or by the worker are
+        // excluded above. The slot remains charged to the normal cap.
+        if (s->capacity<span) {
+            uint8_t *buf=malloc(2*span);
+            if (!buf) goto full;
+            free(s->data);
+            s->data=buf;
+            s->capacity=span;
+        }
+        memcpy(s->data,owned_source,span);
+    }
     if (s->state!=UA_FREE) a->stats.replaced++;
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
+    s->boosted=boosted;
+    if (boosted) ++a->stats.boosted;
+    if (a->stats.loading) ++a->stats.burst_queued;
     s->span=span; s->layers=(unsigned)(span/layer_size);
     s->offset=offset; s->fd=fd; s->cancelled=0; s->state=UA_PENDING;
     a->spent+=span;
@@ -366,6 +448,18 @@ full:
 out:
     pthread_mutex_unlock(&a->mu);
     return ok;
+}
+static inline int up_async_offer_span(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                    uint64_t layer_size, uint64_t serial, uint64_t frame,
+                                    int fd, uint64_t offset, int registered, size_t span) {
+    return ua_offer_source(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,NULL);
+}
+static inline int up_async_offer_ex(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                    uint64_t layer_size, uint64_t serial, uint64_t frame,
+                                    int fd, uint64_t offset, int registered) {
+    if (!a->ready || !ua_shape(d,bytes)) return 0;
+    return up_async_offer_span(a,d,bytes,layer_size,serial,frame,fd,offset,registered,
+                               ua_span(a,d,bytes,layer_size));
 }
 static inline int up_async_offer(up_async *a, const nvn_texdesc *d, size_t bytes,
                                  uint64_t layer_size, uint64_t serial, uint64_t frame,
@@ -412,6 +506,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                 }
             }
             taken=s->layers;
+            if (s->boosted) atomic_fetch_add(&a->boost_hits,1);
             atomic_fetch_add(&a->reused,1);
             atomic_fetch_add(&a->reused_kib,(unsigned)(s->total>>10));
             if (s->span<bytes) {
@@ -447,6 +542,7 @@ static inline up_async_stats up_async_read(up_async *a) {
         r.large_reused=a->large_reused;
         r.prefix_kib=a->prefix_kib;
         r.stale_hits=a->stale_hits;
+        r.boost_hits=a->boost_hits;
         pthread_mutex_unlock(&a->mu);
     }
     return r;

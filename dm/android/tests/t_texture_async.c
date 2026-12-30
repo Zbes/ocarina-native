@@ -102,6 +102,21 @@ static void check_cold_transfer(int fd, uint64_t serial, uint64_t frame, unsigne
     assert(!memcmp(buffer,reference,total+2*GUARD));
 }
 
+static void check_guard(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    unsigned count=0;
+    for (unsigned i=0;i<UA_BASE;++i) if (ua_slot_limit(&a,i)>=layout.size) ++count;
+    assert(count && count<=6);
+    for (unsigned i=0;i<count;++i) WAIT_FOR(offer(&a,fd,900+i,50));
+    WAIT_FOR(up_async_read(&a).prepared==count);
+    WAIT_FOR((assert(!registered(&a,fd,907,51)),up_async_read(&a).guarded));
+    assert(!up_async_read(&a).replaced);
+    WAIT_FOR(registered(&a,fd,907,59));
+    WAIT_FOR(up_async_read(&a).replaced==1);
+    up_async_stop(&a);
+}
 static void check_cold(const char *dir, uint64_t id) {
     assert(up_async_start(&cold,dir,id));
     WAIT_FOR(up_async_read(&cold).ready);
@@ -109,6 +124,7 @@ static void check_cold(const char *dir, uint64_t id) {
     desc=(nvn_texdesc){.target=4,.format=0x4d,.width=256,.height=256,.depth=7,.levels=9};
     int fd=make_file(76,16384);
     assert(layout.size<=(1u<<20));
+    check_guard(fd);
     for (unsigned i=0; i<10; ++i) check_cold_transfer(fd,22+i,100,1+i);
     WAIT_FOR((assert(!offer(&cold,fd,32,100)), up_async_read(&cold).budget_skip>=1));
     // A full speculative queue still leaves budget for registration.
@@ -160,6 +176,8 @@ static void check_split(int fd, unsigned mode, unsigned group) {
     up_async_set_saver(&a,(int)mode);
     assert(up_async_start(&a,NULL,0));
     WAIT_FOR(up_async_read(&a).ready);
+    up_async_window(&a,0,8192,mode!=0,1);
+    assert(!up_async_read(&a).loading); // saver tiers and non-high-end devices
     size_t span=ua_span(&a,&desc,layout.size,layout.layer_size);
     unsigned layers=(unsigned)(span/layout.layer_size);
     assert(layers && layers<group && group<=layout.layers && span<layout.size);
@@ -196,16 +214,105 @@ static void check_split(int fd, unsigned mode, unsigned group) {
     untouched();
     up_async_stop(&a);
 }
+static int demand_known(up_async *a, const nvn_texdesc *d, uint64_t frame) {
+    up_async_demand(a,d,layout.size,layout.layer_size,frame);
+    pthread_mutex_lock(&a->mu);
+    int known=a->order.previous==ua_key(d,layout.size,layout.layer_size);
+    pthread_mutex_unlock(&a->mu);
+    return known;
+}
+static void check_window(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    up_async_window(&a,1,2048,1,1);
+    assert(!up_async_read(&a).loading);
+    WAIT_FOR((up_async_window(&a,2,4096,1,1),up_async_read(&a).loading));
+    assert(up_async_read(&a).limit_kib==55u*1024);
+    // Only two of the ordinary slots fit this prefix. The third one
+    // must be prepared in the burst pool, without replacing a result.
+    for (unsigned i=0; i<3; ++i) WAIT_FOR(offer(&a,fd,501+i,2));
+    up_async_stats stats;
+    WAIT_FOR((stats=up_async_read(&a)).prepared==3);
+    assert(stats.burst_queued==3 && !stats.replaced && stats.allocated_kib<=stats.limit_kib);
+    WAIT_FOR((up_async_window(&a,3,4096,1,0),
+              (stats=up_async_read(&a)).trimmed && stats.allocated_kib==(4*ua_span(&a,&desc,layout.size,layout.layer_size)>>10)));
+    assert(!stats.loading && stats.limit_kib==31u*1024);
+    assert(up_async_cancel(&a,501));
+    assert(up_async_cancel(&a,502));
+    nvn_texdesc previous=desc;
+    previous.format++;
+    WAIT_FOR(demand_known(&a,&previous,41));
+    WAIT_FOR(demand_known(&a,&desc,42));
+    WAIT_FOR(demand_known(&a,&previous,43));
+    // A mapped piece ending after one complete layer is still useful.
+    size_t layer=layout.layer_size;
+    assert(!up_async_offer_span(&a,&desc,layout.size,layer,601,43,fd,prefix,1,layer-1));
+    assert(!up_async_offer_span(&a,&desc,layout.size,layer,601,43,fd,prefix,1,layout.size));
+    WAIT_FOR(up_async_offer_span(&a,&desc,layout.size,layer,601,43,fd,prefix,1,layer));
+    WAIT_FOR(up_async_read(&a).prepared==4);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,layout.size,601,44,source,buffer+GUARD,
+                                   total/layout.layers*24,24)==1);
+    check_group(24,1);
+    WAIT_FOR((stats=up_async_read(&a)).boost_hits==1);
+    assert(stats.transitions==2 && stats.boosted==1 && stats.large_reused==1);
+    WAIT_FOR((up_async_window(&a,45,4096,1,1),up_async_read(&a).loading));
+    WAIT_FOR((up_async_pressure(&a,1),(stats=up_async_read(&a)).ready &&
+              !stats.loading && !stats.allocated_kib));
+    assert(stats.limit_kib==31u*1024);
+    up_async_stop(&a);
+}
+static void check_snapshot(void) {
+    up_async a=UP_ASYNC_INIT;
+    size_t layer=layout.layer_size;
+    nvn_texdesc tagged=desc;
+    tagged.pkg_block_h=17;
+    assert(ua_shape(&tagged,layout.size));
+    tagged.pkg_block_h=23;
+    assert(!ua_shape(&tagged,layout.size));
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    assert(!ua_offer_source(&a,&desc,layout.size,layer,710,1,-1,0,0,layer,NULL));
+    assert(!ua_offer_source(&a,&desc,layout.size,layer,710,1,-1,0,0,layer*2,source));
+    uint8_t *scratch=malloc(layer);
+    assert(scratch);
+    memcpy(scratch,source,layer);
+    WAIT_FOR(ua_offer_source(&a,&desc,layout.size,layer,710,1,-1,0,0,layer,scratch));
+    memset(scratch,0,layer);
+    free(scratch);
+    WAIT_FOR(up_async_read(&a).large_prepared==1);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&a,&desc,layout.size,710,2,source,buffer+GUARD,total,layout.layers)==1);
+    check_group(layout.layers,1);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(ua_offer_source(&a,&desc,layout.size,layer,711,3,-1,0,0,layer,source));
+    source[layer-1]^=1;
+    WAIT_FOR(up_async_read(&a).large_prepared==2);
+    WAIT_FOR((assert(!up_async_take_prefix(&a,&desc,layout.size,711,4,source,buffer+GUARD,total,layout.layers)),
+              up_async_read(&a).changed==1));
+    source[layer-1]^=1;
+    untouched();
+    up_async_stop(&a);
+    up_async saver=UP_ASYNC_INIT;
+    up_async_set_saver(&saver,1);
+    assert(up_async_start(&saver,NULL,0));
+    WAIT_FOR(up_async_read(&saver).ready);
+    assert(!ua_offer_source(&saver,&desc,layout.size,layer,712,1,-1,0,0,layer,source));
+    up_async_stop(&saver);
+}
 static void check_large(void) {
     // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
     desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
-                       .levels=11,.pkg_block_h=2};
+                       .levels=11,.pkg_block_h=1};
     int fd=make_file(11,4096);
     assert(layout.size>48u*1024*1024 && layout.layer_size<=(1u<<20));
     for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
+    check_window(fd);
+    check_snapshot();
     release_file(fd);
     desc=(nvn_texdesc){.target=4,.format=6,.width=1775,.height=1175,.depth=8,.levels=1,
-                       .pkg_block_h=2};
+                       .pkg_block_h=1};
     fd=make_file(37,8192);
     assert(layout.size>(16u<<20) && layout.size<=(33u<<20));
     check_split(fd,0,4);

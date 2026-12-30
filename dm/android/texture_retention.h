@@ -3,17 +3,20 @@
 
 // Replay owns this bounded evidence table. It contains no image pointers,
 // guest addresses or pixels. A collision only forfeits an age extension.
-enum { VT_KEEP_SLOTS = 1024, VT_KEEP_MAX = 8, VT_KEEP_EXTRA = 300 };
+enum { VT_KEEP_SLOTS = 1024, VT_KEEP_MAX = 8, VT_KEEP_EXTRA = 300,
+       VT_KEEP_RECENT = 900, VT_KEEP_TRIAL = 90 };
 typedef struct {
     uint64_t serial, at;
     int returned;
 } vt_keep_record;
-typedef struct { uint64_t serial, last, stamp; } vt_keep_watch;
+typedef struct { uint64_t serial, last, stamp; int trial; } vt_keep_watch;
 typedef struct {
     vt_keep_record history[VT_KEEP_SLOTS];
     vt_keep_watch watch[VT_KEEP_MAX];
     uint64_t cap, bytes, drops, returns, near_returns, deferred, revisited;
-    unsigned n;
+    uint64_t demand_at, demand_bytes, trial_bytes, trial_deferrals, trial_revisits;
+    unsigned n, trials;
+    int adaptive;
 } vt_keep_state;
 
 static inline vt_keep_record *vt_keep_slot(vt_keep_state *s, uint64_t serial) {
@@ -39,18 +42,46 @@ static inline void vt_keep_drop(vt_keep_state *s, uint64_t serial, uint64_t now,
 }
 // Recreating an image soon after an age eviction shows that extra time
 // could have helped this particular texture. Count the evidence once.
-static inline void vt_keep_return(vt_keep_state *s, uint64_t serial, uint64_t now) {
+static inline int vt_keep_return(vt_keep_state *s, uint64_t serial, uint64_t now) {
     vt_keep_record *r = vt_keep_slot(s, serial);
-    if (!serial || r->serial != serial || r->returned || now < r->at) return;
+    if (!serial || r->serial != serial || r->returned || now < r->at) return 0;
     ++s->returns;
-    if (now - r->at >= VT_KEEP_EXTRA) { r->serial = 0; return; }
+    if (now - r->at >= VT_KEEP_EXTRA) { r->serial = 0; return 0; }
     r->at = now;
     r->returned = 1;
     ++s->near_returns;
+    s->demand_at = now;
+    s->demand_bytes = 0;
+    return 1;
 }
 static inline void vt_keep_begin(vt_keep_state *s, uint64_t cap) {
     s->cap = cap;
     s->bytes = s->n = 0;
+    s->trial_bytes = s->trials = 0;
+    s->adaptive = 0;
+}
+// One recent, confirmed return opens a bounded window for 16 GB class
+// devices. Keep 128 MiB between each entry and exit threshold to avoid
+// evicting on small fluctuations. Pressure takes precedence over the band.
+static inline void vt_keep_scan(vt_keep_state *s, uint64_t now, uint64_t total_mib,
+                                uint64_t available_mib, int pressure, int enabled,
+                                int explicit_budget, int allow_adaptive) {
+    uint64_t cap = vt_keep_cap(available_mib, pressure, enabled, explicit_budget);
+    int adaptive = allow_adaptive && enabled && !pressure && !explicit_budget &&
+                   total_mib >= 14336 && s->near_returns && now >= s->demand_at &&
+                   now - s->demand_at < VT_KEEP_RECENT;
+    if (adaptive) {
+        const unsigned entry[] = {2496, 2816, 3840, 5120};
+        const unsigned limit[] = {8, 16, 32, 48};
+        for (unsigned i = 0; i < sizeof entry / sizeof *entry; ++i) {
+            uint64_t band = (uint64_t)limit[i] << 20;
+            unsigned exit_gap = s->adaptive && s->cap >= band ? 128u : 0u;
+            if (available_mib < entry[i] - exit_gap) break;
+            cap = band;
+        }
+    }
+    vt_keep_begin(s, cap);
+    s->adaptive = adaptive && cap != 0;
 }
 // Re-evaluate every sweep. Never update the image's last lookup time:
 // a deferral cannot extend itself. Byte and count caps cover all holds.
@@ -59,8 +90,18 @@ static inline int vt_keep_defer(vt_keep_state *s, uint64_t serial, uint64_t byte
     if (!serial || s->n >= VT_KEEP_MAX || !vt_keep_size(bytes) || bytes > s->cap - s->bytes ||
         now < last || now - last < age || now - last - age >= VT_KEEP_EXTRA) return 0;
     const vt_keep_record *r = vt_keep_slot(s, serial);
-    if (r->serial != serial || !r->returned || last < r->at) return 0;
-    s->watch[s->n++] = (vt_keep_watch){serial, last, stamp};
+    int trial = r->serial != serial;
+    if (trial) {
+        // A nearby same-size image may belong to the same returning set.
+        // A size match can defer eviction only, never substitute data. Keep
+        // at least six slots and three quarters of the bytes for proven hits.
+        if (!s->adaptive || s->trials >= 2 || bytes != s->demand_bytes ||
+            s->trial_bytes + bytes > s->cap / 4 || now - last - age >= VT_KEEP_TRIAL) return 0;
+        ++s->trials;
+        s->trial_bytes += bytes;
+        ++s->trial_deferrals;
+    } else if (!r->returned || last < r->at) return 0;
+    s->watch[s->n++] = (vt_keep_watch){serial, last, stamp, trial};
     s->bytes += bytes;
     ++s->deferred;
     return 1;

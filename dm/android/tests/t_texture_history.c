@@ -2,6 +2,24 @@
 #include <assert.h>
 #include "../texture_history.h"
 
+static void check_order(void) {
+    up_order o={0};
+    assert(!up_order_predict(&o,12,1));
+    assert(!up_order_note(&o,11,1));
+    assert(!up_order_note(&o,11,2));
+    assert(up_order_note(&o,12,2));
+    assert(up_order_note(&o,11,3));
+    assert(up_order_predict(&o,12,3) && !up_order_predict(&o,11,3));
+    assert(!up_order_predict(&o,12,2) && !up_order_predict(&o,12,64));
+    assert(up_order_note(&o,12,4) && up_order_note(&o,11,5));
+    assert(up_order_note(&o,13,6) && up_order_note(&o,11,7));
+    assert(up_order_predict(&o,12,7)); // one outlier after two observations
+    assert(up_order_note(&o,13,8) && up_order_note(&o,11,9));
+    assert(up_order_predict(&o,13,9));
+    assert(!up_order_note(&o,11+UP_ORDER_CAP,200));
+    assert(!up_order_predict(&o,13,200)); // same bucket, different predecessor
+}
+
 static void check_priority(void) {
     up_shape_history h = {0};
     uint64_t k = up_history_key(256,256,1,42,1,9,131072,131072);
@@ -96,6 +114,7 @@ static void check_disk(void) {
     assert(!unlink(path) && !rmdir(cache) && !rmdir(dir));
 }
 int main(void) {
+    check_order();
     check_priority();
     check_codec();
     check_disk();

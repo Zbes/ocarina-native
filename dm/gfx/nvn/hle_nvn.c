@@ -685,6 +685,14 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
         memcpy(o->mem, s->pkg_data, o->L.size);
         if (!(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) mtl_tex_cpu_written(o);
     }
+#ifdef __ANDROID__
+    // The builder source is valid only during this call. A packaged array
+    // without file backing can donate one layer of its just-copied bytes.
+    if (s->pkg_data && o->mem && o->d.target == 4 && o->L.size > (8u<<20)) {
+        extern void mtl_tex_init_packaged(const tex_t *);
+        mtl_tex_init_packaged(o);
+    } else
+#endif
     mtl_tex_init(o);   // a file-backed snapshot must follow the initial packaged-data copy
     OLOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)t, o->d.width, o->d.height, o->d.depth,
          o->d.levels, o->d.format, o->d.target, o->d.flags, o->L.size);

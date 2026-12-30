@@ -60,6 +60,61 @@ static void texture_retention(void) {
     puts("PASS: texture age extensions require near returns and respect RAM, age and item limits");
 }
 
+static void adaptive_retention(void) {
+    vt_keep_state s = {0};
+    const uint64_t mib = UINT64_C(1) << 20;
+    vt_keep_scan(&s, 599, 15153, 2523, 0, 1, 0, 1);
+    assert(!s.cap && !s.adaptive); // no demonstrated need
+    vt_keep_drop(&s, 1, 600, 1);
+    assert(vt_keep_return(&s, 1, 700));
+    assert(!vt_keep_return(&s, 1, 701));
+    s.demand_bytes = mib;
+    vt_keep_scan(&s, 1000, 12288, 2939, 0, 1, 0, 1);
+    assert(!s.cap && !s.adaptive);
+    vt_keep_scan(&s, 1000, 15153, 2939, 0, 1, 0, 0);
+    assert(!s.cap && !s.adaptive); // Saver or explicit retention override
+    vt_keep_scan(&s, 1000, 15153, 8192, 0, 1, 0, 0);
+    assert(s.cap == 32*mib && !s.adaptive);
+    vt_keep_scan(&s, 1300, 15153, 2523, 0, 1, 0, 1);
+    assert(s.cap == 8*mib && s.adaptive);
+    assert(!vt_keep_defer(&s, 2, 2*mib, 700, 13, 1300, 600)); // size mismatch
+    assert(!vt_keep_defer(&s, 2, mib, 610, 13, 1300, 600)); // trial expired
+    assert(vt_keep_defer(&s, 2, mib, 611, 13, 1300, 600));
+    assert(vt_keep_defer(&s, 3, mib, 700, 20, 1300, 600));
+    assert(!vt_keep_defer(&s, 4, mib, 700, 20, 1300, 600)); // two trials
+    assert(s.watch[0].trial && !vt_keep_revisited(&s.watch[0], 2, 1301, 14));
+    assert(vt_keep_defer(&s, 1, 6*mib, 700, 7, 1300, 600));
+    assert(!s.watch[2].trial && s.trial_bytes == 2*mib && s.bytes == s.cap);
+    s.demand_bytes = 2*mib;
+    vt_keep_scan(&s, 1301, 15153, 2400, 0, 1, 0, 1);
+    assert(s.cap == 8*mib && s.n == 0 && s.trials == 0);
+    assert(vt_keep_defer(&s, 3, 2*mib, 700, 20, 1301, 600));
+    assert(!vt_keep_defer(&s, 4, 2*mib, 700, 20, 1301, 600)); // quarter cap
+    vt_keep_scan(&s, 1302, 15153, 2367, 0, 1, 0, 1);
+    assert(!s.cap && !s.adaptive && !s.trials && !s.bytes);
+    vt_keep_scan(&s, 1303, 15153, 2400, 0, 1, 0, 1);
+    assert(!s.cap); // below re-entry threshold
+    vt_keep_scan(&s, 1330, 15153, 2939, 0, 1, 0, 1);
+    assert(s.cap == 16*mib);
+    vt_keep_scan(&s, 1360, 15153, 2700, 0, 1, 0, 1);
+    assert(s.cap == 16*mib);
+    vt_keep_scan(&s, 1390, 15153, 3930, 0, 1, 0, 1);
+    assert(s.cap == 32*mib);
+    vt_keep_scan(&s, 1420, 15153, 5789, 0, 1, 0, 1);
+    assert(s.cap == 48*mib && s.adaptive);
+    vt_keep_scan(&s, 1450, 15153, 5789, 1, 1, 0, 1);
+    assert(!s.cap && !s.adaptive);
+    vt_keep_scan(&s, 1480, 15153, 5789, 0, 0, 0, 1);
+    assert(!s.cap);
+    vt_keep_scan(&s, 1510, 15153, 5789, 0, 1, 1, 1);
+    assert(!s.cap);
+    vt_keep_scan(&s, 1540, 15153, 0, 0, 1, 0, 1);
+    assert(!s.cap);
+    vt_keep_scan(&s, 1600, 15153, 2939, 0, 1, 0, 1);
+    assert(!s.cap && !s.adaptive); // no indefinite demand
+    puts("PASS: adaptive texture retention, short same-size trials, hysteresis and pressure cutoff");
+}
+
 static void serial_lookup(void) {
     vt_lookup_cache c = {0};
     int image[3] = {0};
@@ -133,6 +188,7 @@ static void heap_reserve(void) {
 
 int main(void) {
     texture_retention();
+    adaptive_retention();
     serial_lookup();
     trace();
     heap_reserve();

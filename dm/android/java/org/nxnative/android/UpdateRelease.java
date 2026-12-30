@@ -14,8 +14,8 @@ final class UpdateRelease {
     final String version, url, sha;
     final long bytes;
 
-    // 1.2.x launchers sort it as 1.20.x and check versionName against
-    // the tag verbatim. Only shorten the human-facing milestone.
+    // Before 1.3.9, Android tags used the 1.30.x spelling. Keep legacy
+    // labels and sort keys compatible while using literal tags in URLs.
     static String label(String tag) {
         if (tag != null && tag.startsWith("1.30.")) return "1.3" + tag.substring(4);
         return "1.30".equals(tag) ? "1.3" : tag;
