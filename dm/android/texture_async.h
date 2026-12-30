@@ -25,6 +25,7 @@ typedef struct {
     uint64_t serial, frame, lo, hi, pos, ticket;
     size_t left, read;
     int fd;
+    unsigned mid;
 } ua_small_job;
 typedef struct {
     uint64_t serial, frame, offset;
@@ -60,6 +61,7 @@ typedef struct {
     unsigned read_matched, read_before_kib;
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
+    unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
 } up_async_stats;
 
 typedef struct {
@@ -79,7 +81,7 @@ typedef struct {
     ua_file_lead lead[UA_LEADS];
     ua_small_job tiny[UA_SMALL_N];
     uint64_t tiny_frame, tiny_counter;
-    size_t tiny_spent;
+    size_t tiny_spent, mid_spent;
     unsigned tiny_offers;
     uint64_t lead_frame;
     size_t lead_spent;
@@ -174,6 +176,14 @@ static inline int ua_tiny_shape(const nvn_texdesc *d, size_t bytes) {
 static inline size_t ua_tiny_limit(const up_async *a) {
     return scene_small_budget(a->stream_mib,a->high_end,a->saver);
 }
+static inline size_t ua_mid_limit(const up_async *a) {
+    return scene_mid_budget(a->stream_mib,a->high_end,a->saver);
+}
+static inline int ua_page_shape(const nvn_texdesc *d, size_t bytes) {
+    return ua_tiny_shape(d,bytes) ||
+        (bytes<=(4u<<20) && d->target==1 && d->width>=128 && d->width<=2048 &&
+         d->height>=128 && d->height<=2048 && d->levels>=2 && ua_shape(d,bytes));
+}
 static inline int ua_tiny_drop(up_async *a, uint64_t serial, uint64_t frame, int demand) {
     if (!a->tiny_counter) return 0;
     int found=0;
@@ -183,6 +193,10 @@ static inline int ua_tiny_drop(up_async *a, uint64_t serial, uint64_t frame, int
         if (demand && p->read && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
             ++a->stats.tiny_matched;
             a->stats.tiny_before_kib+=(unsigned)(p->read>>10);
+            if (p->mid) {
+                ++a->stats.mid_matched;
+                a->stats.mid_before_kib+=(unsigned)(p->read>>10);
+            }
         }
         if (p->left) ++a->stats.tiny_cancel;
         *p=(ua_small_job){0};
@@ -197,15 +211,17 @@ static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t seri
                                 uint64_t offset, size_t bytes) {
     if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial ||
         fd<0 || hi>INT64_MAX || offset<lo || offset>=hi || bytes>hi-offset ||
-        !ua_tiny_shape(d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
-    size_t budget=ua_tiny_limit(a);
+        !ua_page_shape(d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
+    unsigned mid=!ua_tiny_shape(d,bytes);
+    size_t budget=mid ? ua_mid_limit(a) : ua_tiny_limit(a);
+    size_t *spent=mid ? &a->mid_spent : &a->tiny_spent;
     if (!budget || a->stop || a->purge || a->pressure || frame<a->tiny_frame ||
         (a->last_frame>frame && a->last_frame-frame>SCENE_RECENT)) goto skip;
     if (frame-a->tiny_frame>=30) {
         a->tiny_frame=frame;
-        a->tiny_spent=a->tiny_offers=0;
+        a->mid_spent=a->tiny_spent=a->tiny_offers=0;
     }
-    if (a->tiny_offers>=64 || a->tiny_spent+bytes>budget) goto skip;
+    if (a->tiny_offers>=64 || *spent+bytes>budget) goto skip;
     for (unsigned i=0;i<UA_N;++i) {
         up_async_slot *s=&a->slots[i];
         if (s->state!=UA_FREE && !s->cancelled && s->serial==serial) goto skip;
@@ -218,10 +234,11 @@ static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t seri
     }
     if (!pick) goto skip;
     *pick=(ua_small_job){.serial=serial,.frame=frame,.lo=lo,.hi=hi,.pos=offset,
-                         .ticket=++a->tiny_counter,.left=bytes,.fd=fd};
+                         .ticket=++a->tiny_counter,.left=bytes,.fd=fd,.mid=mid};
     ++a->stats.tiny_queued;
+    a->stats.mid_queued+=mid;
     ++a->tiny_offers;
-    a->tiny_spent+=bytes;
+    *spent+=bytes;
     pthread_cond_signal(&a->cv);
     pthread_mutex_unlock(&a->mu);
     return 1;
@@ -231,7 +248,8 @@ skip:
     return 0;
 }
 // Called with mu held. Reconsider decode jobs after each bounded read.
-// Join exact neighbours only, irrespective of their registration order.
+// Allow overlapped regions and up to 4 KiB of total alignment padding per
+// call. Never read across a file piece. Charge gaps before releasing mu.
 static inline int ua_read_tiny(up_async *a) {
     if (!a->tiny_counter || !ua_tiny_limit(a) || a->pressure || a->purge || a->stop) return 0;
     ua_small_job *first=NULL;
@@ -241,25 +259,41 @@ static inline int ua_read_tiny(up_async *a) {
         if (a->last_frame>p->frame && a->last_frame-p->frame>SCENE_RECENT) {
             if (p->left) ++a->stats.tiny_cancel;
             *p=(ua_small_job){0};
-        } else if (p->left && (!first || p->frame<first->frame ||
-                   (p->frame==first->frame && p->pos<first->pos))) first=p;
+        } else if (p->left && (!first || p->mid<first->mid ||
+                   (p->mid==first->mid && (p->frame<first->frame ||
+                   (p->frame==first->frame && p->pos<first->pos))))) first=p;
     }
     if (!first) return 0;
     ua_small_job *batch[8], *next=first;
     uint64_t ticket[8], start=first->pos, end=start;
-    unsigned count=0;
+    unsigned count=0, padding=0;
+    uint32_t selected=0;
+    size_t *spent=first->mid ? &a->mid_spent : &a->tiny_spent;
+    size_t budget=first->mid ? ua_mid_limit(a) : ua_tiny_limit(a);
+    if (!budget) return 0;
     int fd=first->fd;
     while (next) {
+        selected|=UINT32_C(1)<<(next-a->tiny);
         batch[count]=next;
         ticket[count++]=next->ticket;
-        size_t room=UA_SMALL_READ-(size_t)(end-start);
-        end+=next->left<room ? next->left : room;
-        if (count==8 || end-start==UA_SMALL_READ) break;
+        if (next->pos>end) {
+            size_t gap=(size_t)(next->pos-end);
+            *spent+=gap;
+            padding+=(unsigned)gap;
+            ++a->stats.padded;
+            a->stats.pad_bytes+=(unsigned)gap;
+        } else if (next->pos<end) ++a->stats.overlap;
+        uint64_t limit=next->pos+next->left;
+        if (limit>end) end=limit-start>UA_SMALL_READ ? start+UA_SMALL_READ : limit;
+        if (count==8) break;
         next=NULL;
         for (unsigned i=0;i<UA_SMALL_N;++i) {
             ua_small_job *p=&a->tiny[i];
-            if (p->left && p->pos==end && p->fd==fd && p->lo==first->lo &&
-                p->hi==first->hi) { next=p; break; }
+            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->fd!=fd || p->mid!=first->mid ||
+                p->lo!=first->lo || p->hi!=first->hi || p->pos<start || p->pos-start>=UA_SMALL_READ) continue;
+            uint64_t gap=p->pos>end ? p->pos-end : 0;
+            if (gap>4096-padding || *spent+gap>budget) continue;
+            if (!next || p->pos<next->pos) next=p;
         }
     }
     pthread_mutex_unlock(&a->mu);
@@ -283,7 +317,10 @@ static inline int ua_read_tiny(up_async *a) {
         p->pos+=n;
         p->read+=n;
         p->left-=n;
-        if (!p->left) ++a->stats.tiny_done;
+        if (!p->left) {
+            ++a->stats.tiny_done;
+            a->stats.mid_done+=p->mid;
+        }
     }
     return 1;
 }
@@ -552,11 +589,11 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
                                    int high_end, int busy_loading) {
     if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
     if (a->last_frame<=frame) {
-        size_t previous=ua_lead_limit(a), small=ua_tiny_limit(a);
+        size_t previous=ua_lead_limit(a), small=ua_tiny_limit(a), mid=ua_mid_limit(a);
         a->stream_mib=available_mib;
         a->high_end=!!high_end;
         if (ua_lead_limit(a)<previous) ua_drop_lead(a,0);
-        if (ua_tiny_limit(a)<small) ua_tiny_drop(a,0,0,0);
+        if (ua_tiny_limit(a)<small || ua_mid_limit(a)<mid) ua_tiny_drop(a,0,0,0);
     }
     if (a->last_frame<frame) a->last_frame=frame;
     unsigned enabled=!a->saver && high_end && busy_loading && !a->pressure &&
@@ -813,7 +850,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     // slot search. Drain this slot before overwriting its old shape key.
     ua_credit(a,s);
     ua_unused(a,s);
-    if (ua_tiny_shape(d,bytes)) ua_tiny_drop(a,serial,0,0);
+    if (ua_page_shape(d,bytes)) ua_tiny_drop(a,serial,0,0);
     if (!wide || stream) up_yield_probe(&a->yield_table,yield_key,frame);
     s->streaming=stream;
     if (stream) {
@@ -875,7 +912,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
     if (!a->ready || a->pressure || !src || !dst || !serial ||
         (!ua_shape(d,bytes) && !ua_tiny_shape(d,bytes)) || !group_layers || group_layers>d->depth ||
         pthread_mutex_trylock(&a->mu)) return 0;
-    if (ua_tiny_shape(d,bytes)) ua_tiny_drop(a,serial,frame,1);
+    if (ua_page_shape(d,bytes)) ua_tiny_drop(a,serial,frame,1);
     if (bytes<32768) {
         pthread_mutex_unlock(&a->mu);
         return 0;

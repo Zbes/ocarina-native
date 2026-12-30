@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include "../sgsr_patch.h"
+#include "../sgsr_route.h"
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
@@ -273,13 +274,24 @@ int main(void) {
     VkDeviceQueueCreateInfo q={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=g_qf,.queueCount=1,.pQueuePriorities=&priority};
     VkDeviceCreateInfo d={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&q};
     VkPhysicalDeviceFeatures f; vkGetPhysicalDeviceFeatures(phys,&f);
-    assert(f.shaderStorageImageExtendedFormats);
-    VkPhysicalDeviceFeatures enabled={.shaderStorageImageExtendedFormats=VK_TRUE,
+    // Exercise the typed store without requesting the aggregate guarantee.
+    VkPhysicalDeviceFeatures enabled={.shaderStorageImageExtendedFormats=VK_FALSE,
         .shaderImageGatherExtended=f.shaderImageGatherExtended};
     d.pEnabledFeatures=&enabled;
     VkFormatProperties fmt;
     vkGetPhysicalDeviceFormatProperties(phys,VK_FORMAT_B10G11R11_UFLOAT_PACK32,&fmt);
     assert(fmt.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    assert(sgsr_route_check(1,0,0,0,1,1,0,1,fmt.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)==SGSR_STORE);
+    assert(sgsr_route_check(1,0,1,1,1,1,0,1,1)==SGSR_STORE);
+    assert(sgsr_route_check(1,0,1,0,1,1,0,1,1)==SGSR_SAFE);
+    assert(sgsr_route_check(0,0,0,1,1,1,0,1,1)==SGSR_OFF);
+    assert(sgsr_route_check(1,1,0,1,1,1,0,1,1)==SGSR_POST);
+    assert(sgsr_route_check(1,0,0,1,2,1,0,1,1)==SGSR_ARRAY);
+    assert(sgsr_route_check(1,0,0,1,1,0,0,1,1)==SGSR_USAGE);
+    assert(sgsr_route_check(1,0,0,1,1,1,1,1,1)==SGSR_ALIAS);
+    assert(sgsr_route_check(1,0,0,1,1,1,0,0,1)==SGSR_FILTER);
+    assert(sgsr_route_check(1,0,0,1,1,1,0,1,0)==SGSR_FORMAT);
+    assert(!strcmp(sgsr_route_name(SGSR_FORMAT), "packed_format"));
     VkFormatProperties tmpfmt;
     vkGetPhysicalDeviceFormatProperties(phys,VK_FORMAT_R16G16B16A16_SFLOAT,&tmpfmt);
     can_blit=(props[g_qf].queueFlags&VK_QUEUE_GRAPHICS_BIT) &&

@@ -22,6 +22,7 @@
 #include <stdatomic.h>
 #if defined(__ANDROID__)
 #include "worker_watch.inc"
+#include "present_wait.h"
 #endif
 
 #define R_TIMEOUT     0xEA01u   // Kernel module 1, description 117
@@ -67,6 +68,8 @@ typedef struct thr {
     int track_address; // Only while the main thread blocks, protected by G.
     int track_present;
     uint64_t present_signal, present_sender; // Protected by G until block returns.
+    pw_point producer_start;
+    pw_producer producer_work;
 #endif
     _Atomic int sleeping;      // inside SleepThread's timed sleep (not runnable; used by dm_yield_to_core_peers)
     int yield_pending;         // this caller woke a higher-priority thread pinned to its core: hand off before returning to guest code
@@ -209,7 +212,6 @@ void dm_thread_service_request(void) {
 }
 #if defined(__ANDROID__)
 #include "game_clock.h"
-#include "present_wait.h"
 static __thread pw_stats *t_present_wait;
 void dm_guest_track_waits(pw_stats *out) { t_present_wait = out; }
 #endif
@@ -360,6 +362,35 @@ static void wake_defer(thr_t *t) {   // holding G (released while it waits)
 static gc_source g_guest_clock;
 static __thread int g_clock_owner;
 int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
+// G serializes scheduler wait updates. Snapshot only the four totals at
+// entry, not the entire wake history. Never keep another thread's pointer.
+static pw_point pw_main_point(uint64_t at) {
+    gc_source *s = &g_guest_clock;
+    if (!s->live || !at) return (pw_point){0};
+    pw_point p = {.wall=at, .owner=s->owner, .long_signals=s->long_signals,
+                  .cpu=gc_time_ns(s->clock)};
+    for (int i=0; i<4; ++i) p.wait[i]=s->total[i];
+    unsigned k=s->kind;
+    uint64_t from=s->start;
+    if (k && k<=4 && from && from<at) p.wait[k-1]+=at-from;
+    if (!s->live || p.owner != s->owner) return (pw_point){0};
+    return p;
+}
+static void pw_main_signal(thr_t *t, uint64_t at) {
+    const pw_point a=t->producer_start;
+    if (!a.owner || at <= a.wall || at-a.wall < 2000000) return;
+    pw_point b=pw_main_point(at);
+    pw_producer p=pw_delta(a,b);
+    if (!p.wall) return;
+    uint64_t n=b.long_signals-a.long_signals;
+    if (n>GC_HISTORY) { p.lost=n-GC_HISTORY; n=GC_HISTORY; }
+    for (uint64_t i=0; i<n; ++i) {
+        unsigned k=(b.long_signals-1-i)%GC_HISTORY;
+        pw_secondary(&p,a.wall,b.wall,g_guest_clock.recent[k].tid,
+                     g_guest_clock.recent[k].start,g_guest_clock.recent[k].excess);
+    }
+    t->producer_work=p;
+}
 #endif
 static int g_address_pick;
 static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
@@ -369,6 +400,8 @@ static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
         uint64_t tid = sender ? sender->id : 0;
         if (t->track_address && t->wkind == 3) gc_signal_from(&g_guest_clock, at, tid);
         if (t->track_present) { t->present_signal = at; t->present_sender = tid; }
+        if (t->track_present && t->wkind == 3 && sender && g_clock_owner && !res)
+            pw_main_signal(t, at);
     }
 #endif
     t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
@@ -417,13 +450,22 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
         t->track_present = pw_active(t_present_wait);
         if (t->track_present) t->present_signal = t->present_sender = 0;
         uint64_t start = gc_time_ns(CLOCK_MONOTONIC);
+        if (t->track_present && kind == PW_ADDRESS && !g_clock_owner) {
+            t->producer_start = pw_main_point(start);
+            t->producer_work = (pw_producer){0};
+        }
         if (g_clock_owner) gc_enter(&g_guest_clock, (unsigned)kind, start);
         int64_t result = block_inner(t, kind, ns);
         uint64_t end = gc_time_ns(CLOCK_MONOTONIC);
         if (g_clock_owner) gc_finish(&g_guest_clock, end, result == R_TIMEOUT);
-        if (t->track_present)
+        if (t->track_present) {
+            uint64_t previous=t_present_wait->peak;
             pw_record(t_present_wait, kind, start, end, t->present_signal, t->present_sender,
                       result == R_TIMEOUT ? PW_TIMEOUT : result == R_CANCELLED ? PW_CANCEL : PW_RETURN);
+            if (!g_clock_owner && kind == PW_ADDRESS && !result && t_present_wait->sender &&
+                t_present_wait->peak > previous)
+                t_present_wait->producer=t->producer_work;
+        }
         t->track_present = t->track_address = 0;
         return result;
     }

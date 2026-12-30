@@ -540,6 +540,74 @@ static void check_large(void) {
 
 // Hold back worker creation until all neighbours are queued. Exercise the
 // actual reader under its normal mutex, with no dependency on thread timing.
+static void check_pages(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    const size_t n=16384, mb=1u<<20;
+    uint64_t lo=prefix, hi=prefix+layout.size;
+    nvn_texdesc d=desc;
+    d.width=d.height=128;
+    d.levels=8;
+    assert(scene_page_due(100,100,0,0,0)==0);
+    assert(scene_page_due(101,100,0,0,0)==1);
+    assert(scene_page_due(101,100,101,1,0)==0);
+    assert(scene_page_due(99,100,0,0,0)<0 && scene_page_due(103,100,101,1,1)<0);
+    assert(scene_page_due(104,100,103,SCENE_TRIES,0)<0);
+    assert(scene_page_due(101+SCENE_RECENT,100,100,0,0)<0);
+    assert(set_headroom(&a,1,2500));
+    // One 4 KiB gap and two views with overlapping byte ranges.
+    assert(up_async_tiny(&a,&d,3,1,fd,lo,hi,lo+n+4096,n));
+    assert(up_async_tiny(&a,&d,2,1,fd,lo,hi,lo+2*n,n));
+    assert(up_async_tiny(&a,&d,1,1,fd,lo,hi,lo,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && !ua_read_tiny(&a));
+    assert(a.stats.tiny_done==3 && a.stats.tiny_joined==2 && a.stats.tiny_kib==48);
+    assert(a.stats.padded==1 && a.stats.overlap==1 && a.stats.pad_bytes==4096);
+    assert(a.tiny_spent==3*n+4096);
+    pthread_mutex_unlock(&a.mu);
+    // A second gap would cross the cap. No gap at all when byte budget is exhausted.
+    assert(up_async_tiny(&a,&d,4,2,fd,lo,hi,lo,n));
+    assert(up_async_tiny(&a,&d,5,2,fd,lo,hi,lo+n+4097,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==4);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==5);
+    pthread_mutex_unlock(&a.mu);
+    assert(up_async_tiny(&a,&d,6,2,fd,lo,hi,lo,n));
+    assert(up_async_tiny(&a,&d,7,2,fd,lo,hi,lo+n+4,n));
+    pthread_mutex_lock(&a.mu);
+    a.tiny_spent=ua_tiny_limit(&a);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==6);
+    assert(ua_read_tiny(&a) && a.stats.tiny_done==7 && a.stats.pad_bytes==4096);
+    pthread_mutex_unlock(&a.mu);
+
+    d.width=d.height=1365;
+    d.levels=11;
+    assert(ua_page_shape(&d,2*mb) && !ua_tiny_shape(&d,2*mb));
+    assert(!ua_page_shape(&d,4*mb+1) && !scene_mid_budget(2299,1,0));
+    assert(!scene_mid_budget(4096,1,1) && !scene_mid_budget(4096,0,0));
+    assert(scene_mid_budget(4096,1,0)==4*mb);
+    assert(!up_async_tiny(&a,&d,8,2,fd,lo,hi,lo,2*mb));
+    // Separate fixture; touching its pages cannot alter the decode fixture.
+    char path[]="/tmp/ocarina-pages-XXXXXX";
+    int tmp=mkstemp(path);
+    assert(tmp>=0 && !unlink(path) && !ftruncate(tmp,2*mb));
+    assert(up_async_tiny(&a,&d,8,2,tmp,0,2*mb,0,2*mb));
+    assert(!up_async_tiny(&a,&d,9,2,tmp,0,2*mb,0,mb));
+    pthread_mutex_lock(&a.mu);
+    for (unsigned i=0;i<2*mb/UA_SMALL_READ;++i) assert(ua_read_tiny(&a));
+    assert(!ua_read_tiny(&a) && a.stats.mid_queued==1 && a.stats.mid_done==1);
+    assert(ua_tiny_drop(&a,8,3,1) && a.stats.mid_matched==1 && a.stats.mid_before_kib==2048);
+    pthread_mutex_unlock(&a.mu);
+    assert(set_headroom(&a,31,4096));
+    assert(up_async_tiny(&a,&d,10,31,tmp,0,2*mb,0,2*mb));
+    assert(set_headroom(&a,32,2200) && a.stats.tiny_cancel==1);
+    assert(!close(tmp));
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: delayed page probes, 1365 texture prefetch, bounded padding and overlapping views");
+}
+
 static void check_tiny(int fd) {
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
@@ -628,6 +696,7 @@ int main(void) {
     uint64_t id=up_history_id("synthetic","test");
     nvn_gob_switch2=1;
     int fd=make_file(9,16384);
+    check_pages(fd);
     check_tiny(fd);
     up_async *a=&first;
     assert(up_async_start(a,dir,id));

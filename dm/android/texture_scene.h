@@ -5,6 +5,14 @@
 #include <stddef.h>
 
 enum { SCENE_RECENT=12, SCENE_RETRY=8, SCENE_TRIES=4 };
+enum { SCENE_PAGE_RETRY=12, SCENE_PAGE_PROBES=2 };
+// Avoid rechecking a missing backing range in the same present. Sparse
+// mappings age out even when newer registrations keep the queue full.
+static inline int scene_page_due(uint64_t now, uint64_t queued, uint64_t last,
+                                 unsigned tries, int pressure) {
+    if (pressure || now<queued || now-queued>SCENE_RECENT || tries>=SCENE_TRIES) return -1;
+    return now>last && now>queued;
+}
 typedef struct {
     uint64_t start, until, quiet_until;
     unsigned active, frames, starts;
@@ -103,6 +111,12 @@ static inline int scene_high_end(int saver, uint64_t physical) {
 static inline size_t scene_small_budget(uint64_t available, int high_end, unsigned saver) {
     if (!high_end || saver || available<2048) return 0;
     return (size_t)(available>=3072 ? 4 : available>=2304 ? 2 : 1)<<20;
+}
+// Only speculative 2D pages. Never take decode slots or the small
+// surface allowance. Capacity is per 30 presents, including cancellations.
+static inline size_t scene_mid_budget(uint64_t available, int high_end, unsigned saver) {
+    if (!high_end || saver || available<2304) return 0;
+    return (size_t)(available>=3072 ? 4 : 2)<<20;
 }
 // Soft page-cache reads are separate from the fixed decoded slots. Keep
 // the first part of an array hot even when there is no room to decode a

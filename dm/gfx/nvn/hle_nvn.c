@@ -1088,6 +1088,14 @@ static void caller_wait_log(uint64_t f, const nc_sample *s) {
         names[p->kind], p->peak*1e-6, !p->n ? "none" : p->reason == PW_CANCEL ? "cancel" :
         p->reason == PW_TIMEOUT ? "timeout" : "return",
         (unsigned long long)p->sender, p->before_signal*1e-6, p->after_signal*1e-6);
+    const pw_producer *w=&p->producer;
+    if (w->wall)
+        LOG("[perf] caller_producer frame=%llu sender=%llu main_ms=%.3f cpu_ms=%.3f "
+            "lock_ms=%.3f cond_ms=%.3f address_ms=%.3f sync_ms=%.3f secondary_tid=%llu "
+            "secondary_excess_ms=%.3f lost=%llu",
+            (unsigned long long)f,(unsigned long long)p->sender,w->wall*1e-6,w->cpu*1e-6,
+            w->wait[0]*1e-6,w->wait[1]*1e-6,w->wait[2]*1e-6,w->wait[3]*1e-6,
+            (unsigned long long)w->secondary_tid,w->secondary_ns*1e-6,(unsigned long long)w->lost);
 }
 static void caller_log(const char *event, uint64_t f, const nc_sample *s, unsigned count, unsigned missed) {
     if (!count) {

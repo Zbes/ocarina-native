@@ -274,6 +274,20 @@ static VkDescriptorSet upsq_set_to(VkImageView src, VkImageView dst) {   // one 
 }
 #include "up_dependency.h"
 #include "sgsr_patch.h"
+#include "sgsr_route.h"
+
+static void sgsr_report(enum sgsr_route route, const vtex *src, const vtex *dst, uint64_t frame) {
+    static uint64_t last_frame, direct_count, fallback_count;
+    static int reason = -1;
+    static uint32_t width, height;
+    if (route == SGSR_STORE) direct_count++; else fallback_count++;
+    if (reason == (int)route && width == src->w && height == src->h && frame - last_frame < 150) return;
+    reason = (int)route; last_frame = frame; width = src->w; height = src->h;
+    LOG("[perf] sgsr_route frame=%llu reason=%s direct_total=%llu other_total=%llu extended=%d src=%ux%u dst=%ux%u",
+        (unsigned long long)frame, sgsr_route_name(route), (unsigned long long)direct_count,
+        (unsigned long long)fallback_count, (int)g_vk_feat.shaderStorageImageExtendedFormats,
+        src->w,src->h,dst->w,dst->h);
+}
 static int up_pass(VkCommandBuffer c, VkPipeline p, VkImageView src, VkImageView dst, const up_pc *pc, int after_gsr) {
     VkDescriptorSet set = upsq_set_to(src, dst); if (!set) return 0;
     if (after_gsr) up_compute_dependency(c);
@@ -321,11 +335,18 @@ static int upsq_run(const vshader *sh) {
         compute_dep = !vk_safe() && (!opt || strcmp(opt, "0"));
     }
     VkFormatProperties ip, op, tp; dm_format_props(g_vk.pd, s->fmt, &ip); dm_format_props(g_vk.pd, d->fmt, &op);
-    const int can_store = g_vk_feat.shaderStorageImageExtendedFormats && d->layers == 1 &&
-        (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) && s->img != d->img &&
-        (ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-        (op.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
-    if (m == UP_SGSR && allow_direct && !fxaa && can_store) {
+    // The pair of formats and the image type were checked above. Probe the
+    // actual packed destination, retaining the original safe-mode policy.
+    const int extended = g_vk_feat.shaderStorageImageExtendedFormats;
+    const int linear = (ip.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    const int packed_store = (op.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    const int storage = (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+    const int can_store = extended && d->layers == 1 && storage && s->img != d->img && linear && packed_store;
+    enum sgsr_route sg = SGSR_OFF;
+    if (m == UP_SGSR)
+        sg = sgsr_route_check(allow_direct, fxaa, !extended && vk_safe(), extended, d->layers,
+                              storage, s->img == d->img, linear, packed_store);
+    if (sg == SGSR_STORE) {
         VkPipeline direct = up_pipe(UP_SGSR_DIRECT);
         VkImageView dst = direct ? storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt) : VK_NULL_HANDLE;
         VkCommandBuffer cmd = dst ? cb() : VK_NULL_HANDLE;
@@ -335,12 +356,15 @@ static int upsq_run(const vshader *sh) {
             if (g_up_tiled[UP_SGSR_DIRECT] && (pc.flags & SGSR_COMPACT_PATCH)) g_sgsr_compact++;
             cb_barrier(); bf_reset();
             crumb('c', k_up_name[m], "direct", (d->w+7)/8, (d->h+7)/8);
+            sgsr_report(SGSR_STORE, s, d, probe_frame);
             if (direct_last != 1) LOG("[vk] upscaler: SGSR direct=1 input=%ux%u output=%ux%u", s->w,s->h,d->w,d->h);
             direct_last = 1;
             g_upsq_n++;
             return 1;
         }
+        sg = !direct ? SGSR_PIPE : !dst ? SGSR_VIEW : !cmd ? SGSR_CMD : SGSR_BIND;
     }
+    if (m == UP_SGSR) sgsr_report(sg, s, d, probe_frame);
     if (m == UP_SGSR && direct_last != 0) {
         LOG("[vk] upscaler: SGSR direct=0 fxaa=%d", fxaa);
         direct_last = 0;

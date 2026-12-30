@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.5.3 transition stalls and GSR direct output
+
+Use versionCode 46, versionName and tag 1.5.3. Check a clean installation and a signed update from 1.5.2 (45). Run host and ARM64 render checks, texture worker tests, queue tests and the software Vulkan GSR comparisons. Test direct typed stores with the aggregate storage feature disabled and the specific packed format supported.
+
+On device, repeat the same transition and camera movement with the same save, resolution, shadow settings, driver, power mode and cap. Separate first use from repeated runs. Track display intervals over 50 ms and the worst gap. Correlate pool_work, pool_budget, tex_page_read, tex_small_read, caller_producer, sync_hitch and sgsr_route. The replay and presenter observe overlapping work, so their times must not be added. Read-ahead and prepared storage counts do not measure time saved.
+
 ### 1.5.2 texture reads, waits and 720p presentation
 
 Use versionCode 45 and versionName/tag 1.5.2. Verify clean install and update from 1.5.1 (44), including launcher discovery, signature continuity and save retention. Run the host sanitizer and ARM64 suites, texture worker tests and both tiled and plain Vulkan comparisons. Include the exact 3/4 boundary and a ratio just above it.

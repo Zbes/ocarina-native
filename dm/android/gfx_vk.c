@@ -2567,6 +2567,7 @@ static struct {
     _Atomic unsigned large_init, large_reg, flags, layout, shape, span, busy, missing, short_map;
     _Atomic unsigned partial, snapshot, retried, accepted, demand, eligible;
     _Atomic unsigned image, virtual_pool, linear, file_only, file_queued, file_hits;
+    _Atomic unsigned page_miss, page_queued, page_probe, page_ready, page_aged;
 } g_early;
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
@@ -2809,6 +2810,12 @@ static void upload_stat(void) {
         LOG("[perf] tex_small_read queued=%u completed=%u calls=%u joined=%u read_kib=%u matched=%u before_kib=%u cancelled=%u skipped=%u errors=%u",
             ua.tiny_queued,ua.tiny_done,ua.tiny_reads,ua.tiny_joined,ua.tiny_kib,ua.tiny_matched,
             ua.tiny_before_kib,ua.tiny_cancel,ua.tiny_skipped,ua.tiny_errors);
+    if (ua.stream_on)
+        LOG("[perf] tex_page_read mid_queued=%u mid_done=%u mid_matched=%u mid_before_kib=%u padded=%u overlap=%u pad_bytes=%u "
+            "map_miss=%u retry_queued=%u retry_probes=%u retry_ready=%u retry_aged=%u",
+            ua.mid_queued,ua.mid_done,ua.mid_matched,ua.mid_before_kib,ua.padded,ua.overlap,ua.pad_bytes,
+            atomic_load(&g_early.page_miss),atomic_load(&g_early.page_queued),atomic_load(&g_early.page_probe),
+            atomic_load(&g_early.page_ready),atomic_load(&g_early.page_aged));
     if (atomic_load(&g_image_ahead.active) && !pthread_mutex_trylock(&g_image_ahead.mu)) {
         ia_stats st=g_image_ahead.stats;
         uint64_t limit=atomic_load(&g_image_ahead.limit), held=g_image_ahead.reserved;
@@ -3350,6 +3357,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels;
     int file_only=0;
+    if (t->d.target==1 && g_async.ready) up_retry_forget(t->serial);
     if (track && t->d.target==4 && t->L.size>UA_MAX) {
         file_only=(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) ||
                   (t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL));
@@ -3883,7 +3891,7 @@ static int tex_pinned_release(uint64_t serial);   // with the queue scheduler's 
 void mtl_tex_init(const tex_t *t) { tex_init_source(t,0); }
 void mtl_tex_init_packaged(const tex_t *t) { tex_init_source(t,1); }
 void mtl_tex_release(tex_t *t) {
-    if (t->d.target==4 && t->L.size>UA_MAX) up_retry_forget(t->serial);
+    if (t->d.target==1 || (t->d.target==4 && t->L.size>UA_MAX)) up_retry_forget(t->serial);
     if (!t->serial || tex_pinned_release(t->serial)) return;   // a queued job or the bound targets still name it: dropped at its last unpin
     pthread_mutex_lock(&g_bk); tex_drop(t->serial); pthread_mutex_unlock(&g_bk);
 }
@@ -4236,8 +4244,12 @@ typedef struct {
     uint64_t serial, frame, layer;
     size_t bytes, want;
     unsigned tries, file_only;
+    uint64_t last_probe;
+    unsigned page_only;
 } tex_retry;
-static tex_retry g_retry[SCENE_RETRY];
+// A separate bounded ring keeps small map misses from evicting array work.
+static tex_retry g_retry[SCENE_RETRY+SCENE_PAGE_RETRY];
+static unsigned g_page_probe_cursor;
 static pthread_mutex_t g_retry_mu=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_retry_any;
 
@@ -4273,7 +4285,9 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         }
         return -1;
     }
-    int ok=up_async_offer_span(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
+    // A late map can be a replacement. Page retries never populate a
+    // decoded slot or look at any bytes of the texture's guest address.
+    int ok=!r->page_only && up_async_offer_span(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
                                fd,off,registered,span);
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
@@ -4290,7 +4304,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
 
 static void up_retry_forget(uint64_t serial) {
     if (!atomic_load(&g_retry_any) || pthread_mutex_trylock(&g_retry_mu)) return;
-    for (unsigned i=0;i<SCENE_RETRY;i++) if (g_retry[i].serial==serial) g_retry[i].serial=0;
+    for (unsigned i=0;i<SCENE_RETRY+SCENE_PAGE_RETRY;i++) if (g_retry[i].serial==serial) g_retry[i].serial=0;
     pthread_mutex_unlock(&g_retry_mu);
 }
 static void up_retry_tick(uint64_t frame,int pressure) {
@@ -4307,6 +4321,29 @@ static void up_retry_tick(uint64_t frame,int pressure) {
             ++attempts; ++r->tries;
             int ok=up_try_piece(r,frame,1);
             if (ok>0) atomic_fetch_add(&g_early.retried,1);
+            if (ok>=0) r->serial=0;
+        }
+        if (r->serial) ++live;
+    }
+    // At most two extra trylock lookups per present, rotating to avoid
+    // starvation. Only the existing helper performs file reads.
+    unsigned pages=0, start=g_page_probe_cursor;
+    for (unsigned i=0;i<SCENE_PAGE_RETRY;i++) {
+        unsigned idx=(start+i)%SCENE_PAGE_RETRY;
+        tex_retry *r=&g_retry[SCENE_RETRY+idx];
+        if (!r->serial) continue;
+        int due=scene_page_due(frame,r->frame,r->last_probe,r->tries,pressure);
+        if (due<0) {
+            atomic_fetch_add(&g_early.page_aged,1);
+            r->serial=0;
+        } else if (due && pages<SCENE_PAGE_PROBES) {
+            ++pages;
+            g_page_probe_cursor=(idx+1)%SCENE_PAGE_RETRY;
+            r->last_probe=frame;
+            ++r->tries;
+            atomic_fetch_add(&g_early.page_probe,1);
+            int ok=up_try_piece(r,frame,1);
+            if (ok>0) atomic_fetch_add(&g_early.page_ready,1);
             if (ok>=0) r->serial=0;
         }
         if (r->serial) ++live;
@@ -4355,11 +4392,17 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
                  .layer=t->L.layer_size,.bytes=t->L.size,.want=span,.file_only=source==SCENE_FILE_ONLY};
     if (r.file_only) atomic_fetch_add(&g_early.file_only,1);
     int ok=up_try_piece(&r,frame,registration==1);
-    if (ok>=0 || !large) {
-        if (large && ok>0) up_retry_forget(t->serial);
+    if (ok>=0) {
+        if (large || t->d.target==1) up_retry_forget(t->serial);
         return ok>0;
     }
-    if (!r.file_only && registration==2 && r.layer<=(1u<<20) && scene_high_end(ram_level(),ram_total_bytes()) &&
+    if (!large) {
+        if (!g_async.stats.stream_on || !ua_page_shape(&r.desc,r.bytes) ||
+            !scene_high_end(ram_level(),ram_total_bytes()) || atomic_load(&g_sp_avail)<2048) return 0;
+        r.page_only=1;
+        atomic_fetch_add(&g_early.page_miss,1);
+    }
+    if (large && !r.file_only && registration==2 && r.layer<=(1u<<20) && scene_high_end(ram_level(),ram_total_bytes()) &&
         atomic_load(&g_sp_avail)>=2560 &&
         ua_offer_source(&g_async,&r.desc,r.bytes,r.layer,r.serial,frame,-1,0,0,r.layer,t->mem)) {
         atomic_fetch_add(&g_early.snapshot,1);
@@ -4369,12 +4412,19 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
     // two nonblocking probes per present. A stale hint cannot reach the GPU
     // without serial, descriptor, layout and full prefix byte validation.
     if (!pthread_mutex_trylock(&g_retry_mu)) {
-        unsigned slot=0;
-        for (unsigned i=0;i<SCENE_RETRY;i++) {
-            if (g_retry[i].serial==t->serial) { slot=i; break; }
+        unsigned first=r.page_only ? SCENE_RETRY : 0;
+        unsigned count=r.page_only ? SCENE_PAGE_RETRY : SCENE_RETRY;
+        unsigned slot=first;
+        for (unsigned i=first;i<first+count;i++) {
+            if (g_retry[i].serial==t->serial) {
+                if (r.page_only) { pthread_mutex_unlock(&g_retry_mu); return 0; }
+                slot=i;
+                break;
+            }
             if (!g_retry[i].serial || (g_retry[slot].serial && g_retry[i].frame<g_retry[slot].frame)) slot=i;
         }
         g_retry[slot]=r;
+        if (r.page_only) atomic_fetch_add(&g_early.page_queued,1);
         atomic_store(&g_retry_any,1);
         pthread_mutex_unlock(&g_retry_mu);
     }
