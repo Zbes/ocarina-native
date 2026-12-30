@@ -2,6 +2,63 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "../texture_lookup.h"
+#include "../texture_retention.h"
+
+static void texture_retention(void) {
+    const uint64_t mib = 1u << 20, age = 600;
+    vt_keep_state s = {0};
+    assert(!vt_keep_cap(0, 0, 1, 0) && !vt_keep_cap(3071, 0, 1, 0));
+    assert(!vt_keep_cap(8192, 1, 1, 0) && !vt_keep_cap(8192, 2, 1, 0));
+    assert(!vt_keep_cap(8192, 0, 0, 0) && !vt_keep_cap(8192, 0, 1, 1));
+    assert(vt_keep_cap(3072, 0, 1, 0) == 16*mib && vt_keep_cap(4096, 0, 1, 0) == 32*mib);
+    assert(!vt_keep_size((128u << 10) - 1) && vt_keep_size(128u << 10));
+    assert(vt_keep_size(8*mib) && !vt_keep_size(8*mib + 1));
+
+    vt_keep_begin(&s, 16*mib);
+    assert(!vt_keep_defer(&s, 1, mib, 0, 5, age, age));
+    vt_keep_drop(&s, 1, 600, 1);
+    assert(!vt_keep_defer(&s, 1, mib, 600, 5, 1200, age)); // no return yet
+    vt_keep_return(&s, 1, 599);
+    vt_keep_return(&s, 1, 899);
+    vt_keep_return(&s, 1, 899);
+    assert(s.drops == 1 && s.returns == 1 && s.near_returns == 1);
+    assert(!vt_keep_defer(&s, 1, mib, 898, 5, 1500, age)); // older incarnation
+    assert(!vt_keep_defer(&s, 1, mib, 900, 5, 1499, age));
+    assert(vt_keep_defer(&s, 1, mib, 900, 5, 1500, age));
+    assert(!vt_keep_revisited(&s.watch[0], 1, 900, 5));
+    assert(!vt_keep_revisited(&s.watch[0], 2, 1510, 5));
+    assert(!vt_keep_revisited(&s.watch[0], 1, 1510, 6)); // changed
+    assert(vt_keep_revisited(&s.watch[0], 1, 1510, 5));
+    vt_keep_begin(&s, 16*mib);
+    assert(vt_keep_defer(&s, 1, mib, 900, 5, 1799, age));
+    vt_keep_begin(&s, 16*mib);
+    assert(!vt_keep_defer(&s, 1, mib, 900, 5, 1800, age));
+    vt_keep_drop(&s, 1, 1800, 1);
+    vt_keep_return(&s, 1, 2100); // outside the extension window
+    assert(s.returns == 2 && s.near_returns == 1);
+    assert(!vt_keep_defer(&s, 1, mib, 2100, 5, 2700, age));
+
+    for (unsigned i = 1; i <= 9; ++i) {
+        vt_keep_drop(&s, i, 3000, 1);
+        vt_keep_return(&s, i, 3001);
+    }
+    for (unsigned i = 1; i <= 9; ++i)
+        assert(vt_keep_defer(&s, i, 8*mib, 3001, 1, 3601, age) == (i <= 2));
+    assert(s.bytes == 16*mib && s.n == 2);
+    vt_keep_begin(&s, 0); // low memory on the next scan
+    assert(!vt_keep_defer(&s, 1, mib, 3001, 1, 3631, age) && !s.bytes && !s.n);
+    vt_keep_begin(&s, 32*mib);
+    for (unsigned i = 1; i <= 9; ++i)
+        assert(vt_keep_defer(&s, i, mib, 3001, 1, 3661, age) == (i <= 8));
+    assert(s.bytes == 8*mib && s.n == 8);
+    vt_keep_begin(&s, 32*mib);
+    vt_keep_drop(&s, 1, 3661, 0); // a forced eviction cancels eligibility
+    vt_keep_drop(&s, 2 + VT_KEEP_SLOTS, 3661, 1); // collision
+    assert(!vt_keep_defer(&s, 1, mib, 3001, 1, 3691, age));
+    assert(!vt_keep_defer(&s, 2, mib, 3001, 1, 3691, age));
+    assert(!vt_keep_defer(&s, 3, mib, UINT64_MAX, 1, 0, age));
+    puts("PASS: texture age extensions require near returns and respect RAM, age and item limits");
+}
 
 static void serial_lookup(void) {
     vt_lookup_cache c = {0};
@@ -75,6 +132,7 @@ static void heap_reserve(void) {
 }
 
 int main(void) {
+    texture_retention();
     serial_lookup();
     trace();
     heap_reserve();

@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.7 first-use texture preparation
+
+Build versionCode 39 with versionName and tag `1.30.7`. Verify a signed upgrade from 1.30.6 and a clean install. Run the render and upload tests on the host and ARM64. Use the same route and tablet power mode on two launches. Include first entry into a new area, a return visit and a repeat after restart.
+
+- The worker starts at Vulkan initialization. Packaged texture initialization and registration can submit one complete range from a live file piece. Up to 12 offers and 12 MiB per 30 presents, 8 MiB per texture, six slots with at most 31 MiB of input and output buffers. Common long mip chains, large surfaces and arrays can qualify on the first launch. Disable with `DM_VK_TEX_ASYNC=0`. Safe mode and explicit legacy read advice also disable the worker.
+- Check cumulative `tex_async` counters. Compare deltas of cold, predicted, prepared, reused, reused_kib, late, changed, replaced and failed. Only reused counts fully validated output copies. Compare slow upload latency and major faults separately. A late pread may still warm the file cache. The 2,080-byte app-private history carries 128 shape keys and priority scores. It never supplies bytes or addresses.
+- Check `tex_retain` for near returns, deferrals and revisits. The extra idle allowance only covers clean tracked images for up to 300 more presents, with at most 8 images and 16 or 32 MiB at 3 or 4 GiB available respectively. Disable with `DM_VK_IMAGE_RETAIN=0`.
+- Inspect `cmd_cache` plan_hits and plan_steps and the feed_ms and latch_ms fields of mapped waits. These track buffer reuse and wait sources. Measure frame times separately. Disable capture planning with `DM_NVN_CAPTURE_PLAN=0`.
+
 ### 1.3.6 balancing game work and display timing
 
 Build versionCode 38 with versionName and tag `1.30.6`. Test the signed upgrade over 1.30.5, the Android launcher in both languages, the host and ARM64 render tests, Vulkan output checks and diagnostic export.

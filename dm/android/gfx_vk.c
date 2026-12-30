@@ -447,10 +447,11 @@ static int vk_try(char *why, size_t nwhy) {
 }
 // A DM_VK_DRIVER driver opens only if it offers a GPU (vk_driver.c), but it can still fail any step after that. Each such failure tries again on the system's driver, with a
 // [RED] line saying why (vk_driver_fallback): before this, the game ran with no picture, as the front end had no device to draw with
+static void up_async_boot(void);
 static void vk_make(void) {
     for (;;) {
         char why[200];
-        if (vk_try(why, sizeof why)) { g_vk_ok = 1; return; }
+        if (vk_try(why, sizeof why)) { g_vk_ok = 1; up_async_boot(); return; }
         if (!vk_driver_name()) { LOG("[RED] [vk] %s", why); return; }   // the system's driver: nothing to fall back to
         if (g_vk.inst) vkDestroyInstance(g_vk.inst, NULL);
         pthread_mutex_destroy(&g_vk.qmu); memset(&g_vk, 0, sizeof g_vk); pthread_mutex_init(&g_vk.qmu, NULL);
@@ -2382,6 +2383,10 @@ static int upload_batch_on(void) {
 // sparse gather and staging. Copy includes decoding and command recording.
 #include "upload_stripes.h"
 #include "texture_lead.h"
+#include "texture_async.h"
+static up_async g_async = UP_ASYNC_INIT;
+static _Atomic unsigned g_async_reg;
+static int up_queue_texture(const tex_t *t, uint64_t frame);
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
@@ -2609,6 +2614,10 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_init, 0), atomic_exchange(&g_cold_replay, 0),
         atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
         atomic_exchange(&g_cold_kib, 0));
+    up_async_stats ua = up_async_read(&g_async);
+    if (ua.ready) LOG("[perf] tex_async queued=%u cold=%u predicted=%u registered=%u prepared=%u reused=%u reused_kib=%u late=%u changed=%u failed=%u replaced=%u refused=%u learned=%u loaded=%u saved=%u store_errors=%u",
+        ua.queued, ua.cold, ua.predicted, atomic_load(&g_async_reg), ua.prepared, ua.reused, ua.reused_kib,
+        ua.late, ua.changed, ua.failed, ua.replaced, ua.refused, ua.learned, ua.loaded, ua.saved, ua.store_errors);
     LOG("[perf] tex_reload eligible=%u budget_skip=%u span_skip=%u widened=%u kib=%u pressure=%d",
         atomic_exchange(&g_reload_eligible, 0), atomic_exchange(&g_reload_budget_skip, 0),
         atomic_exchange(&g_reload_span_skip, 0), atomic_exchange(&g_reload_widened, 0),
@@ -2646,6 +2655,25 @@ static int upload_parallel_on(void) {
         enabled = !vk_safe() && !up_faults_on() && (!e || strcmp(e, "0")) && sysconf(_SC_NPROCESSORS_ONLN) >= 4;
     }
     return enabled;
+}
+// Start with the device, before the first scene allocates its textures.
+// vk_make runs under g_vk_mu and may run twice on driver fallback.
+static void up_async_boot(void) {
+#ifdef __ANDROID__
+    extern const char *dm_android_int_dir(void);
+    extern const char *dm_build_commit(void);
+    if (g_async.started || !upload_parallel_on()) return;
+    const char *mode = getenv("DM_VK_TEX_WILLNEED");
+    if (mode && strcmp(mode,"auto")) return;
+    const char *flags[] = {"DM_VK_TEX_AHEAD","DM_VK_TEX_LEAD","DM_VK_TEX_SMALL",
+                           "DM_VK_TEX_PRIME","DM_VK_TEX_ASYNC"};
+    for (unsigned i=0; i<sizeof flags/sizeof *flags; ++i) {
+        const char *v = getenv(flags[i]);
+        if (v && !strcmp(v,"0")) return;
+    }
+    if (!up_async_start(&g_async,dm_android_int_dir(),up_history_id("ocarina-native",dm_build_commit())))
+        LOG("[vk] texture preparation unavailable, continuing with normal uploads");
+#endif
 }
 static int upload_array_on(void) {
     static int enabled = -1;
@@ -2713,6 +2741,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.layout_hits += times.strips.layout_hits;
         g_up_window.record += times.record;
         g_up_window.small_chains += times.small_chain;
+        long async_major = 0;
         int early = up_lead_early(g_lead_enabled, times.sampled, dt);
         if (dt >= 8000000 || early) {
             // Replay only. CPU and faults cover copy_record_ms, including
@@ -2724,6 +2753,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
             long minor = -1, major = -1, vol = -1, invol = -1;
             if (times.sampled && !getrusage(RUSAGE_THREAD, &after)) {
                 major = after.ru_majflt - before->ru_majflt;
+                async_major = major;
                 uint64_t now = atomic_load_explicit(&g_presents, memory_order_relaxed);
                 int fault = early ? major > 0 : up_watch_slow(&g_hint_budget, detail ? NULL : &g_watch_stats, now, major);
                 if (fault) {
@@ -2787,6 +2817,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     sp_path[times.stage.path], times.stage.chunk_ns / 1e6, times.stage.pool_ns / 1e6, times.stage.alloc_ns / 1e6);
             }
         }
+        if (track && t->has_layout && !v->conv && !v->sparse && times.copy_end > times.copy_start)
+            up_async_observe(&g_async,&t->d,t->L.size,t->L.layer_size,
+                             times.copy_end-times.copy_start,async_major);
     }
     if (fl && !getrusage(RUSAGE_THREAD, &ru1) && dt >= 20000000) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 300)
         LOG("[vk] upload %ux%u format %#x, %.1f MiB: %.1f ms, %ld major faults", t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, ru1.ru_majflt - ru0.ru_majflt); }
@@ -3066,8 +3099,13 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         s = wide.slice[0];   // diagnostics refer to the first bytes
         goto upload_recorded;
     }
-    int array_batch = 0;
-    if ((v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
+    // Only replace CPU tiling work. Channel swaps, copy regions and GPU
+    // synchronization below are common to the fast and fallback paths.
+    int array_batch = track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
+        v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
+        v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels &&
+        up_async_take(&g_async,&t->d,t->L.size,t->serial,atomic_load(&g_presents),src,s.p,total);
+    if (!array_batch && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
         !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels) {
         static _Thread_local up_chain_budget budget;
@@ -3423,10 +3461,11 @@ void mtl_tex_init(const tex_t *t) {
     int cold = up_tex_cold(t);
     if (cold) until = UINT64_MAX;   // local only, no general fault window
     int prime_on = atomic_load_explicit(&g_prime_enabled, memory_order_relaxed);
-    if ((!until && !prime_on) || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_FINE_MIN ||
+    if ((!until && !prime_on && !g_async.ready) || !t || !t->has_layout || !t->mem || !t->pool || t->L.size < UP_FINE_MIN ||
         is_linear(t) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
     uint64_t frame = atomic_load_explicit(&g_presents, memory_order_relaxed);
+    if (up_queue_texture(t,frame)) return;
     int fine = frame < until && t->L.size < UP_HINT_LIMIT &&
         up_fine_chain(atomic_load_explicit(&g_pages_enabled, memory_order_relaxed),
                       t->L.size, t->d.target, t->d.levels, t->d.samples) &&
@@ -3866,6 +3905,31 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
         n -= bytes;
     }
     atomic_fetch_add(&g_hint_ok, 1);
+}
+
+// The file remains open for the process. Never schedule a partial range,
+// a guest pointer, a pool pointer, or a mapping that spans multiple pieces.
+static int up_queue_texture(const tex_t *t, uint64_t frame) {
+    if (!g_async.ready || g_async.pressure || !t || !t->serial || !t->has_layout ||
+        !t->pool || !t->mem || !ua_shape(&t->d,t->L.size) ||
+        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ||
+        (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) ||
+        atomic_load_explicit(&g_reload_pressure,memory_order_relaxed) ||
+        atomic_load_explicit(&g_sp_pressure,memory_order_relaxed) ||
+        pthread_mutex_trylock(&g_fb_mu)) return 0;
+    int fd = -1;
+    uint64_t off = 0;
+    uintptr_t addr = (uintptr_t)t->mem;
+    if (g_fb_fd >= 0 && g_fb) for (uint32_t i=0; i<g_fb_n; ++i) {
+        if (addr<g_fb[i].lo || addr>=g_fb[i].hi || t->L.size>g_fb[i].hi-addr) continue;
+        uint64_t delta = addr-g_fb[i].lo;
+        if (delta>UINT64_MAX-g_fb[i].off) break;
+        off = g_fb[i].off + delta;
+        fd = g_fb_fd;
+        break;
+    }
+    pthread_mutex_unlock(&g_fb_mu);
+    return fd>=0 && up_async_offer(&g_async,&t->d,t->L.size,t->L.layer_size,t->serial,frame,fd,off);
 }
 
 static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units) {
@@ -4690,6 +4754,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
     if (g_sp_warm_on) atomic_store_explicit(&g_sp_avail, g_mp_avail, memory_order_relaxed);
     atomic_store_explicit(&g_reload_pressure, g_mp_level != 0, memory_order_relaxed);
+    up_async_pressure(&g_async,g_mp_level != 0);
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass

@@ -1809,7 +1809,9 @@ static void reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0) return;
     pthread_mutex_lock(&g_reg_mu);
     if (id >= g_ntreg) { int n = id + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    treg_t *r = &g_treg[id]; if (t) { r->t = *t; r->ok = 1; } else r->ok = 0;
+    treg_t *r = &g_treg[id];
+    int fresh = t && t->serial && (!r->ok || r->t.serial != t->serial);
+    if (t) { r->t = *t; r->ok = 1; } else r->ok = 0;
     r->has_v = v != NULL; if (v) r->v = *v;
     if (g_treg_dirty_on && !g_treg_dirty_all) {
         if (g_ntreg_dirty == g_treg_dirty_cap) { uint32_t n = g_treg_dirty_cap ? 2 * g_treg_dirty_cap : 1024; int *q = n <= 65536 ? realloc(g_treg_dirty, n * sizeof *q) : NULL;
@@ -1817,6 +1819,9 @@ static void reg_tex(int id, const tex_t *t, const view_t *v) {
         if (!g_treg_dirty_all) g_treg_dirty[g_ntreg_dirty++] = id;
     }
     pthread_mutex_unlock(&g_reg_mu);
+    // Second opportunity when initialization preceded file backing or the
+    // old budget window was full. Never retain a pointer into g_treg.
+    if (fresh && up_queue_texture(t,atomic_load(&g_presents))) atomic_fetch_add(&g_async_reg,1);
 }
 static void reg_samp(int id, const samp_par *p) {
     if (id < 0) return;

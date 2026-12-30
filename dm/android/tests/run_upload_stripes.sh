@@ -11,3 +11,8 @@ cc -std=gnu11 -O2 -pthread -fno-omit-frame-pointer -no-pie -fsanitize=address,un
 aarch64-linux-gnu-gcc -std=gnu11 -O2 -static -fsigned-char -march=armv8.2-a+lse -pthread $src -lm -o "$tmp/arm"
 qemu-aarch64 "$tmp/arm"
 qemu-aarch64 "$tmp/arm" fail
+async_src="dm/android/tests/t_texture_async.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
+cc -std=gnu11 -O2 -pthread -fno-omit-frame-pointer -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all $async_src -lm -o "$tmp/async"
+"$tmp/async"
+aarch64-linux-gnu-gcc -std=gnu11 -O2 -static -fsigned-char -march=armv8.2-a+lse -pthread $async_src -lm -o "$tmp/async-arm"
+qemu-aarch64 "$tmp/async-arm"

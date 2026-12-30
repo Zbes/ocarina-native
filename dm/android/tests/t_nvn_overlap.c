@@ -241,6 +241,56 @@ static void test_command_storage(void) {
     puts("PASS: simultaneous command capture burst and disabled fallback");
 }
 
+// Two equal captures can borrow a retired block on the next spill.
+// The worker is held. Change both sides of a JUMP each frame to rule
+// out reusing any old payload, then shorten the same logical job.
+static void test_capture_plan(void) {
+    const char *setting=getenv("DM_NVN_CAPTURE_PLAN");
+    assert(nq_plan_enabled==(nq_producer && !(setting && *setting=='0')));
+    if (!nq_plan_enabled) { assert(!nq_sizes(123,1)); return; }
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    uint8_t sizes=0;
+    nq_size_note(&sizes,4096); assert(!sizes);
+    nq_size_note(&sizes,4097); assert(sizes==1);
+    nq_size_note(&sizes,8192); assert(sizes==0x11);
+    nq_size_note(&sizes,131072); assert(sizes==0x15);
+    nq_size_note(&sizes,131073); assert(sizes==0x50);
+    struct { op_hdr h; uint8_t data[8184]; op_hdr end; } tail={{OP_DRAW,8192},{0},{OP_END,8}};
+    struct { op_hdr h; uint8_t data[128]; op_hdr jump; uintptr_t dest; }
+        head={{OP_DRAW,136},{0},{OP_JUMP,16},(uintptr_t)&tail};
+    for (unsigned f=1; f<=4; ++f) {
+        nq_job job={0};
+        nq_capture cap={.job=&job,.sizes=nq_sizes(123,f)};
+        if (f>=3 && !atomic_load(&nq_retired.slot[2])) {
+            uint8_t *storage=malloc(16384);
+            assert(storage && nq_cmd_retire(&nq_retired,storage,16384));
+        }
+        if (f==4) head.jump=(op_hdr){OP_END,8};
+        memset(head.data,0x20+f,sizeof head.data);
+        memset(tail.data,0xa0+f,sizeof tail.data);
+        uint64_t before=nq_cmd_current.planned;
+        nq_flatten(&cap,(const uint8_t *)&head,0);
+        nq_end(&job);
+        nq_node *n=job.first;
+        assert(n==job.last && !n->sizes && n->closed && n->length==(f==4 ? 144u : 8336u));
+        assert(!memcmp(n->bytes,&head,136));
+        if (f!=4) assert(!memcmp(n->bytes+136,&tail,8192));
+        assert(!memcmp(n->bytes+n->length-8,&tail.end,8));
+        assert(nq_cmd_current.planned-before==(unsigned)(f>=3));
+        if (f>=3) assert(n->capacity==16384);
+        if (f==4) assert(cap.sizes[0]==0x20);
+        nq_node_free(n);
+    }
+    for (unsigned j=1; j<NQ_PLAN_JOBS; ++j) assert(nq_sizes(123,4));
+    assert(!nq_sizes(123,4));
+    assert(!nq_sizes(123+NQ_PLAN_QUEUES,5)[0]);
+    assert(!nq_sizes(123,5)[0]);
+    nq_sizes(123,6)[0]=0x11;
+    assert(!nq_sizes(123,8)[0]);
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    puts("PASS: queue capture sizing, detached blocks, payload replacement and changed lengths");
+}
+
 static void *receipt_client(void *arg) {
     sync_t s={0};
     s.fenced=3;
@@ -790,6 +840,7 @@ int main(void) {
     }
     test_short_copies();
     test_command_storage();
+    test_capture_plan();
     test_local_snapshots();
     test_client_notifications();
     assert(submit_calls == JOBS && pins == JOBS && !releases && !submitted);

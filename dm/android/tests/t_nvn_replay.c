@@ -65,6 +65,12 @@ static void check_command_phases(void) {
         uint64_t age = i == 20 ? 810000000 : 22000000;
         uint64_t now = s.end + interval, start = now - 3000;
         s.frame.queued_frame = i + 4000;
+        nq_multi_lead(&s.frame,100,1000,1200,1080,1);
+        nq_multi_lead(&s.frame,0,1300,1400,1400,0);
+        nq_multi_lead(&s.frame,50,1500,1550,0,1);
+        nq_multi_lead(&s.frame,50,1500,1550,1499,0);
+        nq_multi_lead(&s.frame,50,1500,1550,1551,0);
+        assert(s.frame.multi_feed_ns==180 && s.frame.multi_latch_ns==100);
         s.frame.phases.enter = 50;
         s.frame.commands = 900;
         s.frame.commands_cpu = 500;
@@ -77,6 +83,9 @@ static void check_command_phases(void) {
     }
     assert(report.oldest_frame == 4020 && report.queue_peak == 810000000);
     assert(report.peak.queued_frame == 4025 && report.peak.interval == 699000000);
+    assert(report.peak.feed==180 && report.peak.latch==100);
+    assert(report.sum.multi_feed_ns==300*180 && report.sum.multi_latch_ns==300*100);
+    assert(!s.window.sum.multi_feed_ns && !s.window.sum.multi_latch_ns);
     assert(report.peak.age == 22000000 && report.peak.cmd_cpu == 500);
     assert(report.peak.phases.execute == 700 && report.peak.phases.in_node == 1);
     const nq_phase_cost *p = &report.sum.phases;

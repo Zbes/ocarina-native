@@ -1,0 +1,172 @@
+// The backing file is unlinked and its offsets are assigned afresh each run.
+// Remember only costly descriptor shapes. A hit can prioritize a read of the
+// *current* verified file piece, never supply its address or any texture data.
+// The caller serializes table access. File operations use a worker-local copy.
+#pragma once
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum {
+    UP_HISTORY_WAYS = 4, UP_HISTORY_BUCKETS = 32,
+    UP_HISTORY_CAP = UP_HISTORY_BUCKETS * UP_HISTORY_WAYS,
+    UP_HISTORY_MAX = 15, UP_HISTORY_QUIET = 8,
+    UP_HISTORY_WORDS = 4 + 2 * UP_HISTORY_CAP
+};
+typedef struct { uint64_t key; unsigned score, quiet; } up_history_item;
+typedef struct {
+    unsigned count;
+    up_history_item slots[UP_HISTORY_CAP];
+} up_history;
+
+// Numeric fields only. In particular do not hash a struct with padding,
+// addresses, pool IDs or pointers. No part of this key is used for rendering.
+static inline uint64_t up_history_mix(uint64_t h, uint64_t v) {
+    h = (h ^ v) * UINT64_C(0x9e3779b97f4a7c15);
+    return h ^ (h >> 32);
+}
+static inline uint64_t up_history_key(unsigned width, unsigned height, unsigned depth,
+                                      unsigned format, unsigned target, unsigned levels,
+                                      uint64_t bytes, uint64_t layer_size) {
+    if (!width || !height || !levels || !bytes) return 0;
+    uint64_t h = up_history_mix(1, ((uint64_t)width << 32) | height);
+    h = up_history_mix(h, ((uint64_t)depth << 32) | format);
+    h = up_history_mix(h, ((uint64_t)target << 32) | levels);
+    h = up_history_mix(up_history_mix(h, bytes), layer_size);
+    return h ? h : 1;
+}
+static inline uint64_t up_history_id(const char *title, const char *build) {
+    if (!title || !*title || !build || !*build) return 0;
+    uint64_t h = 1;
+    for (; *title; ++title) h = up_history_mix(h, (unsigned char)*title);
+    h = up_history_mix(h, 0);
+    for (; *build; ++build) h = up_history_mix(h, (unsigned char)*build);
+    return h ? h : 1;
+}
+static inline unsigned up_history_bucket(uint64_t key) {
+    return (unsigned)(key % UP_HISTORY_BUCKETS) * UP_HISTORY_WAYS;
+}
+static inline unsigned up_history_score(const up_history *h, uint64_t key) {
+    if (!key) return 0;
+    const up_history_item *bucket = &h->slots[up_history_bucket(key)];
+    for (unsigned i = 0; i < UP_HISTORY_WAYS; ++i)
+        if (bucket[i].key == key) return bucket[i].score;
+    return 0;
+}
+
+// One slow copy qualifies on the next launch. Prefer repeat offenders, but
+// avoid treating one fast, possibly preloaded copy as negative evidence.
+// Report changes of priority only so the worker can batch snapshots.
+static inline int up_history_observe(up_history *h, uint64_t key, uint64_t copy_ns, long major) {
+    if (!key) return 0;
+    up_history_item *bucket = &h->slots[up_history_bucket(key)], *s = bucket;
+    for (unsigned i = 0; i < UP_HISTORY_WAYS; ++i) {
+        up_history_item *p = &bucket[i];
+        if (p->key == key) { s = p; break; }
+        if (p->score < s->score || (p->score == s->score && p->quiet > s->quiet)) s = p;
+    }
+    if (major > 0 || copy_ns >= 8000000) {
+        unsigned old = s->key == key ? s->score : 0;
+        unsigned gain = major > 1 || copy_ns >= 24000000 ? 6 : 4;
+        unsigned score = old + gain;
+        if (!s->key) ++h->count;
+        *s = (up_history_item){key, score < UP_HISTORY_MAX ? score : UP_HISTORY_MAX, 0};
+        return old != s->score;
+    }
+    if (s->key != key || !copy_ns || major < 0) return 0;
+    if (copy_ns >= 4000000) { s->quiet = 0; return 0; }
+    if (++s->quiet < UP_HISTORY_QUIET) return 0;
+    s->quiet = 0;
+    if (!--s->score) { s->key = 0; --h->count; }
+    return 1;
+}
+
+// Fixed-size, native-endian cache. Version/byte-order marker, build identity,
+// occupied count, shape/score pairs and a check word. Reject the whole cache
+// on malformed metadata. Never deserialize offsets, sizes or allocations.
+#define UP_HISTORY_V1 UINT64_C(0x5550484953540001)
+static inline uint64_t up_history_check(const uint64_t *w) {
+    uint64_t h = 1;
+    for (unsigned i = 0; i < UP_HISTORY_WORDS - 1; ++i) h = up_history_mix(h, w[i]);
+    return h;
+}
+static inline int up_history_decode(up_history *h, const uint64_t *w, uint64_t id) {
+    if (!id || w[0] != UP_HISTORY_V1 || w[1] != id || w[2] > UP_HISTORY_CAP ||
+        w[UP_HISTORY_WORDS-1] != up_history_check(w)) return 0;
+    up_history loaded = {0};
+    unsigned count = 0;
+    for (unsigned i = 0; i < UP_HISTORY_CAP; ++i) {
+        uint64_t key = w[3+2*i], score = w[4+2*i];
+        if (!key && !score) continue;
+        if (!key || !score || score > UP_HISTORY_MAX ||
+            up_history_bucket(key) != i - i % UP_HISTORY_WAYS) return 0;
+        for (unsigned j = up_history_bucket(key); j < i; ++j)
+            if (w[3+2*j] == key) return 0;
+        ++count;
+        // Age on load, including entries not sampled during the previous run.
+        if (score > 1) {
+            loaded.slots[i] = (up_history_item){key, (unsigned)score-1, 0};
+            ++loaded.count;
+        }
+    }
+    if (count != w[2]) return 0;
+    *h = loaded;
+    return 1;
+}
+
+// Use the internal directory supplied by Android, not an overridable
+// pipeline-cache location. start_host already creates the cache directory.
+enum { UP_HISTORY_PATH = 1024 };
+static inline int up_history_path(char *path, const char *root, const char *suffix) {
+    if (!root || root[0] != '/' || !root[1]) return 0;
+    int n = snprintf(path, UP_HISTORY_PATH, "%s/cache/texture-history.v1%s", root, suffix);
+    return n > 0 && n < UP_HISTORY_PATH;
+}
+static inline int up_history_load(up_history *h, const char *internal_dir, uint64_t id) {
+    *h = (up_history){0};
+    char path[UP_HISTORY_PATH];
+    if (!id || !up_history_path(path, internal_dir, "")) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    uint64_t w[UP_HISTORY_WORDS];
+    size_t n = 0;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)sizeof w) {
+        while (n < sizeof w) {
+            ssize_t got = read(fd, (unsigned char *)w+n, sizeof w-n);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            n += (size_t)got;
+        }
+    }
+    close(fd);
+    return n == sizeof w && up_history_decode(h, w, id);
+}
+static inline int up_history_save(const up_history *h, const char *internal_dir, uint64_t id) {
+    char path[UP_HISTORY_PATH], tmp[UP_HISTORY_PATH];
+    if (!id || !up_history_path(path, internal_dir, "") ||
+        !up_history_path(tmp, internal_dir, ".XXXXXX")) return 0;
+    uint64_t w[UP_HISTORY_WORDS] = {UP_HISTORY_V1, id, h->count};
+    for (unsigned i = 0; i < UP_HISTORY_CAP; ++i) {
+        w[3+2*i] = h->slots[i].key;
+        w[4+2*i] = h->slots[i].score;
+    }
+    w[UP_HISTORY_WORDS-1] = up_history_check(w);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return 0;
+    size_t n = 0;
+    while (n < sizeof w) {
+        ssize_t sent = write(fd, (const unsigned char *)w+n, sizeof w-n);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) break;
+        n += (size_t)sent;
+    }
+    if (!close(fd) && n == sizeof w && !rename(tmp, path)) return 1;
+    unlink(tmp);
+    return 0;
+}

@@ -40,6 +40,7 @@ typedef struct {
     uint64_t multi_ns, multi_parks, multi_heads, multi_timeouts, multi_relaxed;
     uint64_t multi_wakes, multi_submits, multi_wake_ns;
     uint64_t multi_rechecks, multi_hits, multi_direct;
+    uint64_t multi_feed_ns, multi_latch_ns;
 } nq_replay_frame;
 
 // The worker owns dequeue and GPU issue. Only a mapped-only head set
@@ -105,6 +106,17 @@ static inline void nq_multi_park(nq_replay_frame *f, unsigned heads, uint64_t st
         if (submit) ++f->multi_submits;
         f->multi_wake_ns += end - published;
     }
+}
+
+// Account only sleep before the first publication, carrying over timeouts
+// that rechecked the identical blocked heads. This excludes wake latency.
+// A publication is an observation, not proof of who caused the delay.
+static inline void nq_multi_lead(nq_replay_frame *f, uint64_t prior, uint64_t start,
+                                uint64_t end, uint64_t published, int submit) {
+    if (!published || published < start || published > end) return;
+    uint64_t lead=prior+(published-start);
+    if (submit) f->multi_feed_ns+=lead;
+    else f->multi_latch_ns+=lead;
 }
 
 // One condition variable, one replay worker. A signalled worker cannot
@@ -209,6 +221,7 @@ static inline void nq_replay_park(nq_replay_frame *f, unsigned reasons, uint64_t
 // before it, particularly when multiple queues are active.
 typedef struct {
     uint64_t queued_frame, interval, age, cmd_cpu, present, pace, empty, blocked;
+    uint64_t feed, latch;
     nq_phase_cost phases;
 } nq_replay_peak;
 
@@ -257,7 +270,7 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         int slow = (age >= 100000000 || interval >= 100000000) && now >= s->next_stall;
         if (slow || interval > w->peak.interval) {
             nq_replay_peak sample = { f->queued_frame, interval, age, f->commands_cpu, f->present,
-                                      f->pace, f->empty, f->blocked, f->phases };
+                                      f->pace, f->empty, f->blocked, f->multi_feed_ns, f->multi_latch_ns, f->phases };
             if (interval > w->peak.interval) w->peak = sample;
             if (slow) {
                 s->stall = sample;
@@ -314,6 +327,8 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.multi_rechecks += f->multi_rechecks;
         w->sum.multi_hits += f->multi_hits;
         w->sum.multi_direct += f->multi_direct;
+        w->sum.multi_feed_ns += f->multi_feed_ns;
+        w->sum.multi_latch_ns += f->multi_latch_ns;
     }
     s->end = now;
     s->epoch = epoch;

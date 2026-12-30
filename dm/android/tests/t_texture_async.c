@@ -1,0 +1,216 @@
+// Run the real reader and decoder on synthetic, unlinked storage. Only
+// the test polls. An application take is always a single nonblocking try.
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "../texture_async.h"
+
+static up_async first = UP_ASYNC_INIT, second = UP_ASYNC_INIT, cold = UP_ASYNC_INIT;
+static nvn_texdesc desc = {.target=1, .format=0x7b, .width=768, .height=768, .depth=1, .levels=10,
+                           .pkg_block_h=2};
+static nvn_texlayout layout;
+static unsigned char *source, *reference, *buffer;
+static size_t total, tail, prefix;
+enum { GUARD = 32, FILL = 0xda };
+
+// A failed trylock is not a transfer failure. Poll boundedly so even
+// the ARM emulator need not satisfy a sub-millisecond scheduling limit.
+#define WAIT_FOR(condition) do { \
+    unsigned attempts = 0; \
+    while (!(condition)) { \
+        if (++attempts == 5000) { \
+            fprintf(stderr, "timeout at line %d waiting for %s\n", __LINE__, #condition); \
+            abort(); \
+        } \
+        nanosleep(&(struct timespec){.tv_nsec=1000000}, NULL); \
+    } \
+} while (0)
+
+static int make_file(uint32_t seed, size_t offset) {
+    nvn_tex_layout(&desc, &layout);
+    assert(layout.size && layout.layers==(desc.target==4 ? desc.depth : 1u));
+    total=0; prefix=offset;
+    source = malloc(layout.size);
+    assert(source);
+    for (size_t i=0; i<layout.size; ++i) {
+        seed=seed*1664525u+1013904223u;
+        source[i]=(unsigned char)(seed>>24);
+    }
+    nvn_row_layout rows[10];
+    for (unsigned l=0; l<desc.levels; ++l) {
+        assert(!nvn_prepare_rows(&desc,l,0,&rows[l]) && rows[l].slices==1);
+        total+=(size_t)rows[l].row_bytes*rows[l].rows*layout.layers;
+    }
+    tail=rows[desc.levels-1].base;
+    assert(total && (desc.levels==1 || tail) && tail<layout.size);
+    reference=malloc(total+2*GUARD);
+    buffer=malloc(total+2*GUARD);
+    assert(reference && buffer);
+    memset(reference,FILL,total+2*GUARD);
+    size_t pos=GUARD;
+    for (unsigned l=0; l<desc.levels; ++l) {
+        for (unsigned layer=0; layer<layout.layers; ++layer) {
+            assert(!nvn_deswizzle(&desc,l,layer,source,reference+pos,rows[l].row_bytes));
+            pos+=(size_t)rows[l].row_bytes*rows[l].rows;
+        }
+    }
+    assert(pos==total+GUARD);
+    char file[]="/tmp/ocarina-asynctex-XXXXXX";
+    int fd=mkstemp(file);
+    assert(fd>=0 && !unlink(file));
+    size_t done=0;
+    while (done<layout.size) {
+        ssize_t n=pwrite(fd,source+done,layout.size-done,(off_t)(prefix+done));
+        if (n<0 && errno==EINTR) continue;
+        assert(n>0);
+        done+=(size_t)n;
+    }
+    return fd;
+}
+
+static int offer(up_async *a, int fd, uint64_t serial, uint64_t frame) {
+    return up_async_offer(a,&desc,layout.size,layout.layer_size,serial,frame,fd,prefix);
+}
+static int take(up_async *a, const nvn_texdesc *d, uint64_t serial, uint64_t frame, size_t span) {
+    return up_async_take(a,d,layout.size,serial,frame,source,buffer+GUARD,span);
+}
+static void untouched(void) {
+    for (size_t i=0; i<total+2*GUARD; ++i) assert(buffer[i]==FILL);
+}
+static void release_file(int fd) {
+    assert(!close(fd));
+    free(buffer); free(reference); free(source);
+}
+
+static void check_cold_transfer(int fd, uint64_t serial, uint64_t frame, unsigned expected) {
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(offer(&cold,fd,serial,frame));
+    WAIT_FOR(up_async_read(&cold).prepared>=expected);
+    WAIT_FOR(take(&cold,&desc,serial,frame,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+}
+
+static void check_cold(const char *dir, uint64_t id) {
+    assert(up_async_start(&cold,dir,id));
+    WAIT_FOR(up_async_read(&cold).ready);
+    assert(!up_async_read(&cold).loaded);
+    desc=(nvn_texdesc){.target=4,.format=0x4d,.width=256,.height=256,.depth=7,.levels=9};
+    int fd=make_file(76,16384);
+    assert(layout.size<=(1u<<20));
+    for (unsigned i=0; i<12; ++i) check_cold_transfer(fd,22+i,100,1+i);
+    WAIT_FOR((assert(!offer(&cold,fd,34,100)), up_async_read(&cold).refused>=1));
+    release_file(fd);
+
+    // Two GOBs per block, as in the tightly packed 7.37 MiB surface.
+    // The automatic layout pads this particular height beyond 8 MiB.
+    desc=(nvn_texdesc){.target=1,.format=0x4b,.width=2944,.height=2624,.depth=1,.levels=1,
+                      .pkg_block_h=2};
+    fd=make_file(321,65536);
+    assert(layout.size==2944u*2624u && layout.size==total);
+    check_cold_transfer(fd,40,200,13);
+    // The first result is consumed, so rejection must not rely on the
+    // duplicate-serial check or a full queue. The window then refills.
+    WAIT_FOR((assert(!offer(&cold,fd,41,200)), up_async_read(&cold).refused>=2));
+    check_cold_transfer(fd,41,240,14);
+    assert(!up_async_read(&cold).predicted);
+    up_async_stop(&cold);
+    release_file(fd);
+}
+
+int main(void) {
+    char dir[]="/tmp/ocarina-history-XXXXXX", cache[128], path[UP_HISTORY_PATH];
+    assert(mkdtemp(dir));
+    assert(snprintf(cache,sizeof cache,"%s/cache",dir)>0 && !mkdir(cache,0700));
+    uint64_t id=up_history_id("synthetic","test");
+    nvn_gob_switch2=1;
+    int fd=make_file(9,16384);
+    up_async *a=&first;
+    assert(up_async_start(a,dir,id));
+    WAIT_FOR(up_async_read(a).ready);
+    memset(buffer,FILL,total+2*GUARD);
+    assert(!take(a,&desc,7,1,total));
+    up_async_pressure(a,1);
+    assert(!offer(a,fd,7,40));
+    up_async_pressure(a,0);
+    untouched();
+
+    // A nonzero offset and a separate live buffer catch sequential reads,
+    // accidental guest-pointer use and writes beyond the mip-major span.
+    WAIT_FOR(offer(a,fd,8,100));
+    WAIT_FOR(up_async_read(a).prepared>=1);
+    assert(!offer(a,fd,8,140));
+    assert(!take(a,&desc,9,141,total));
+    untouched();
+    WAIT_FOR(take(a,&desc,8,142,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    WAIT_FOR(up_async_read(a).reused==1);
+    assert(lseek(fd,0,SEEK_CUR)==0);
+
+    // Same identity but changed bytes at a tiny mip must invalidate the
+    // whole cached result without publishing even the untouched prefix.
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(offer(a,fd,9,300));
+    WAIT_FOR(up_async_read(a).prepared>=2);
+    source[tail]^=1;
+    WAIT_FOR((assert(!take(a,&desc,9,301,total)), up_async_read(a).changed!=0));
+    source[tail]^=1;
+    untouched();
+
+    WAIT_FOR(offer(a,fd,10,500));
+    WAIT_FOR(up_async_read(a).prepared>=3);
+    nvn_texdesc wrong=desc;
+    wrong.levels--;
+    assert(!take(a,&wrong,10,501,total));
+    WAIT_FOR(offer(a,fd,11,700));
+    WAIT_FOR(up_async_read(a).prepared>=4);
+    assert(!take(a,&desc,11,701,total-1));
+    WAIT_FOR(offer(a,fd,12,900));
+    WAIT_FOR(up_async_read(a).prepared>=5);
+    assert(!take(a,&desc,12,1021,total));
+    untouched();
+
+    // A real EOF must count as a failed read. No partial buffer may
+    // satisfy replay, even when the final page contains mostly padding.
+    assert(!ftruncate(fd,(off_t)(prefix+layout.size-1)));
+    WAIT_FOR(offer(a,fd,13,1100));
+    WAIT_FOR(up_async_read(a).failed!=0);
+    assert(!take(a,&desc,13,1101,total));
+    untouched();
+    assert(!close(fd));
+
+    WAIT_FOR((up_async_observe(a,&desc,layout.size,layout.layer_size,9000000,1),
+              up_async_read(a).learned!=0));
+    WAIT_FOR(up_async_read(a).saved!=0);
+    up_async_stop(a);
+    free(buffer); free(reference); free(source);
+
+    // A new worker must recognize the descriptor, yet prepare bytes
+    // from a new backing file. The cache supplies no source address.
+    a=&second;
+    fd=make_file(742,65536);
+    assert(up_async_start(a,dir,id));
+    WAIT_FOR(up_async_read(a).loaded!=0);
+    WAIT_FOR(offer(a,fd,12,100));
+    WAIT_FOR(up_async_read(a).predicted!=0);
+    WAIT_FOR(up_async_read(a).prepared!=0);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(take(a,&desc,12,101,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    up_async_stop(a);
+    release_file(fd);
+    assert(up_history_path(path,dir,"") && !unlink(path));
+    check_cold(dir,id);
+    if (unlink(path)) assert(errno==ENOENT);
+    assert(!rmdir(cache) && !rmdir(dir));
+    puts("PASS: async mip bytes, dirty fallback, expiry, short reads, pressure and learned priorities");
+    return 0;
+}

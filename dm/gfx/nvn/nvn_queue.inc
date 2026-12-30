@@ -29,7 +29,7 @@ typedef struct nq_node {
 #endif
     double period; int crop[4];
 #if DM_ANDROID
-    union { uint64_t queued_ns; uintptr_t mapped_word; };  // NQ_PRESENT or NQ_EVENT
+    union { uint64_t queued_ns; uintptr_t mapped_word; uint8_t *sizes; };  // present, event or capture
     union { uint64_t queued_epoch; uint64_t mapped_wait_ns; struct nq_node *sync_next; };
 #endif
 } nq_node;
@@ -41,14 +41,54 @@ static nq_cmd_spares nq_spares;
 static int nq_capture_fast;
 static int nq_snapshot_pages;
 static int nq_short_copy, nq_check_progress;  // set once before starting replay
-static int nq_producer;  // published under nq_mu during pthread_once
+static int nq_producer, nq_plan_enabled;  // published under nq_mu during pthread_once
 // Producer-only under g_nvn_capture_mu. The worker touches only the free slots.
 typedef struct {
     uint64_t bytes, hits, fresh, reallocs, reserve_ns, publish_wait_ns, pooled, jumps;
     uint64_t local_hits, local_new, overflow, map_hits, recycled, recycled_bytes;
+    uint64_t planned, growth_saved;
     uint64_t page_objs, page_blocks, page_reused, page_fallback, sync_visits, short_copies;
 } nq_cmd_perf;
 static nq_cmd_perf nq_cmd_current;
+// Per-queue submission and continuation ordinals, under g_nvn_capture_mu.
+// Keep only the last two size classes, never a command pointer or payload.
+// A collision, gap or out-of-order frame discards the entire old prediction.
+enum { NQ_PLAN_QUEUES=16, NQ_PLAN_JOBS=4, NQ_PLAN_PARTS=32 };
+typedef struct {
+    uint64_t serial, frame;
+    unsigned jobs;
+    uint8_t size[NQ_PLAN_JOBS][NQ_PLAN_PARTS];
+} nq_plan;
+static nq_plan nq_plans[NQ_PLAN_QUEUES];
+static uint8_t *nq_sizes(uint64_t serial,uint64_t frame) {
+    if (!nq_plan_enabled || !serial) return NULL;
+    nq_plan *p=&nq_plans[serial % NQ_PLAN_QUEUES];
+    if (p->serial!=serial || frame<p->frame || frame-p->frame>1)
+        *p=(nq_plan){.serial=serial};
+    if (frame!=p->frame) { p->frame=frame; p->jobs=0; }
+    return p->jobs<NQ_PLAN_JOBS ? p->size[p->jobs++] : NULL;
+}
+static void nq_size_note(uint8_t *sizes,size_t used) {
+    unsigned i=0;
+    if (used>4096 && used<=131072)
+        i=(unsigned)(8*sizeof(unsigned)-__builtin_clz((unsigned)used-1)-NQ_CMD_BASE);
+    *sizes=(uint8_t)((*sizes << 4) | i);
+}
+// Only borrow a detached block of the exact predicted class on the first
+// spill. On a miss do ordinary growth. No speculative malloc or new cache.
+static uint8_t *nq_plan_take(uint8_t sizes,size_t *capacity) {
+    unsigned i=sizes & 15;
+    if (!i || i>5 || i!=(sizes>>4)) return NULL;
+    size_t wanted=(size_t)1 << (NQ_CMD_BASE+i);
+    if (wanted<=*capacity || !atomic_load_explicit(&nq_retired.slot[i],memory_order_relaxed)) return NULL;
+    uint8_t *p=atomic_exchange_explicit(&nq_retired.slot[i],NULL,memory_order_acquire);
+    if (p) {
+        ++nq_cmd_current.planned;
+        nq_cmd_current.growth_saved+=i-(unsigned)nq_cmd_index(*capacity);
+        *capacity=wanted;
+    }
+    return p;
+}
 static inline int nq_in_node(const nq_node *n) {
     return n->kind == NQ_COMMANDS && n->bytes == n->inline_bytes;
 }
@@ -167,6 +207,8 @@ typedef struct {
 #if DM_ANDROID
     uint8_t used[NQ_CAPTURE_SETS];
     nq_node *first_sync, *last_sync;
+    uint8_t *sizes;
+    unsigned part;
 #endif
 } nq_capture;
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
@@ -533,11 +575,12 @@ static void nq_replay_detail(const char *kind, const nq_replay_peak *d) {
     const nq_phase_cost *p = &d->phases;
     LOG("[perf] replay_peak queued_frame=%llu kind=%s interval_ms=%.3f age_ms=%.3f "
         "packets=%llu cmd_cpu_ms=%.3f enter_ms=%.3f begin_ms=%.3f poll_ms=%.3f exec_ms=%.3f "
-        "commit_ms=%.3f present_ms=%.3f pace_ms=%.3f empty_ms=%.3f blocked_ms=%.3f",
+        "commit_ms=%.3f present_ms=%.3f pace_ms=%.3f empty_ms=%.3f blocked_ms=%.3f "
+        "feed_ms=%.3f latch_ms=%.3f",
         (unsigned long long)d->queued_frame, kind, d->interval*1e-6, d->age*1e-6,
         (unsigned long long)p->packets, d->cmd_cpu*1e-6, p->enter*1e-6, p->begin*1e-6,
         p->poll*1e-6, p->execute*1e-6, p->commit*1e-6, d->present*1e-6,
-        d->pace*1e-6, d->empty*1e-6, d->blocked*1e-6);
+        d->pace*1e-6, d->empty*1e-6, d->blocked*1e-6, d->feed*1e-6, d->latch*1e-6);
 }
 static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
     const nq_replay_frame *s = &w->sum;
@@ -577,13 +620,13 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)s->wake_count, s->wake_count ? s->wake_ns*1e-3/s->wake_count : 0.0);
     LOG("[perf] mapped_multi frame=%llu multi_ms=%.3f multi_parks=%llu multi_heads=%llu "
         "multi_timeouts=%llu multi_relaxed=%llu multi_wakes=%llu multi_submits=%llu multi_wake_us=%.1f "
-        "multi_rechecks=%llu multi_hits=%llu multi_direct=%llu",
+        "multi_rechecks=%llu multi_hits=%llu multi_direct=%llu feed_ms=%.3f latch_ms=%.3f",
         (unsigned long long)frame, s->multi_ns*ms, (unsigned long long)s->multi_parks,
         (unsigned long long)s->multi_heads, (unsigned long long)s->multi_timeouts,
         (unsigned long long)s->multi_relaxed, (unsigned long long)s->multi_wakes,
         (unsigned long long)s->multi_submits, s->multi_wakes ? s->multi_wake_ns*1e-3/s->multi_wakes : 0.0,
         (unsigned long long)s->multi_rechecks, (unsigned long long)s->multi_hits,
-        (unsigned long long)s->multi_direct);
+        (unsigned long long)s->multi_direct, s->multi_feed_ns*ms, s->multi_latch_ns*ms);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -700,6 +743,7 @@ static void *nq_worker(void *unused) {
             }
             if(q) break;
 #if DM_ANDROID
+            uint64_t prior_park=0;
         repark:;
 #endif
             // NVN events can also be changed by plain stores through mapped pool memory.
@@ -736,6 +780,7 @@ static void *nq_worker(void *unused) {
                 nq_multi_published,nq_multi_added,watch_issue,nq_issue);
             if(nq_multi_parked) {
                 nq_wake_stats(&replay.frame,&nq_wake);
+                nq_multi_lead(&replay.frame,prior_park,parked,resumed,nq_multi_published,nq_multi_submit);
                 nq_multi_park(&replay.frame,mapped_count,parked,resumed,rc==ETIMEDOUT,
                               nq_multi_published,nq_multi_submit);
                 nq_multi_parked=0;
@@ -762,7 +807,7 @@ static void *nq_worker(void *unused) {
                 if (recheck) ++replay.frame.multi_rechecks;
                 unsigned i=nq_watch_ready(watch,mapped_count);
                 if (i==mapped_count) {
-                    if (recheck) goto repark;
+                    if (recheck) { prior_park+=resumed-parked; goto repark; }
                     continue;   // unexpected wake, rebuild the full scan
                 }
                 q=watch[i]; j=q->first; n=j->first;
@@ -892,6 +937,8 @@ static void nq_start(void) {
     nq_retire=!(retire && *retire=='0') && !getenv("DM_VK_SAFE");
     const char *producer=getenv("DM_NVN_PRODUCER");
     nq_producer=nq_reuse_cmd && !(producer && *producer=='0');
+    const char *plan=getenv("DM_NVN_CAPTURE_PLAN");
+    nq_plan_enabled=nq_producer && !(plan && *plan=='0');
     nq_handoff=!(e && *e=='0') && !getenv("DM_VK_SAFE");
     nq_check_progress=optimized && nq_handoff;
     pthread_mutex_unlock(&nq_mu);
@@ -926,7 +973,8 @@ static void nq_bytes(nq_node *n,const void *bytes,size_t length) {
         int heap = n->bytes && !nq_in_node(n);
         // Keep realloc's in-place growth for small heap buffers. For larger
         // requests a retired block can avoid a mapping and later doublings.
-        p = nq_reuse_cmd && (!heap || c >= 65536) ? nq_cmd_take(&nq_retired, &c) : NULL;
+        p = !heap && n->sizes ? nq_plan_take(*n->sizes,&c) : NULL;
+        if (!p && nq_reuse_cmd && (!heap || c >= 65536)) p = nq_cmd_take(&nq_retired, &c);
         if (!p && nq_producer) {
             size_t requested = c;
             p = nq_spare_take(&nq_spares, &c);
@@ -1007,6 +1055,10 @@ static void nq_end(nq_job *j) {
     nq_bytes(n, &end, 8);
     n->closed = 1;
 #if DM_ANDROID
+    if (n->sizes) {
+        nq_size_note(n->sizes,n->length);
+        n->sizes=NULL;   // prediction data never reaches replay
+    }
     nq_cmd_current.bytes += n->length;
 #endif
 }
@@ -1032,7 +1084,14 @@ static void nq_flatten(nq_capture *capture,const uint8_t *p,unsigned depth) {
             }
 #endif
         } else {
-            nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) n=nq_append(j,NQ_COMMANDS);
+            nq_node *n=j->last;
+            if(!n || n->kind!=NQ_COMMANDS || n->closed) {
+                n=nq_append(j,NQ_COMMANDS);
+#if DM_ANDROID
+                if (capture->sizes && capture->part<NQ_PLAN_PARTS)
+                    n->sizes=&capture->sizes[capture->part++];
+#endif
+            }
             size_t run=cap_queue_run(p,h);
             if(run) { nq_bytes(n,p,run); p+=run; continue; }
             size_t offset=n->length; nq_bytes(n,p,h.size);
@@ -1077,6 +1136,9 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     nq_cmd_current=(nq_cmd_perf){0};
 #endif
     nq_capture capture = {.job = j};
+#if DM_ANDROID
+    capture.sizes=nq_sizes(q->serial,j->frame);
+#endif
     for(int i=0;i<count;i++) nq_flatten(&capture,(const uint8_t *)(uintptr_t)handles[i],0); nq_end(j);
     cost=nq_cost_end(cost);
 #if DM_ANDROID
@@ -1133,6 +1195,8 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
         commands = running;
         running = (nq_cmd_perf){0};
     }
+    running.planned += nq_cmd_current.planned;
+    running.growth_saved += nq_cmd_current.growth_saved;
     running.local_hits += nq_cmd_current.local_hits;
     running.local_new += nq_cmd_current.local_new;
     running.overflow += nq_cmd_current.overflow;
@@ -1164,10 +1228,12 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
             sample.wall_ns/1e6/n, sample.cpu_ns/1e6/n, sample.wait_peak_ns/1e6, sample.wall_peak_ns/1e6);
         // Reserve wall time is inside copy time. Publication lock wait is outside it.
         LOG("[perf] cmd_cache frame=%llu enabled=%d hits=%llu fresh=%llu reallocs=%llu "
-            "cmd_kib_per_frame=%.2f reserve_ms_per_frame=%.4f publish_wait_ms_per_frame=%.4f",
+            "cmd_kib_per_frame=%.2f reserve_ms_per_frame=%.4f publish_wait_ms_per_frame=%.4f "
+            "plan_hits=%llu plan_steps=%llu",
             (unsigned long long)frame, nq_reuse_cmd, (unsigned long long)commands.hits,
             (unsigned long long)commands.fresh, (unsigned long long)commands.reallocs,
-            commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n);
+            commands.bytes/1024.0/n, commands.reserve_ns/1e6/n, commands.publish_wait_ns/1e6/n,
+            (unsigned long long)commands.planned, (unsigned long long)commands.growth_saved);
         LOG("[perf] queue_opt frame=%llu short_copy=%d short_copies=%llu check_progress=%d progress_quiet=%llu",
             (unsigned long long)frame, nq_short_copy, (unsigned long long)commands.short_copies,
             nq_check_progress, (unsigned long long)events.progress_quiet);

@@ -25,6 +25,7 @@
 // DM_VK_IMAGE_EVICT=0 (env.txt): images stay until their storage is taken over or their pool goes, as before. DM_VK_IMAGE_EVICT_LOG=1: a line at every scan (the memory
 // line comes every 300 frames, and a scene's targets come and go in less)
 #include "img_evict.h"   // the rules, checked on the host (dm/tools/tests/test_img_evict.py)
+#include "texture_retention.h"
 #define EV_AGE 600
 #define EV_ALIAS_AGE 30
 #define EV_EVERY 30
@@ -40,8 +41,43 @@ static uint64_t ev_alias_age(void) { static uint64_t a; if (!a) a = ev_env("DM_V
 static uint64_t g_ev_n[5], g_ev_bytes[5], g_ev_back, g_ev_press_scans;   // images evicted and their bytes (clean, overwritten, over the byte budget, clean at the shorter age of memory pressure), evicted storage made again; scans at that age (cumulative)
 static uint64_t g_ev_bscans, g_ev_bshort;   // the budget's scans that chose images, and those that could not get under it
 static nvn_hmap g_ev_store = {.klen = 8};   // the storage of evicted images not made again yet: the lookup that makes one again counts it (ev_made)
-static void ev_made(vtex *v) { uint64_t k = (uint64_t)(uintptr_t)v->store; if (k && g_ev_store.n && nvn_hm_del(&g_ev_store, &k)) g_ev_back++; }
+static vt_keep_state g_ev_keep;
+static void ev_made(vtex *v) {
+    uint64_t k = (uint64_t)(uintptr_t)v->store;
+    if (k && g_ev_store.n && nvn_hm_del(&g_ev_store, &k)) {
+        ++g_ev_back;
+        // Reused storage alone need not be the same texture.
+        vt_keep_return(&g_ev_keep, v->serial, atomic_load_explicit(&g_presents, memory_order_relaxed));
+    }
+}
 static int ev_clean(const vtex *v, uint64_t now, uint64_t age) { return v->img && ie_clean(v->gpu_w, v->pool_read, v->pkg, v->shared, v->filled, v->last_present, now, age); }
+static int ev_keep_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_IMAGE_RETAIN");
+        on = !vk_safe() && !(e && *e == '0') && !getenv("DM_VK_IMAGE_EVICT_AGE");
+    }
+    return on;
+}
+static int ev_keep_candidate(const vtex *v) {
+    return v->pkg && !v->shared && v->refs == 1 && v->span && !v->sparse && !v->taken &&
+           !v->gpu_w && !v->pool_read && vt_keep_size(v->mem_bytes);
+}
+// Look for a later access to each previously deferred image, never at
+// draw time. Re-resolve by serial. A changed dirty stamp or an image
+// removed by a heap drain cannot count as a retained revisit.
+static void ev_keep_begin(int explicit_budget) {
+    for (unsigned i = 0; i < g_ev_keep.n; ++i) {
+        const vt_keep_watch *w = &g_ev_keep.watch[i];
+        vt_keep_record *r = vt_keep_slot(&g_ev_keep, w->serial);
+        if (r->serial != w->serial || !r->returned) continue;
+        uint64_t serial = w->serial;
+        vtex *v = nvn_hm_get(&g_tex, &serial);
+        if (v && ev_keep_candidate(v) && vt_keep_revisited(w, v->serial, v->last_present, v->stamp))
+            ++g_ev_keep.revisited;
+    }
+    vt_keep_begin(&g_ev_keep, vt_keep_cap(g_mp_avail, g_mp_level, ev_keep_on(), explicit_budget));
+}
 // The byte budget, chosen once: DM_VK_IMAGE_BUDGET_MB in MB; none (0) unless it is set, or with DM_VK_IMAGE_EVICT=0. The start's line says which
 static uint64_t ev_budget(void) {
     static uint64_t b = UINT64_MAX;
@@ -123,11 +159,32 @@ static void vt_evict(void) {   // under g_bk, at a present
     last = now;
     uint64_t age = mp_age(g_mp_level, ev_age(), EV_LOW_AGE, EV_CRIT_AGE);   // (shorter while the device's memory is low: gfx_vk_mpress.inc)
     if (age < ev_age()) g_ev_press_scans++;
+    ev_keep_begin(ev_budget() != 0);
     for (uint32_t i = 0; i < g_share.cap; i++) { vtex *v = g_share.vals[i]; if (v && !v->evict && ev_clean(v, now, age)) v->evict = age < ev_age() ? 6 : 1; }
-    for (uint32_t i = 0; i < g_tex.cap; i++) { vtex *v = g_tex.vals[i]; if (v && !v->evict && ev_clean(v, now, age)) v->evict = age < ev_age() ? 6 : 1; }
+    for (uint32_t i = 0; i < g_tex.cap; i++) {
+        vtex *v = g_tex.vals[i];
+        if (!v || v->evict || !ev_clean(v, now, age)) continue;
+        // Only the normal age rule can yield. A later heap drain can
+        // still choose this image. All lookup/dirty checks remain live.
+        if (g_ev_keep.cap && ev_keep_candidate(v) &&
+            vt_keep_defer(&g_ev_keep, v->serial, v->mem_bytes, v->last_present, v->stamp, now, age))
+            continue;
+        v->evict = age < ev_age() ? 6 : 1;
+    }
     ev_overwritten(now, ev_alias_age(), 3);
     if (target != UINT64_MAX) ev_over_budget(now, target);
     ev_drain(now);   // a packaged textures' block whose few images go, so that it empties (gfx_vk_iheap.inc)
+    static uint64_t reported;
+    if (now - reported >= 300) {
+        reported = now;
+        LOG("[perf] tex_retain frame=%llu available_mib=%llu pressure=%d cap_mib=%llu deferred_now=%u deferred_kib=%llu "
+            "age_drops_total=%llu returns_total=%llu near_total=%llu deferrals_total=%llu revisits_total=%llu storage_returns_total=%llu",
+            (unsigned long long)now, (unsigned long long)g_mp_avail, g_mp_level,
+            (unsigned long long)(g_ev_keep.cap >> 20), g_ev_keep.n, (unsigned long long)(g_ev_keep.bytes >> 10),
+            (unsigned long long)g_ev_keep.drops, (unsigned long long)g_ev_keep.returns,
+            (unsigned long long)g_ev_keep.near_returns, (unsigned long long)g_ev_keep.deferred,
+            (unsigned long long)g_ev_keep.revisited, (unsigned long long)g_ev_back);
+    }
     size_t nt = 0, ns = 0;
     for (uint32_t i = 0; i < g_tex.cap; i++) { vtex *v = g_tex.vals[i]; if (v && v->evict) nt++; }
     for (uint32_t i = 0; i < g_share.cap; i++) { vtex *v = g_share.vals[i]; if (v && v->evict) ns++; }
@@ -143,6 +200,7 @@ static void vt_evict(void) {   // under g_bk, at a present
     for (uint32_t i = 0; i < g_tex.cap && a < nt; i++) { vtex *v = g_tex.vals[i]; if (v && v->evict) memcpy(&tk[a++], g_tex.keys + (size_t)i * g_tex.klen, 8); }
     for (uint32_t i = 0; i < g_share.cap && b < ns; i++) { vtex *v = g_share.vals[i]; if (v && v->evict) memcpy(&sk[b++], g_share.keys + (size_t)i * g_share.klen, sizeof *sk); }
     #define EV_NOTE(v) do { if ((v)->evict == 1 || (v)->evict >= 3) { int c_ = (v)->evict == 3 ? 1 : (v)->evict == 4 ? 2 : (v)->evict == 6 ? 3 : (v)->evict == 7 ? 4 : 0; (v)->evict = 2; g_ev_n[c_]++; g_ev_bytes[c_] += (v)->mem_bytes; \
+                                vt_keep_drop(&g_ev_keep, (v)->serial, now, c_ == 0 && ev_keep_candidate(v)); \
                                 uint64_t k_ = (uint64_t)(uintptr_t)(v)->store; if (k_) nvn_hm_put(&g_ev_store, &k_, (void *)1); } } while (0)
     g_vd_on = 1;   // their views, framebuffers and pool elements in one pass over each table (vt_destroy_flush)
     for (size_t j = 0; j < a; j++) { vtex *v = nvn_hm_del(&g_tex, &tk[j]); if (!v) continue; EV_NOTE(v); g_vt_gen++; vt_unref(v); }   // a packaged one goes with its last object

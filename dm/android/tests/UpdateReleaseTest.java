@@ -130,6 +130,11 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.showBadge("1.30.4", "1.30.3", "1.30.4", now, now);
         assert UpdateRelease.newer("1.30.5", "1.30.4");
         assert UpdateRelease.newer("1.30.6", "1.30.5");
+        assert UpdateRelease.newer("1.30.7", "1.30.6");
+        assert !UpdateRelease.newer("1.30.7", "1.3.7");
+        assert UpdateRelease.label("1.30.7").equals("1.3.7");
+        assert UpdateRelease.showBadge("1.30.6", "1.30.6", "1.30.7", now, now);
+        assert !UpdateRelease.showBadge("1.30.7", "1.30.6", "1.30.7", now, now);
         assert UpdateRelease.newer("1.3.6", "1.30.5");
         assert !UpdateRelease.newer("1.30.6", "1.3.6");
         assert UpdateRelease.label("1.30.6").equals("1.3.6");
