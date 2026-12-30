@@ -119,20 +119,27 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_frame_rate_starts_at_the_profiles_rate(self):
-        # The launcher can report a different refresh rate from the game. Keep the full list,
-        # the profile's 30 FPS default and the player's saved 24 FPS on every display.
+        # Suggest whole refresh intervals per mode while preserving the profile
+        # default and a separately saved request even if it has no exact slot.
         prof = dict(ln.split('=', 1) for ln in (REPO / 'dm/games/0400486024DEC000/android_defaults.txt').read_text(encoding='utf-8').splitlines()
                     if ln and not ln.startswith('#') and '=' in ln)
         self.assertEqual((prof['DM_FPS_CAP'], prof['DM_VK_GPU_FLOOR'], prof['DM_FAST_CORES']), ('30', '0', '1'))
         out = self.jvm('FpsCheck', r"""public class FpsCheck { public static void main(String[] a) {
-    for (float hz : new float[] {120, 90, 60, 144, 0}) {
+    for (float hz : new float[] {120, 90, 60, 144, 165, 0}) {
         Launcher.Setting s = Launcher.frameRateSetting(hz, a[0]);
         System.out.println((int) hz + " " + String.join(",", s.values) + " -> " + s.def
             + " kept " + Launcher.nearest(s, "24"));
     }
 } }
 """, prof['DM_FPS_CAP'])
-        expected = [f'{hz} 0,60,40,30,24,20 -> 30 kept 24' for hz in (120, 90, 60, 144, 0)]
+        expected = [
+            '120 0,60,40,30,24,20 -> 30 kept 24',
+            '90 0,45,30,23 -> 30 kept 24',
+            '60 0,60,30,20 -> 30 kept 24',
+            '144 0,48,36,30,24,21 -> 30 kept 24',
+            '165 0,55,41,33,30,24,21 -> 30 kept 24',
+            '0 0,60,40,30,24,20 -> 30 kept 24',
+        ]
         self.assertEqual(out.splitlines(), expected)
 
     @unittest.skipUnless(shutil.which('cc'), 'needs a C compiler')
