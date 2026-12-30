@@ -10,7 +10,10 @@
 // Run the same window and registration code with deterministic per-thread
 // clocks and simulated kernel masks. No changes to the host's real CPUs.
 static uint64_t elapsed, cpu[3], masks[3];
-static int reject, restrict_mask;
+static int reject, restrict_mask, fast, thermal, alternate, lost;
+static double gpu = 26.0;
+static uint64_t first_cpu = 405000000;
+static unsigned probes;
 static unsigned logs;
 static uint64_t fake_ns(clockid_t id) {
     if (id == CLOCK_MONOTONIC) return elapsed;
@@ -23,7 +26,8 @@ static uint64_t fake_ns(clockid_t id) {
 #include "../../host/worker_watch.inc"
 #undef gc_time_ns
 
-int dm_thermal_now(void) { return 0; }
+int dm_worker_cores_on(void) { return fast; }
+int dm_thermal_now(void) { ++probes; return thermal; }
 float dm_thermal_headroom(void) { return 0.50f; }
 uint64_t dm_worker_extra_cpus(void) { return 0xc0; }
 uint64_t dm_worker_affinity(int32_t tid) {
@@ -39,18 +43,18 @@ int dm_worker_set_cpus(int32_t tid,uint64_t mask) {
 static uint64_t frame;
 static void tick(uint64_t sender) {
     elapsed += UINT64_C(5000000000);
-    cpu[0] += 1000000000;
-    cpu[1] += 1200000000;
+    cpu[0] += first_cpu;
+    cpu[1] += 465000000;
     frame += 150;
     gc_stats s = {.n = 150, .slow = 16};
     s.slow_frames[0] = 8;
+    s.slow_frames[1] = alternate ? 6 : 0;
+    s.wake_lost = lost;
     s.senders[0] = (gc_sender){sender,350000000,60};
     s.senders[1] = (gc_sender){sender == 41 ? 42 : 41,150000000,30};
-    dm_guest_worker_window(&s,frame,30,26.0);
+    dm_guest_worker_window(&s,frame,30,gpu);
 }
 int main(void) {
-    unsetenv("DM_13_BASELINE");
-    setenv("DM_WORKER_CORES","1",1);
     gw_init(1);
     // Registration and unregistration do not use the guest ID as a tid.
     gw_register(91);
@@ -61,6 +65,11 @@ int main(void) {
     gw_self = (gw_slot){.id=41,.tid=7,.clock=100,.next=&second};
     gw_list = &gw_self;
     masks[0]=0x3e; masks[1]=0x3f;
+    tick(41); tick(41); tick(41);
+    assert(!gw_active && !gw_choice.last && !probes && masks[0]==0x3e);
+    logs = 0;
+    fast=1;
+    dm_guest_workers_pause(-1);
     tick(41); tick(41); assert(!gw_active);
     tick(41); assert(gw_active==&gw_self && masks[0]==0xfe && masks[1]==0x3f);
     tick(42); assert(!gw_active && masks[0]==0x3e);
@@ -75,6 +84,34 @@ int main(void) {
     tick(41); // presenter skips a busy list
     assert(!pthread_mutex_unlock(&gw_lock));
     assert(logs==5);
+    // A relay remains the largest source of delay. Only the secondary
+    // sender has enough CPU work to move, and only while the switch is on.
+    first_cpu=1000000; alternate=1;
+    tick(41); tick(41); tick(41);
+    assert(gw_active==&second && masks[1]==0xff && masks[0]==0x3e);
+    fast=0;
+    dm_guest_workers_pause(-1);
+    assert(!gw_active && !gw_choice.last && masks[1]==0x3f);
+    fast=1;
+    dm_guest_workers_pause(-1);
+    first_cpu=405000000; alternate=0;
+    tick(41); tick(41); tick(41);
+    assert(gw_active==&gw_self);
+    thermal=2;
+    tick(41); assert(!gw_active && masks[0]==0x3e);
+    thermal=0;
+    tick(41); tick(41); assert(gw_active==&gw_self);
+    gpu=30.1;
+    tick(41); assert(!gw_active && masks[0]==0x3e);
+    gpu=26.0;
+    tick(41); tick(41); assert(gw_active==&gw_self);
+    lost=1;
+    tick(41); assert(!gw_active && masks[0]==0x3e);
+    lost=0;
+    tick(41); tick(41); assert(gw_active==&gw_self);
+    tick(41); tick(41);
+    assert(!gw_active && masks[0]==0x3e && gw_choice.cooldown==6);
+    dm_guest_workers_pause(-1);
     tick(41); tick(41); tick(41);
     assert(gw_active==&gw_self);
     gw_unregister();
@@ -91,9 +128,8 @@ int main(void) {
     tick(42); tick(42); tick(42);
     assert(gw_refused && !gw_active && masks[1]==0x3f);
     gw_list=NULL;
-    setenv("DM_13_BASELINE","1",1);
-    gw_init(1);
-    assert(!gw_extra && !gw_requested);
-    puts("PASS: game workers, mask restoration, filtered masks, suspend and retirement");
+    gw_init(0);
+    assert(!gw_enabled && !gw_extra);
+    puts("PASS: live core switch, worker trials, thermal/GPU gates, filtered masks, suspend and retirement");
     return 0;
 }

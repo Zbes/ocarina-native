@@ -141,9 +141,14 @@ static void compare_array(nvn_texdesc d, int exclusive) {
     }
     assert(stats.array_jobs == (single ? 0u : 2u) && stats.array_bytes == (single ? 0 : 2 * n));
     assert(stats.wide_jobs == (wide ? 2u : 0u));
-    if (d.width == 1365 && t.layers == 90 && up_bulk_enabled()) {
+    int surface = up_surface_shape(&d, t.layers, n);
+    if (((d.width == 1365 && t.layers == 90) || surface) && up_bulk_enabled()) {
         assert(stats.bulk_arrays == 2 && stats.bulk_tickets > 2u * t.layers);
         assert(stats.bulk_join_ns == stats.wait_ns);
+        if (surface) {
+            unsigned step = 8 * (1 + (128 * 1024 - 1) / 8 / rows[0].row_bytes);
+            assert(stats.bulk_tickets == 2u * t.layers * (1 + (rows[0].rows - 1) / step));
+        }
     } else assert(!stats.bulk_arrays && !stats.bulk_tickets && !stats.bulk_join_ns);
     assert(stats.single_jobs == (single ? 2u : 0u) && stats.single_bytes == (single ? 2 * n : 0));
     if (single) assert(!stats.burst_bytes && stats.single_helper_bytes == stats.helper_bytes);
@@ -176,7 +181,7 @@ static void compare_array(nvn_texdesc d, int exclusive) {
         up_array_plan plan;
         assert(up_plan_array(&d, t.layers, t.size, n, 1, 1, &stats, &plan));
         up_layer_group g[UP_GROUP_MAX];
-        for (unsigned parts = 1; parts <= UP_GROUP_MAX; parts += 3) {
+        for (unsigned parts = 1; parts <= UP_GROUP_MAX; parts *= 2) {
             size_t per = n / t.layers;
             for (unsigned i = 0; i < parts; ++i) {
                 unsigned y = t.layers * i / parts, end = t.layers * (i + 1) / parts;
@@ -522,6 +527,17 @@ int main(int argc, char **argv) {
     assert(!up_burst_started);
     // Simulate extra worker creation failure before any array helper runs.
     fail_burst = 1;
+    nvn_texdesc surface = {4, 0x06, 0, 0, 1180, 1740, 8, 1, 0, 1};
+    assert(up_surface_shape(&surface, 8, 1180u * 1740 * 8 * 2));
+    assert(up_surface_shape(&surface, 8, 1775u * 1175 * 8 * 2));
+    assert(!up_surface_shape(&surface, 8, 16u << 20));
+    assert(!up_surface_shape(&surface, 8, (32u << 20) + 32));
+    assert(!up_surface_shape(&surface, 7, 21u << 20));
+    assert(!up_surface_shape(&surface, 9, 9u * 3600000));
+    surface.samples = 2;
+    assert(!up_surface_shape(&surface, 8, 24u << 20));
+    surface.samples = 1;
+    compare_array(surface, 1);
     compare_array((nvn_texdesc){4, 0x48, 0, 0, 128, 128, 200, 8, 0}, 1);
     compare_array((nvn_texdesc){4, 0x80, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);
     pthread_mutex_lock(&up_strip_mu);
@@ -529,6 +545,8 @@ int main(int argc, char **argv) {
     up_burst_started = 0;  // only the failed launch is reset for this test
     pthread_mutex_unlock(&up_strip_mu);
     fail_burst = 0;
+    compare_array((nvn_texdesc){4, 0x06, 0, 0, 1775, 1175, 8, 1, 0, 1}, 1);
+    puts("PASS: two-slice 2D surfaces, partial last stripe, second helper fallback");
     test_fault_watch();
     test_hints(rgba);
     compare_array((nvn_texdesc){4, 0x8e, 0, 0, 1365, 1365, 90, 11, 0, 1}, 1);

@@ -561,11 +561,13 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         s->mapped_api_ns*ms, s->mapped_gpu_ns*ms, s->mapped_ordered_ns*ms, s->mapped_scan_ns*ms,
         (unsigned long long)s->wake_count, s->wake_count ? s->wake_ns*1e-3/s->wake_count : 0.0);
     LOG("[perf] mapped_multi frame=%llu multi_ms=%.3f multi_parks=%llu multi_heads=%llu "
-        "multi_timeouts=%llu multi_relaxed=%llu multi_wakes=%llu multi_submits=%llu multi_wake_us=%.1f",
+        "multi_timeouts=%llu multi_relaxed=%llu multi_wakes=%llu multi_submits=%llu multi_wake_us=%.1f "
+        "multi_rechecks=%llu multi_hits=%llu",
         (unsigned long long)frame, s->multi_ns*ms, (unsigned long long)s->multi_parks,
         (unsigned long long)s->multi_heads, (unsigned long long)s->multi_timeouts,
         (unsigned long long)s->multi_relaxed, (unsigned long long)s->multi_wakes,
-        (unsigned long long)s->multi_submits, s->multi_wakes ? s->multi_wake_ns*1e-3/s->multi_wakes : 0.0);
+        (unsigned long long)s->multi_submits, s->multi_wakes ? s->multi_wake_ns*1e-3/s->multi_wakes : 0.0,
+        (unsigned long long)s->multi_rechecks, (unsigned long long)s->multi_hits);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -624,6 +626,9 @@ static void *nq_worker(void *unused) {
             nq_node *mapped_head=NULL;
             unsigned mapped_count=0;
             int all_ready=tune_multi;
+            nq_queue *watch[NQ_RECHECK_MAX];
+            uint64_t watch_issue=nq_issue;
+            int known=tune_wake;
 #endif
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue;
@@ -661,6 +666,8 @@ static void *nq_worker(void *unused) {
                         if(tune_wake) q->checked_issue=queued ? UINT64_MAX : nq_issue;
                         n->mapped_word=(uintptr_t)n->event;
                         mapped_head=n;
+                        if (queued || mapped_count >= NQ_RECHECK_MAX) known=0;
+                        else watch[mapped_count]=q;
                         ++mapped_count;
                         if(all_ready) all_ready=nq_multi_ready(&q->mapped_history,n->mapped_word);
 #endif
@@ -676,6 +683,9 @@ static void *nq_worker(void *unused) {
                 break;
             }
             if(q) break;
+#if DM_ANDROID
+        repark:;
+#endif
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
             uint64_t parked=now_ns();
@@ -704,6 +714,8 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
             uint64_t resumed=now_ns();
             nq_replay_park(&replay.frame,reasons,resumed-parked,rc==ETIMEDOUT);
+            int recheck=nq_multi_parked && nq_can_recheck(mapped_count,known,rc==ETIMEDOUT,
+                nq_test_held,nq_multi_published,watch_issue,nq_issue);
             if(nq_multi_parked) {
                 nq_wake_stats(&replay.frame,&nq_wake);
                 nq_multi_park(&replay.frame,mapped_count,parked,resumed,rc==ETIMEDOUT,
@@ -723,6 +735,22 @@ static void *nq_worker(void *unused) {
             // The only consumer is this worker. No head can be retired
             // while the worker sleeps. Attribute only unambiguous timeouts.
             expired_head = rc==ETIMEDOUT && mapped_count==1 ? mapped_head : NULL;
+            // Under nq_mu, a matching callback or a job on a previously
+            // empty queue marked the sleep published. Appends behind a
+            // blocked head leave it intact. Keep the original poll deadlines
+            // and read every word anew in replay order, including plain stores.
+            if (recheck) {
+                ++replay.frame.multi_rechecks;
+                unsigned i=0;
+                for (;i<mapped_count;++i) {
+                    q=watch[i]; j=q->first; n=j->first;
+                    if (!n->event || nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,
+                            memory_order_acquire),n->mode,n->value)) break;
+                }
+                if (i==mapped_count) goto repark;
+                ++replay.frame.multi_hits;
+                break;
+            }
 #else
             (void)rc;
 #endif
@@ -839,8 +867,7 @@ static void nq_start(void) {
     nq_reuse_cmd=!(reuse && *reuse=='0') && !getenv("DM_VK_SAFE");
     const char *e=getenv("DM_NVN_EVENT_HANDOFF");
     const char *retire=getenv("DM_NVN_EVENT_RETIRE");
-    const char *baseline=getenv("DM_13_BASELINE");
-    int optimized=!(baseline && *baseline=='1') && !getenv("DM_VK_SAFE");
+    int optimized=!getenv("DM_VK_SAFE");
     nq_short_copy=optimized && nq_capture_fast;
     pthread_mutex_lock(&nq_mu);
     nq_retire=!(retire && *retire=='0') && !getenv("DM_VK_SAFE");

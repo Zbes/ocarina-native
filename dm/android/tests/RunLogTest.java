@@ -136,25 +136,12 @@ public final class RunLogTest {
         Path current = dir.resolve("log.txt"), previous = dir.resolve("log.prev.txt"), other = dir.resolve("env.txt");
         try {
             require(capture(dir.toFile()).contains("Unavailable"));
-            String base = prefix + "[perf] compare mode=base rows=648 cap=30 fg=1 hz=120 driver=system config=ffa00001 ms=5000.000 frames=140 intervals=140 over37=14 over50=7 peak_ms=80.000\n";
-            String next = base.replace("mode=base", "mode=new").replace("frames=140", "frames=150")
-                    .replace("over37=14 over50=7", "over37=7 over50=0");
-            String six = next + next + next + next + next + next;
-            String old = six.replace(next, base);
-            Files.write(current, six.getBytes(StandardCharsets.UTF_8));
-            Files.write(previous, old.getBytes(StandardCharsets.UTF_8));
-            require(capture(dir.toFile()).contains("new_minus_base game_fps=+2.00 gap_over37_5_pp=-5.00 gap_over50_pp=-5.00"));
-            Files.write(previous, six.getBytes(StandardCharsets.UTF_8));
-            Files.write(current, old.getBytes(StandardCharsets.UTF_8));
-            require(capture(dir.toFile()).contains("new_minus_base game_fps=+2.00"));
-            for (String bad : new String[]{next, six.replace("648", "720"), six.replace("system", "custom"),
-                    six.replace("ffa00001", "ffa00002"), six + next.replace("hz=120", "hz=60"),
-                    six.replace("over50=0", "over50=15"), six.replace("frames=150", "frames=99999999999999")}) {
-                Files.write(previous, bad.getBytes(StandardCharsets.UTF_8));
-                require(!capture(dir.toFile()).contains("new_minus_base"));
-            }
-            Files.write(previous, (next + next.replace("5000.000", "10000.000")).getBytes(StandardCharsets.UTF_8));
-            require(capture(dir.toFile()).contains("windows=2 seconds=15.00 game_fps=20.00"));
+            String timing = prefix + "[perf] game_window ms=5000.000 frames=150 intervals=150 over37=7 over50=0 peak_ms=47.000\n";
+            Files.write(current, timing.getBytes(StandardCharsets.UTF_8));
+            Files.write(previous, (prefix + "[perf] compare mode=base rows=648\n" +
+                    prefix + "[perf] compare_start mode=base rows=648\n").getBytes(StandardCharsets.UTF_8));
+            String exported = capture(dir.toFile());
+            require(exported.contains("game_window ms=5000.000") && !exported.contains("compare"));
             Files.write(current, new byte[0]);
             Files.write(previous, (prefix + "[perf] /private/file\n" + prefix + "[fg] partial").getBytes(StandardCharsets.UTF_8));
             require(RunLog.write(dir.toFile(), new StringWriter()) == 0);

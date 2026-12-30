@@ -82,6 +82,11 @@ int main(void) {
     assert(!sp_array_borrow(6, 7, 32 * MIB - 1, 5120, 0));
     assert(!sp_array_borrow(6, 3, bytes, 5120, 0));
     assert(!sp_array_borrow(7, 7, bytes, 5120, 0)); // already free
+    assert(sp_surface_room(5, 5120, 0));
+    assert(!sp_surface_room(4, 5120, 0));
+    assert(!sp_surface_room(6, 5119, 0));
+    assert(!sp_surface_room(8, 8192, 1));
+    puts("PASS: two-slice staging preserves three spare blocks under the pool cap");
     puts("PASS: grouped staging borrows only idle surplus for large arrays");
     puts("PASS: first burst uses only idle pool capacity with pressure and cost limits");
     assert(replay(0) == 3 && replay(1) == 2);

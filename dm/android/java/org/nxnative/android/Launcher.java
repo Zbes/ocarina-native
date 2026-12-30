@@ -351,7 +351,9 @@ public class Launcher extends Activity {
             compactUpdate = widthDp() < 700 || getResources().getConfiguration().fontScale > 1.25f;
             TextView update = barAction("", v -> updates.check());
             update.setMinWidth(px(42));
-            update.setSingleLine();
+            // setSingleLine() would replace barAction's 44dp minimum with a one-line height.
+            update.setMaxLines(1);
+            update.setEllipsize(android.text.TextUtils.TruncateAt.END);
             if (compactUpdate) update.setPadding(px(5), 0, px(5), 0);
             updateAction = update;
             refreshUpdateBadge();
@@ -592,10 +594,6 @@ public class Launcher extends Activity {
             t("With 2× and the 30 FPS limit, briefly pause interpolation under sustained GPU load. Keep it paused only while game FPS improves enough. Applies at game start.",
               "30 FPS 제한과 프레임 생성 2배를 함께 쓸 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
         s.def = "0"; settings.add(s);
-        s = new Setting("DM_13_BASELINE", "toggle", "Game", t("Compare performance · 1.2.1 baseline", "성능 비교 · 1.2.1 기준"),
-            t("Off uses 1.3.1. Turn on to use the previous rendering paths on the next game start. Repeat the same scene with identical settings in both modes and export logs.",
-              "끄면 1.3.1 최적화를 사용합니다. 켜면 다음 게임 시작부터 이전 처리 방식을 씁니다. 두 모드에서 같은 설정과 같은 구간으로 플레이한 뒤 로그를 내보내세요."));
-        s.def = "0"; settings.add(s);
         if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
             // named Low / Medium (Default) / High (2026-12-16), the sizes in the note
@@ -652,15 +650,11 @@ public class Launcher extends Activity {
                 "Holds the GPU at its highest clock: faster in some games on some phones, no faster on others, and slower on a warm phone, which then limits its GPU harder. The phone runs warmer and uses more battery.");
             s.on = "100"; s.def = defaults.containsKey("DM_VK_GPU_FLOOR") ? defaults.get("DM_VK_GPU_FLOOR") : "100"; settings.add(s);
         }
-        if (fastCores()) {   // any game, on a phone whose CPUs are not all as fast (plat_android.c DM_FAST_CORES: the replay and the recorder on the fastest of them); off
-                             // unless the profile's android_defaults.txt starts it on (Ocarina of Time's since 2026-12-16)
-            s = new Setting("DM_WORKER_CORES", "toggle", "Game", t("Fast cores for a busy game worker (experimental)", "게임 작업에 고성능 코어 허용 (실험)"),
-                t("At a 30 FPS limit, allow one CPU-heavy game worker to use faster cores when frames repeatedly run late. Reverts under heat. May increase battery use. Applies at game start.",
-                  "30 FPS 제한에서 프레임이 반복해서 늦어지면 부하가 큰 게임 작업 하나에 빠른 코어를 허용합니다. 발열이 높아지면 원래 배치로 돌아갑니다. 전력 소모가 늘 수 있으며 다음 게임 시작부터 적용됩니다."));
-            s.def = "0"; settings.add(s);
-            s = new Setting("DM_FAST_CORES", "toggle", "Game", t("Fast CPU cores for rendering", "렌더링에 고성능 CPU 코어 사용"),
-                UiLang.ko() ? "렌더링 스레드 두 개를 빠른 코어에 배치합니다. CPU가 느린 장면에서 도움이 되지만 발열과 전력 소모가 늘 수 있습니다." :
-                "Runs the game's two rendering threads on the phone's fastest CPU cores: more frames where the CPU holds the GPU back (Ocarina of Time at Lake Hylia on an Odin 3: 29.8 fps instead of 28.5), for about a fifth more power and a warmer phone.");
+        if (fastCores()) {
+            // Use the saved rendering setting, including panel.txt overrides, as the single master.
+            s = new Setting("DM_FAST_CORES", "toggle", "Game", t("Use fast CPU cores", "고성능 CPU 코어 활용"),
+                t("Runs two render threads on faster cores. At 30 FPS one game worker can join when frames run late. Its boost stops under heat or if it does not help. Power use may rise.",
+                  "렌더링 스레드 두 개에 빠른 코어를 사용합니다. 30 FPS에서 지연이 반복되면 게임 작업 하나에도 허용하고, 발열이 높거나 효과가 없으면 추가 배정을 해제합니다. 전력 소모가 늘 수 있습니다."));
             s.def = defaults.containsKey("DM_FAST_CORES") ? defaults.get("DM_FAST_CORES") : "0"; settings.add(s);
         }
         if (AUTOTDP_ROW && AutoTdp.seen == 1) {   // an AYN handheld: its root helper, PServerBinder (AutoTdp.java), lets the game set the CPU and GPU clocks itself while it is in front (autotdp.c);

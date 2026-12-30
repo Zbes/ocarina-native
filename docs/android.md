@@ -66,16 +66,11 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   the battery and the memory. **Overlay transparency** lets the game show through its background: 0 % (the default) a solid block, 100 % the numbers alone,
   with a dark halo that keeps them readable.
 - **Keep the GPU clock up** (Adreno): off by default, the GPU's clock left to the phone. On holds it at its highest clock: faster in some places, warmer, more battery.
-- **Fast cores for a busy game worker** is an experiment for the 30 FPS limit. Restart to apply. The normal CPU set stays available.
-  Two consecutive 150-frame windows must identify the same worker as the leading sender after a long address wait. Each must include
-  at least six frames over 37.5 ms, with this sender seen in at least three of them. The worker needs at least 6 ms of CPU time per frame
-  and the GPU average must be under 31.5 ms. These are trial thresholds. Whole-window CPU time cannot identify the cause of an individual wait.
-  The app restores the worker's previous CPU set on suspend, cap changes, high thermal pressure or incomplete measurements.
-  If slow frames do not decrease across two trial windows, it stops the trial for six windows. Manual guest affinity, AutoTDP and baseline
-  comparisons disable this option. Check `[perf] game_workers` for the actual allowed masks and the active guest ID. A zero span marks
-  a missing baseline. The mask records eligibility and does not report which core actually ran the worker.
-- **Fast CPU cores for rendering** (phones whose cores differ in speed): on by default. The game's two rendering threads run on the fastest cores: about 5 % more
-  frames on an Odin 3, for about a fifth more power. Off keeps the phone cooler.
+- **Use fast CPU cores** is on by default on phones with distinct CPU speeds. The launcher and in-game switch share the saved rendering choice.
+  Two render threads use the fastest cores. At the 30 FPS cap one recurring worker may also use them when the same worker qualifies in two consecutive
+  150-frame windows, using at least 2 ms of CPU per frame and contributing to repeated delays while GPU time stays below 30 ms. A trial must reduce
+  late frames by at least 10% over the next two windows. Thermal pressure, a cap change or turning the switch off restores the worker's previous CPU set.
+  Check `game_workers` for the candidate and active thread IDs. An allowed core mask cannot tell which core actually ran a worker.
 - **Controls:** the controller's face buttons by position (an Xbox-style controller) or by label (one with Nintendo's letters), and rumble and its strength.
 
 Not offered (2026-12-16): **Fewer plants**, which left out the forest's ferns, flowers and tree canopies (nothing may take from the game as it
@@ -98,8 +93,7 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Overlay transparency | `DM_HUD_TRANSPARENCY` | `0` to `1` |
 | Game language | `DM_LANG` | a language code such as `ko` (Korean) or `ja` (Japanese). Restart to apply. When the game lists no languages, the launcher offers all standard choices. Only translations present in the game can be used. |
 | Keep the GPU clock up (Adreno) | `DM_VK_GPU_FLOOR` | `100` the highest clock, `0` off; `2` to `99` a floor at that share of it on a GPU whose GMU takes one |
-| Fast CPU cores for rendering | `DM_FAST_CORES` | `1`, `0` |
-| Fast cores for a busy game worker | `DM_WORKER_CORES` | `0` off by default. `1` allows one busy guest worker to use additional CPU cores at 30 FPS after restart. |
+| Use fast CPU cores | `DM_FAST_CORES` | `1` on by default, `0` off for both rendering and the adaptive worker |
 | CPU access to GPU data | `DM_VK_SOURCE_WAIT` | `0` for the previous waits. Otherwise use the latest potentially overlapping completion where the memory coverage is known. |
 | Game's upscaler on the NPU | `DM_VK_NPU` | `npu`, `0`; `gpu` runs the network's three parts on the GPU, a check of the split |
 | GPU driver | `DM_VK_DRIVER` | a driver file in `files/`, for tests ([Another graphics driver](#another-graphics-driver)) |

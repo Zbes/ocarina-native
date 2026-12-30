@@ -314,7 +314,7 @@ static int cpus_caps(long cap[64], long *top) {   // each CPU's scheduler capaci
 static uint64_t cpus_auto(void) { long cap[64], top; int n = cpus_caps(cap, &top); return cr_auto(cap, n); }   // cpus_rule.h
 static uint64_t cpus_env(const char *name) { const char *e = getenv(name); if (!e || !*e || !strcmp(e, "auto")) return cpus_auto(); return !strcmp(e, "all") ? 0 : strtoull(e, NULL, 16); }
 static uint64_t cpus_fast(void) { long cap[64], top; int n = cpus_caps(cap, &top); return cr_fast(cap, n); }   // cpus_rule.h: the fastest CPUs, at least two
-// The host's two threads that feed the GPU, on the fastest CPUs (DM_FAST_CORES=1, the launcher's Fast CPU cores for rendering; off by default): the replay, which records the
+// The host's two threads that feed the GPU, on the fastest CPUs (DM_FAST_CORES=1, off by default): the replay, which records the
 // game's NVN commands as Vulkan calls, and the recorder (vk-record, DM_VK_RECORDER), which makes them and submits each chunk. Where the CPU holds the GPU back, the GPU waits
 // for whichever of them is behind (the profiled frame's timeline). On an Odin 3 Portal (Snapdragon 8 Elite, stock clocks) the two on cpu6-7
 // (3.51 GHz) instead of cpu0-5 (2.0-2.23 GHz) ran Ocarina of Time at Lake Hylia at 29.8 fps against 28.5 (three pairs of runs, 10 minutes the longest, the GPU at its
@@ -348,7 +348,7 @@ static void tc_init(void) {
     if (f && !strcmp(f, "1")) {
         uint64_t m = cpus_fast(); static const char *const who[] = {"replay", "vk-record"};
         if (!m) LOG("[place] DM_FAST_CORES=1: every CPU here is as fast, nothing to move");
-        else for (int i = 0; i < 2; i++) if (tc_find(who[i]) < 0) tc_add(who[i], strlen(who[i]), m, "DM_FAST_CORES, the launcher's Fast CPU cores for rendering");
+        else for (int i = 0; i < 2; i++) if (tc_find(who[i]) < 0) tc_add(who[i], strlen(who[i]), m, "DM_FAST_CORES");
     }
 }
 static uint64_t g_cpus_guest, g_cpus_host; static pthread_once_t g_cpus_once = PTHREAD_ONCE_INIT;
@@ -386,7 +386,9 @@ void dm_android_compile_cpus(int begin) {
 }
 void dm_plat_guest_thread(int prio, uint64_t mask) { (void)mask; pthread_once(&g_cpus_once, cpus_init); if (g_cpus_guest) cpus_set(g_cpus_guest, "guest", prio); }
 // Keep the ordinary CPUs available and leave explicit placements and
-// AutoTDP alone. The guest worker option never forces a clock or core.
+// AutoTDP alone. Read the same master switch as the render threads,
+// without probing sysfs for each guest window.
+int dm_worker_cores_on(void) { return atomic_load(&g_fc_on); }
 uint64_t dm_worker_extra_cpus(void) {
     pthread_once(&g_cpus_once, cpus_init);
     const char *a = getenv("DM_GUEST_CPUS"), *tdp = getenv("DM_AUTOTDP");
@@ -418,7 +420,8 @@ void dm_android_host_thread_cpus(const char *who) {   // after a pinned creator:
     else if (t >= 0 && (f < 0 || g_fc_test)) cpus_set(g_tc[t].m, who, -1);
     else if (g_cpus_guest || g_cpus_host) cpus_set(g_cpus_host, who, -1);
 }
-// The in-game menu's Fast CPU cores for rendering (GameMenu.java, front_android.c n_live): 1 the replay and the recorder on the fastest CPUs, 0 on DM_HOST_CPUS's, at
+extern void dm_guest_workers_pause(int on) __attribute__((weak));
+// The in-game menu's CPU switch (GameMenu.java, front_android.c n_live): 1 the replay and the recorder on the fastest CPUs, 0 on DM_HOST_CPUS's, at
 // once; -1 only reads. -> 1 / 0, or -1 where the menu has none: every CPU as fast, or DM_THREAD_CPUS placing either. AutoTDP keeps the clusters it found at its start
 int dm_android_fast_cores_live(int v) {
     pthread_once(&g_cpus_once, cpus_init);
@@ -427,7 +430,10 @@ int dm_android_fast_cores_live(int v) {
         atomic_store(&g_fc_on, v > 0); uint64_t m = fc_mask(); char done[80]; size_t o = 0; done[0] = 0;
         for (int i = 0; i < 2; i++) { int32_t tid = atomic_load(&g_fc_tid[i]); if (tid <= 0) continue;
             int r = cpus_set_tid(tid, m); o += (size_t)snprintf(done + o, sizeof done - o, "%s%s %d%s", o ? ", " : "", i ? "vk-record" : "replay", tid, r ? " refused" : ""); }
-        LOG("[place] fast CPU cores for rendering %s (the in-game menu): CPUs 0x%llx (0: every CPU) for %s", v > 0 ? "on" : "off", (unsigned long long)m, o ? done : "no thread yet");
+        // Restore a boosted worker immediately on disable. Enabling starts
+        // a fresh comparison, never a window spanning two render settings.
+        if (dm_guest_workers_pause) dm_guest_workers_pause(-1);
+        LOG("[place] fast CPU cores %s (the in-game menu): CPUs 0x%llx (0: every CPU) for %s", v > 0 ? "on" : "off", (unsigned long long)m, o ? done : "no thread yet");
     }
     return atomic_load(&g_fc_on);
 }

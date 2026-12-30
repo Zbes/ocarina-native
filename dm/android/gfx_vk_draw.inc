@@ -3445,8 +3445,8 @@ static int pp_active(void) {
     static _Atomic int mode;
     int value = atomic_load_explicit(&mode, memory_order_relaxed);
     if (!value) {
-        const char *base = getenv("DM_13_BASELINE");
-        value = base && *base == '1' ? -1 : 1;
+        const char *e = getenv("DM_VK_PIPE_PRIORITY");
+        value = e && *e == '0' ? -1 : 1;
         atomic_store_explicit(&mode, value, memory_order_relaxed);
     }
     return value > 0;
@@ -5583,8 +5583,8 @@ enum { BF_PIPE = 1, BF_IB = 2048, BF_VI = 4096, BF_SETS = 8192 };
 static int draw_batch_on(void) {
     static int on = -1;   // replay under g_bk
     if (on < 0) {
-        const char *base = getenv("DM_13_BASELINE"), *e = getenv("DM_VK_DRAW_BATCH");
-        on = !(base && *base == '1') && !(e && *e == '0') && bind_filter() && !vk_safe();
+        const char *e = getenv("DM_VK_DRAW_BATCH");
+        on = !(e && *e == '0') && bind_filter() && !vk_safe();
     }
     return on;
 }

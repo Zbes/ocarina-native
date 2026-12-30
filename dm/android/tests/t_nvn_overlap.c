@@ -134,8 +134,7 @@ void mtl_exec(const uint8_t *handle) {
 // The guest command can end at an allocation boundary. For each short
 // width, use unaligned addresses and an exact-fit destination with guards.
 static void test_short_copies(void) {
-    const char *base=getenv("DM_13_BASELINE");
-    int optimized=!(base && *base=='1') && !getenv("DM_VK_SAFE");
+    int optimized=!getenv("DM_VK_SAFE");
     assert(nq_short_copy==(optimized && nq_capture_fast));
     assert(nq_check_progress==(optimized && nq_handoff));
     uint64_t before=nq_cmd_current.short_copies;

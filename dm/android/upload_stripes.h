@@ -331,7 +331,7 @@ static int up_array_take(up_stripes *j, uint64_t *copied) {
             first = ticket / j->per_layer;
             end = first + 1;
             block = ticket % j->per_layer;
-            if (block + 1 == j->per_layer) level = 1;
+            if (p->levels > 1 && block + 1 == j->per_layer) level = 1;
             else limit = 1;
         } else {
             first = ticket * j->step;
@@ -461,21 +461,34 @@ static int up_strip_dispatch(up_stripes *job, uint64_t bytes, up_strip_stats *st
     return error || job->helper_error ? -1 : 0;
 }
 
+// Large single-level 2D arrays can use the same stripe workers as mip
+// chains. Require enough whole layers for the dispatch and a tight, aligned
+// partition across two existing 16 MiB blocks, even with odd layer counts.
+static inline int up_surface_shape(const nvn_texdesc *d, uint32_t layers, size_t total) {
+    if (d->target != 4 || d->levels != 1 || d->samples > 1 || layers < 8 || layers > 32 ||
+        total <= (16u << 20) || total > (32u << 20) || total % layers) return 0;
+    size_t per = total / layers, first = ((16u << 20) / per) * per;
+    // An odd-width 16-bit layer need not be four-byte aligned. Only
+    // group boundaries are buffer offsets in the packed Vulkan copies.
+    return !(total & 3) && !(first & 3) && total - first <= (16u << 20);
+}
+
 // Compact arrays group adjacent layers. Bigger layers get a ticket each.
 // A single 2D chain splits rows. Validate every stride and destination before
 // publishing work. Unsupported layouts retain the existing per-mip path.
 static int up_plan_array(const nvn_texdesc *d, uint32_t layers, size_t storage, size_t total,
                          int enabled, int extend, up_strip_stats *stats, up_array_plan *out) {
+    int surface = extend && up_surface_shape(d, layers, total);
     if (!enabled || !nvn_gob_switch2 || !d->width || !d->height || (d->flags & 0x50) ||
-        d->levels < 2 || d->levels > UP_MIP_LIMIT)
+        (!surface && d->levels < 2) || d->levels > UP_MIP_LIMIT)
         return 0;
     if (layers == 1) {
         if (!extend || d->target != 1 || total < UP_CHAIN_MIN || total > UP_CHAIN_MAX) return 0;
-    } else if (d->target != 4 || layers < 64 || layers > 2048 || total < 1024 * 1024)
+    } else if (!surface && (d->target != 4 || layers < 64 || layers > 2048 || total < 1024 * 1024))
         return 0;
     nvn_texlayout t;
     nvn_tex_layout(d, &t);
-    if (t.layers != layers || !t.layer_size || t.layer_size > (extend ? 1024u << 10 : 128u << 10) ||
+    if (t.layers != layers || !t.layer_size || t.layer_size > (surface ? 8u << 20 : extend ? 1024u << 10 : 128u << 10) ||
         t.layer_size * layers != storage || t.size != storage) return 0;
     up_array_plan p = {.levels=d->levels, .layers=layers};
     size_t offset = 0;
@@ -546,9 +559,9 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
     if (total >= (16u << 20) && plan->stride[0] >= (384u << 10) &&
         main->row_bytes >= 64 && main->rows >= 24 && up_bulk_enabled()) {
         // Target 128 KiB rounded up to complete GOB rows. Reserve one
-        // ticket for the tail per layer and one terminal fetch per worker.
+        // ticket for each nonempty tail and one terminal fetch per worker.
         job.step = 8 * (1 + (128 * 1024 - 1) / 8 / main->row_bytes);
-        job.per_layer = 2 + (main->rows - 1) / job.step;
+        job.per_layer = 1 + (main->rows - 1) / job.step + (plan->levels > 1);
         if (job.per_layer > (UINT32_MAX - 3u) / layers) return 0;
         job.count = layers * job.per_layer;
     }

@@ -285,7 +285,10 @@ final class GameMenu {
         int npu = live(LV_NPU, -1), floor = live(LV_GPU_FLOOR, -1), fast = live(LV_FAST_CORES, -1);
         if (npu >= 0) list.addView(liveToggle(t("Upscaler on the NPU", "NPU로 화면 확대"), t("Frees GPU time, at every 3D resolution", "게임 기본 확대 연산 일부를 NPU에 맡깁니다."), LV_NPU, npu, "the game's upscaler on the NPU"));
         if (floor >= 0) list.addView(liveToggle(t("Keep the GPU clock up", "GPU 고클럭 유지"), t("Its highest clock: warmer, more power", "발열과 전력 소모가 늘 수 있습니다."), LV_GPU_FLOOR, floor, "keep the GPU clock up"));
-        if (fast >= 0) list.addView(liveToggle(t("Fast CPU cores", "고성능 CPU 코어"), t("Rendering on the fastest cores: more power", "빠른 코어로 렌더링하면 전력 소모가 늘 수 있습니다."), LV_FAST_CORES, fast, "fast CPU cores for rendering"));
+        if (fast >= 0) list.addView(liveToggle(t("Use fast CPU cores", "고성능 CPU 코어 활용"),
+                t("Rendering and one game worker as needed at 30 FPS. May use more power.",
+                  "렌더링에 사용하고 30 FPS에서 필요할 때 게임 작업 하나에 추가로 허용합니다. 전력 소모가 늘 수 있습니다."),
+                LV_FAST_CORES, fast, "fast CPU cores"));
 
         // ---- Controls: the controller's face buttons (front_android.c abxy_live: from the next key press) ----
         int abxy = live(LV_ABXY, -1);

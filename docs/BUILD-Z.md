@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.3.2 unified core control and Vulkan waits
+
+Build versionCode 34, tag and versionName `1.30.2`. Check the signed upgrade over 1.30.1. Confirm the toolbar height for both states of the update notice, the retained 630p and 720p options, and log export without the previous release comparison. Use the same signing certificate. Run ARM64, Vulkan and upload tests including the fallback paths.
+
+On device, keep driver, resolution, anti-aliasing, frame generation, save and power mode constant. Use `game_window` for real frame intervals and `game_workers` for candidates and active worker IDs. Compare `multi_rechecks` and `multi_hits` with mapped wait time. Inspect `upload_checks`, `upload_clear`, `upload_prefix` and `source_fallback` to see which paths ran. Check `surface_jobs` and `surface_reused_kib` alongside time spent in texture uploads. Record heat and power separately.
+
 ### 1.3.1 worker scheduling and update notice
 
 Build versionCode 33 with versionName and tag `1.30.1`. Test the signed upgrade over `1.30` with the same certificate. The launcher displays 1.3.1. Check that a saved 648p preference opens as 1120×630, that 720p still works and that a fresh release notice never starts a download. Test the badge cache, manual refresh, expiry and package change with UpdateReleaseTest.

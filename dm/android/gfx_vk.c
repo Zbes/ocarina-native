@@ -561,7 +561,8 @@ typedef struct chunk {
     gm_logref *gml; int ngml, cgml, gm_st, ip_wr;   // its raw store write logs; gm_st: a shader with raw stores ran in it (gfx_vk_gmem.inc); ip_wr: one wrote a storage buffer in place
     struct { const char *a, *b; uint32_t n, m; char kind; } cr[CR_MAX]; int ncr;   // what it recorded, the last CR_MAX of ncr (crumb): named when the GPU hangs or is lost in it (gpu_slow)
     wb_filter wf;   // what its write-backs and queued copies cover, made when it is submitted (wbf_build); not read while it is the chunk being recorded (wbf_skip)
-    int wf_posts;   // submitted events and counter reports lie outside wf
+    int wf_posts;   // 0 no posts, 1 unknown side effects, 2 complete post_filter
+    wb_filter post_filter;   // keep reports out of the hot draw binding filter
     uint8_t *ubk; size_t nubk, cubk;   // DM_VK_UB_INPLACE_CHECK: the uniform buffers it bound in place with their bytes at the bind (gfx_vk_gmem_inplace.inc ubk_note)
     uint64_t t_cont, t_open, t_commit, t_sub[5], idle_ns; uint32_t cont; int ik; uintptr_t why;   // its CPU times for the profiled frame's timeline (tl_chunk below)
     uint32_t rq_back; int rq_slept;   // at its commit: the bytes of records the recorder had still to make (its own among them), and whether it slept (gfx_vk_rec.inc)
@@ -692,6 +693,7 @@ static void fgpu_done(uint64_t f, uint64_t ns) {   // under g_cmu (completion th
 static int lsnap_on(void), wb_revert_on(void), up_range_on(void), wb_words_on(void);   // the write-back switches (below, before chunk_done): read before the completion thread starts
 static int g_source_wait;
 static uint64_t g_source_disjoint, g_source_prefix, g_source_quiet;
+static uint64_t g_source_checks, g_source_fallback, g_upload_checks, g_upload_clear, g_upload_prefix;
 static int chunks_init(void) {
     static int ok = -1; if (ok >= 0) return ok;
     ok = 0; if (!vkb()) return 0;
@@ -700,8 +702,8 @@ static int chunks_init(void) {
     if (vk_driver_fail("crash")) { LOG("[vk] DM_VK_DRIVER_FAIL=crash: the driver is about to crash, on purpose"); VkSampler s; vkCreateSampler(g_vk.dev, NULL, NULL, &s); }
     if (vk_driver_fail("crash_host")) { LOG("[vk] DM_VK_DRIVER_FAIL=crash_host: the host is about to crash outside the driver, on purpose"); *(volatile int *)16 = 0; }   // crashed elsewhere
     fgpu_on(); stg_pool_on(); lsnap_on(); wb_revert_on(); up_range_on(); wb_words_on(); ds_recycle();   // read before the completion thread starts (sp_done reads g_sp_on, draw_chunk_reset the recycling switch)
-    { const char *base = getenv("DM_13_BASELINE"), *scope = getenv("DM_VK_SOURCE_WAIT");
-      g_source_wait = !(base && *base == '1') && !(scope && *scope == '0') && !getenv("DM_VK_SAFE"); }
+    { const char *scope = getenv("DM_VK_SOURCE_WAIT");
+      g_source_wait = !(scope && *scope == '0') && !getenv("DM_VK_SAFE"); }
     { const char *e = getenv("DM_VK_CHUNKS"); int n = e ? atoi(e) : 0; if (n > 0) { g_nchunk = n < 2 ? 2 : n > NCHUNK_MAX ? NCHUNK_MAX : n; g_nchunk_fixed = 1; }
       LOG("[vk] chunks in flight: up to %d%s", g_nchunk, g_nchunk_fixed ? " (DM_VK_CHUNKS, fixed)" : ", more while the replay waits for a free one (up to 16)"); }
     if (g_vk.props.limits.timestampComputeAndGraphics) { VkQueryPoolCreateInfo qc = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * (uint32_t)NCHUNK_MAX};
@@ -843,7 +845,7 @@ static int g_sp_on = -1; static uint64_t g_sp_slices, g_sp_big, g_sp_full; stati
 static int g_sp_reuse;
 static unsigned g_sp_grace; // under g_sp_mu
 static int g_sp_reserve_on, g_sp_wide_on;
-static struct { uint64_t arrays, parts, reused, bytes, regions, saved; } g_wide_uploads;
+static struct { uint64_t arrays, parts, reused, bytes, regions, saved, surfaces, surface_reused; } g_wide_uploads;
 static _Atomic int g_sp_pressure;
 static _Atomic uint64_t g_sp_avail; // MiB from the latest replay memory poll
 static int g_sp_warm_on, g_sp_burst_on, g_sp_borrow_on;
@@ -930,14 +932,17 @@ static unsigned sp_warm_idle(void) { // g_sp_mu held
 }
 // A nonzero array size requests an idle prefix block only. Never grow
 // the pool to partition a large array, even on a warmed device.
-static stg_t *sp_block(sp_trace *trace, size_t array_size) {
+static stg_t *sp_block(sp_trace *trace, size_t array_size, int surface) {
     stg_t b; int got = 0, make = 0;
     uint64_t t0 = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&g_sp_mu);
     unsigned keep = array_size ? sp_warm_idle() : 0;
     int borrow = array_size && g_sp_borrow_on &&
         sp_array_borrow(g_sp_nfree, keep, array_size, atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure));
-    if (array_size && !borrow && sp_warm_hold_array(g_sp_nfree, keep)) {
+    if (surface && (!g_sp_borrow_on ||
+        !sp_surface_room(g_sp_nfree, atomic_load(&g_sp_avail), atomic_load(&g_sp_pressure)))) {
+        ++g_sp_warm.held;
+    } else if (!surface && array_size && !borrow && sp_warm_hold_array(g_sp_nfree, keep)) {
         ++g_sp_warm.held;
     } else if (g_sp_nfree) {
         if (borrow) ++g_sp_warm.array_borrow;
@@ -983,7 +988,7 @@ static stg_sl stg_take_traced(VkDeviceSize n, int texel, sp_trace *trace) {
         else {
             uint64_t o = 0;
             int slot = sp_pick_tail(C->sb, C->nsb, n, stg_align(texel), g_sp_reuse, &o);
-            stg_t *k = slot >= 0 ? &C->sb[slot] : sp_block(trace, 0);
+            stg_t *k = slot >= 0 ? &C->sb[slot] : sp_block(trace, 0, 0);
             if (trace && slot >= 0 && slot + 1 < C->nsb) trace->path = SP_TAIL;
             if (k) { k->used = o + n; g_sp_slices++; s.b = k->b; s.off = o; s.p = k->p + o; s.st = SP_ST + (int)(k - C->sb); return s; }
             g_sp_full++;
@@ -1126,6 +1131,7 @@ static void gpu_slow(chunk *c, VkResult fr, uint64_t ns, int cut) {
         k += run; }
 }
 static void rb_record(chunk *c), rb_invalidate(chunk *c);   // gfx_vk_readback.inc
+#include "source_wait.h"
 static void wbf_build(chunk *c), wbf_union(void);   // (below, beside chunk_hits)
 // Submit the current chunk (an empty one too: its fence then follows the earlier ones); nvn_fence: the NVN fence it completes. → its sequence number, 0 if none
 static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   // (not inlined: its return address names the cut in the timeline)
@@ -1144,7 +1150,16 @@ static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   /
     C->nvn_fence = nvn_fence;
     chunk *c = C; C = NULL;
     wbf_build(c);   // its lists are complete: before it is in g_fifo, where the lookups find it
-    c->wf_posts = c->npost != 0 || c->gm_st || c->ip_wr || c->nipw;
+    c->wf_posts = c->gm_st || c->ip_wr || c->nipw;
+    if (g_source_wait && !c->wf_posts && c->npost) {
+        c->wf_posts = 2;
+        wbf_reset(&c->post_filter, 0);
+        for (int i = 0; i < c->npost; ++i) {
+            const post_op *o = &c->post[i];
+            uintptr_t dst = o->kind == 1 ? (uintptr_t)o->val : (uintptr_t)o->addr;
+            if (!source_post_add(&c->post_filter, o->kind, dst)) { c->wf_posts = 1; break; }
+        }
+    }
     c->sub_r = VK_SUCCESS; c->rq_ticket = 0;
     if (deferred) { c->rq_back = (uint32_t)(atomic_load(&g_rq_w) - atomic_load(&g_rq_r)); c->rq_slept = atomic_load(&g_rq_csleep);   // (the timeline)
                     c->rq_ticket = rec_submit(rec ? c->cb : VK_NULL_HANDLE, c->fence, &c->sub_r, c->t_sub); }   // the recorder submits it and keeps what the queue said in sub_r (rq_make R_SUBMIT)
@@ -1263,7 +1278,6 @@ static int chunk_hits(const chunk *c, uintptr_t lo, uintptr_t hi, int write) {  
     for (int i = 0; i < c->ncop; i++) { const cop_t *o = &c->cop[i]; if ((o->dst < hi && lo < o->dst + o->n) || (write && !o->fill && o->src < hi && lo < o->src + o->n)) return 1; }
     return 0;
 }
-#include "source_wait.h"
 // where a small fill of [lo, hi) can go on the GPU, ordered after the writes still pending over it (gfx_vk_gmem_inplace.inc gm_fill_gpu): 0 nowhere (nothing pending, or a write
 // it cannot follow), 1 in the current chunk's newest write over it when that is a plain arena copy holding the whole range and no chunk in flight writes the range (*b / *o:
 // where in the arena; the fill lands with its write-back, against the snapshot guest memory still holds), 2 in place in guest memory when every pending write over it lands in
@@ -1315,12 +1329,25 @@ static void view_log(const char *what, const rd_rng *r, int n, chunk *c, int wri
         break; }
     LOG("[vk] a read waited for %s: site %s, shader %s, %d ranges;%s", what, g_view_site, g_view_key, n, b);
 }
-// Standalone source reads and small CPU copies can proceed as soon as
-// their own dependencies land. Keep the coarse path for an open chunk
-// with side effects, diagnostic checks and incomplete access summaries.
+// The recording thread owns the open chunk. Ordinary copies and write-backs
+// are enumerable here. Never skip an unknown store, post, mesh or direct
+// write. Count both ends of queued copies to cover CPU writes as well.
+static int source_open_clear(const rd_rng *r, int n) {
+    if (g_mg_pend || n < 1 || n > 2) return 0;
+    if (!C) return 1;
+    if (C->gm_st || C->npost || C->ip_wr || C->nipw) return 0;
+    if (C->nwb || C->ncop)
+        for (int i = 0; i < n; ++i)
+            if (!r[i].lo || r[i].hi <= r[i].lo || chunk_hits(C, r[i].lo, r[i].hi, 1)) return 0;
+    return 1;
+}
+
+// Standalone reads or copies can proceed when their own dependencies land.
+// Site 4 queues the copy on completion, in order behind earlier copies.
 static void source_view(const rd_rng *r, int n, int site) {
-    if (g_source_wait && up_range_on() && wbf_on() && !wbf_check() && !g_mg_pend &&
-        !(C && (C->nwb || C->gm_st || C->ncop || C->npost || C->ip_wr || C->nipw))) {
+    if (g_source_wait) ++g_source_checks;
+    if (g_source_wait && up_range_on() && wbf_on() && !wbf_check() &&
+        !(site == 4 && atomic_load(&g_inflight_cop)) && source_open_clear(r, n)) {
         if (!atomic_load(&g_inflight_wb) && !atomic_load(&g_inflight_cop)) return;
         pthread_mutex_lock(&g_cmu);
         int end = source_wait_prefix(g_fifo, g_fifo_n, r, n);
@@ -1333,8 +1360,9 @@ static void source_view(const rd_rng *r, int n, int site) {
             return;
         }
     }
+    if (g_source_wait) ++g_source_fallback;
     g_vs = site;
-    cpu_view();
+    if (site == 4) wb_view(); else cpu_view();
 }
 static void ranges_view_access(const rd_rng *r, int n, int write, int standalone) {
     int cur_hit = 0, fly_hit = 0;
@@ -2506,10 +2534,12 @@ static void upload_stat(void) {
         (unsigned long long)g_sp_uploads.count[SP_PRIVATE], g_sp_uploads.chunk_ns / 1e6,
         g_sp_uploads.pool_ns / 1e6, g_sp_uploads.alloc_ns / 1e6);
     memset(&g_sp_uploads, 0, sizeof g_sp_uploads);
-    LOG("[perf] upload_groups arrays=%llu parts=%llu reused_kib=%llu total_kib=%llu regions=%llu saved=%llu",
+    LOG("[perf] upload_groups arrays=%llu parts=%llu reused_kib=%llu total_kib=%llu regions=%llu saved=%llu "
+        "surface_jobs=%llu surface_reused_kib=%llu",
         (unsigned long long)g_wide_uploads.arrays, (unsigned long long)g_wide_uploads.parts,
         (unsigned long long)(g_wide_uploads.reused >> 10), (unsigned long long)(g_wide_uploads.bytes >> 10),
-        (unsigned long long)g_wide_uploads.regions, (unsigned long long)g_wide_uploads.saved);
+        (unsigned long long)g_wide_uploads.regions, (unsigned long long)g_wide_uploads.saved,
+        (unsigned long long)g_wide_uploads.surfaces, (unsigned long long)(g_wide_uploads.surface_reused >> 10));
     memset(&g_wide_uploads, 0, sizeof g_wide_uploads);
     pthread_mutex_lock(&g_sp_mu);
     sp_reserve sr = g_sp_reserve;
@@ -2761,8 +2791,8 @@ static void tex_willneed(const tex_t *t) {
                               (!feedback || strcmp(feedback, "0")), memory_order_relaxed);
         atomic_store_explicit(&g_medium_enabled, medium_on, memory_order_relaxed);
         const char *pages = getenv("DM_VK_TEX_PAGES");
-        const char *base = getenv("DM_13_BASELINE"), *fine = getenv("DM_VK_TEX_FINE");
-        int policy = (base && *base == '1') || (fine && *fine == '0') ? UP_PAGES_LEGACY : UP_PAGES_FINE;
+        const char *fine = getenv("DM_VK_TEX_FINE");
+        int policy = (fine && *fine == '0') ? UP_PAGES_LEGACY : UP_PAGES_FINE;
         atomic_store_explicit(&g_pages_enabled, g_small_enabled && (!pages || strcmp(pages, "0")) ? policy : 0,
                               memory_order_relaxed);
         atomic_store_explicit(&g_reload_enabled, !reload || strcmp(reload, "0"), memory_order_relaxed);
@@ -2824,8 +2854,32 @@ static void up_view_(const vtex *v, const tex_t *t) {
     uintptr_t lo = (uintptr_t)t->mem, hi = lo + n; uint64_t seq = 0;
     g_view_site = "a texture upload";   // (gfx_vk_gmem.inc gml_may names the reads it lets through by it)
     if (C && chunk_hits(C, lo, hi, 0)) { g_view_site = "other"; g_vsite[2][0]++; submit_wait(); return; }
-    if ((atomic_load(&g_inflight_wb) || atomic_load(&g_inflight_cop)) && !wbf_fly_clear(lo, hi)) {
-        pthread_mutex_lock(&g_cmu); for (int f = 0; f < g_fifo_n; f++) if (chunk_hits(g_fifo[f], lo, hi, 0)) seq = g_fifo[f]->seq; pthread_mutex_unlock(&g_cmu); }
+    if (atomic_load(&g_inflight_wb) || atomic_load(&g_inflight_cop)) {
+        // Texture views already enumerate exact dependencies. Search newest
+        // first, leaving older chunks untouched after the last overlap. Wide
+        // reads can also skip a chunk via the bounded multi-band filter.
+        int scoped = g_source_wait && wbf_on() && !wbf_check() && lo && hi > lo;
+        if (scoped) ++g_upload_checks;
+        if (!wbf_fly_clear(lo, hi)) {
+            pthread_mutex_lock(&g_cmu);
+            if (scoped) {
+                for (int f = g_fifo_n - 1; f >= 0; --f) {
+                    const chunk *c = g_fifo[f];
+                    if (!c->wf_posts && ((hi - 1) >> WBF_SH) - (lo >> WBF_SH) >= WBF_SPAN &&
+                        !source_may(&c->wf, lo, hi)) continue;
+                    if (!chunk_hits(c, lo, hi, 0)) continue;
+                    seq = c->seq;
+                    if (f + 1 < g_fifo_n) ++g_upload_prefix;
+                    break;
+                }
+            } else {
+                for (int f = 0; f < g_fifo_n; f++)
+                    if (chunk_hits(g_fifo[f], lo, hi, 0)) seq = g_fifo[f]->seq;
+            }
+            pthread_mutex_unlock(&g_cmu);
+        }
+        if (scoped && !seq) ++g_upload_clear;
+    }
     g_view_site = "other";
     if (seq) { g_vsite[2][1]++; seq_wait(seq); return; }
     g_up_free++;
@@ -2842,10 +2896,13 @@ typedef struct {
 } up_wide;
 static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total,
                          int bpb, int bw, int bh, up_timing *times) {
+    int surface = up_surface_shape(&t->d, v->layers, total);
+    if (surface && (!up_bulk_enabled() || atomic_load_explicit(&g_sp_pressure, memory_order_relaxed))) return 0;
     if (!g_sp_wide_on || !upload_batch_on() || !upload_array_on() || !upload_chain_on() ||
         v->conv || v->rbx || v->sparse || is_linear(t) || v->type != VK_IMAGE_TYPE_2D ||
         v->aspect != VK_IMAGE_ASPECT_COLOR_BIT || v->w != t->d.width || v->h != t->d.height ||
-        v->levels != t->d.levels || v->layers < 64 || bpb < 4 || bpb % 4 || bw <= 0 || bh <= 0 ||
+        v->levels != t->d.levels || (!surface && v->layers < 64) ||
+        (!(surface && bpb == 2) && (bpb < 4 || bpb % 4)) || bw <= 0 || bh <= 0 ||
         !up_plan_array(&t->d, v->layers, t->L.size, total, 1, 1, &times->strips, &w->plan))
         return 0;
     // A packed Vulkan layer must have exactly the same size as the
@@ -2863,7 +2920,7 @@ static int up_wide_stage(up_wide *w, const vtex *v, const tex_t *t, size_t total
     uint32_t first = 0;
     if (!atomic_load_explicit(&g_sp_pressure, memory_order_relaxed)) {
         while (w->count + 1 < UP_GROUP_MAX && total - w->reused > SP_BLOCK) {
-            stg_t *k = sp_block(&times->stage, total);
+            stg_t *k = sp_block(&times->stage, total, surface);
             if (!k) break;
             unsigned n = (unsigned)(SP_BLOCK / per);
             k->used = n * per;
@@ -2907,6 +2964,10 @@ static int up_wide_copy(up_wide *w, const vtex *v, const uint8_t *src, size_t to
     }
     times->record += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
     ++g_wide_uploads.arrays;
+    if (w->plan.levels == 1) {
+        ++g_wide_uploads.surfaces;
+        g_wide_uploads.surface_reused += w->reused;
+    }
     g_wide_uploads.parts += w->count;
     g_wide_uploads.reused += w->reused;
     g_wide_uploads.bytes += total;
@@ -2939,7 +3000,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     }
     uint64_t stage_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     up_wide wide;
-    int grouped = total > SP_MAXREQ && v->layers >= 64
+    int grouped = total > SP_MAXREQ && v->layers >= 8
         ? up_wide_stage(&wide, v, t, total, bpb, bw, bh, times) : 0;
     if (grouped < 0) { free(sp); return 0; }
     stg_sl s = grouped ? wide.slice[wide.count-1] : stg_take_traced(total, v->conv ? v->px : bpb, &times->stage);
@@ -4005,7 +4066,10 @@ void mtl_exec_rest(const uint64_t *handles, int n) { (void)handles; (void)n; }
 enum { COP_MIN = 1 << 20 };
 static int cop_add(uint64_t src, uint64_t dst, uint64_t n, uint32_t value, int fill) {
     if (n < COP_MIN || !cur()) return 0;
-    g_vs = 4; wb_view();   // the GPU's earlier writes land first; queued copies stay queued (done in order)
+    if (g_source_wait && dst && n <= UINTPTR_MAX - dst && (fill || (src && n <= UINTPTR_MAX - src))) {
+        rd_rng ranges[2] = {{dst, dst + n}, {src, src + n}};
+        source_view(ranges, fill ? 1 : 2, 4);
+    } else { g_vs = 4; wb_view(); }
     if (!cur()) return 0;
     if (C->ncop == C->capcop) { C->capcop = C->capcop ? 2 * C->capcop : 8; C->cop = realloc(C->cop, C->capcop * sizeof *C->cop); }
     C->cop[C->ncop++] = (cop_t){src, dst, n, value, fill};
@@ -4522,14 +4586,18 @@ static void draw_window(uint64_t present) {
     uint64_t ns = atomic_load(&g_pso_ns) + atomic_load(&g_cpso_ns);
     LOG("[perf] draw_window present=%llu frames=%llu draws_avg=%.1f draws_peak=%llu passes_avg=%.1f "
         "registry_locks_avoided=%llu vertex_layout_reused=%llu dynamic_reused=%llu pending_waits=%llu pipeline_count=%llu pipeline_total_ms=%.2f "
-        "source_wait=%d source_disjoint=%llu source_prefix=%llu submit_quiet=%llu",
+        "source_wait=%d source_disjoint=%llu source_prefix=%llu submit_quiet=%llu "
+        "source_checks=%llu source_fallback=%llu upload_checks=%llu upload_clear=%llu upload_prefix=%llu",
         (unsigned long long)present, (unsigned long long)(present - start),
         (double)(g_draws - draws0) / (present - start), (unsigned long long)peak,
         (double)(g_passes - passes0) / (present - start),
         (unsigned long long)(g_layout_skips - skips0), (unsigned long long)(g_vin_reused - vin0), (unsigned long long)(g_dyn_reused - dyn0),
         (unsigned long long)(waits - waits0), (unsigned long long)(builds - builds0), (double)(ns - ns0) / 1e6,
-        g_source_wait, (unsigned long long)g_source_disjoint, (unsigned long long)g_source_prefix, (unsigned long long)g_source_quiet);
+        g_source_wait, (unsigned long long)g_source_disjoint, (unsigned long long)g_source_prefix, (unsigned long long)g_source_quiet,
+        (unsigned long long)g_source_checks, (unsigned long long)g_source_fallback,
+        (unsigned long long)g_upload_checks, (unsigned long long)g_upload_clear, (unsigned long long)g_upload_prefix);
     g_source_disjoint = g_source_prefix = g_source_quiet = 0;
+    g_source_checks = g_source_fallback = g_upload_checks = g_upload_clear = g_upload_prefix = 0;
     LOG("[perf] draw_batch enabled=%d stencil_saved=%llu pair_dynamic=%llu pair_reused=%llu",
         draw_batch_on(), (unsigned long long)g_stencil_saved, (unsigned long long)g_pair_dynamic,
         (unsigned long long)g_pair_reused);

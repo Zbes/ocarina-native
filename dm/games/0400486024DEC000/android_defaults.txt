@@ -68,9 +68,8 @@ DM_FPS_CAP=30
 # the governor sized the clock to a busy share the replay never shows (the Portal's GPU at 832-900 MHz, 77-88 % busy; held, 34.8 ms of GPU time a frame instead of
 # 37.5, 2026-11-29). Off for a new player's defaults with the 30 fps cap above (2026-12-16); the setting says what it costs
 DM_VK_GPU_FLOOR=0
-# DM_FAST_CORES=1: Fast CPU cores for rendering starts on: the replay and the recorder threads on the phone's fastest cores (plat_android.c), where its CPUs are not all
-# as fast (Launcher.fastCores). About 4.6 % more frames for about 19 % more power on the Odin 3 (2026-12-03; Lake Hylia 28.5 -> 29.8 fps), so off by default until it
-# went on for a new player's defaults (2026-12-16)
+# Fast CPU cores for both render threads and, at 30 FPS only, one adaptive worker.
+# The in-game switch and the launcher share this value on devices with distinct core speeds.
 DM_FAST_CORES=1
 # DM_SHADOW_TIER=1: the sun's shadow maps in handheld mode at console mode's 1600 px a side instead of the game's own 1000 (patches.py shadow_tier, loader.c; the launcher's
 # Shadow quality, Medium). The handheld maps left shadows jagged and shimmering, far away most of all (2026-12-08). On the second Odin 3 (Adreno 830, a warm pipeline

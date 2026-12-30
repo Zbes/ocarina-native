@@ -142,3 +142,10 @@ static inline int sp_array_borrow(unsigned idle, unsigned keep, uint64_t total,
     return !pressure && avail >= SP_BURST_MIN_MIB && total >= (32u << 20) &&
            keep > SP_WARM_EXTRA && idle > 3 && sp_warm_hold_array(idle, keep);
 }
+
+// A single-level surface can use two of the idle, already mapped blocks.
+// Leave at least three for small uploads. If the pool is busy, keep all
+// layers in one private buffer and still share the CPU copy work.
+static inline int sp_surface_room(unsigned idle, uint64_t avail, int pressure) {
+    return !pressure && avail >= SP_BURST_MIN_MIB && idle >= 5;
+}

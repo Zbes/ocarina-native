@@ -43,7 +43,7 @@ enum { ST_START, ST_SELFTEST, ST_PASS, ST_FAIL, ST_GAME, ST_ENDED, ST_CRASHED, S
 static int g_demo_frames;   // frames the NVN picture check presented (nvn_demo.c)
 static _Atomic int g_state = ST_START;
 static _Atomic int g_bg, g_side;
-static _Atomic unsigned compare_changed, compare_menu;
+static _Atomic unsigned menu_changes;
 static _Atomic uint64_t g_frames;
 static char g_ext[512], g_int[512], g_game[600], g_last[160];   // g_game: <external files>/games/<title ID>
 const char *dm_android_ext_dir(void) { return g_ext; }   // sprof.c
@@ -1418,34 +1418,6 @@ static struct present_stats {
     uint64_t frame_base, sample_at;
 } ps;
 
-// Compare game presents, never the interpolated output count. No timestamp
-// query, driver call or allocation per frame. Launch settings are immutable
-// until panel_write. Don't emit a path, driver filename or arbitrary env text.
-static struct {
-    unsigned config, baseline;
-    int rows, cap;
-} compare_profile;
-static void compare_start(void) {
-    const char *baseline=getenv("DM_13_BASELINE"), *rows=getenv("DM_RENDER_ROWS"), *cap=getenv("DM_FPS_CAP");
-    compare_profile.baseline=baseline && !strcmp(baseline,"1");
-    compare_profile.rows=rows ? atoi(rows) : 0;
-    compare_profile.cap=cap ? atoi(cap) : 0;
-    static const char *const keys[] = {
-        "DM_RENDER_ROWS", "DM_RENDER_SCALE", "DM_OPMODE", "DM_OUTPUT_HEIGHT", "DM_FPS_UNLOCK", "DM_FPS_CAP",
-        "DM_VK_FG", "DM_VK_FG_ADAPTIVE", "DM_VK_UPSCALER", "DM_VK_UPSCALER_SGSR_SHARP",
-        "DM_ANTIALIAS", "DM_SHADOW_TIER", "DM_VK_NPU", "DM_VK_GPU_FLOOR", "DM_FAST_CORES", "DM_HUD",
-        "DM_WORKER_CORES", "DM_GUEST_CPUS", "DM_VK_SOURCE_WAIT"
-    };
-    unsigned config=5381u;
-    for (unsigned i=0; i<sizeof keys/sizeof *keys; ++i) {
-        const unsigned char *v=(const unsigned char *)getenv(keys[i]);
-        if (v) while (*v) config=config*33u+*v++;
-        config=config*33u+255u;
-    }
-    compare_profile.config=config;
-    LOG("[perf] compare_start mode=%s rows=%d cap=%d",compare_profile.baseline?"base":"new",compare_profile.rows,compare_profile.cap);
-}
-
 static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_start, uint64_t acquired, uint64_t submit_start,
                            uint64_t queued, uint64_t presented, uint64_t end, int direct) {
     if (!ps.start) {
@@ -1533,15 +1505,11 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
     }
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
     uint64_t frames=atomic_load_explicit(&g_frames,memory_order_relaxed);
-    unsigned menus=atomic_load(&compare_menu);
+    unsigned menus=atomic_load(&menu_changes);
     if (!ps.exclude && ps.sample_at && menus==ps.menus && !atomic_load(&g_side) && !atomic_load(&g_bg) &&
-            !atomic_load(&compare_changed) && frames>=ps.frame_base && queued>ps.sample_at) {
-        uint64_t period=atomic_load_explicit(&g_vs_r,memory_order_relaxed);
-        unsigned refresh=period ? (unsigned)((1000000000ull+period/2)/period) : 0;
-        LOG("[perf] compare mode=%s rows=%d cap=%d fg=%u hz=%u driver=%s config=%08x "
-            "ms=%.3f frames=%llu intervals=%u over37=%u over50=%u peak_ms=%.3f",
-            compare_profile.baseline?"base":"new",compare_profile.rows,compare_profile.cap,
-            atomic_load(&g_fg_active)&1u,refresh,vk_driver_name()?"custom":"system",compare_profile.config,
+            frames>=ps.frame_base && queued>ps.sample_at) {
+        // Keep source-frame timing after a live setting change. Omit the window containing the menu.
+        LOG("[perf] game_window ms=%.3f frames=%llu intervals=%u over37=%u over50=%u peak_ms=%.3f",
             (queued-ps.sample_at)*1e-6,(unsigned long long)(frames-ps.frame_base),ps.count,ps.late,ps.slow,ps.gap*1e-6);
     }
     ps = (struct present_stats){.start=end, .last=queued, .sample_at=queued, .frame_base=frames, .menus=menus};
@@ -1862,7 +1830,7 @@ static void hold_sync(void) {
 static void JNICALL n_side(JNIEnv *e, jclass c, jboolean on) {   // the in-game menu opened or closed (GameMenu.java show, closed): the game takes no input while it is open
     (void)e; (void)c;
     if (!on) { pthread_mutex_lock(&g_in_mu); g_swallow = g_touch_btn | g_pad_now; pthread_mutex_unlock(&g_in_mu); }   // what is still held as it closes stays from the game until let go
-    atomic_fetch_add(&compare_menu, 1);
+    atomic_fetch_add(&menu_changes, 1);
     atomic_store(&g_side, on ? 1 : 0); publish();
     LOG("in-game menu %s", on ? "open: the game goes on drawing and takes no input" : "closed");
 }
@@ -1876,7 +1844,7 @@ static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 
 static const char *const k_hud[] = {"0", "fps", "1", "wide"};   // DM_HUD's values in that order
 static int g_hud_see = -1;   // the menu's overlay transparency (n_live LV_HUD_SEE: its background, 0 solid to 100 none; Hud.java draws it), for panel.txt; -1 not chosen there
 static void panel_write(void) {   // every choice the menu has here, as it stands (the launcher takes the keys it has rows for)
-    atomic_store(&compare_changed, 1); // do not compare changed live settings to the launch profile
+
     int vk_upscaler(int set), vk_antialias(int set), dm_fps_fixed(void); int u = vk_upscaler(-1), a = vk_antialias(-1), v;
     char p[700]; snprintf(p, sizeof p, "%s/panel.txt", g_game); FILE *f = fopen(p, "w");
     if (!f) { LOG("[RED] in-game menu: %s not written: the next start goes back to the launcher's choices", p); return; }
@@ -2180,7 +2148,6 @@ void android_main(struct android_app *app) {
     LOG("Ocarina Android: %s (%s), files %s, internal %s", DM_GAME_NAME, DM_GAME_ID, g_game, g_int);   // a log's first line
     // panel.txt: what the in-game menu last chose (n_upscaler), which the launcher's settings screen takes into its own and removes (Launcher.java mergePanel)
     env_file(g_ext, "env.txt", 1); env_file(g_game, "panel.txt", 0); env_file(g_game, "launcher.txt", 0); env_profile(); env_file(g_game, "defaults.txt", 0);
-    compare_start();
     const char *initial_fg=getenv("DM_VK_FG");
     unsigned enabled=initial_fg && !strcmp(initial_fg,"1");
     atomic_store(&g_fg_request,enabled);

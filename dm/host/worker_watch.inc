@@ -4,6 +4,7 @@
 #include "game_clock.h"
 #include "worker_policy.h"
 
+extern int dm_worker_cores_on(void);
 extern uint64_t dm_worker_extra_cpus(void);
 extern uint64_t dm_worker_affinity(int32_t tid);
 extern int dm_worker_set_cpus(int32_t tid, uint64_t mask);
@@ -21,14 +22,13 @@ static pthread_mutex_t gw_lock = PTHREAD_MUTEX_INITIALIZER;
 static gw_slot *gw_list, *gw_active;
 static uint64_t gw_extra, gw_frame, gw_wall;
 static gw_policy gw_choice;
-static int gw_enabled, gw_requested, gw_paused, gw_refused;
+static int gw_enabled, gw_paused, gw_refused;
 
 static void gw_init(int clock_enabled) {
-    const char *e = getenv("DM_WORKER_CORES");
-    const char *base = getenv("DM_13_BASELINE");
     gw_enabled = clock_enabled;
-    gw_requested = e && !strcmp(e, "1") && !(base && !strcmp(base, "1"));
-    gw_extra = gw_requested && gw_enabled ? dm_worker_extra_cpus() : 0;
+    // Cache topology even when the switch starts off: the side menu
+    // can enable it during play. Only the live switch can grant access.
+    gw_extra = gw_enabled ? dm_worker_extra_cpus() : 0;
 }
 
 static void gw_register(uint64_t id) {
@@ -66,7 +66,7 @@ static void gw_unregister(void) {
 
 void dm_guest_workers_pause(int on) {
     pthread_mutex_lock(&gw_lock);
-    if (on >= 0) gw_paused = on;  // -1 resets on a cap change without resuming
+    if (on >= 0) gw_paused = on;  // -1 resets on cap or CPU changes without resuming
     gw_frame = gw_wall = 0;
     gw_choice = (gw_policy){0};
     gw_restore();
@@ -92,10 +92,12 @@ static void gw_apply(gw_slot *w) {
 void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double gpu_ms) {
     if (!gw_enabled) return;
     // Thermal probes can call binder. Do not hold any registry lock.
-    int thermal = gw_extra ? dm_thermal_now() : -1;
-    float heat = gw_extra ? dm_thermal_headroom() : -1;
+    int probe = gw_extra && dm_worker_cores_on() && cap == 30;
+    int thermal = probe ? dm_thermal_now() : -1;
+    float heat = probe ? dm_thermal_headroom() : -1;
     if (pthread_mutex_trylock(&gw_lock)) return;
     if (gw_paused) { pthread_mutex_unlock(&gw_lock); return; }
+    int requested = dm_worker_cores_on();
     uint64_t now = gc_time_ns(CLOCK_MONOTONIC);
     uint64_t frames = gw_frame && frame > gw_frame ? frame - gw_frame : 0;
     uint64_t wall = gw_wall && now > gw_wall ? now - gw_wall : 0;
@@ -106,27 +108,37 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     if (!wall || wall > UINT64_C(12000000000)) frames = 0;
     const gc_sender *top = &s->senders[s->top];
     gw_cost first = {.id = top->tid, .wake_ns = top->ns, .wakes = top->n};
-    gw_cost other = {0}, busy = {0};
-    gw_slot *sender = NULL;
-    unsigned count = 0;
+    gw_cost other = {0}, busy = {0}, candidate = {0};
+    gw_slot *sender = NULL, *selected = NULL;
+    unsigned count = 0, selected_late = 0;
     for (gw_slot *w = gw_list; w; w = w->next) {
         uint64_t cpu = gc_time_ns(w->clock);
         uint64_t ns = gw_delta(w->previous, cpu, frames, wall);
         w->previous = cpu;
         if (ns) ++count;
         if (ns > busy.cpu_ns) busy = (gw_cost){.id = w->id, .cpu_ns = ns};
-        if (w->id == first.id) { sender = w; first.cpu_ns = ns; continue; }
+        if (w->id == first.id) { sender = w; first.cpu_ns = ns; }
         for (unsigned j = 0; j < GC_SENDERS && s->senders[j].tid; ++j) {
             const gc_sender *v = &s->senders[j];
-            if (v->tid == w->id && v->ns > other.wake_ns)
-                other = (gw_cost){w->id, ns, v->ns, v->n};
+            if (v->tid != w->id) continue;
+            gw_cost cost = {w->id, ns, v->ns, v->n};
+            if (w->id != first.id && v->ns > other.wake_ns) other = cost;
+            // A relay with long elapsed waits can hide the actual worker.
+            // Rank only recurrent senders doing measurable CPU work.
+            if (requested && gw_recurrent(s->slow_frames[j], s->slow) &&
+                    gw_eligible(cost, GW_FRAMES) && gw_prefer(cost, candidate, gw_choice.last)) {
+                candidate = cost;
+                selected = w;
+                selected_late = s->slow_frames[j];
+            }
+            break;
         }
     }
     uint64_t before = sender ? dm_worker_affinity(sender->tid) : 0;
     unsigned late = s->slow_frames[s->top];
-    uint64_t chosen = gw_pick(&gw_choice, first, gw_extra && !gw_refused && !s->wake_lost && late >= 3,
+    uint64_t chosen = gw_pick(&gw_choice, candidate, requested && gw_extra && !gw_refused && !s->wake_lost,
                               cap, s->n, s->slow, thermal, heat, gpu_ms);
-    gw_apply(chosen ? sender : NULL);
+    gw_apply(chosen ? selected : NULL);
     uint64_t active = gw_active ? gw_active->id : 0;
     uint64_t after = sender ? dm_worker_affinity(sender->tid) : 0;
     int refused = gw_refused;
@@ -136,10 +148,12 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     LOG("[perf] game_workers frame=%llu cap=%d measured=%u span=%llu busy_tid=%llu busy_cpu_ms=%.3f "
         "wake_tid=%llu wake_cpu_ms=%.3f other_tid=%llu other_cpu_ms=%.3f other_wait_ms=%.3f "
         "mask_before=%llx mask_after=%llx requested=%d extra=%llx active_tid=%llu refused=%d "
-        "thermal=%d forecast=%.2f gpu_ms=%.2f cooldown=%u wake_slow_frames=%u",
+        "thermal=%d forecast=%.2f gpu_ms=%.2f cooldown=%u wake_slow_frames=%u "
+        "candidate_tid=%llu candidate_cpu_ms=%.3f candidate_late=%u",
         (unsigned long long)frame, cap, count, (unsigned long long)frames,
         (unsigned long long)busy.id, busy.cpu_ns*ms, (unsigned long long)first.id, first.cpu_ns*ms,
         (unsigned long long)other.id, other.cpu_ns*ms, other.wake_ns*ms,
-        (unsigned long long)before, (unsigned long long)after, gw_requested, (unsigned long long)gw_extra,
-        (unsigned long long)active, refused, thermal, (double)heat, gpu_ms, cooldown, late);
+        (unsigned long long)before, (unsigned long long)after, requested, (unsigned long long)gw_extra,
+        (unsigned long long)active, refused, thermal, (double)heat, gpu_ms, cooldown, late,
+        (unsigned long long)candidate.id, candidate.cpu_ns*ms, selected_late);
 }

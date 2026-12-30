@@ -18,10 +18,27 @@ static inline uint64_t gw_delta(uint64_t previous, uint64_t now, uint64_t frames
 }
 
 static inline int gw_eligible(gw_cost c, unsigned frames) {
-    // One ms of excess wake time and 6 ms CPU per frame. Ignore a one-off
-    // upload or loading screen even if it dominates the wake ranking.
+    // Count CPU time separately from the excess wait charged to a sender.
+    // A recurrent 2-4 ms worker can delay the main thread even when no
+    // individual worker spends 6 ms per frame on the CPU.
     return frames && c.id && c.wakes >= 12 && c.wake_ns >= UINT64_C(1000000)*frames &&
-        c.cpu_ns >= UINT64_C(6000000)*frames;
+        c.cpu_ns >= UINT64_C(2000000)*frames;
+}
+
+static inline int gw_recurrent(unsigned late, unsigned slow) {
+    // Count a sender at most once per late frame. A high wake count
+    // during loading or unrelated late frames must not trigger a trial.
+    return late >= 3 && late * 4 >= slow;
+}
+
+static inline int gw_prefer(gw_cost c, gw_cost best, uint64_t last) {
+    // When two workers alternate as the top sender, keep measuring the
+    // previous one while its attributed delay stays within 20% of the max.
+    // Compare without multiplying the (potentially large) raw nanoseconds.
+    if (!best.id) return 1;
+    if (c.id == last) return c.wake_ns >= best.wake_ns - best.wake_ns / 5;
+    if (best.id == last) return best.wake_ns < c.wake_ns - c.wake_ns / 5;
+    return c.wake_ns > best.wake_ns || (c.wake_ns == best.wake_ns && c.id < best.id);
 }
 
 static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
@@ -34,7 +51,7 @@ static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
     int cool = (thermal == 0 && heat == -1.f) ||
                (thermal >= 0 && thermal <= 1 && heat >= 0.f && heat < 0.85f);
     if (!allowed || cap != 30 || good < GW_FRAMES-3 || slow < 6 || !cool ||
-            !(gpu_ms > 0 && gpu_ms < 31.5) || !gw_eligible(c, GW_FRAMES)) {
+            !(gpu_ms > 0 && gpu_ms < 30.0) || !gw_eligible(c, GW_FRAMES)) {
         *p = (gw_policy){0};
         return 0;
     }
@@ -44,11 +61,11 @@ static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
     }
     if (p->streak == 1) { p->reference += slow; p->streak = 2; }
     else {
-        // Compare pairs of windows. Stop spending power if the frequency
-        // of slow frames hasn't fallen, and leave six windows to cool.
+        // Compare pairs of windows. Require at least 10% fewer late frames
+        // to keep the extra CPUs, or leave six windows to cool.
         p->trial += slow;
         if (++p->streak == 4) {
-            if (p->trial >= p->reference) {
+            if (p->trial * 10 > p->reference * 9) {
                 *p = (gw_policy){.cooldown = 6};
                 return 0;
             }

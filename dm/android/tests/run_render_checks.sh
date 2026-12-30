@@ -40,7 +40,7 @@ fi
 overlap=(-std=gnu11 -O2 -pthread -Idm/gfx/nvn/include dm/android/tests/t_nvn_overlap.c dm/gfx/nvn/nvn_capture.c)
 cc "${overlap[@]}" -o "$tmp/overlap"
 timeout 30 "$tmp/overlap"
-DM_13_BASELINE=1 timeout 30 "$tmp/overlap"
+DM_NVN_CAPTURE_FAST=0 DM_NVN_EVENT_HANDOFF=0 timeout 30 "$tmp/overlap"
 DM_NVN_EVENT_HANDOFF=0 timeout 30 "$tmp/overlap"
 DM_NVN_EVENT_RETIRE=0 timeout 30 "$tmp/overlap"
 DM_NVN_MULTI_WAIT=0 timeout 30 "$tmp/overlap"
@@ -53,7 +53,7 @@ DM_NVN_EVENT_WAKE=0 timeout 30 "$tmp/overlap"
 if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     aarch64-linux-gnu-gcc -static "${overlap[@]}" -o "$tmp/arm-overlap"
     timeout 60 qemu-aarch64 "$tmp/arm-overlap"
-    DM_13_BASELINE=1 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
+    DM_NVN_CAPTURE_FAST=0 DM_NVN_EVENT_HANDOFF=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
     DM_NVN_EVENT_HANDOFF=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
     DM_NVN_EVENT_RETIRE=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"
     DM_NVN_MULTI_WAIT=0 timeout 60 qemu-aarch64 "$tmp/arm-overlap"

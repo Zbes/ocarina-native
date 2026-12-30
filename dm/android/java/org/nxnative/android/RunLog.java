@@ -37,6 +37,7 @@ final class RunLog {
 
     static String event(String line) {
         if (line.length() > 4096 || !EVENT.matcher(line).find()) return null;
+        if (line.contains("[perf] compare mode=") || line.contains("[perf] compare_start ")) return null;
         if (line.indexOf(" / ") >= 0) {
             if (line.contains("[nvn] timing up to frame "))
                 line = line.replace(" / p95 ", ", p95 ").replace(" / max ", ", max ");
@@ -54,72 +55,12 @@ final class RunLog {
         return HASH.matcher(line).replaceAll("<id>");
     }
 
-    // Only sum complete, disjoint five-second windows, before live changes.
-    // Use game frame counts / elapsed time rather than averaging FPS.
-    private static final class Comparison {
-        static final Pattern SAMPLE = Pattern.compile(
-            "\\[perf\\] compare mode=(new|base) (rows=([0-9]{1,4}) cap=[0-9]{1,3} fg=[01] hz=[0-9]{1,3} driver=(system|custom) config=[a-f0-9]{8})"
-            + " ms=([0-9]{1,8}\\.[0-9]{3}) frames=([0-9]{1,7}) intervals=([0-9]{1,7}) over37=([0-9]{1,7}) over50=([0-9]{1,7}) peak_ms=([0-9]{1,8}\\.[0-9]{3})$");
-        String mode, profile;
-        boolean mixed, fixedSystem;
-        int windows;
-        long frames, intervals, late, slow;
-        double elapsed, peak;
-        void add(String line) {
-            if (!line.contains("[perf] compare mode=")) return;
-            java.util.regex.Matcher m = SAMPLE.matcher(line);
-            if (!m.find()) return;
-            double ms = Double.parseDouble(m.group(5)), max = Double.parseDouble(m.group(10));
-            int n = Integer.parseInt(m.group(6)), count = Integer.parseInt(m.group(7));
-            int l = Integer.parseInt(m.group(8)), b = Integer.parseInt(m.group(9));
-            if (ms < 4500 || count < 1 || n > ms || count > ms || b > l || l > count || max > ms) return;
-            if (windows == 0) {
-                mode = m.group(1);
-                profile = m.group(2);
-                fixedSystem = !"0".equals(m.group(3)) && "system".equals(m.group(4));
-            }
-            if (!mode.equals(m.group(1)) || !profile.equals(m.group(2))) mixed = true;
-            windows++;
-            frames += n;
-            intervals += count;
-            late += l;
-            slow += b;
-            elapsed += ms;
-            peak = Math.max(max, peak);
-        }
-        double fps() { return 1000.0 * frames / elapsed; }
-        double latePct() { return 100.0 * late / intervals; }
-        void summary(Writer out) throws IOException {
-            if (windows == 0) return;
-            if (mixed) { out.write("[compare] mixed profiles, see individual windows\n"); return; }
-            out.write(String.format(java.util.Locale.ROOT,
-                "[compare] mode=%s %s windows=%d seconds=%.2f game_fps=%.2f gap_over37_5_pct=%.2f gap_over50_pct=%.2f peak_ms=%.2f\n",
-                mode, profile, windows, elapsed / 1000, fps(), latePct(), 100.0 * slow / intervals, peak));
-        }
-        void compare(Comparison previous, Writer out) throws IOException {
-            if (windows == 0 || previous.windows == 0 || mode.equals(previous.mode)) return;
-            if (mixed || previous.mixed || !fixedSystem || !profile.equals(previous.profile)
-                    || windows < 6 || previous.windows < 6) {
-                out.write("[compare] no delta: need matching fixed resolution, system driver, settings and 6 windows per mode\n");
-                return;
-            }
-            Comparison b = mode.equals("base") ? this : previous, a = b == this ? previous : this;
-            out.write(String.format(java.util.Locale.ROOT,
-                "[compare] new_minus_base game_fps=%+.2f gap_over37_5_pp=%+.2f gap_over50_pp=%+.2f (sampled, scene and temperature unverified)\n",
-                a.fps() - b.fps(), a.latePct() - b.latePct(),
-                100.0 * a.slow / a.intervals - 100.0 * b.slow / b.intervals));
-        }
-    }
-
     static int write(File dir, Writer out) throws IOException {
         File root = dir.getCanonicalFile();
-        Comparison now = new Comparison(), prev = new Comparison();
-        int n = section(root, "log.txt", out, now) + section(root, "log.prev.txt", out, prev);
-        now.compare(prev, out);
-        return n;
+        return section(root, "log.txt", out) + section(root, "log.prev.txt", out);
     }
 
-    private static int section(File dir, String name, Writer out, Comparison stats) throws IOException {
+    private static int section(File dir, String name, Writer out) throws IOException {
         out.write("\n--- " + name + " ---\n");
         File file = new File(dir, name);
         if (!file.isFile() || !file.getCanonicalFile().equals(file)) {
@@ -130,11 +71,11 @@ final class RunLog {
             long size = input.length();  // Snapshot the length even if gameplay continues.
             int count;
             if (size > HEAD + TAIL) {
-                count = window(input, 0, HEAD, out, stats);
+                count = window(input, 0, HEAD, out);
                 out.write("[... middle of long run omitted ...]\n");
-                count += window(input, size - TAIL, TAIL, out, stats);
+                count += window(input, size - TAIL, TAIL, out);
             } else {
-                count = window(input, 0, (int)size, out, stats);
+                count = window(input, 0, (int)size, out);
             }
             out.write("Selected records: " + count + "\n");
             if (count == 0) {
@@ -142,12 +83,11 @@ final class RunLog {
                         : "No complete matching diagnostics in sampled windows (source bytes: "
                         + size + "). Raw lines omitted.\n");
             }
-            stats.summary(out);
             return count;
         }
     }
 
-    private static int window(RandomAccessFile input, long start, int size, Writer out, Comparison stats) throws IOException {
+    private static int window(RandomAccessFile input, long start, int size, Writer out) throws IOException {
         input.seek(start);
         byte[] buf = new byte[size];
         input.readFully(buf);
@@ -159,7 +99,6 @@ final class RunLog {
             if (complete && end - begin <= 4096) {
                 String record = event(new String(buf, begin, end - begin, StandardCharsets.UTF_8));
                 if (record != null) {
-                    stats.add(record);
                     out.write(record);
                     out.write('\n');
                     count++;

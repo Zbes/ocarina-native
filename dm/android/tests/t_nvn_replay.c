@@ -96,6 +96,16 @@ int main(void) {
     check_command_phases();
     check_word_history();
     check_multi_history();
+    assert(nq_can_recheck(2, 1, 1, 0, 0, 3, 3));
+    assert(nq_can_recheck(NQ_RECHECK_MAX, 1, 1, 0, 0, 3, 3));
+    assert(!nq_can_recheck(NQ_RECHECK_MAX+1, 1, 1, 0, 0, 3, 3));
+    assert(!nq_can_recheck(1, 1, 1, 0, 0, 3, 3));
+    assert(!nq_can_recheck(2, 0, 1, 0, 0, 3, 3));
+    assert(!nq_can_recheck(2, 1, 0, 0, 0, 3, 3));
+    assert(!nq_can_recheck(2, 1, 1, 1, 0, 3, 3));
+    assert(!nq_can_recheck(2, 1, 1, 0, 1, 3, 3));
+    assert(!nq_can_recheck(2, 1, 1, 0, 0, 3, 4));
+    assert(!nq_can_recheck(2, 1, 1, 0, 0, UINT64_MAX, UINT64_MAX));
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 0) == 250000);
     assert(nq_poll_ns(NQ_WAIT_MAPPED | NQ_WAIT_RECEIPT, 250000) == 500000);
     assert(nq_poll_ns(NQ_WAIT_MAPPED, 750000) == 1000000);
@@ -119,6 +129,7 @@ int main(void) {
         nq_replay_park(&s.frame, NQ_WAIT_MAPPED, 20, 1);
         nq_multi_park(&s.frame, 2, 80, 90, 0, 85, 1);
         nq_multi_park(&s.frame, 3, 90, 110, 1, 0, 0);
+        s.frame.multi_rechecks=3; s.frame.multi_hits=1;
         assert(nq_multi_poll_ns(&s.frame, 1, 0)==500000);
         nq_replay_park(&s.frame, NQ_WAIT_GPU_EVENT, 8, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT, 6, 0);
@@ -150,6 +161,7 @@ int main(void) {
     assert(report.sum.poll_timeouts == 296 * 2);
     assert(report.sum.multi_ns == 296 * 30 && report.sum.multi_parks == 296 * 2);
     assert(report.sum.multi_heads == 296 * 5 && report.sum.multi_timeouts == 296);
+    assert(report.sum.multi_rechecks == 296 * 3 && report.sum.multi_hits == 296);
     assert(report.sum.multi_wakes == 296 && report.sum.multi_submits == 296);
     assert(report.sum.multi_wake_ns == 296 * 5 && report.sum.multi_relaxed == 296);
     assert(report.sum.mapped_api_ns == 296 * 8 && report.sum.mapped_gpu_ns == 296 * 2);

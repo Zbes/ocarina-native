@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../wb_filter.h"
-typedef struct { wb_filter wf; int wf_posts; } chunk;
+typedef struct { wb_filter wf; int wf_posts; wb_filter post_filter; } chunk;
 #include "../source_wait.h"
 
 int main(void) {
@@ -35,6 +35,36 @@ int main(void) {
     r[0].hi = 0;
     assert(source_wait_prefix(fifo, 3, r, 1) == -1);
     assert(source_wait_prefix(fifo, 3, r, 3) == -1);
+    // A large unaligned source is split without losing either end or
+    // the byte on either side of an interior granule boundary.
+    uintptr_t lo = 0x8000f, hi = 0x420005;
+    rd_rng wide = {lo,hi};
+    for (int i = 0; i < 4; ++i) {
+        wbf_reset(&a[i].wf, WBF_WIDE);
+        a[i].wf_posts = 0;
+    }
+    assert(!source_wait_prefix(fifo,4,&wide,1));
+    assert(source_may(&a[0].wf,1,UINTPTR_MAX));
+    for (uintptr_t g = lo >> WBF_SH; g <= ((hi - 1) >> WBF_SH); ++g) {
+        uintptr_t at = g << WBF_SH;
+        if (at < lo) at = lo;
+        wbf_reset(&a[2].wf,WBF_WIDE);
+        wbf_add(&a[2].wf,at,at+1);
+        assert(source_wait_prefix(fifo,4,&wide,1)==3);
+    }
+    wbf_reset(&a[2].wf,WBF_WIDE);
+    wbf_reset(&a[1].post_filter,0);
+    a[1].wf_posts=2;
+    assert(source_post_add(&a[1].post_filter,1,lo-1));
+    assert(source_wait_prefix(fifo,4,&wide,1)==2);
+    wbf_reset(&a[3].post_filter,0);
+    a[3].wf_posts=2;
+    assert(source_post_add(&a[3].post_filter,4,hi-1));
+    assert(source_wait_prefix(fifo,4,&wide,1)==4);
+    assert(!source_post_add(&a[3].post_filter,0,lo));
+    assert(!source_post_add(&a[3].post_filter,5,lo));
+    assert(!source_post_add(&a[3].post_filter,2,UINTPTR_MAX-8));
+    assert(!source_post_add(&a[3].post_filter,1,0));
     puts("PASS: pitched upload bounds, FIFO dependencies and conservative fallbacks");
     return 0;
 }

@@ -39,7 +39,17 @@ typedef struct {
     uint64_t wake_ns, wake_count;
     uint64_t multi_ns, multi_parks, multi_heads, multi_timeouts, multi_relaxed;
     uint64_t multi_wakes, multi_submits, multi_wake_ns;
+    uint64_t multi_rechecks, multi_hits;
 } nq_replay_frame;
+
+// The worker owns dequeue and GPU issue. Only an unmodified, mapped-only
+// head set without pending writers can be rechecked directly on timeout.
+enum { NQ_RECHECK_MAX = 8 };
+static inline int nq_can_recheck(unsigned heads, int known, int timeout, int held,
+                                 uint64_t published, uint64_t before, uint64_t now) {
+    return heads > 1 && heads <= NQ_RECHECK_MAX && known && timeout && !held &&
+           !published && before == now && now != UINT64_MAX;
+}
 
 // Unsignalled stores can release a mapped word. Give short waits two
 // earlier opportunities to observe them, then revert to the 1 ms tick.
@@ -293,6 +303,8 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.multi_wakes += f->multi_wakes;
         w->sum.multi_submits += f->multi_submits;
         w->sum.multi_wake_ns += f->multi_wake_ns;
+        w->sum.multi_rechecks += f->multi_rechecks;
+        w->sum.multi_hits += f->multi_hits;
     }
     s->end = now;
     s->epoch = epoch;
