@@ -2572,7 +2572,7 @@ static struct {
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
-    uint64_t view_end, staging, copy_start, copy_end, record;
+    uint64_t view_end, staging, copy_start, copy_end, record, upload_ticket;
     sp_trace stage;
     uint32_t regions, calls;
     int small_chain, pooled, sampled;
@@ -2800,6 +2800,9 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_kib, 0));
     up_async_stats ua = up_async_read(&g_async);
     if (ua.stream_on)
+        LOG("[perf] tex_active queued=%u done=%u advised_kib=%u errors=%u",
+            ua.upload_queued,ua.upload_done,ua.upload_kib,ua.upload_errors);
+    if (ua.stream_on)
         LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u",
             ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred);
     if (ua.stream_on)
@@ -2932,6 +2935,7 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
     up_timing times = {0};
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     int r = vt_upload_(v, t, track, &times);
+    up_async_upload_end(&g_async,times.upload_ticket);
     uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC), dt = end - t0;
     atomic_fetch_add(&g_up_ns, dt);
     t_replay_cost.upload += dt;
@@ -3307,6 +3311,9 @@ static int up_wide_copy(up_wide *w, const vtex *v, const uint8_t *src, size_t to
     g_wide_uploads.saved += (v->layers - w->count) * w->plan.levels;
     return 1;
 }
+static int up_advise_active(int fd, uint64_t off, size_t size) {
+    return posix_fadvise(fd,(off_t)off,(off_t)size,POSIX_FADV_WILLNEED);
+}
 static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     up_view(v, t);
     times->view_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -3329,6 +3336,19 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         size_t pitch = v->conv ? (size_t)w * v->px : (size_t)((w + bw - 1) / bw) * bpb, rows = v->conv ? h : (h + bh - 1) / bh;
         total += pitch * rows * z * v->layers;
+    }
+    // Preparation only covers the prefix of a large array. Start the page
+    // requests for this actual upload before staging allocation. Nothing in
+    // replay waits for them, even on an allocation or copy error.
+    if (track && t->has_layout && t->d.target==4 && v->layers>=8 && t->pool && t->mem &&
+        t->L.size>=(16u<<20) && t->L.size<=(128u<<20) && !v->sparse && !v->conv &&
+        !is_linear(t) && g_async.ready && g_async.stats.stream_on && !g_async.saver &&
+        atomic_load(&g_cold_enabled) && !atomic_load(&g_sp_pressure) && !atomic_load(&g_reload_pressure)) {
+        up_file_hint h={0};
+        // up_hint_span validates the entire layout in one file piece. Its
+        // alignment skips less than UP_HINT_MIN, reserved here at the end.
+        if (up_file_advice(t,&h,0,0))
+            times->upload_ticket=up_async_upload(&g_async,h.fd,h.offset,t->L.size-UP_HINT_MIN,up_advise_active);
     }
     uint64_t stage_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     up_wide wide;
@@ -5303,13 +5323,14 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         last_up = requested_up; last_npu = requested_npu;
         LOG("[perf] upscale_activity frame=%llu requested_id=%d npu_requested=%d sgsr_dispatches=%llu compact_dispatches=%llu "
             "npu_success=%llu npu_failure=%llu npu_no_slot=%llu npu_skipped=%llu "
-            "npu_runtime=%s npu_graph_ok=%llu npu_graph_fail=%llu npu_watchdog=%d",
+            "npu_runtime=%s npu_graph_ok=%llu npu_graph_fail=%llu npu_watchdog=%d game_dispatches=%llu npu_submitted=%u",
             (unsigned long long)tk, requested_up, requested_npu == NPU_NPU,
             (unsigned long long)g_sgsr_dispatches, (unsigned long long)g_sgsr_compact,
             (unsigned long long)atomic_load(&g_npu_success), (unsigned long long)atomic_load(&g_npu_failure),
             (unsigned long long)atomic_load(&g_npu_whole), (unsigned long long)atomic_load(&g_npu_skipped),
             npu_rt_load_status(), (unsigned long long)atomic_load(&g_npu_graph_ok),
-            (unsigned long long)atomic_load(&g_npu_graph_fail), (int)atomic_load(&g_npu_gave_up));
+            (unsigned long long)atomic_load(&g_npu_graph_fail), (int)atomic_load(&g_npu_gave_up),
+            (unsigned long long)g_game_up_dispatches, g_npu_next);
     }
     pres_fence_put(tk, atomic_load(&g_fence));   // the commits before this present (mtl_present_wait)
     return tk;

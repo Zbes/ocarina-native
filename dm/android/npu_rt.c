@@ -85,11 +85,12 @@ int npu_rt_load(const char *dir, const char *ext, char *why, size_t nwhy) {
     if (state) { if (state < 0) why_set(why, nwhy, "%s", said); return state > 0; }
     state = -1;
     atomic_store(&g_load_status, "loading");
-    if (access("/dev/fastrpc-cdsp", R_OK | W_OK)) {   // the compute DSP's FastRPC device: an Odin 3 has none until root switches the NPU on (it is off after every restart)
-        int err = errno;
-        atomic_store(&g_load_status, err == ENOENT ? "device_missing" :
-                     err == EACCES || err == EPERM ? "device_denied" : "device_unavailable");
-        why_set(said, sizeof said, "no NPU device (/dev/fastrpc-cdsp: %s): the NPU is off", strerror(err)); why_set(why, nwhy, "%s", said); return 0; }
+    // access() answers only for this particular device node. Let the vendor's
+    // QNN provider open its supported transport under the application's UID.
+    // Only a real HTP session with CPU fallback disabled can process a frame.
+    int err = access("/dev/fastrpc-cdsp", R_OK | W_OK) ? errno : 0;
+    NLOG("[npu] node_probe=%s errno=%d provider=qnn_htp", !err ? "ok" : err == ENOENT ? "device_missing" :
+         err == EACCES || err == EPERM ? "device_denied" : "device_unavailable", err);
     mkdir(dir, 0700);
     char p[700], q[700];
     for (size_t i = 0; i < NPU_NFILES; i++) {
@@ -115,7 +116,7 @@ int npu_rt_load(const char *dir, const char *ext, char *why, size_t nwhy) {
     if (!ort_err(g_ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "dm_npu", &g_env), said, sizeof said, "CreateEnv")) { atomic_store(&g_load_status, "ort_env"); why_set(why, nwhy, "%s", said); return 0; }
     snprintf(g_dir, sizeof g_dir, "%s", dir);
     NLOG("[npu] ONNX Runtime %s and QNN's HTP backend loaded from %s", base()->GetVersionString(), dir);
-    atomic_store(&g_load_status, "ready");
+    atomic_store(&g_load_status, "loaded");
     state = 1; return 1;
 }
 
@@ -245,7 +246,7 @@ static OrtSessionOptions *sess_opts(const char *ctx_out, char *why, size_t nwhy)
                          && ort_err(g_ort->AddSessionConfigEntry(so, "ep.context_embed_mode", "1"), why, nwhy, "ep.context_embed_mode")
                          && ort_err(g_ort->AddSessionConfigEntry(so, "ep.context_file_path", ctx_out), why, nwhy, "ep.context_file_path");
     ok = ok && ort_err(g_ort->SessionOptionsAppendExecutionProvider(so, "QNN", k, v, 4), why, nwhy, "the QNN provider");
-    if (!ok) { g_ort->ReleaseSessionOptions(so); return NULL; }
+    if (!ok) { atomic_store(&g_load_status, "provider_failed"); g_ort->ReleaseSessionOptions(so); return NULL; }
     return so;
 }
 
@@ -266,7 +267,12 @@ npu_sess *npu_rt_make(const char *dir, const char *key, const uint32_t *w, size_
     if (!s) {
         OrtSessionOptions *so = sess_opts(ctx, why, nwhy); if (!so) { free(m); return NULL; }
         OrtStatus *st = g_ort->CreateSessionFromArray(g_env, m, mn, so, &s); g_ort->ReleaseSessionOptions(so);
-        if (!ort_err(st, why, nwhy, "compiling the graph for the NPU")) { free(m); unlink(ctx); return NULL; }
+        if (st) {
+            atomic_store(&g_load_status, "htp_session_failed");
+            NLOG("[RED] [npu] phase=htp_session ort_code=%d", (int)g_ort->GetErrorCode(st));
+            ort_err(st, why, nwhy, "compiling the graph for the NPU");
+            free(m); unlink(ctx); return NULL;
+        }
         how = access(ctx, R_OK) ? "compiled (its compiled form not kept)" : "compiled and kept";
     }
     free(m);
@@ -274,6 +280,8 @@ npu_sess *npu_rt_make(const char *dir, const char *key, const uint32_t *w, size_
     r->s = s; r->xd[0] = r->xd[1] = r->yd[0] = r->yd[1] = 1; r->xd[2] = ih; r->xd[3] = iw; r->yd[2] = oh; r->yd[3] = ow;
     r->xb = (size_t)ih * iw * 2; r->yb = (size_t)oh * ow * 2;
     if (!ort_err(g_ort->CreateCpuMemoryInfo(OrtDeviceAllocator, OrtMemTypeDefault, &r->mi), why, nwhy, "CreateCpuMemoryInfo")) { npu_rt_free(r); return NULL; }
+    atomic_store(&g_load_status, "ready");
+    NLOG("[npu] htp_ready=1 input=%ux%u output=%ux%u build_ms=%.1f", iw, ih, ow, oh, now_ms() - t0);
     NLOG("[npu] network %.16s, %ux%u to %ux%u: %s in %.0f ms (%s)", key, iw, ih, ow, oh, how, now_ms() - t0, ctx);
     return r;
 }
@@ -286,6 +294,7 @@ int npu_rt_run(npu_sess *s, const void *in, void *out, char *why, size_t nwhy) {
     if (ok) ok = ort_err(g_ort->Run(s->s, NULL, ins, (const OrtValue *const *)&vi, 1, outs, 1, &vo), why, nwhy, "Run");
     if (vi) g_ort->ReleaseValue(vi);
     if (vo) g_ort->ReleaseValue(vo);
+    if (!ok) atomic_store(&g_load_status, "htp_run_failed");
     return ok;
 }
 

@@ -93,12 +93,8 @@ final class LauncherNpu {
     // The toggle (Launcher.define, the NPU section): only once the runtime is there
     Launcher.Setting setting() {
         Launcher.Setting s = new Launcher.Setting("DM_VK_NPU", "toggle", "NPU", UiLang.t("Game's upscaler on the NPU", "게임 업스케일러에 NPU 사용"),
-            UiLang.t("Runs the matrix work of the game's upscaler network on the phone's NPU instead of the GPU: the same picture (it differs only in half-precision rounding), "
-            + "with 2 to 2.5 ms of GPU time a frame freed for the rest of it (Zora's Fountain 24 to 29 fps, Hyrule Field 29 to 33). At every 3D resolution: at 960 rows up to 2 fps more, at 720 and 540 rows 1 to 4 (Hyrule Field 33 to 37 fps at 720). "
-            + "The first start with it on prepares the network for the NPU (about half a second, kept for later starts). Off: the network runs on the GPU, as on the Switch 2.",
-            "게임 업스케일러의 행렬 연산을 NPU에 맡겨 GPU 부담을 줄입니다. 반정밀도 반올림으로 인한 미세한 차이가 있을 수 있습니다. "
-            + "Odin 3 테스트에서는 프레임당 GPU 시간이 약 2~2.5 ms 줄고 조라의 샘에서 24→29 FPS, 하이랄 평원에서 29→33 FPS를 기록했습니다. 기기와 장면에 따라 달라집니다. "
-            + "처음 실행할 때 NPU용 네트워크를 준비하며 다음 실행부터는 저장한 데이터를 사용합니다. 끄면 GPU가 처리합니다."));
+            UpscaleChoice.note() + UiLang.t(" The GPU handles the work until the NPU is ready or if it is unavailable.",
+                " NPU가 준비 중이거나 사용할 수 없으면 GPU가 처리합니다."));
         s.on = "npu"; s.def = "0"; return s;
     }
 
@@ -137,21 +133,21 @@ final class LauncherNpu {
     // NPU can't be reached (no /dev/fastrpc-cdsp, and no switch for it). → true when the offer is up, and Play waits for it
     static final String OFFERED = "npu_offered";   // "1" in the app's preferences: asked once
     boolean offer(final Launcher.Game g, final Runnable go) {
-        if (busy || installed() || l.app.contains(OFFERED) || l.envFile.containsKey("DM_VK_NPU") || !forGame(g, l.defaults) || !hasParts(g)) return false;
+        if (busy || installed() || l.app.contains(OFFERED) || l.envFile.containsKey("DM_VK_NPU")
+                || UpscaleChoice.otherFixed(l.envFile) || !forGame(g, l.defaults) || !hasParts(g)) return false;
         final boolean sw = !npuOn() && NpuSwitch.offered(l);
         if (!npuOn() && !sw) return false;
         l.app.edit().putString(OFFERED, "1").apply();
         long dl = 0; for (String[] a : ARCHIVES) dl += Long.parseLong(a[1]);
         withLicense(new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Use the phone's NPU?", "이 기기의 NPU를 사용할까요?"))
-            .setMessage(UiLang.t("This phone's NPU can do the matrix work of the game's upscaler network, which frees 2 to 2.5 ms of the GPU's time a frame for the rest of the game: "
-                + "a few frames a second more where the GPU is the limit (on an Odin 3, Zora's Fountain 24 to 29 fps, Hyrule Field 29 to 33), the same picture.\n\n"
+            .setMessage(UpscaleChoice.note() + "\n\n" + UiLang.t("The NPU can handle part of the upscaling work. "
                 + "It needs two runtimes this app may not carry, downloaded from Maven Central into the app's own storage (" + mb(dl) + ", about 140 MB on the phone): "
                 + "ONNX Runtime by Microsoft (MIT) and Qualcomm's AI runtime, under Qualcomm's AI Stack License."
                 + (sw ? "\n\nThis phone starts with its NPU switched off. The app switches it on until the next restart, and again when you press Play after one: it loads "
                     + SWITCH_WHAT + ". It changes nothing a restart keeps, and on another phone or kernel the module refuses to load." : "")
                 + "\n\nThe game's settings keep all of it under NPU, to change later.\n\n"
                 + "By tapping Accept and set up, you accept Qualcomm's AI Stack License, which Read the license shows.",
-                "게임 업스케일러의 행렬 연산을 NPU에 맡길 수 있습니다. Odin 3 테스트에서는 프레임당 GPU 시간이 약 2~2.5 ms 줄었습니다. 효과는 기기마다 다릅니다.\n\n"
+                "게임 화면을 확대하는 연산 일부를 NPU에 맡길 수 있습니다.\n\n"
                 + "앱에 포함되지 않은 런타임 두 개를 Maven Central에서 내려받습니다. 다운로드 용량은 " + mb(dl) + "이며 설치 후 약 140 MB를 사용합니다.\n"
                 + "• Microsoft ONNX Runtime (MIT 라이선스)\n• Qualcomm AI Runtime (Qualcomm AI Stack License)"
                 + (sw ? "\n\n이 기기는 부팅할 때 NPU가 꺼집니다. " + SWITCH_KO + " NPU는 다음 재시작까지 켜지며, 재시작 후 플레이를 누르면 다시 활성화합니다. 다른 기기나 커널에서는 모듈이 로드되지 않습니다." : "")
@@ -165,13 +161,12 @@ final class LauncherNpu {
     // The runtime installed from the offer: the toggle on, then the switch where the phone needs it (NpuSwitch.java; the offer asked for it)
     void offerDone() {
         pendingOn = false;
-        l.prefs.edit().putString("DM_VK_NPU", "npu").apply();
+        if (!l.set(setting(), UpscaleChoice.ON)) return;
         Log.i(Launcher.TAG, "launcher: NPU offer: the runtime installed, the game's upscaler on the NPU");
         if (!NpuSwitch.ready() && NpuSwitch.offered(l)) {
             l.app.edit().putString(NpuSwitch.PREF, "1").apply(); Log.i(Launcher.TAG, "launcher: NPU switch: the player agreed (the NPU offer)");
             focus = true; switchNow(true); return;
         }
-        l.toast(UiLang.t("The NPU is set up: press Play to start the game", "NPU 설정을 마쳤습니다. 플레이를 눌러 게임을 시작하세요."));
     }
 
     // The NPU switch's row (NpuSwitch.java): offered while the NPU is off, and kept while the player's word stands, to take it back
@@ -454,7 +449,7 @@ final class LauncherNpu {
                 else if (pendingOn) { Log.i(Launcher.TAG, "launcher: NPU runtime installed (" + bytesOf(dir()) + " bytes)"); offerDone(); }
                 else { Log.i(Launcher.TAG, "launcher: NPU runtime installed (" + bytesOf(dir()) + " bytes)");
                     String v = l.envFile.containsKey("DM_VK_NPU") ? l.envFile.get("DM_VK_NPU") : l.prefs.getString("DM_VK_NPU", "0");   // the toggle as the game will see it (env.txt wins)
-                    l.toast("npu".equals(v) ? UiLang.t("NPU runtime installed: the game's upscaler runs on the NPU", "NPU 런타임을 설치했습니다. 게임 업스케일러에 NPU 사용을 요청합니다.") : UiLang.t("NPU runtime installed: turn on \"Game's upscaler on the NPU\" to use it", "NPU 런타임을 설치했습니다. ‘게임 업스케일러에 NPU 사용’을 켜세요.")); }
+                    l.toast("npu".equals(v) ? UiLang.t("NPU runtime installed.", "NPU 런타임을 설치했습니다.") : UiLang.t("NPU runtime installed: turn on \"Game's upscaler on the NPU\" to use it", "NPU 런타임을 설치했습니다. ‘게임 업스케일러에 NPU 사용’을 켜세요.")); }
                 if (why != null) pendingOn = false;
                 redraw();
             } });
@@ -466,7 +461,9 @@ final class LauncherNpu {
             new AlertDialog.Builder(l, LauncherSaves.DIALOG).setTitle(UiLang.t("Remove the NPU runtime?", "NPU 런타임을 삭제할까요?"))
                 .setMessage(UiLang.t("Deletes the NPU runtime (", "앱 저장 공간에서 NPU 런타임(") + mb(bytesOf(dir())) + UiLang.t(") from this app's storage. The game's upscaler runs on the GPU again; Download brings it back.", ")을 삭제합니다. 이후 게임 업스케일링은 GPU에서 처리하며 런타임은 언제든지 다시 다운로드할 수 있습니다."))
                 .setPositiveButton(UiLang.t("Remove", "삭제"), new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
-                    Launcher.deleteTree(dir()); l.app.edit().remove(ACCEPTED).apply(); Log.i(Launcher.TAG, "launcher: NPU runtime removed"); redraw(); } })
+                    Launcher.deleteTree(dir()); l.app.edit().remove(ACCEPTED).apply();
+                    l.prefs.edit().remove(UpscaleChoice.NPU).apply();
+                    Log.i(Launcher.TAG, "launcher: NPU runtime removed"); redraw(); } })
                 .setNegativeButton(UiLang.t("Cancel", "취소"), null).show();
         } });
     }

@@ -32,6 +32,16 @@ typedef struct {
     size_t bytes, read;
     int fd;
 } ua_file_lead;
+// A demand hint lasts only while replay is uploading this array. The file
+// descriptor is process-owned. No guest or staging address crosses threads.
+typedef int (*ua_advise_fn)(int, uint64_t, size_t);
+typedef struct {
+    _Atomic uint64_t live;
+    uint64_t ticket, offset;
+    size_t left;
+    int fd;
+    ua_advise_fn issue;
+} ua_upload_hint;
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
     nvn_texdesc d;
@@ -59,6 +69,7 @@ typedef struct {
     unsigned stream_kib, stream_fallback, stream_deferred;
     unsigned read_jobs, read_done, read_errors, read_cancel, read_kib, reserved_prefix;
     unsigned read_matched, read_before_kib;
+    unsigned upload_queued, upload_done, upload_kib, upload_errors;
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
     unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
@@ -79,6 +90,7 @@ typedef struct {
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
     uint64_t stream_quiet_until, stream_mib; // protected by mu
     ua_file_lead lead[UA_LEADS];
+    ua_upload_hint upload;
     ua_small_job tiny[UA_SMALL_N];
     uint64_t tiny_frame, tiny_counter;
     size_t tiny_spent, mid_spent;
@@ -337,6 +349,65 @@ static inline void ua_drop_lead(up_async *a, uint64_t serial) {
 static inline size_t ua_lead_limit(const up_async *a) {
     return scene_read_budget(a->stream_mib,a->high_end,a->saver);
 }
+
+// A speculative prefix stops at demand. While the CPU decodes successive
+// layers, ask the existing reader for the array's file pages without any
+// additional copy. Only replay can publish an active upload. The caller
+// proves the whole range is inside a live file piece before publication.
+enum { UA_UPLOAD_PIECE = 128u << 10 };
+static inline uint64_t up_async_upload(up_async *a, int fd, uint64_t offset,
+                                       size_t bytes, ua_advise_fn issue) {
+    if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || fd<0 ||
+        !issue || bytes<UA_UPLOAD_PIECE || bytes>(128u<<20) ||
+        offset>INT64_MAX-bytes || pthread_mutex_trylock(&a->mu)) return 0;
+    uint64_t ticket=0;
+    // 32/64/128 MiB only for the array being consumed. Keep the speculative
+    // reader's free-memory thresholds and stop at the end of this upload.
+    size_t cap=ua_lead_limit(a)*4;
+    if (cap && !a->stop && !a->purge && !a->pressure) {
+        ua_upload_hint *h=&a->upload;
+        h->issue=issue;
+        h->fd=fd;
+        h->offset=offset;
+        h->left=(bytes<cap ? bytes : cap) & ~(size_t)(UA_UPLOAD_PIECE-1);
+        ticket=++h->ticket;
+        atomic_store(&h->live,ticket);
+        ++a->stats.upload_queued;
+        pthread_cond_signal(&a->cv);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return ticket;
+}
+static inline void up_async_upload_end(up_async *a, uint64_t ticket) {
+    if (ticket) atomic_compare_exchange_strong(&a->upload.live,&ticket,0);
+}
+// Called under mu. Never hold the mutex during advice. A replacement or
+// cancellation may race the single outstanding chunk, never a later one.
+static inline int ua_advise_upload(up_async *a) {
+    ua_upload_hint *h=&a->upload;
+    uint64_t ticket=atomic_load(&h->live);
+    if (!ticket) return 0;
+    if (a->pressure || a->purge || a->stop || !ua_lead_limit(a)) {
+        up_async_upload_end(a,ticket);
+        return 0;
+    }
+    int fd=h->fd;
+    uint64_t offset=h->offset;
+    ua_advise_fn issue=h->issue;
+    pthread_mutex_unlock(&a->mu);
+    int error=issue(fd,offset,UA_UPLOAD_PIECE);
+    pthread_mutex_lock(&a->mu);
+    if (error) ++a->stats.upload_errors;
+    else a->stats.upload_kib+=UA_UPLOAD_PIECE>>10;
+    if (atomic_load(&h->live)!=ticket) return 1;
+    h->offset+=UA_UPLOAD_PIECE;
+    h->left-=UA_UPLOAD_PIECE;
+    if (error || !h->left) {
+        if (!error) ++a->stats.upload_done;
+        up_async_upload_end(a,ticket);
+    }
+    return 1;
+}
 static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, int fd,
                                 uint64_t offset, size_t bytes, uint64_t remaining) {
     if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial || fd<0 ||
@@ -503,6 +574,8 @@ static void *ua_run(void *arg) {
             if (!first) a->purge = 0;
             if (a->purge || (a->stop && first)) continue;
         }
+        // Real uploads take priority over speculative decodes and tiny reads.
+        if (ua_advise_upload(a)) continue;
         unsigned best = UA_N;
         if (!a->stop && !a->pressure)
             for (unsigned i=0; i<(a->stats.loading ? UA_N : UA_BASE); ++i)
@@ -592,7 +665,10 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
         size_t previous=ua_lead_limit(a), small=ua_tiny_limit(a), mid=ua_mid_limit(a);
         a->stream_mib=available_mib;
         a->high_end=!!high_end;
-        if (ua_lead_limit(a)<previous) ua_drop_lead(a,0);
+        if (ua_lead_limit(a)<previous) {
+            ua_drop_lead(a,0);
+            atomic_store(&a->upload.live,0);
+        }
         if (ua_tiny_limit(a)<small || ua_mid_limit(a)<mid) ua_tiny_drop(a,0,0,0);
     }
     if (a->last_frame<frame) a->last_frame=frame;
@@ -623,6 +699,7 @@ static inline void up_async_pressure(up_async *a, int high) {
     if (!high) { atomic_store(&a->pressure,0); return; }
     // Never wait for the worker. Retry the purge at the next pressure poll.
     atomic_store(&a->pressure,1);
+    atomic_store(&a->upload.live,0);
     if (pthread_mutex_trylock(&a->mu)) return;
     ua_loading(a,0);
     a->purge=1;

@@ -107,9 +107,15 @@ with why each is set, are in its profile's `android_defaults.txt` (`dm/games/040
 
 ## The NPU
 
-On a phone with a Snapdragon 8 Elite, the NPU can do the matrix work of the game's upscaler network instead of the GPU: the same picture (it differs only in
-half-precision rounding), with 2 to 2.5 ms of the GPU's time a frame freed for the rest of the game. On an Odin 3: Zora's Fountain 24 to 29 fps, Hyrule Field
-29 to 33, at every 3D resolution. It needs:
+On a supported phone the NPU can run the matrix operations in the game's own upscaler. Turning it on in the launcher or side menu selects **Game's own**
+and shows a notification. Switching to Bicubic, Snapdragon GSR or FSR 1 turns the NPU option off. Switching only the NPU off leaves **Game's own** on the GPU.
+The GPU also handles the network while the NPU prepares it or if preparation fails. Recommendation labels do not change saved preferences.
+
+For a comparison, use the same route, resolution, frame cap, anti-aliasing and power mode. In two successive `upscale_activity` entries compare the changes in
+`game_dispatches` (game network work recorded), `npu_submitted` (jobs queued) and `npu_success` (runtime successes).
+The switch records intent. Jobs may still be in flight and these counters do not count displayed frames.
+
+The NPU requires all applicable steps below.
 
 1. **Two runtimes the app may not carry:** Microsoft's ONNX Runtime 1.21.0 (MIT) and Qualcomm's AI runtime 2.53.0 (Qualcomm's AI Stack License). The app
    downloads them from Maven Central into its own storage (91 MB, about 140 MB on the phone) and checks each file against the checksum it was built with. The

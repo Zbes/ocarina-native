@@ -35,6 +35,7 @@ public class LauncherHomeTest {
         check(ControllerRumble.testLevel("1", "3") == 1 && ControllerRumble.testLevel("1", "NaN") == .6f, "test clamp");
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
+        checkUpscaling(ko);
         check(Launcher.gsrLabels().length == 4, "GSR sharpness presets");
         long[] classes = {16L << 30, 12L << 30, 8L << 30};
         for (int i = 1; i <= classes.length; i++) {
@@ -123,5 +124,37 @@ public class LauncherHomeTest {
         }
         System.out.println("PASS: display-aware FPS choices, preserved requests and effective labels");
         System.out.println("PASS: launcher skip, return, recovery and display settings in " + (ko ? "Korean" : "English"));
+    }
+
+    static void checkUpscaling(boolean ko) {
+        java.util.Map<String, String> state = new java.util.HashMap<>(), env = new java.util.HashMap<>();
+        String up = UpscaleChoice.UP, npu = UpscaleChoice.NPU;
+        for (String mode : LiveSettings.UPS) {
+            state.put(up, mode);
+            state.put(npu, "0");
+            check(UpscaleChoice.action(npu, "npu", state, env) == UpscaleChoice.Action.USE_GAME, "NPU from " + mode);
+            check(UpscaleChoice.action(up, mode, state, env) == UpscaleChoice.Action.KEEP, "GPU choice " + mode);
+            state.put(npu, "npu");
+            check(UpscaleChoice.action(npu, "0", state, env) == UpscaleChoice.Action.KEEP, "manual off keeps game");
+            check(UpscaleChoice.action(up, mode, state, env) == ("game".equals(mode)
+                    ? UpscaleChoice.Action.KEEP : UpscaleChoice.Action.DISABLE_NPU), "NPU to " + mode);
+        }
+        env.put(up, "sgsr");
+        check(UpscaleChoice.action(npu, "npu", state, env) == UpscaleChoice.Action.LOCKED, "forced GPU");
+        check(UpscaleChoice.panelOverride(up, env) && UpscaleChoice.panelOverride(npu, env), "temporary GPU override");
+        env.clear();
+        env.put(npu, "npu");
+        check(UpscaleChoice.action(up, "fsr", state, env) == UpscaleChoice.Action.LOCKED, "forced NPU");
+        check(UpscaleChoice.panelOverride(up, env) && UpscaleChoice.panelOverride(npu, env), "temporary NPU override");
+        check(!UpscaleChoice.panelOverride("DM_HUD", env), "unrelated menu settings still merge");
+        check(UpscaleChoice.action("DM_ANTIALIAS", "fxaa", state, env) == UpscaleChoice.Action.KEEP, "independent AA");
+        String[] before = GameMenu.UPS_NAME.clone();
+        String[] labels = OptionHints.upscalers(LiveSettings.UPS, GameMenu.UPS_NAME, true);
+        check(!OptionHints.upscalers(LiveSettings.UPS, GameMenu.UPS_NAME, false)[0].contains("NPU"), "no NPU hint if unavailable");
+        check(java.util.Arrays.equals(before, GameMenu.UPS_NAME), "compact labels unchanged");
+        check(labels.length == 4 && labels[0].contains("NPU") && labels[2].contains(ko ? "권장" : "Balanced"), "upscaler hints");
+        String note = UpscaleChoice.note();
+        check(note.contains(ko ? "게임 기본" : "Game") && !note.contains("Odin") && !note.contains("FPS"), "NPU pairing note");
+        System.out.println("PASS: upscaler pairing, pinned values and localized recommendations");
     }
 }

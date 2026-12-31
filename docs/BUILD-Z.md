@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.5.4 game upscaler, NPU overlap and large textures
+
+Use versionCode 47, versionName and tag 1.5.4. Verify fresh installation and a signed upgrade from 1.5.3 (46). Run the launcher tests in Korean and English, host and ARM64 row tests, asynchronous texture tests and the software Vulkan packed FXAA comparisons.
+
+On device, compare the same scene, save, 3D resolution, AA, thermal and power mode. Change only NPU with Game's own selected. Check the changes in game_dispatches, npu_submitted, npu_success, npu_graph_fail and npu_watchdog together with row_split and npu_runtime. A device node probe alone does not establish whether HTP executed. Compare tex_active with major faults, upload times and slow frames during a cold transition. File advice can complete without bringing pages into RAM.
+
 ### 1.5.3 transition stalls and GSR direct output
 
 Use versionCode 46, versionName and tag 1.5.3. Check a clean installation and a signed update from 1.5.2 (45). Run host and ARM64 render checks, texture worker tests, queue tests and the software Vulkan GSR comparisons. Test direct typed stores with the aggregate storage feature disabled and the specific packed format supported.

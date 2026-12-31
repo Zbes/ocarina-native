@@ -4,7 +4,13 @@
 #include <stdint.h>
 
 typedef struct npu_sess npu_sess;
-// The runtime the player downloaded (the launcher's NPU section) in dir, loaded once: 1 when ONNX Runtime and QNN's HTP backend are loaded and the NPU's device is there;
+// Workgroup rows, never pixels. With NPU explicitly enabled, reserve a quarter
+// of the independent rows for GPU overlap. Zero selects the whole NPU graph.
+static inline uint32_t npu_parallel_rows(uint32_t total, long request) {
+    if (request < 0) return total - total / 4;
+    return request > 0 && (unsigned long)request < total ? (uint32_t)request : total;
+}
+// The runtime the player downloaded (the launcher's NPU section) in dir, loaded once: 1 when ONNX Runtime and QNN's libraries are loaded. npu_rt_make checks HTP;
 // 0 with why filled. ext: a folder whose copies of the files (checked against their pinned SHA-256) are taken into dir first (a tester's adb push), or NULL
 // Fixed, export-safe status for the renderer. Never includes file paths.
 const char *npu_rt_load_status(void);

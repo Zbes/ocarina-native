@@ -34,14 +34,32 @@ final class LiveSettings {
         File ext = a.getExternalFilesDir(null);
         Map<String, String> env = ext != null ? Launcher.readKeys(new File(ext, "env.txt")) : new HashMap<String, String>(), k = Launcher.readKeys(new File(dir, "launcher.txt"));
         StringBuilder later = new StringBuilder();
+        boolean paired = applyPair(k, env);
         for (Map.Entry<String, String> e : k.entrySet()) {
             String key = e.getKey(), v = e.getValue();
             if (env.containsKey(key)) continue;
+            if (paired && (UpscaleChoice.UP.equals(key) || UpscaleChoice.NPU.equals(key))) continue;
             int r = take(a, key, v);
             if (r > 0) Gamepad.nativeLog("gamepad: launcher's " + key + "=" + v + " taken as the game runs");
             else if (r < 0) { Gamepad.nativeLog("gamepad: launcher's " + key + "=" + v + " not taken as the game runs: at the next start"); later.append(later.length() > 0 ? ", " : "").append(name(key)); }
         }
         if (later.length() > 0) android.widget.Toast.makeText(a, later + UiLang.t(": at the game's next start", " 항목은 게임을 다시 시작할 때 적용됩니다."), android.widget.Toast.LENGTH_LONG).show();
+    }
+    // Apply an NPU link or unlink before other live controls can save a half-changed panel.
+    // Keep the independent paths for diagnostic overrides and an unavailable NPU.
+    static boolean applyPair(Map<String, String> k, Map<String, String> env) {
+        if (env.containsKey(UpscaleChoice.UP) || env.containsKey(UpscaleChoice.NPU)) return false;
+        int up = indexOf(UPS, k.get(UpscaleChoice.UP));
+        String npu = k.get(UpscaleChoice.NPU);
+        if (up < 0 || !(up == 0 ? UpscaleChoice.ON : UpscaleChoice.OFF).equals(npu)) return false;
+        int enabled = GameMenu.live(GameMenu.LV_NPU, -1);
+        if (enabled < 0 || (enabled == 0 && up > 0)) return false;
+        try {
+            if (enabled == 1 && up == 0 && Gamepad.nativeUpscaler(-1) == 0) return true;
+            if (GameMenu.live(GameMenu.LV_NPU_PAIR, up) != up) return false;
+            Gamepad.nativeLog("gamepad: launcher's DM_VK_UPSCALER=" + UPS[up] + " DM_VK_NPU=" + npu);
+            return true;
+        } catch (UnsatisfiedLinkError e) { return false; }
     }
     // one key: 1 set now, 0 already so (or not a live key), -1 the game can't take it as it runs
     static int take(Activity a, String key, String v) {

@@ -25,7 +25,7 @@
 // - Anti-aliasing (DM_ANTIALIAS, the launcher's and the in-game menu's, as the Mac build has it): game (the default: the game's own anti-aliasing, which runs before the network)
 //   or fxaa_light (65% blend) or fxaa ("Original + FXAA": the game's own and shaders/up_fxaa.comp after the upscaler step, whoever drew it, before the game draws its HUD on the picture). After a
 //   replacement it is its last pass, on the square-root picture; after the game's network, the network's output is blitted into an intermediate, FXAA reads it through square
-//   roots and writes the squares back, and a blit returns it (upsq_post).
+//   roots and writes the squares back, directly when possible or through a second intermediate and a blit (upsq_post).
 // DM_VK_UPSCALER_SQUARE_CS=0 (env.txt): nothing is matched, every network runs as the game made it, and the in-game menu's choice does nothing
 static const uint32_t k_upsq_cs[] =
 #include "shaders/upscale_square.comp.inc"
@@ -74,6 +74,7 @@ typedef struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h;
 static up_img g_upsq_tmp, g_up_mid;   // intermediates keyed by size and format: the passes write them in turn, and the last one written is blitted into the output
 static int g_up_tiled[UP_PIPE_COUNT];
 static uint64_t g_sgsr_dispatches, g_sgsr_compact;   // replay thread, like g_dispatches
+static uint64_t g_game_up_dispatches;   // game's own network, including full GPU and split NPU work
 static VkPipeline g_up_p[UP_PIPE_COUNT]; static int g_up_failed[UP_PIPE_COUNT];   // the upscalers' pipelines, made at first use (UP_BILINEAR's is g_upsq_p)
 enum { AA_GAME, AA_FXAA, AA_LIGHT, AA_N };   // DM_ANTIALIAS's values in this order
 static const char *const k_aa_name[AA_N] = {"game", "fxaa", "fxaa_light"};
@@ -148,11 +149,13 @@ static int upsq_listed(const char *key) {   // whether DM_VK_UPSCALER_SQUARE_CS 
 }
 // 1: a listed key; 2: the network's interface in a game that names the switch (the dispatch still checks its formats and sizes: upsq_run); 0: neither, or switched off
 static int upsq_match(const vshader *s) {
-    static int on = -1;
-    if (on < 0) { on = !upsq_off() && (getenv("DM_VK_UPSCALER") || getenv("DM_VK_UPSCALER_SQUARE"));
-        if (upsq_off()) LOG("[vk] DM_VK_UPSCALER_SQUARE_CS=0: a game's upscaler network runs as it is, whatever the upscaler chosen");
+    // The profile and explicit diagnostic key list are fixed at game start.
+    // Only up_mode() changes at runtime, not the set of matching shaders.
+    static int on = -1, off;
+    if (on < 0) { off = upsq_off(); on = !off && (getenv("DM_VK_UPSCALER") || getenv("DM_VK_UPSCALER_SQUARE"));
+        if (off) LOG("[vk] DM_VK_UPSCALER_SQUARE_CS=0: a game's upscaler network runs as it is, whatever the upscaler chosen");
         else if (on) up_mode(); }
-    if (s->stage != SH_CS || upsq_off()) return 0;
+    if (s->stage != SH_CS || off) return 0;
     if (upsq_listed(s->key)) return 1;
     if (!on) return 0;
     return s->nsb == 1 && !(s->sb[0].flags & 1) && s->ntx == 1 && s->tx[0].type == 3 && s->tx[0].array <= 1 && !s->tx[0].separate
@@ -299,6 +302,14 @@ static int up_pass(VkCommandBuffer c, VkPipeline p, VkImageView src, VkImageView
     return 1;
 }
 static uint32_t up_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static int up_final_direct(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *opt = getenv("DM_VK_UP_FINAL_DIRECT");
+        enabled = !opt || strcmp(opt, "0");
+    }
+    return enabled;
+}
 // In place of a network's dispatch, with what stage_set noted: 1 when recorded, 0 when it cannot be or the game's network is chosen (the caller dispatches the network)
 static int upsq_run(const vshader *sh) {
     vtex *s = g_upsq_src, *d = g_upsq_dst; VkImageView siv = g_upsq_src_iv;
@@ -314,8 +325,12 @@ static int upsq_run(const vshader *sh) {
             "rg_passes=%u first_rg_vk=%u rg_slot_mask=%u paired_passes=%u cs_rg_binds=%u first_cs_vk=%u motion=unknown jitter=unknown",
             (unsigned long long)probe_frame, s->w, s->h, d->w, d->h, probe.passes, probe.depth, probe.first_depth_fmt,
             probe.rg, probe.first_rg_fmt, probe.rg_slots, probe.paired, probe.cs_rg, probe.first_cs_fmt);
-    atomic_store(&g_up_size[0], s->w); atomic_store(&g_up_size[1], s->h); atomic_store(&g_up_size[2], d->w); atomic_store(&g_up_size[3], d->h);
-    static uint32_t said_sw, said_sh; if (said_sw != s->w || said_sh != s->h) { said_sw = s->w; said_sh = s->h;   // (each new scene size: which network takes it, whatever runs)
+    // Only the replay thread publishes these dimensions. Avoid four atomic
+    // stores per dispatch while the scene and output sizes stay the same.
+    static uint32_t said_sw, said_sh, said_dw, said_dh;
+    if (said_sw != s->w || said_sh != s->h || said_dw != d->w || said_dh != d->h) {
+        said_sw = s->w; said_sh = s->h; said_dw = d->w; said_dh = d->h;
+        atomic_store(&g_up_size[0], s->w); atomic_store(&g_up_size[1], s->h); atomic_store(&g_up_size[2], d->w); atomic_store(&g_up_size[3], d->h);
         LOG("[vk] upscaler network %s (%s): s%llu %ux%u (vk%d) to s%llu %ux%u (vk%d)", sh->key, sh->upsq == 1 ? "listed" : "by its interface",
             (unsigned long long)s->serial, s->w, s->h, s->fmt, (unsigned long long)d->serial, d->w, d->h, d->fmt); }
     // The scene at the output's own size (Ocarina of Time's 3D resolution at the output's rows, where its 8df148d58b7cbe8e still runs): nothing to scale, so no replacement
@@ -325,12 +340,10 @@ static int upsq_run(const vshader *sh) {
     if (m == UP_GAME) { g_up_post = d; return 0; }   // the network runs (FXAA after it: upsq_post)
     // Snapshot the menu once so a toggle cannot change the last pass mid-dispatch.
     const int aa = aa_mode(), fxaa = aa != AA_GAME;
-    static int allow_direct = -1, allow_final = -1, direct_last = -1, compute_dep;
+    static int allow_direct = -1, direct_last = -1, compute_dep;
     if (allow_direct < 0) {
         const char *opt = getenv("DM_VK_SGSR_DIRECT");
         allow_direct = !opt || strcmp(opt, "0");
-        opt = getenv("DM_VK_UP_FINAL_DIRECT");
-        allow_final = !opt || strcmp(opt, "0");
         opt = getenv("DM_VK_UP_DEP");
         compute_dep = !vk_safe() && (!opt || strcmp(opt, "0"));
     }
@@ -380,10 +393,10 @@ static int upsq_run(const vshader *sh) {
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!p1 || (m == UP_FSR && rcas >= 0 && !p2)) return 0;
     // Only the last pass can target the game image. In a three-pass chain RCAS
-    // still writes FP16 for FXAA. The standalone game-network post pass is unchanged.
+    // still writes FP16 for FXAA.
     VkPipeline final_pipe = VK_NULL_HANDLE;
     VkImageView final_dst = VK_NULL_HANDLE;
-    if (can_store && allow_final && (pf || p2) && (tp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+    if (can_store && up_final_direct() && (pf || p2) && (tp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
         final_pipe = up_pipe(pf ? UP_FXAA_DIRECT : UP_RCAS_DIRECT);
         if (final_pipe) final_dst = storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt);
     }
@@ -469,30 +482,59 @@ static int upsq_run(const vshader *sh) {
             m == UP_FSR ? (p2 ? " (EASU + RCAS)" : " (EASU alone)") : "", pf ? ", then FXAA" : "", (unsigned long long)s->serial, s->w, s->h, s->fmt, (unsigned long long)d->serial, d->w, d->h, d->fmt); }
     return 1;
 }
-// After a network dispatch the game's own shader drew (vk_dispatch, the game's upscaler chosen): FXAA on its output with DM_ANTIALIAS=fxaa. The output (B10G11R11, linear colour)
-// is blitted into an intermediate, the FXAA pass reads that through square roots and writes the squares into the other, and a blit takes it back into the output
+// The game network's packed linear output must be copied before FXAA reads
+// its neighbourhood. Keep the filter input in FP16, but when possible let the
+// last pass write directly back into the packed image. AA_GAME needs neither.
 static void upsq_post(const vshader *sh) {
     vtex *d = g_up_post; g_up_post = NULL;
     if (!d) return;
+    g_game_up_dispatches++;
     const int aa = aa_mode();
     if (aa == AA_GAME) return;
-    VkFormatProperties op; dm_format_props(g_vk.pd, d->fmt, &op);
-    VkPipeline pf = up_pipe(UP_FXAA);
+    VkFormatProperties op, tp;
+    dm_format_props(g_vk.pd, d->fmt, &op);
+    dm_format_props(g_vk.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &tp);
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || !(d->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
-        || !(d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) { RED_ONCE(209, "FXAA after the game's upscaler network: its output (format %d) cannot be blitted here: no FXAA", d->fmt); return; }
-    if (!pf || !up_img_at(&g_upsq_tmp, d->w, d->h, use) || !up_img_at(&g_up_mid, d->w, d->h, use)) return;
+    const VkFormatFeatureFlags input = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if ((tp.optimalTilingFeatures & input) != input || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+        || !(d->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        RED_ONCE(209, "FXAA after the game's upscaler network: its output (format %d) cannot be blitted here: no FXAA", d->fmt); return;
+    }
+    VkImageView dst = VK_NULL_HANDLE;
+    VkPipeline pf = VK_NULL_HANDLE;
+    if (up_final_direct() && !vk_safe() && g_vk_feat.shaderStorageImageExtendedFormats && d->layers == 1 &&
+        d->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (d->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        (op.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        pf = up_pipe(UP_FXAA_DIRECT);
+        if (pf) dst = storage_view(d, NULL, VK_IMAGE_VIEW_TYPE_2D, d->fmt);
+    }
+    if (!dst) {
+        if (!(tp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(op.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)
+            || !(d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
+        pf = up_pipe(UP_FXAA);
+        if (!pf || !up_img_at(&g_upsq_tmp, d->w, d->h, use)) return;
+    }
+    if (!up_img_at(&g_up_mid, d->w, d->h, use)) return;
     VkCommandBuffer c = cb(); if (!c) return;   // (closes the dispatch run with its barrier: cs_chain_close)
     VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)d->w, (int32_t)d->h, 1}}};
     cb_barrier();
     vkCmdBlitImage(c, d->img, VK_IMAGE_LAYOUT_GENERAL, g_up_mid.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
     up_pc pc = {.w = d->w, .h = d->h, .flags = 3 | (aa == AA_LIGHT ? 4 : 0)};   // square roots in, squares out
-    if (!up_pass(c, pf, g_up_mid.iv, g_upsq_tmp.iv, &pc, 0)) { bf_reset(); return; }
-    cb_barrier();
-    vkCmdBlitImage(c, g_upsq_tmp.img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    if (!up_pass(c, pf, g_up_mid.iv, dst ? dst : g_upsq_tmp.iv, &pc, 0)) { bf_reset(); return; }
+    if (!dst) {
+        cb_barrier();
+        vkCmdBlitImage(c, g_upsq_tmp.img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    }
     cb_barrier(); bf_reset();
     crumb('c', "fxaa", sh->key, (d->w + 7) / 8, (d->h + 7) / 8);
-    static uint32_t said_w; if (said_w != d->w) { said_w = d->w; LOG("[vk] FXAA after the game's upscaler network %s: s%llu %ux%u (vk%d), through square roots", sh->key, (unsigned long long)d->serial, d->w, d->h, d->fmt); }
+    static int last_route = -1;
+    int route = 2 * aa + !!dst;
+    if (last_route != route) {
+        last_route = route;
+        LOG("[vk] upscaler: game aa=%s final_direct=%d output=%ux%u", k_aa_name[aa], !!dst, d->w, d->h);
+    }
+    (void)sh;
 }
 
 // ---------------- nn::ndve's movie network: its picture through, its correction left out ----------------

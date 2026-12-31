@@ -33,7 +33,7 @@ static float unpack(unsigned code,int bits) {
 #define TEST_MODE SGSR
 #endif
 static const char *const names[]={"SGSR","RCAS","FXAA"};
-static int can_blit;
+static int can_blit, can_game_blit;
 static VkPhysicalDevice phys;
 static VkDevice dev;
 static VkQueue queue;
@@ -121,7 +121,8 @@ static uint16_t half_channel(unsigned x) {
 static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     if (TEST_MODE!=SGSR) { iw=w; ih=h; }
     // Cover the bilinear upscaler's linear input as well as perceptual values.
-    uint32_t flags=chain ? 0 : ((TEST_MODE==FXAA && pattern==2)?3u:1u) | (light ? 4u : 0u);
+    int game=TEST_MODE==FXAA && pattern==3;
+    uint32_t flags=chain ? 0 : ((TEST_MODE==FXAA && pattern>=2)?3u:1u) | (light ? 4u : 0u);
     if (TEST_MODE==SGSR) flags |= sgsr_patch_flag(iw,ih,w,h);
     if (TEST_MODE==RCAS) sharp=pattern==2?0.0f:0.25f;
     // Single coherent buffer, non-overlapping upload and readback ranges.
@@ -141,13 +142,18 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     for (int y=0;y<ih;y++) for(int x=0;x<iw;x++) {
         // Exponent 16 means each mantissa unit is 1/256. Include >1 values.
         uint32_t r=64,g=128,b=384;
-        if(pattern==1) {
+        if(pattern==1 || game) {
             r=(x*29+y*13)&511; g=((x/3+y/5)&1)?408:35; b=(y*43+x*7)&511;
         } else if(pattern==2) {
             r=x*511/(iw-1); g=y*511/(ih-1); b=(x^y)&31;
         }
         if (TEST_MODE==SGSR) data[y*iw+x]=r|(g<<9)|(b<<18)|(16u<<27);
-        else {
+        else if (game && can_game_blit) {
+            // Linear B10G11R11 network output. Keep its exponent and the high
+            // mantissa bits so the conversion to FP16 is exact.
+            uint32_t rc=half_channel(r)>>4,gc=half_channel(g)>>4,bc=half_channel(b)>>5;
+            data[y*iw+x]=rc|(gc<<11)|(bc<<22);
+        } else {
             uint16_t rgba[4]={half_channel(r),half_channel(g),half_channel(b),0x3c00};
             memcpy(data+2*(y*iw+x),rgba,sizeof rgba);
         }
@@ -164,7 +170,16 @@ static void scenario(int iw,int ih,int w,int h,int pattern,float sharp) {
     image alt=make_image(w,h,out,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
     image ref={0},compact={0};
     VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={iw,ih,1}};
-    vkCmdCopyBufferToImage(cmd,io,src.img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+    if (game && can_game_blit) {
+        // Reuse the packed image as the original network output and the
+        // destination of the final FXAA store, separated by the FP16 copy.
+        vkCmdCopyBufferToImage(cmd,io,alt.img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+        barrier();
+        VkImageBlit region={{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{{0,0,0},{w,h,1}},
+                            {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{{0,0,0},{w,h,1}}};
+        vkCmdBlitImage(cmd,alt.img,VK_IMAGE_LAYOUT_GENERAL,src.img,VK_IMAGE_LAYOUT_GENERAL,1,&region,VK_FILTER_NEAREST);
+        barrier();
+    } else vkCmdCopyBufferToImage(cmd,io,src.img,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     // Any invocation that fails to write leaves an impossible bright sentinel.
     VkClearColorValue sentinel={.float32={512,512,512,1}};
     vkCmdClearColorImage(cmd,temp.img,VK_IMAGE_LAYOUT_GENERAL,&sentinel,1,&all);
@@ -297,6 +312,9 @@ int main(void) {
     can_blit=(props[g_qf].queueFlags&VK_QUEUE_GRAPHICS_BIT) &&
              (fmt.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
              (tmpfmt.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+    can_game_blit=(props[g_qf].queueFlags&VK_QUEUE_GRAPHICS_BIT) &&
+                  (fmt.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                  (tmpfmt.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_DST_BIT);
     CHECK(vkCreateDevice(phys,&d,NULL,&dev)); vkGetDeviceQueue(dev,g_qf,0,&queue);
     VkCommandPoolCreateInfo p={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=g_qf,.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
     CHECK(vkCreateCommandPool(dev,&p,NULL,&pool));
@@ -346,6 +364,10 @@ int main(void) {
     scenario(93,57,139,85,2,2.0f);
     scenario(93,57,139,85,1,2.2f);
     scenario(1280,720,1920,1080,1,2.4f);
+    if (TEST_MODE==FXAA) {
+        scenario(139,85,139,85,3,0);
+        scenario(1920,1080,1920,1080,3,0);
+    }
     if (TEST_MODE==FXAA || TEST_MODE==SGSR) {
         light=TEST_MODE==FXAA;
         chain=TEST_MODE==SGSR;
@@ -354,6 +376,11 @@ int main(void) {
         scenario(127,73,128,81,1,1.6f);
         scenario(16,9,37,21,2,1.6f);
         scenario(1280,720,1920,1080,1,1.6f);
+        if (light) {
+            scenario(139,85,139,85,3,0);
+            scenario(1920,1080,1920,1080,3,0);
+            printf("PASS: game FXAA and light FXAA, packed source blit=%d, flags 3 and 7\n",can_game_blit);
+        }
         if (chain) puts("PASS: 64 vs 32 bit GSR intermediate with light FXAA");
         if (light) puts("PASS: light FXAA via FP16 and direct outputs");
     }

@@ -688,6 +688,71 @@ static void check_tiny(int fd) {
     assert(!unsetenv("DM_VK_SCENE_PREP"));
     puts("PASS: small source reader, mapping boundaries, coalescing, cancellation, pressure and EOF");
 }
+static up_async active=UP_ASYNC_INIT;
+static _Atomic unsigned advice_calls;
+static int fake_advice(int fd, uint64_t off, size_t n) {
+    assert(fd==88 && n==UA_UPLOAD_PIECE);
+    assert(off==16384+(uint64_t)UA_UPLOAD_PIECE*atomic_fetch_add(&advice_calls,1));
+    return 0;
+}
+static int failed_advice(int fd, uint64_t off, size_t n) {
+    (void)fd; (void)off; (void)n;
+    return EIO;
+}
+static int replaced_advice(int fd, uint64_t off, size_t n) {
+    // The old call returns after the next upload has published its own
+    // range. An old completion cannot advance or cancel the new job.
+    (void)fd; (void)off; (void)n;
+    assert(up_async_upload(&active,88,16384,UA_UPLOAD_PIECE,fake_advice));
+    return 0;
+}
+static void check_active_advice(void) {
+    const size_t bytes=56u<<20;
+    up_async *a=&active;
+    a->ready=1;
+    a->stats.stream_on=1;
+    assert(set_headroom(a,1,2303));
+    assert(!up_async_upload(a,88,16384,bytes,fake_advice));
+    assert(set_headroom(a,2,2304));
+    assert(!up_async_upload(a,88,INT64_MAX-bytes+1,bytes,fake_advice));
+    assert(!up_async_upload(a,88,0,UA_UPLOAD_PIECE-1,fake_advice));
+    assert(!up_async_upload(a,-1,0,bytes,fake_advice));
+    uint64_t first_job=up_async_upload(a,88,16384,bytes,fake_advice);
+    assert(first_job && a->upload.left==(32u<<20));
+    up_async_upload_end(a,first_job);
+    assert(!a->upload.live && !advice_calls);
+    assert(up_async_upload(a,88,16384,bytes,replaced_advice));
+    pthread_mutex_lock(&a->mu);
+    assert(ua_advise_upload(a));
+    assert(a->upload.left==UA_UPLOAD_PIECE && a->upload.live);
+    up_async_upload_end(a,first_job);
+    assert(ua_advise_upload(a) && !a->upload.live && advice_calls==1);
+    pthread_mutex_unlock(&a->mu);
+    assert(up_async_upload(a,88,16384,bytes,failed_advice));
+    pthread_mutex_lock(&a->mu);
+    assert(ua_advise_upload(a) && !a->upload.live && a->stats.upload_errors==1);
+    pthread_mutex_unlock(&a->mu);
+    assert(up_async_upload(a,88,16384,bytes,fake_advice));
+    up_async_pressure(a,1);
+    assert(!a->upload.live && !up_async_upload(a,88,16384,bytes,fake_advice));
+    pthread_cond_destroy(&a->cv);
+    pthread_mutex_destroy(&a->mu);
+
+    // A worker transition must wake up from idle and ignore a partial tail.
+    up_async reader=UP_ASYNC_INIT;
+    advice_calls=0;
+    assert(!setenv("DM_VK_SCENE_PREP","1",1) && up_async_start(&reader,NULL,0));
+    WAIT_FOR(up_async_read(&reader).stream_on);
+    WAIT_FOR(set_headroom(&reader,1,3200));
+    WAIT_FOR(up_async_upload(&reader,88,16384,bytes+4096,fake_advice));
+    up_async_stats st;
+    WAIT_FOR((st=up_async_read(&reader)).upload_done==1);
+    assert(st.upload_queued==1 && !st.upload_errors && st.upload_kib==bytes/1024);
+    assert(advice_calls==bytes/UA_UPLOAD_PIECE && !st.allocated_kib && !st.reused);
+    up_async_stop(&reader);
+    assert(!unsetenv("DM_VK_SCENE_PREP"));
+    puts("PASS: active-array hints, exact bounds, replacement, pressure, cancellation and worker wakeup");
+}
 int main(void) {
     assert(!unsetenv("DM_VK_SCENE_PREP"));
     char dir[]="/tmp/ocarina-history-XXXXXX", cache[128], path[UP_HISTORY_PATH];
@@ -698,6 +763,7 @@ int main(void) {
     int fd=make_file(9,16384);
     check_pages(fd);
     check_tiny(fd);
+    check_active_advice();
     up_async *a=&first;
     assert(up_async_start(a,dir,id));
     WAIT_FOR(up_async_read(a).ready);

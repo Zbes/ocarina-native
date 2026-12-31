@@ -71,6 +71,7 @@ final class GameMenu {
     static final String[] HUD_NOTE = {"Nothing over the picture", "The frame rate alone, top left", "Frames, GPU, CPU, heat, battery, memory", "One row along the top"};
     // front_android.c n_live's choices (Gamepad.nativeLive)
     static final int LV_NPU = 0, LV_GPU_FLOOR = 1, LV_FAST_CORES = 2, LV_ROWS = 4, LV_ROWS_HI = 5, LV_HUD = 6, LV_ABXY = 7, LV_HUD_SEE = 8, LV_GSR_SHARP = 9;
+    static final int LV_NPU_PAIR = 10;  // front_android.c: 0 = Game's own with NPU, 1..4 = GPU replacement
     static final String[] ABXY_NAME = {"By position", "By label"};
     static final String[] ABXY_NOTE = {"For an Xbox-style controller: the right-hand button is A", "For a controller that gives its buttons Nintendo's letters"};
     static final int IMMERSIVE = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -176,7 +177,7 @@ final class GameMenu {
                 ? t("The arrow shows the limit at this refresh rate.", "화살표 뒤가 현재 주사율에서 적용되는 한도입니다.")
                 : t("Game FPS before frame generation.", "프레임 생성 전의 목표값입니다."));
         }
-        return choice(t("Frame rate", "프레임 제한"), labels, labels, notes, Math.max(0, at), new Pick() {
+        return choice(t("Frame rate", "프레임 제한"), OptionHints.labels("DM_FPS_CAP", caps, labels), labels, notes, Math.max(0, at), new Pick() {
             public boolean pick(int i) {
                 int want = Integer.parseInt(caps[i]), m = -1;
                 try { m = Gamepad.nativeFrameRate(want); } catch (UnsatisfiedLinkError ignored) {}
@@ -277,26 +278,26 @@ final class GameMenu {
             // (loader.c dm_render_rows_live)
             final int[] rv = new int[sz[0].length]; for (int i = 0; i < rv.length; i++) rv[i] = sz[0][i].equals("dynamic") ? 0 : Integer.parseInt(sz[0][i]);
             int at = 0; for (int i = 0; i < rv.length; i++) if (rv[i] == rows) at = i;
-            list.addView(choice(t("3D resolution", "3D 해상도"), sz[1], sz[2], sz[3], at, new Pick() { public boolean pick(int i) {
+            list.addView(choice(t("3D resolution", "3D 해상도"), OptionHints.labels("DM_RENDER_ROWS", sz[0], sz[1]), sz[2], sz[3], at, new Pick() { public boolean pick(int i) {
                 int m = live(LV_ROWS, rv[i]);
                 if (m != rv[i]) { Gamepad.nativeLog("[RED] menu: 3D views at " + rv[i] + " rows not taken (the host has " + m + ")"); return false; }
                 Gamepad.nativeLog("gamepad: menu: 3D resolution " + (rv[i] == 0 ? "Dynamic" : rv[i] + " rows")); return true; } }));
         }
-        if (u >= 0 && u < UPS_NAME.length) list.addView(choice(t("Upscaler", "업스케일러"), up, up, upNotes, u, new Pick() { public boolean pick(int i) {
-            int m = -1; try { m = Gamepad.nativeUpscaler(i); } catch (UnsatisfiedLinkError e) {}
-            if (m != i) { Gamepad.nativeLog("[RED] menu: upscaler " + UPS_NAME[i] + " not taken (the host has " + m + ")"); return false; }
-            Gamepad.nativeLog("gamepad: menu: upscaler " + UPS_NAME[i]); return true; } }));
+        PairControls pair = new PairControls();
+        int npu = live(LV_NPU, -1);
+        if (u >= 0 && u < UPS_NAME.length) list.addView(choice(t("Upscaler", "업스케일러"),
+                OptionHints.upscalers(LiveSettings.UPS, up, npu >= 0), up, upNotes, u, pair::select, pair));
         int sharp = live(LV_GSR_SHARP, -1);
         if (u >= 0 && sharp > 0) {
             int at = 1;
             for (int i = 0; i < Launcher.GSR_LEVELS.length; i++) if (Launcher.GSR_LEVELS[i] == sharp) at = i;
             String[] names = Launcher.gsrLabels();
-            list.addView(choice(t("GSR sharpness", "GSR 선명도"), names, names, null, at, i -> {
+            list.addView(choice(t("GSR sharpness", "GSR 선명도"), OptionHints.labels("DM_VK_UPSCALER_SGSR_SHARP", Launcher.GSR_SHARP_VALUES, names), names, null, at, i -> {
                 int value = Launcher.GSR_LEVELS[i];
                 return live(LV_GSR_SHARP, value) == value;
             }));
         }
-        if (a >= 0 && a < AA_NAME.length) list.addView(choice(t("Anti-aliasing", "안티앨리어싱"), aa, aa, aaNotes, a, new Pick() { public boolean pick(int i) {
+        if (a >= 0 && a < AA_NAME.length) list.addView(choice(t("Anti-aliasing", "안티앨리어싱"), OptionHints.labels("DM_ANTIALIAS", LiveSettings.AA, aa), aa, aaNotes, a, new Pick() { public boolean pick(int i) {
             int m = -1; try { m = Gamepad.nativeAntialias(i); } catch (UnsatisfiedLinkError e) {}
             if (m != i) { Gamepad.nativeLog("[RED] menu: anti-aliasing " + AA_NAME[i] + " not taken (the host has " + m + ")"); return false; }
             Gamepad.nativeLog("gamepad: menu: anti-aliasing " + AA_NAME[i]); return true; } }));
@@ -328,8 +329,9 @@ final class GameMenu {
                 Gamepad.nativeLog("gamepad: menu: frame generation " + wanted);
                 return true;
             } }));
-        int npu = live(LV_NPU, -1), floor = live(LV_GPU_FLOOR, -1), fast = live(LV_FAST_CORES, -1);
-        if (npu >= 0) list.addView(liveToggle(t("Upscaler on the NPU", "NPU로 화면 확대"), t("Frees GPU time, at every 3D resolution", "게임 기본 확대 연산 일부를 NPU에 맡깁니다."), LV_NPU, npu, "the game's upscaler on the NPU"));
+        int floor = live(LV_GPU_FLOOR, -1), fast = live(LV_FAST_CORES, -1);
+        if (npu >= 0 && pair.showGame != null) list.addView(toggle(t("Upscaler on the NPU", "게임 업스케일러에 NPU 사용"),
+                UpscaleChoice.note(), npu > 0, pair::enable, pair));
         if (floor >= 0) list.addView(liveToggle(t("Keep the GPU clock up", "GPU 고클럭 유지"), t("Its highest clock: warmer, more power", "발열과 전력 소모가 늘 수 있습니다."), LV_GPU_FLOOR, floor, "keep the GPU clock up"));
         if (fast >= 0) list.addView(liveToggle(t("Use fast CPU cores", "고성능 CPU 코어 활용"),
                 t("Rendering and one game worker as needed at 30 FPS. May use more power.",
@@ -442,9 +444,58 @@ final class GameMenu {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = px(2); r.setLayoutParams(lp);
         return r;
     }
-    // A drop-down: the choice in use in an outlined box with the drop-down arrow (Material 3's exposed drop-down menu), the choices in a menu under it with a check at
-    // the one in use. names: the menu's entries; shown: the box's; notes: under the label, following the choice. A or a tap on the row opens it; left / right step it
-    View choice(String label, final String[] names, final String[] shown, final String[] notes, int at, final Pick pick) {
+    // Both controls live for just this menu. Update the paired row silently, including
+    // the D-pad index and popup selection, without redrawing the sheet or moving focus.
+    final class PairControls {
+        Runnable showGame;
+        M3Switch npu;
+        java.util.Map<String, String> env;
+
+        void message(String text) {
+            android.widget.Toast.makeText(act, text, android.widget.Toast.LENGTH_SHORT).show();
+        }
+        boolean denied(String key, String value) {
+            if (env == null) {
+                java.io.File dir = act.getExternalFilesDir(null);
+                if (dir == null) return false;
+                env = Launcher.readKeys(new java.io.File(dir, "env.txt"));
+            }
+            if (!env.containsKey(key) && UpscaleChoice.action(key, value, java.util.Collections.emptyMap(), env)
+                    != UpscaleChoice.Action.LOCKED) return false;
+            message(UpscaleChoice.locked());
+            return true;
+        }
+        boolean failed() {
+            message(t("Could not apply upscaler settings.", "업스케일러 설정을 적용하지 못했습니다."));
+            return false;
+        }
+        boolean select(int i) {
+            if (denied(UpscaleChoice.UP, LiveSettings.UPS[i])) return false;
+            boolean unlink = i != 0 && npu != null && npu.on;
+            try {
+                int result = unlink ? live(LV_NPU_PAIR, i) : Gamepad.nativeUpscaler(i);
+                if (result != i) return failed();
+            } catch (UnsatisfiedLinkError e) { return failed(); }
+            if (unlink) { npu.set(false); message(UpscaleChoice.disabled()); }
+            Gamepad.nativeLog("gamepad: menu: upscaler " + UPS_NAME[i] + (unlink ? " NPU off" : ""));
+            return true;
+        }
+        boolean enable(boolean on) {
+            if (denied(UpscaleChoice.NPU, on ? UpscaleChoice.ON : UpscaleChoice.OFF)) return false;
+            if (on) {
+                if (live(LV_NPU_PAIR, 0) != 0) return failed();
+                showGame.run();
+                message(UpscaleChoice.enabled());
+            } else if (live(LV_NPU, 0) != 0) return failed();
+            Gamepad.nativeLog("gamepad: menu: the game's upscaler on the NPU " + (on ? "on" : "off"));
+            return true;
+        }
+    }
+    // names are the popup entries, shown are compact labels. A or a tap opens it, left / right step it.
+    View choice(String label, String[] names, String[] shown, String[] notes, int at, Pick pick) {
+        return choice(label, names, shown, notes, at, pick, null);
+    }
+    View choice(String label, final String[] names, final String[] shown, final String[] notes, int at, final Pick pick, PairControls pair) {
         final LinearLayout r = row(label, notes != null ? notes[at] : null); final TextView note = (TextView)r.getTag();
         final LinearLayout box = new LinearLayout(ui); box.setGravity(Gravity.CENTER_VERTICAL); box.setPadding(px(12), 0, px(4), 0); box.setMinimumHeight(px(40));
         box.setBackground(new Parchment(dp, Parchment.GOLD));
@@ -453,6 +504,11 @@ final class GameMenu {
         ImageView arrow = new ImageView(ui); arrow.setImageDrawable(new Glyph(Glyph.ARROW, onPrimary, dp)); box.addView(arrow, new LinearLayout.LayoutParams(px(24), px(24)));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = px(12); r.addView(box, lp);
         final int[] now = {at};
+        if (pair != null) pair.showGame = () -> {
+            now[0] = 0;
+            v.setText(shown[0]);
+            if (notes != null) note.setText(notes[0]);
+        };
         final Pick take = new Pick() { public boolean pick(int i) {   // a choice from the menu or a step: taken, shown, felt
             if (i == now[0] || i < 0 || i >= names.length) return true;
             if (!pick.pick(i)) return false;
@@ -527,9 +583,13 @@ final class GameMenu {
         return r;
     }
     // A switch row: Material 3's switch (M3Switch), the row's click turns it; flip says whether the host took it
-    View toggle(String label, String note, boolean on, final Flip flip) {
+    View toggle(String label, String note, boolean on, Flip flip) {
+        return toggle(label, note, on, flip, null);
+    }
+    View toggle(String label, String note, boolean on, final Flip flip, PairControls pair) {
         LinearLayout r = row(label, note);
         final M3Switch sw = new M3Switch(on);
+        if (pair != null) pair.npu = sw;
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = px(12); r.addView(sw, lp);
         r.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             boolean want = !sw.on; if (flip.flip(want)) { sw.set(want); pad.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP); } } });

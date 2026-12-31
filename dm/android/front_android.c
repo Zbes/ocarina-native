@@ -1989,6 +1989,15 @@ static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
     case 6: if (v >= 0 && v <= 3) g_hud_mode = v; m = g_hud_mode; break;
     case 7: m = abxy_live(v); break;
     case 9: m = vk_sgsr_sharp_live(v); break;
+    case 10: {   // LV_NPU_PAIR: game (0) with NPU, or a replacement with NPU off. Persist both in one panel_write.
+        int vk_upscaler(int set);
+        if (v < 0 || v >= (int)(sizeof k_upscalers / sizeof *k_upscalers)) return -1;
+        int old = vk_npu_live(-1);
+        if (old < 0 || vk_npu_live(v == 0) != (v == 0)) return -1;
+        m = vk_upscaler(v);
+        if (m != v) { vk_npu_live(old); return -1; }
+        break;
+    }
     case 8: if (v >= 0 && v <= 100) g_hud_see = v; m = g_hud_see; break;
     default: return -1;
     }

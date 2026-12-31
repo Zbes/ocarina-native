@@ -94,6 +94,9 @@ public class Launcher extends Activity {
     // is for handhelds with controls of their own; for phones without, later). The game sees their defaults: AutoTDP off, the touch layout as standard
     static final boolean AUTOTDP_ROW = false, TOUCH_ROWS = false;
     final Map<String, String> chosen = new HashMap<>();
+    private TextView upscalerValue;
+    private Switch npuSwitch;
+    private boolean updatingPair;
     LinearLayout list; float dp;
     final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -502,7 +505,20 @@ public class Launcher extends Activity {
                 prefs.edit().putString(s.key, kept).apply();
             chosen.put(s.key, kept);
         }
+        reconcileUpscaler();
         setContentView(build(g));
+    }
+
+    void reconcileUpscaler() {
+        // A pre-link setting or a panel saved by an older host can contain both.
+        // A temporary env.txt override must not rewrite either preference.
+        if (UpscaleChoice.ON.equals(chosen.get(UpscaleChoice.NPU)) && UpscaleChoice.otherFixed(envFile))
+            chosen.put(UpscaleChoice.NPU, UpscaleChoice.OFF);
+        if (UpscaleChoice.ON.equals(envFile.get(UpscaleChoice.NPU)) && !envFile.containsKey(UpscaleChoice.UP))
+            chosen.put(UpscaleChoice.UP, UpscaleChoice.GAME);
+        if (!envFile.containsKey(UpscaleChoice.UP) && !envFile.containsKey(UpscaleChoice.NPU)
+                && UpscaleChoice.ON.equals(chosen.get(UpscaleChoice.NPU)) && !UpscaleChoice.GAME.equals(chosen.get(UpscaleChoice.UP)))
+            set(npu.setting(), UpscaleChoice.ON);
     }
 
     // What the game's in-game menu chose last (GameMenu.java, written by front_android.c panel_write into the game folder's panel.txt) becomes this screen's choice, and the
@@ -522,7 +538,20 @@ public class Launcher extends Activity {
     void mergePanel(Game g) {
         File f = new File(g.dir, "panel.txt"); Map<String, String> p = readKeys(f); if (p.isEmpty()) return;
         SharedPreferences.Editor e = prefs.edit();
-        for (Setting s : settings) if (p.containsKey(s.key)) { e.putString(s.key, p.get(s.key)); Log.i(TAG, "in-game menu's " + s.key + "=" + p.get(s.key) + " taken into the settings"); }
+        // When the NPU device is unavailable the host omits its toggle. A new GPU
+        // selection must still survive the next start, even with an old NPU preference.
+        if (!p.containsKey(UpscaleChoice.NPU) && p.containsKey(UpscaleChoice.UP)
+                && !UpscaleChoice.GAME.equals(p.get(UpscaleChoice.UP))
+                && !envFile.containsKey(UpscaleChoice.UP) && !envFile.containsKey(UpscaleChoice.NPU)
+                && UpscaleChoice.ON.equals(prefs.getString(UpscaleChoice.NPU, null)))
+            e.putString(UpscaleChoice.NPU, UpscaleChoice.OFF);
+        for (Setting s : settings) if (p.containsKey(s.key)) {
+            // A HUD change also snapshots the current upscaler and NPU values.
+            // Do not turn a diagnostic override or its forced companion into a preference.
+            if (UpscaleChoice.panelOverride(s.key, envFile)) continue;
+            e.putString(s.key, p.get(s.key));
+            Log.i(TAG, "in-game menu's " + s.key + "=" + p.get(s.key) + " taken into the settings");
+        }
         e.apply(); if (!f.delete()) Log.w(TAG, "panel.txt not removed");
     }
 
@@ -606,8 +635,9 @@ public class Launcher extends Activity {
         }
         if (defaults.containsKey("DM_VK_UPSCALER")) {   // a game whose upscaler network the host can replace (its android_defaults.txt carries the key; gfx_vk_upsq.inc)
             s = new Setting("DM_VK_UPSCALER", "choice", "Game", t("Upscaler", "업스케일러"),
-                UiLang.ko() ? "게임 기본 방식은 내장 신경망을 사용합니다. 바이큐빅은 가볍고 부드러우며 GSR과 FSR 1은 가장자리를 선명하게 표현합니다. 플레이 중에도 변경할 수 있습니다." :
-                "Bicubic is light and soft. Snapdragon GSR and AMD FSR 1 sharpen edges. Switch upscalers at any time in the game menu.");
+                t("Game’s own uses the built-in network. ", "게임 기본은 내장 신경망을 사용합니다. ")
+                + (LauncherNpu.device() ? t("Choosing another upscaler turns NPU off.", "다른 업스케일러를 선택하면 NPU가 꺼집니다.")
+                    : t("You can switch upscalers in the side menu.", "게임 중에도 사이드 메뉴에서 변경할 수 있습니다.")));
             s.values = new String[] {"game", "bicubic", "sgsr", "fsr"}; s.labels = new String[] {t("Game's own", "게임 기본"), t("Bicubic", "바이큐빅"), "Snapdragon GSR", "AMD FSR 1"};
             s.def = defaults.get("DM_VK_UPSCALER"); settings.add(s);
             s = new Setting("DM_VK_UPSCALER_SGSR_SHARP", "choice", "Game", t("GSR sharpness", "GSR 선명도"),
@@ -883,6 +913,8 @@ public class Launcher extends Activity {
     }
 
     void fill() {
+        upscalerValue = null;
+        npuSwitch = null;
         list.removeAllViews();
         list.addView(quickRow());
         String section = null;
@@ -901,7 +933,12 @@ public class Launcher extends Activity {
         if (drv && !drvDone) list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section)));   // the GPU driver's packages: add, state, remove (LauncherDriver.java)
         if (npu.forGame(game, defaults)) list.addView(npu.rows(game, !"NPU".equals(section)));   // the NPU runtime: download, state, remove (LauncherNpu.java)
         TextView reset = text(t("Restore default settings", "설정 초기화"), 14, READY, 500); reset.setGravity(Gravity.CENTER_VERTICAL); focus(reset, 12);
-        reset.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { prefs.edit().clear().apply(); for (Setting s : settings) chosen.put(s.key, s.def); fill(); } });
+        reset.setOnClickListener(v -> {
+            prefs.edit().clear().apply();
+            for (Setting s : settings) chosen.put(s.key, s.def);
+            reconcileUpscaler();
+            fill();
+        });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, px(44)); lp.topMargin = px(12);
         list.addView(reset, lp);
         list.addView(saves.rows(game));
@@ -917,6 +954,8 @@ public class Launcher extends Activity {
         r.setMinimumHeight(px(52)); r.setPadding(0, px(9), 0, px(9));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
         words.addView(text(s.label, 15, TEXT, 500));
+        String hint = fixed ? null : OptionHints.summary(s.key);
+        if (hint != null) words.addView(text(hint, 12, READY, 500));
         String note = fixed ? t("Set in env.txt  ", "env.txt에서 지정됨  ") + fk + "=" + envFile.get(fk) : s.note;
         final TextView detail = note == null ? null : text(note, 12, TEXT2, 400);
         if (detail != null) {
@@ -946,6 +985,7 @@ public class Launcher extends Activity {
             ctl = seg;
         } else if (s.kind.equals("choice")) {
             final TextView v = text(s.labels[Math.max(indexOf(s.values, cur), 0)], 14, Parchment.INK, 500);
+            if (UpscaleChoice.UP.equals(s.key)) upscalerValue = v;
             v.setGravity(Gravity.CENTER_VERTICAL); v.setPadding(px(12), px(6), px(10), px(6));
             v.setBackground(new Parchment(dp, Parchment.GOLD)); v.setMinHeight(px(44)); focus(v, 5);
             v.setMaxWidth(px(Math.max(155, Math.min(285, widthDp() / 3))));
@@ -959,14 +999,18 @@ public class Launcher extends Activity {
                 if (fps) { v.setText(menu.labels[at]); if (detail != null) detail.setText(menu.note); }
                 new AlertDialog.Builder(Launcher.this, android.R.style.Theme_Material_Light_Dialog_Alert)
                 .setTitle(menu.label)
-                .setSingleChoiceItems(menu.labels, at, new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int i) {
-                    set(s, menu.values[i]); v.setText(menu.labels[i]); d.dismiss();
+                .setSingleChoiceItems(OptionHints.picker(menu.key, menu.values, menu.labels), at, new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int i) {
+                    if (set(s, menu.values[i])) v.setText(menu.labels[i]);
+                    d.dismiss();
                 } }).show();
             } });
             ctl = v;
         } else if (s.kind.equals("toggle")) {
             Switch sw = toggle(s.label, !"0".equals(cur));
-            sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() { public void onCheckedChanged(android.widget.CompoundButton v, boolean on) { set(s, on ? s.on : "0"); } });
+            if (UpscaleChoice.NPU.equals(s.key)) npuSwitch = sw;
+            sw.setOnCheckedChangeListener((button, on) -> {
+                if (!updatingPair && !set(s, on ? s.on : "0")) button.setChecked(!on);
+            });
             ctl = sw;
         } else {
             LinearLayout box = new LinearLayout(this); box.setGravity(Gravity.CENTER_VERTICAL);
@@ -1013,7 +1057,27 @@ public class Launcher extends Activity {
         }
     }
 
-    void set(Setting s, String v) { chosen.put(s.key, v); prefs.edit().putString(s.key, v).apply(); }
+    boolean set(Setting s, String v) {
+        UpscaleChoice.Action action = UpscaleChoice.action(s.key, v, chosen, envFile);
+        if (action == UpscaleChoice.Action.LOCKED) { toast(UpscaleChoice.locked()); return false; }
+        SharedPreferences.Editor edit = prefs.edit().putString(s.key, v);
+        chosen.put(s.key, v);
+        if (action == UpscaleChoice.Action.USE_GAME && !envFile.containsKey(UpscaleChoice.UP)) {
+            chosen.put(UpscaleChoice.UP, UpscaleChoice.GAME);
+            edit.putString(UpscaleChoice.UP, UpscaleChoice.GAME);
+            if (upscalerValue != null) upscalerValue.setText(t("Game's own", "게임 기본"));
+        } else if (action == UpscaleChoice.Action.DISABLE_NPU) {
+            chosen.put(UpscaleChoice.NPU, UpscaleChoice.OFF);
+            edit.putString(UpscaleChoice.NPU, UpscaleChoice.OFF);
+            updatingPair = true;
+            try { if (npuSwitch != null) npuSwitch.setChecked(false); }
+            finally { updatingPair = false; }
+        }
+        edit.apply();
+        if (action == UpscaleChoice.Action.USE_GAME) toast(UpscaleChoice.enabled());
+        if (action == UpscaleChoice.Action.DISABLE_NPU) toast(UpscaleChoice.disabled());
+        return true;
+    }
 
     // ---------------- Starting a game ----------------
     // While the host is processing its final pause the task may still be listed.
