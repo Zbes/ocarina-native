@@ -128,13 +128,13 @@ static void progressive(int fd) {
     source[last+layout.layer_size-1]^=1;
     take_mips(step,layers-step,1,0);
     source[last+layout.layer_size-1]^=1;
-    assert(s->state==UA_FREE);
+    assert(s->state==UA_FREE && s->credit==2);
     read_piece(fd,layers,7);
     take_mips(0,layers,1,layers);
     source[last]^=1;
     take_mips(step,layers-step,0,0);
     source[last]^=1;
-    assert(s->state==UA_FREE && a.mip_changed==2);
+    assert(s->state==UA_FREE && s->credit==1 && a.mip_changed==2);
 
     // Replay sees only the published prefix. Simulate a worker still
     // decoding when preview returns and its later publication under mu.
