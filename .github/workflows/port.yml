@@ -146,7 +146,7 @@ jobs:
       - name: Build the Android host (the game library, the loader and libadrenotools with its hooks)
         if: ${{ !cancelled() }}
         run: |
-          echo '1.8' > VERSION
+          echo '1.80' > VERSION
           CM="$ANDROID_HOME/cmake/$CMAKE_VERSION/bin"
           "$CM/cmake" -G Ninja -S dm/android -B build -DCMAKE_MAKE_PROGRAM="$CM/ninja" \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
@@ -172,10 +172,10 @@ jobs:
           for lib in adrenotools binder36_hook file_redirect_hook hook_impl main_hook; do libs+=(--lib "build/lib$lib.so"); done
           python dm/android/tools/build_apk.py --sdk "$ANDROID_HOME" --platform android-36 --selftest inputs/selftest --loader build/libnxloader.so \
             --so "build/libdmhost_$GAME.so" "${libs[@]}" --pack inputs/pack --npu-module build/ocn_cdsp_on.ko \
-            --icon inputs/icon.webp --icon-aspect 1.63934 --version-name 1.8 --label 'Ocarina Android' --unsigned -o out/port.bin
+            --icon inputs/icon.webp --icon-aspect 1.63934 --version-name 1.80 --label 'Ocarina Android' --unsigned -o out/port.bin
           bt="$ANDROID_HOME/build-tools/36.0.0"
           "$bt/aapt" dump badging out/port.bin > /tmp/id
-          grep -F "package: name='dev.ocarinanative.zbes' versionCode='53' versionName='1.8'" /tmp/id
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='53' versionName='1.80'" /tmp/id
           grep -F "application-label:'Ocarina Android'" /tmp/id
           "$bt/aapt" dump xmltree out/port.bin AndroidManifest.xml > /tmp/xml
           grep -F 'dev.ocarinanative.zbes.diagnostics' /tmp/xml
