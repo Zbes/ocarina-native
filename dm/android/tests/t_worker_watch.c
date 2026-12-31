@@ -103,6 +103,70 @@ static void check_signal(void) {
     gw_probing=0;
     gw_self.evidence=0;
 }
+static void check_tail(void) {
+    // A cold address, CPU trials disabled, no clock predicted for the
+    // signaller. Sampling must not block the event loop or change masks.
+    const uint64_t addr=4096, start=UINT64_C(2000000000);
+    const uint64_t first=cpu[0];
+    assert(first && !gw_probing && !gw_self.evidence);
+    gc_open(&g_guest_clock,101);
+    gc_enter(&g_guest_clock,PW_ADDRESS,start);
+    elapsed=start+39999999;
+    dm_guest_producer_tick();
+    assert(!gw_self.tail_tag);
+    elapsed=start+42000000;
+    assert(!pthread_mutex_lock(&gw_lock));
+    dm_guest_producer_tick();
+    assert(!pthread_mutex_unlock(&gw_lock));
+    assert(!gw_self.tail_tag);
+    dm_guest_producer_tick();
+    assert(gw_self.tail_tag==start && gw_self.tail_wall==elapsed);
+    elapsed=start+285599000;
+    cpu[0]+=230000000;
+    dm_guest_producer_tick();
+    assert(gw_self.tail_cpu==first); // one sample, not a rolling baseline
+    assert(!gw_probe_signal(addr,start,elapsed,42).span);
+    assert(!gw_probe_signal(addr,start+1,elapsed,41).tail_ns);
+    pw_chain c=gw_probe_signal(addr,start,elapsed,41);
+    assert(c.span==285599000 && !c.cpu_plus_one && !c.blocked);
+    assert(c.tail_ns==243599000 && c.tail_cpu_plus_one==230000001);
+    assert(!gw_self.evidence && !gw_active && masks[0]==0x3e && masks[1]==0x3f);
+    gc_signal_from(&g_guest_clock,elapsed,41);
+    assert(!gw_main_address());
+    gc_leave(&g_guest_clock,elapsed+1);
+
+    uint64_t next=elapsed+5000000;
+    gc_enter(&g_guest_clock,PW_ADDRESS,next);
+    elapsed=next+41000000;
+    dm_guest_producer_tick();
+    c=gw_probe_signal(addr,next,next+145000000,41);
+    assert(c.tail_ns==104000000 && c.tail_cpu_plus_one==1); // measured idle
+    cpu[0]+=120000000;
+    assert(!gw_probe_signal(addr,next,next+145000000,41).tail_ns); // invalid skew
+    cpu[0]-=120000000;
+    dm_guest_workers_pause(1);
+    dm_guest_workers_pause(0);
+    assert(!gw_probe_signal(addr,next,next+145000000,41).tail_ns);
+    gc_leave(&g_guest_clock,next+145000000);
+
+    // Full interval evidence, when available, always wins.
+    next+=200000000;
+    gc_enter(&g_guest_clock,PW_ADDRESS,next);
+    gw_probing=1;
+    gw_probe_wait(addr,next);
+    elapsed=next+41000000;
+    dm_guest_producer_tick();
+    assert(gw_self.tail_tag==next);
+    cpu[0]+=10000000;
+    c=gw_probe_signal(addr,next,next+90000000,41);
+    assert(c.cpu_plus_one==10000001 && !c.tail_ns && !c.tail_cpu_plus_one);
+    gc_leave(&g_guest_clock,next+90000000);
+    gc_close(&g_guest_clock);
+    gw_self.evidence=0;
+    gw_probing=0;
+    cpu[0]=first;
+    elapsed=0;
+}
 static void tick(uint64_t sender) {
     elapsed += UINT64_C(1000000000);
     cpu[0] += first_cpu/5;
@@ -148,7 +212,16 @@ static void check_producer(void) {
     dm_guest_producer_tick();
     assert(!gw_active);
     elapsed += 2000000; cpu[0] += 1500000;
+    // Past CPU use no longer justifies a trial once the main guest
+    // has entered an address wait. Recheck after the real signal.
+    gc_open(&g_guest_clock,100);
+    gc_enter(&g_guest_clock,PW_ADDRESS,elapsed-3000000);
     dm_guest_producer_tick();
+    assert(!gw_active && !gw_help_on && masks[0]==0x3f);
+    gc_signal_from(&g_guest_clock,elapsed,41);
+    dm_guest_producer_tick();
+    gc_leave(&g_guest_clock,elapsed);
+    gc_close(&g_guest_clock);
     assert(gw_active==&gw_primary && masks[0]==0xff && gw_help_on);
     elapsed += 25000000; cpu[0] += 21000000;
     dm_guest_producer_tick();
@@ -208,6 +281,7 @@ int main(void) {
     gw_list = &gw_self;
     masks[0]=0x3e; masks[1]=0x3f;
     check_signal();
+    check_tail();
     tick(41); tick(41); tick(41); tick(41); tick(41);
     assert(!gw_active && !gw_choice.last && !probes && masks[0]==0x3e && logs==1);
     assert(strstr(latest,"skip_off=5 "));

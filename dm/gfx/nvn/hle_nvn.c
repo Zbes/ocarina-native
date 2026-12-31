@@ -1099,13 +1099,14 @@ static void caller_wait_log(uint64_t f, const nc_sample *s) {
             "lock_ms=%.3f cond_ms=%.3f address_ms=%.3f sync_ms=%.3f secondary_tid=%llu "
             "secondary_excess_ms=%.3f lost=%llu secondary_span_ms=%.3f secondary_cpu_ms=%.3f "
             "dependency_tid=%llu dependency_kind=%s dependency_wait_ms=%.3f "
-            "producer_kind=%s producer_help_ms=%.3f",
+            "producer_kind=%s producer_help_ms=%.3f secondary_tail_ms=%.3f secondary_tail_cpu_ms=%.3f",
             (unsigned long long)f,(unsigned long long)p->sender,w->wall*1e-6,w->cpu*1e-6,
             w->wait[0]*1e-6,w->wait[1]*1e-6,w->wait[2]*1e-6,w->wait[3]*1e-6,
             (unsigned long long)w->secondary_tid,w->secondary_ns*1e-6,(unsigned long long)w->lost,
             w->chain.span*1e-6,w->chain.cpu_plus_one ? (w->chain.cpu_plus_one-1)*1e-6 : -1.0,
             (unsigned long long)w->chain.dependency,names[w->chain.kind],w->chain.blocked*1e-6,
-            pw_producer_kind(w),w->help*1e-6);
+            pw_producer_kind(w),w->help*1e-6,w->chain.tail_ns*1e-6,
+            w->chain.tail_cpu_plus_one ? (w->chain.tail_cpu_plus_one-1)*1e-6 : -1.0);
 }
 static void caller_log(const char *event, uint64_t f, const nc_sample *s, unsigned count, unsigned missed) {
     if (!count) {

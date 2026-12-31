@@ -12,12 +12,14 @@ extern int dm_worker_set_cpus(int32_t tid, uint64_t mask);
 extern int dm_thermal_now(void);
 extern float dm_thermal_headroom(void);
 
+static gc_source g_guest_clock;
 typedef struct gw_slot {
     struct gw_slot *next;
     uint64_t id, previous, step_cpu, original;
     int32_t tid;
     clockid_t clock;
     _Atomic uint64_t evidence;
+    _Atomic uint64_t tail_tag, tail_wall, tail_cpu;
 } gw_slot;
 static __thread gw_slot gw_self;
 static __thread pw_history gw_blocks;
@@ -40,6 +42,35 @@ static _Atomic uint64_t gw_pending, gw_pending_cpu, gw_help_tag, gw_help_at, gw_
 static _Atomic int gw_help_on;
 static int gw_help_permit;
 static uint64_t gw_probe_tag, gw_check_at, gw_check_cpu, gw_next_help;
+static _Atomic uint64_t gw_sampled_wait;
+
+// Observe the main guest's existing wait publication. A racing change
+// simply drops the sample. No scheduler lock on the Android event loop.
+static inline uint64_t gw_main_address(void) {
+    const gc_source *s = &g_guest_clock;
+    unsigned seq = s->seq;
+    if ((seq & 1) || s->kind != PW_ADDRESS || !s->live || s->signal_at) return 0;
+    uint64_t start = s->start;
+    return s->seq == seq ? start : 0;
+}
+
+// The sender of a new address may be unknown until it wakes the main
+// guest. Take one baseline per live worker only once a wait has already
+// missed a frame. The guest that signals reads its own baseline under G.
+// Slot lifetime and the single writer are protected by gw_lock. No
+// partial interval contributes to affinity evidence or frame pacing.
+static void gw_sample_tail(uint64_t start) {
+    if (gw_paused || gw_sampled_wait == start || gw_main_address() != start) return;
+    gw_sampled_wait = start;
+    for (gw_slot *w = gw_list; w; w = w->next) {
+        if (g_guest_clock.start != start || g_guest_clock.signal_at) break;
+        uint64_t wall = gc_time_ns(CLOCK_MONOTONIC), cpu = gc_time_ns(w->clock);
+        if (!cpu || wall <= start) continue;
+        atomic_store_explicit(&w->tail_wall,wall,memory_order_relaxed);
+        atomic_store_explicit(&w->tail_cpu,cpu,memory_order_relaxed);
+        atomic_store_explicit(&w->tail_tag,start,memory_order_release);
+    }
+}
 
 // Called under G. Only follow a presenter recently signalled by the main
 // guest. A timeout, cancellation or signal from any other source disarms it.
@@ -99,9 +130,9 @@ static inline void gw_probe_wait(uint64_t addr, uint64_t start) {
 static inline pw_chain gw_probe_signal(uint64_t addr, uint64_t start, uint64_t at, uint64_t id) {
     if (!id || id != gw_self.id || !gc_excess(start, at)) return (pw_chain){0};
     pw_chain trace = pw_trace(&gw_blocks,start,at,0);
-    if (!atomic_load_explicit(&gw_probing, memory_order_relaxed)) return trace;
+    int probing = atomic_load_explicit(&gw_probing, memory_order_relaxed);
     gw_probe p = gw_wait.p[gw_wait.p[0].id == id ? 0 : 1];
-    if (gw_wait.start == start && gw_wait.addr == addr && p.id == id &&
+    if (probing && gw_wait.start == start && gw_wait.addr == addr && p.id == id &&
         p.clock == gw_self.clock && p.cpu) {
         uint64_t cpu = gc_time_ns(p.clock);
         if (cpu && cpu >= p.cpu && cpu-p.cpu <= at-start+100000) {
@@ -113,6 +144,17 @@ static inline pw_chain gw_probe_signal(uint64_t addr, uint64_t start, uint64_t a
             atomic_fetch_add_explicit(&gw_self.evidence, evidence, memory_order_relaxed);
         }
     }
+    if (!trace.cpu_plus_one && trace.span >= 40000000 &&
+        atomic_load_explicit(&gw_self.tail_tag,memory_order_acquire) == start) {
+        uint64_t from = atomic_load_explicit(&gw_self.tail_wall,memory_order_relaxed);
+        uint64_t base = atomic_load_explicit(&gw_self.tail_cpu,memory_order_relaxed);
+        uint64_t cpu = gc_time_ns(gw_self.clock);
+        if (from > start && at > from && base && cpu >= base && cpu-base <= at-from+100000) {
+            trace.tail_ns = at-from;
+            trace.tail_cpu_plus_one = cpu-base+1;
+        }
+    }
+    if (!probing) return trace;
     gw_address *a = gw_address_for(addr);
     if (a[0].addr != addr) {
         gw_address old = a[1];
@@ -181,6 +223,9 @@ static void gw_unregister(void) {
 void dm_guest_workers_pause(int on) {
     pthread_mutex_lock(&gw_lock);
     if (on >= 0) gw_paused = on;  // -1 resets on cap or CPU changes without resuming
+    // Never bridge a pause with an in-flight partial sample.
+    if (gw_sampled_wait)
+        for (gw_slot *w=gw_list; w; w=w->next) w->tail_tag=0;
     gw_frame = gw_wall = gw_step_frame = gw_step_wall = 0;
     gw_base = (gc_stats){0};
     gw_checks = gw_working = gw_trials = gw_reverts = 0;
@@ -215,10 +260,16 @@ static void gw_apply(gw_slot *w) {
 void dm_guest_producer_tick(void) {
     uint64_t tag = gw_pending;
     int on = gw_help_on;
-    if (!tag && !on) return;
+    uint64_t wait = gw_main_address();
+    int sample = wait && wait != gw_sampled_wait;
+    if (!tag && !on && !sample) return;
     uint64_t now = gc_time_ns(CLOCK_MONOTONIC);
-    if (!on && (now <= tag || now-tag < 40000000 || now-tag > 100000000)) return;
+    sample = sample && now > wait && now-wait >= 40000000;
+    int check = on || (tag && now > tag && now-tag >= 40000000 && now-tag <= 100000000);
+    if (!sample && !check) return;
     if (pthread_mutex_trylock(&gw_lock)) return;
+    if (sample) gw_sample_tail(wait);
+    if (!check) { pthread_mutex_unlock(&gw_lock); return; }
     int safe = tag && tag == gw_pending && gw_primary.id && gw_help_permit &&
         !gw_paused && !gw_refused && !gw_choice.cooldown && dm_worker_cores_on() &&
         gw_step_wall && now >= gw_step_wall && now-gw_step_wall <= UINT64_C(2400000000);
@@ -231,7 +282,8 @@ void dm_guest_producer_tick(void) {
             gw_check_at = now;
             gw_check_cpu = cpu;
         }
-    } else if (safe && !on && !gw_active && tag != gw_probe_tag && now >= gw_next_help) {
+    } else if (safe && !on && !gw_active && tag != gw_probe_tag && now >= gw_next_help &&
+               !gw_main_address()) {
         gw_probe_tag = tag;
         uint64_t from = gw_pending_cpu, cpu = gc_time_ns(gw_primary.clock);
         uint64_t span = now-tag;

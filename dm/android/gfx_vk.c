@@ -2981,6 +2981,8 @@ static void upload_stat(void) {
             ua.loaded,ua.history_imported,ua.history_upgraded,ua.history_count,ua.saved,ua.store_errors);
         LOG("[perf] tex_priority_array queued=%u hits=%u kib=%u short_map=%u",
             ua.priority_queued,ua.priority_hits,ua.priority_kib,ua.priority_short);
+        LOG("[perf] tex_pair reserved=%u promoted=%u deferred=%u full=%u partial=%u failed=%u",
+            ua.pair_reserved,ua.pair_promoted,ua.pair_deferred,ua.pair_full,ua.pair_partial,ua.pair_failed);
         LOG("[perf] tex_demand preview_queued=%u preview_blocked=%u retry_wait=%u reclaimed=%u",
             ua.preview_queued,ua.preview_blocked,ua.refill_wait,ua.reclaimed);
         LOG("[perf] tex_hot_pages queued=%u matched=%u late=%u before_kib=%u",
@@ -3255,7 +3257,7 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
                     " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu"
                     " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f spread=%llu"
-                    " frame=%llu cache_check_ms=%.3f cached_layers=%u from_disk=%u active_hint=%u",
+                    " frame=%llu cache_check_ms=%.3f cached_layers=%u from_disk=%u active_hint=%u serial=%llu",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
@@ -3268,7 +3270,8 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
                     sp_path[times.stage.path], times.stage.chunk_ns / 1e6, times.stage.pool_ns / 1e6, times.stage.alloc_ns / 1e6,
                     (unsigned long long)times.strips.spread_arrays,
                     (unsigned long long)atomic_load(&g_presents),times.cache_check_ns*1e-6,
-                    times.cached_layers,times.from_disk,(unsigned)(times.upload_ticket!=0));
+                    times.cached_layers,times.from_disk,(unsigned)(times.upload_ticket!=0),
+                    (unsigned long long)t->serial);
             }
         }
         if (track && t->has_layout && !v->conv && !v->sparse && times.copy_end > times.copy_start)
@@ -4709,8 +4712,16 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     // A late map can be a replacement. Page retries never populate a
     // decoded slot or look at any bytes of the texture's guest address.
     if (!r->page_only && r->desc.levels==1) atomic_fetch_add(&g_early.flat_offers,1);
-    int ok=!r->page_only && ua_offer_checked(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
-                               fd,off,registered,span,NULL,!r->file_only,remaining);
+    ua_pair_trace pair={0};
+    int ok=!r->page_only && ua_offer_traced(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
+                               fd,off,registered,span,NULL,!r->file_only,remaining,&pair);
+    if (pair.reason) {
+        static _Atomic unsigned logged;
+        if (atomic_fetch_add(&logged,1)<96)
+            LOG("[perf] tex_pair_offer serial=%llu frame=%llu size=%ux%u reg=%d file_only=%u mapped=%u score=%u balance=%d reason=%s selected=%u retry=%u",
+                (unsigned long long)r->serial,(unsigned long long)frame,r->desc.width,r->desc.height,
+                registered,r->file_only,pair.mapped,pair.score,pair.balance,pair.reason,pair.selected,pair.retry);
+    }
     if (ok && r->desc.levels==1) atomic_fetch_add(&g_early.flat_queued,1);
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
@@ -4722,8 +4733,12 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     if (large && ok) {
         atomic_fetch_add(&g_early.accepted,1);
         if (r->file_only) atomic_fetch_add(&g_early.file_queued,1);
-        if (span<r->want) atomic_fetch_add(&g_early.partial,1);
+        if ((pair.selected ? pair.selected*r->layer : span)<r->want)
+            atomic_fetch_add(&g_early.partial,1);
     }
+    // A valid one-layer offer may still need a second live extent probe.
+    // Every retry resolves the file again and expires on demand/unregister.
+    if (large && pair.retry) return -1;
     if (large && registered && !ok && !r->page_only &&
         ua_demand_retry(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame)) return -1;
     return ok;

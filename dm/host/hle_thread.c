@@ -368,7 +368,6 @@ static void wake_defer(thr_t *t) {   // holding G (released while it waits)
     }
 }
 #if defined(__ANDROID__)
-static gc_source g_guest_clock;
 // Parallel to the main thread's signal ring, protected by G. Store a
 // copy before the signalling worker can resume, sleep again or exit.
 static pw_chain gw_chains[GC_HISTORY];

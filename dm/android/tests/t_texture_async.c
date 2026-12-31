@@ -1057,7 +1057,56 @@ static void check_fault_pages(int fd) {
     pthread_mutex_destroy(&a.mu);
     puts("PASS: observed fault pages, separate 64 KiB probes, mapping bounds and pressure");
 }
+static void check_page_priority(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    assert(set_headroom(&a,1,4096));
+    const size_t n=3*UA_READ_CHUNK;
+    uint64_t lo=prefix, hi=lo+layout.size;
+    assert(layout.size>=n);
+    nvn_texdesc d=desc;
+    d.levels=1;
+    a.stats.page_backoff=1;
+    assert(up_async_tiny(&a,&d,701,1,fd,lo,hi,lo,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && !ua_read_tiny(&a));
+    assert(a.stats.tiny_kib==64 && a.stats.page_trimmed==1 && a.tiny_spent==n);
+    assert(ua_tiny_drop(&a,701,1,1) && a.stats.tiny_before_kib==64);
+    pthread_mutex_unlock(&a.mu);
+
+    // An actual fault still precedes the array. A registered prediction
+    // resumes as soon as the large source has received its first MiB.
+    assert(ua_offer_pages(&a,&d,702,2,fd,lo,hi,lo,n,1));
+    ua_fault_note(&a,&d,n);
+    assert(up_async_tiny(&a,&d,703,2,fd,lo,hi,lo,n));
+    pthread_mutex_lock(&a.mu);
+    a.lead[1]=(ua_file_lead){.serial=704,.frame=2,.offset=lo,.fd=fd,
+        .bytes=2*UA_READ_CHUNK,.read=(1u<<20)-UA_READ_CHUNK};
+    assert(ua_read_pages(&a,1) && ua_tiny_drop(&a,703,2,1));
+    assert(a.stats.fault_matched==1 && !ua_read_pages(&a,1));
+    assert(ua_read_chunk(&a) && a.lead[1].read==(1u<<20));
+    for (int i=0;i<3;i++) assert(ua_read_pages(&a,1));
+    assert(ua_tiny_drop(&a,702,2,1) && a.stats.reg_before_kib==192);
+    ua_drop_lead(&a,704);
+    a.stats.tiny_done=64;
+    a.stats.tiny_matched=16;
+    ua_page_feedback(&a);
+    assert(!a.stats.page_backoff);
+    pthread_mutex_unlock(&a.mu);
+
+    d.width=256; // new shape without a fault ticket
+    assert(up_async_tiny(&a,&d,705,3,fd,lo,hi,lo,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && ua_read_tiny(&a) && !ua_read_tiny(&a));
+    assert(a.stats.page_trimmed==1 && a.stats.tiny_kib==64+64+192+192);
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: low-yield head probes, large head priority, fault bypass and recovery");
+}
 static void check_progressive_pages(int fd) {
+    check_page_priority(fd);
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
     a.stats.stream_on=1;

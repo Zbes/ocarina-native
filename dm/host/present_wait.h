@@ -20,6 +20,8 @@ typedef struct { uint64_t start, end, sender; unsigned kind; } pw_block;
 typedef struct { pw_block recent[8], large; unsigned head; } pw_history;
 typedef struct {
     uint64_t span, cpu_plus_one, dependency, blocked;
+    // A sample taken after a wait began cannot stand in for a full CPU delta.
+    uint64_t tail_ns, tail_cpu_plus_one;
     unsigned kind;
 } pw_chain;
 static inline void pw_remember(pw_history *h, unsigned kind, uint64_t start,
