@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.6.2 Texture delivery and render scheduling
+
+Use versionCode 51 and versionName/tag 1.6.2. Check both a clean installation and the upgrade from 1.6.1 (50). Verify the cache selector in both locales and test legacy settings below and above the new 4–8 GB range. Check the host and ARM64 render, image, texture and worker tests, and the software Vulkan output comparisons.
+
+For matched device runs, compare slow-frame counts and frame gaps with the same driver, power profile and scene. In image_large, mid_65792 and mid_66048 count handoffs before binding. Check mid_bind_failed and mid_trim as well. Up to 193 MiB of additional staging is conditional on memory and device checks. DM_VK_IMAGE_STAGE_MID=0 disables the additional sizes. In tex_prefix, compact_reused and disk_ready describe ready layers. Use tex_disk delivered for actual disk deliveries. In exec_slow, compact_binds and compact_runs measure use of the inline path. mid_flush_ms and target_check_ms are nested in replay wall time and include waits. peak_check_ms is the maximum single timed boundary. In render_budget, compare candidates, grants, revoked and pass_extensions separately. In game_workers, check the eligibility and rejection counters and watch for regressions. Test the RAM saver separately.
+
 ### 1.6.1 Worker scheduling and Vulkan frame costs
 
 Use versionCode 50 and versionName/tag 1.6.1. Verify fresh install and an update over 1.6 (49), using the same signing certificate. Run the host sanitizer and ARM64 tests, software Vulkan comparisons including the alternate clear pass, and both launcher locales. No game assets are needed.

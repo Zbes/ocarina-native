@@ -1805,6 +1805,7 @@ static void cg_stat(unsigned long long frame) {
 #include "rt_gap.h"
 #include "render_budget.h"
 static _Atomic uint64_t g_mid_grant;
+static _Atomic unsigned g_mid_grants, g_mid_revoked;
 static void *chunk_thread(void *arg) {
     const char *filter = getenv("DM_VK_FENCE_NOTIFY");
     const int notify_ready = !(filter && *filter == '0');
@@ -1823,20 +1824,27 @@ static void *chunk_thread(void *arg) {
         uint64_t waited = clock_gettime_nsec_np(CLOCK_MONOTONIC) - w0, t_fd = tl_now(); int cut = 0;   // the chunk's time on the GPU (the one before had completed), at most (gpu_slow)
         int ts = c->ts, nq = c->nq, ntq = c->ntq, npq = c->npq;   // the queries it used, reset once read (qr_done): the counts are zeroed on the way
         c->t_end = 0; uint64_t busy = 0, tg[2] = {0, 0};
-        if (c->gtag && c->gf != pacing.frame)
-            atomic_store_explicit(&g_mid_grant, rb_gap_close(&pacing,c->gf), memory_order_relaxed);
+        int adjacent = last_tagged && c->gtag && c->gf == last_gf;
+        if (c->gtag && c->gf != pacing.frame) {
+            uint64_t grant = rb_gap_close(&pacing,c->gf);
+            atomic_store_explicit(&g_mid_grant, grant, memory_order_relaxed);
+            if (grant) atomic_fetch_add_explicit(&g_mid_grants,1,memory_order_relaxed);
+        }
         if (c->ts) { uint64_t t[2]; c->ts = 0;
             VkResult tr = vkGetQueryPoolResults(g_vk.dev, g_tsq, 2 * (uint32_t)(c - g_ch), 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT); cut = tr == VK_NOT_READY && fr == VK_SUCCESS;
             if (tr == VK_SUCCESS) { tg[0] = t[0]; tg[1] = t[1]; }
             if (tr == VK_SUCCESS && t[1] > t[0])
                 { atomic_fetch_add(&g_gpu_ns, (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod)); atomic_fetch_add(&g_gpu_chunks, 1); c->t_end = t[1];
+                  if (adjacent && last && fr == VK_SUCCESS) {
+                      uint64_t idle = t[1] <= last ? 2500001 : t[0] <= last ? 0 :
+                          (uint64_t)((double)(t[0]-last)*g_vk.props.limits.timestampPeriod);
+                      if (rb_gap_note(&pacing,idle) && atomic_exchange_explicit(&g_mid_grant,0,memory_order_relaxed))
+                          atomic_fetch_add_explicit(&g_mid_revoked,1,memory_order_relaxed);
+                  }
                   if (last && t[0] > last && t[0] - last < (uint64_t)(1e9 / g_vk.props.limits.timestampPeriod)) {   // (cg_stat: gaps under a second)
                       uint64_t gap = (uint64_t)((double)(t[0] - last) * g_vk.props.limits.timestampPeriod);
                     if (last_tagged && c->gtag && c->gf == last_gf) {
                         rt_gap_note(&gap_sample, c->gf, gap);
-                        pacing.gap_ns += gap;
-                        if (pacing.gap_ns > 500000)
-                            atomic_store_explicit(&g_mid_grant, 0, memory_order_relaxed);
                     }
                       if (c->gtag && c->gf != last_gf) { g_cg_out_ns += gap; g_cg_nout++; } else { g_cg_in_ns += gap; g_cg_in[cg_bin(gap)]++; } }
                   if (c->gtag) last_gf = c->gf;
@@ -1869,13 +1877,11 @@ static void *chunk_thread(void *arg) {
         { unsigned di = (unsigned)(c->seq & (DGEN_N - 1)); atomic_store(&g_dgen_seq[di], 0); atomic_store(&g_dgen[di], nvn_dirty_now()); atomic_store(&g_dgen_seq[di], c->seq); }   // (cpw_copy)
         atomic_fetch_add_explicit(&g_q_done, 1, memory_order_relaxed);   // (dm_sprof_tag)
         g_seq_done = c->seq; atomic_store(&g_seq_done_a, c->seq);   // (g_seq_done_a, g_seq_sub_a: read without g_cmu in the fault handler, DM_VK_SB_INPLACE_CHECK sbw_hook)
-        if (c->gtag && tg[1] > tg[0] && fr == VK_SUCCESS) {
-            if (last_tagged) ++pacing.samples;
-        } else {
-            pacing = (rb_gaps){.backoff = 30};
+        last_tagged = c->gtag && tg[1] > tg[0] && fr == VK_SUCCESS;
+        if (!last_tagged) {
+            pacing = (rb_gaps){.backoff = 4};
             atomic_store_explicit(&g_mid_grant, 0, memory_order_relaxed);
         }
-        last_tagged = c->gtag && tg[1] > tg[0];
         if (c->gtag) { fgpu_done(c->gf, busy); c->gtag = 0; }
         if (c->hold > c->seq) c->held = 1; else { c->busy = 0; c->hold = 0; }
         for (int i = 0; i < g_nchunk; i++) if (g_ch[i].held && g_ch[i].hold <= g_seq_done) { g_ch[i].held = 0; g_ch[i].hold = 0; g_ch[i].busy = 0; }
@@ -2327,6 +2333,8 @@ static void ia_boot_device(void) {
         g_driver_id==VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
         (mib<=0 || (uint64_t)mib>=((IL_FIRST_BYTES+1048575)>>20));
     g_image_ahead.idle_once=stage ? ia_stage_first : NULL;
+    const char *mid=getenv("DM_VK_IMAGE_STAGE_MID");
+    g_mid_stage_on=stage && !(mid && *mid=='0');
     if (ia_open(&g_image_ahead,g_vk.dev))
         ia_tick(&g_image_ahead,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure));
 }
@@ -2455,10 +2463,17 @@ static vtex *vt_create_(const tex_t *t) {
     // a block-compressed GPU texture: vt_clear_new can't clear it and nothing may fill it, so its memory is fresh as before (the spare path), not a heap range's old bytes
     uint64_t ia_req=ia_start ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     uint64_t ia_mem=ia_req, ia_alloc0=g_ia_ns, ia_heap0=g_ih_alloc_ns;
+    int mid_taken=0;
+    if (g_mid_stage_on && !prepared.mem && il_mid_size(mr.size)) {
+        if (dedicated<0) dedicated=ih_query2(ih_get_query2(),g_vk.dev,v->img,NULL);
+        prepared.mem=ia_take_mid(&mr,dedicated,image_cls,&prior.type);
+        mid_taken=!!prepared.mem;
+    }
     if (prepared.mem && vkBindImageMemory(g_vk.dev,v->img,prepared.mem,0)==VK_SUCCESS) {
         v->mem=prepared.mem; v->mem_type=prior.type; msz=mr.size;
         v->mem_off=0; v->mem_blk=NULL;
     } else {
+        if (mid_taken) ++g_mid_bind_failed;
         if (prepared.mem) vkFreeMemory(g_vk.dev,prepared.mem,NULL);
         prepared.mem=VK_NULL_HANDLE;
         g_ih_cls = image_cls;
@@ -2903,9 +2918,10 @@ static void upload_stat(void) {
         atomic_load(&g_early.busy),atomic_load(&g_early.missing),atomic_load(&g_early.short_map),
         atomic_load(&g_early.partial),atomic_load(&g_early.snapshot),atomic_load(&g_early.retried),
         atomic_load(&g_early.accepted),atomic_load(&g_early.demand),atomic_load(&g_early.eligible));
-    if (ua.ready) LOG("[perf] tex_prefix large_queued=%u large_prepared=%u large_reused=%u prefix_kib=%u cancelled=%u promoted=%u duplicates=%u stale_hits=%u budget_skip=%u slots_busy=%u allocated_kib=%u limit_kib=%u",
+    if (ua.ready) LOG("[perf] tex_prefix large_queued=%u large_prepared=%u large_reused=%u prefix_kib=%u cancelled=%u promoted=%u duplicates=%u stale_hits=%u budget_skip=%u slots_busy=%u allocated_kib=%u limit_kib=%u compact_queued=%u compact_reused=%u disk_ready=%u",
         ua.large_queued,ua.large_prepared,ua.large_reused,ua.prefix_kib,ua.cancelled,ua.promoted,
-        ua.duplicates,ua.stale_hits,ua.budget_skip,ua.slots_busy,ua.allocated_kib,ua.limit_kib);
+        ua.duplicates,ua.stale_hits,ua.budget_skip,ua.slots_busy,ua.allocated_kib,ua.limit_kib,
+        ua.compact_queued,ua.compact_reused,ua.disk_ready);
     LOG("[perf] stage_retire enabled=%d buffers_total=%llu deferred_kib_total=%llu free_ms_total=%.3f",
         g_sp_post,(unsigned long long)atomic_load(&g_sp_post_count),
         (unsigned long long)(atomic_load(&g_sp_post_bytes)>>10),atomic_load(&g_sp_post_ns)/1e6);
@@ -4847,7 +4863,7 @@ static int g_mid_draws = MID_DRAWS;
 // Field 31.8 and 31.3 against 30.0 and 30.1 over four runs a phone, Kokiri Forest 37.3 and 38.8 against 36.0 and 39.1, the castle 36.5 and 36.4 against 30.1 and 30.2
 // in one run each, at 1,100 MHz against 1,050). So 2 stays
 enum { MID_AHEAD = 2, MID_CAP = 512 };
-static uint64_t g_mid_extended, g_mid_open;
+static uint64_t g_mid_extended, g_mid_open, g_mid_candidates;
 static uint64_t g_mid_kept, g_mid_cut;   // marks passed with the chunk going on (enough queued), cuts made at a mark
 static int mid_cut(int mark) {   // the chunk being recorded has reached a cut's mark: cut it now?
     static int ahead = -1, cap; if (ahead < 0) { const char *e = getenv("DM_VK_MID_AHEAD"); ahead = e && *e ? atoi(e) : MID_AHEAD; e = getenv("DM_VK_MID_CAP"); cap = e && *e ? atoi(e) : MID_CAP;
@@ -4863,13 +4879,17 @@ static int mid_cut(int mark) {   // the chunk being recorded has reached a cut's
             adapt = !(v && *v == '0') && !getenv("DM_VK_MID_AHEAD") &&
                     !getenv("DM_VK_MID_DRAWS") && !getenv("DM_VK_MID_CAP");
         }
-        if (adapt && mark == MID_DRAWS && C->ndraw < cap && queued == 1 &&
-            rb_extend(atomic_load_explicit(&g_mid_grant,memory_order_relaxed),
-                      atomic_load_explicit(&g_cur_frame,memory_order_relaxed),
-                      C->ndraw,mark,queued,P.active)) {
-            static uint64_t stretched;
-            if (stretched != C->seq) { stretched = C->seq; ++g_mid_extended; }
-            return 0;
+        if (adapt && mark == MID_DRAWS && C->ndraw < cap && C->ndraw-mark < 8 && queued == 1 && P.active) {
+            static rb_trials trials;
+            static uint64_t candidate;
+            if (candidate != C->seq) { candidate = C->seq; ++g_mid_candidates; }
+            uint64_t frame = atomic_load_explicit(&g_cur_frame,memory_order_relaxed);
+            if (rb_extend(atomic_load_explicit(&g_mid_grant,memory_order_relaxed),
+                          frame,C->ndraw,mark,queued,P.active)) {
+                int allowed = rb_trial(&trials,frame,C->seq);
+                g_mid_extended += allowed == 2;
+                if (allowed) return 0;
+            }
         }
         g_mid_open += !!P.active;
         g_mid_cut++;
@@ -4918,6 +4938,13 @@ static uint64_t g_mesh_skipped;   // task / mesh draws skipped (OP_DRAW with DM_
 static inline uint64_t replay_clock_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 #include "replay_ops.h"
 
+static inline void replay_mid_flush(replay_walk *walk) {
+    if (!mid_cut(g_mid_draws)) return;
+    const uint64_t start = replay_clock_ns();
+    flush();
+    replay_submit_time(walk->stats,replay_clock_ns()-start,0);
+}
+
 static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
@@ -4927,6 +4954,18 @@ static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
         // mesh group must still run its normal flush decision first.
         if (walk->fast && !g_mg_pend && h.size && draw_state_is(h.op)) {
             replay_totals *s = walk->stats;
+            if (g_d_init && replay_compact(h.op,a)) {
+                unsigned n = 0;
+                do {
+                    ++n;
+                    p += h.size;
+                    memcpy(&h,p,sizeof h);
+                } while (h.size && replay_compact(h.op,p+8));
+                s->fast_binds += n;
+                s->compact += n;
+                ++s->groups;
+                continue;
+            }
             s->fast_binds++;
             if (h.op == OP_BIND_STATE || h.op == OP_BIND_VATTR || h.op == OP_BIND_VSTREAM) {
                 s->checked++;
@@ -4995,21 +5034,25 @@ static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
             case OP_SET_RT:   // new render targets: a chunk with enough work goes to the GPU now, so that it draws while the rest of the submission is recorded
                 // (one command buffer per frame kept the GPU idle until the CPU had recorded everything: Super Mario Bros. Wonder's level took CPU 29 ms + GPU 41 ms
                 // a frame one after the other). A dispatch's storage buffer read by later draws on the GPU is found in the chunks in flight too (fwd_find)
-                rt_submit_if_needed(had_rt_pass, same_rt);
+                if (C && C->ndraw >= EARLY_DRAWS && !same_rt) {
+                    const uint64_t start = replay_clock_ns();
+                    rt_submit_if_needed(had_rt_pass, same_rt);
+                    replay_submit_time(walk->stats,replay_clock_ns()-start,1);
+                } else rt_submit_if_needed(had_rt_pass, same_rt);
                 R.rt = *(const p_set_rt *)a; R.has_rt = 1; break;
             case OP_SCISSOR: R.sc = *(const p_scissor *)a; R.has_sc = 1; break;
             case OP_CLEAR_COLOR: if (!rc_skips()) clear_color((const p_clear_color *)a); break;
             case OP_CLEAR_DS: if (!rc_skips()) clear_ds((const p_clear_ds *)a); break;
             case OP_CLEAR_TEX: clear_tex((const p_clear_tex *)a); break;
             case OP_DRAW: if (rc_skips()) break;
-                if (mid_cut(g_mid_draws)) flush();
+                replay_mid_flush(walk);
                 { p_draw t; const p_draw *dw = draw_rec(a, h.size, &t);   // short records: draw_rec (nvn_obj.h)
                   if (dw->prim == DM_PRIM_MESH_TASKS) {   // NVN2's DrawMeshTasks: on VK_EXT_mesh_shader (gfx_vk_mesh.inc); the Adreno 7xx drivers and Turnip have none, and no lowering is ported
                       if (g_mesh || memu_on()) { if (!vk_mesh_draw(dw)) g_draws_dropped++; break; }   // VK_EXT_mesh_shader, else their compute form (gfx_vk_meshemu.inc)
                       RED_ONCE(131, "task / mesh shader draws (NVN2 DrawMeshTasks) are skipped: no VK_EXT_mesh_shader on this GPU (Mario Kart World's roadside bushes and grass tufts)"); g_mesh_skipped++; break; }
                   if (!vk_draw(dw, NULL)) g_draws_dropped++; break; }
             case OP_DRAW_IDX: if (rc_skips()) break;
-                if (mid_cut(g_mid_draws)) flush();
+                replay_mid_flush(walk);
                 { p_draw_idx t; if (!vk_draw(NULL, draw_idx_rec(a, h.size, &t))) g_draws_dropped++; break; }
             case OP_DISPATCH: if (!vk_dispatch((const p_dispatch *)a)) g_draws_dropped++; break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4); if (bits) { g_cs_gbar = 1; g_dsf_bar++; } break; }   // the replay's own syncs stand for barriers, apart from the order of dispatches (cs_game); depth copies taken before it are stale (gfx_vk_dsfeed.inc g_dsf_bar)
@@ -5034,14 +5077,17 @@ static void replay_report(const char *tag, uint64_t frame, const replay_totals *
     // The first two new spans partition gfx_ms. Memory and wait counters
     // are nested within elapsed times and can overlap one another.
     LOG("[perf] %s frame=%llu lists=%llu ms=%.3f gfx_ms=%.3f transfer_ms=%.3f compute_ms=%.3f setup_ms=%.3f gfx_ops=%llu transfer_ops=%llu dispatches=%llu runs=%llu reuse=%d checked=%llu reused=%llu"
-        " draw_run_ms=%.3f target_run_ms=%.3f image_ms=%.3f upload_in_ms=%.3f wait_in_ms=%.3f fast_binds=%llu vertex_updates=%llu",
+        " draw_run_ms=%.3f target_run_ms=%.3f image_ms=%.3f upload_in_ms=%.3f wait_in_ms=%.3f fast_binds=%llu vertex_updates=%llu"
+        " compact_binds=%llu compact_runs=%llu mid_flush_ms=%.3f target_check_ms=%.3f peak_check_ms=%.3f",
         tag, (unsigned long long)frame, (unsigned long long)s->packets, replay_elapsed(s) / 1e6,
         (s->ns[RP_GRAPHICS] + s->ns[RP_TARGET]) / 1e6, s->ns[RP_TRANSFER] / 1e6, s->ns[RP_COMPUTE] / 1e6, s->ns[RP_SETUP] / 1e6,
         (unsigned long long)(s->work[RP_GRAPHICS] + s->work[RP_TARGET]), (unsigned long long)s->work[RP_TRANSFER],
         (unsigned long long)s->work[RP_COMPUTE], (unsigned long long)s->transitions, reuse,
         (unsigned long long)s->checked, (unsigned long long)s->reused,
         s->ns[RP_GRAPHICS] / 1e6, s->ns[RP_TARGET] / 1e6, s->image_ns / 1e6, s->upload_ns / 1e6, s->wait_ns / 1e6,
-        (unsigned long long)s->fast_binds, (unsigned long long)s->vertex_updates);
+        (unsigned long long)s->fast_binds, (unsigned long long)s->vertex_updates,
+        (unsigned long long)s->compact, (unsigned long long)s->groups,
+        s->mid_ns/1e6, s->target_ns/1e6, s->peak_ns/1e6);
 }
 
 void mtl_exec(const uint8_t *p) {
@@ -5410,20 +5456,23 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     const uint64_t reclaimed = replay_clock_ns();
     if ((atomic_load(&g_presents) + 1) % 150 == 0) {
         static uint64_t ext, cuts, clears, missed, spread;
-        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu",
+        static uint64_t candidates;
+        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu candidates=%llu grants=%u revoked=%u",
             (unsigned long long)(g_mid_extended-ext), (unsigned long long)(g_mid_open-cuts),
             (unsigned long long)(g_clear_loads-clears), (unsigned long long)(g_clear_load_fallbacks-missed),
-            (unsigned long long)(g_retire_spread-spread));
+            (unsigned long long)(g_retire_spread-spread), (unsigned long long)(g_mid_candidates-candidates),
+            atomic_exchange(&g_mid_grants,0), atomic_exchange(&g_mid_revoked,0));
+        candidates=g_mid_candidates;
         ext=g_mid_extended; cuts=g_mid_open; clears=g_clear_loads; missed=g_clear_load_fallbacks; spread=g_retire_spread;
     }
     // Avoid the first pipeline compilation burst. Never queue a new
     // allocation once the first scene has started requesting large images.
     {
-        static int queued;
         uint64_t frame=atomic_load(&g_presents);
-        if (!queued && g_image_ahead.idle_once &&
+        unsigned turns=g_mid_stage_on ? 1+IL_MID_COUNT : 1;
+        if (g_image_ahead.idle_turns<turns && g_image_ahead.idle_once &&
             il_first_window(frame,vk_prewarm_state()==1,g_mp_level,g_mp_avail))
-            queued=ia_queue_idle(&g_image_ahead);
+            ia_queue_stage(&g_image_ahead,frame,turns);
     }
     dump_poll(atomic_load(&g_presents)); prof_poll(atomic_load(&g_presents)); mid_poll(atomic_load(&g_presents)); fl_poll(atomic_load(&g_presents));
     if (prof_on()) { if (g_prof_auto) g_prof_wait = atomic_load(&g_presents) + 1; else { all_wait(); prof_write(); } }   // the slow-places journal's: written once its chunks completed

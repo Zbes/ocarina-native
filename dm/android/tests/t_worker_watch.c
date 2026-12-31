@@ -16,6 +16,7 @@ static uint64_t first_cpu = 405000000, runner_wait = 150000000;
 static uint64_t first_late = 60000000, runner_late = 44000000;
 static unsigned probes;
 static unsigned logs;
+static char latest[1024];
 static uint64_t fake_ns(clockid_t id) {
     if (id == CLOCK_MONOTONIC) return elapsed;
     assert(id == 100 || id == 101);
@@ -23,7 +24,9 @@ static uint64_t fake_ns(clockid_t id) {
 }
 #define LOG(...) do { char line[1024]; int n = snprintf(line,sizeof line,__VA_ARGS__); \
     assert(n>0 && n<(int)sizeof line && strstr(line, "[perf] game_workers ")); \
-    assert(strstr(line,"decision_span=30 ") && strstr(line,"active_steps=")); ++logs; } while (0)
+    assert(strstr(line,"decision_span=30 ") && strstr(line,"active_steps=")); \
+    assert(strstr(line,"skip_work=") && strstr(line,"eligible_steps=")); \
+    memcpy(latest,line,n+1); ++logs; } while (0)
 #define gc_time_ns fake_ns
 #include "../../host/worker_watch.inc"
 #undef gc_time_ns
@@ -50,24 +53,38 @@ static void check_signal(void) {
     cpu[0] = 100000;
     gw_probe_wait(address,100);
     gw_probe_signal(address,100,5000100,41); // learn signaller
-    assert(!gw_self.checked);
+    assert(!gw_self.evidence);
     gw_probe_wait(address,6000000);
     cpu[0] += 20000; // busy elsewhere, blocked during this wait
     gw_probe_signal(address,6000000,11000000,41);
-    assert(gw_self.checked==1 && !gw_self.working);
+    assert(gw_self.evidence == gw_evidence(1,0,0));
     gw_probe_wait(address,12000000);
     cpu[0] += 2000000;
     gw_probe_signal(address,12000000,17000000,41);
-    assert(gw_self.checked==2 && gw_self.working==1);
+    assert(gw_self.evidence == gw_evidence(2,1,2000));
     gw_probe_wait(address,18000000);
     gw_probe_signal(address,18000000,19000000,41); // below 2 ms
     gw_probe_signal(address,18000000,23000000,42); // foreign signal
     gw_probe_signal(address,24000000,29000000,41); // no matching start
+    assert(gw_self.evidence == gw_evidence(2,1,2000));
+    // Two addresses share the same bucket. The second borrows a known
+    // clock; the first keeps its own history across the collision.
+    const uint64_t next = address + 64;
+    assert(gw_address_for(next) == gw_address_for(address));
+    gw_probe_wait(next,30000000);
+    cpu[0] += 1000000;
+    gw_probe_signal(next,30000000,40000000,41);
+    assert(gw_self.evidence == gw_evidence(3,2,3000));
+    gw_latest = (gw_probe){0};
+    gw_probe_wait(address,41000000);
+    cpu[0] += 1000000;
+    gw_probe_signal(address,41000000,51000000,41);
+    assert(gw_self.evidence == gw_evidence(4,3,4000));
     gw_probing = 0;
     gw_probe_wait(address,30000000);
     gw_probe_signal(address,30000000,35000000,41);
-    assert(gw_self.checked==2 && gw_self.working==1);
-    gw_self.checked=gw_self.working=0;
+    assert(gw_self.evidence == gw_evidence(4,3,4000));
+    gw_self.evidence=0;
 }
 static void tick(uint64_t sender) {
     elapsed += UINT64_C(1000000000);
@@ -90,8 +107,9 @@ static void tick(uint64_t sender) {
     }
     if (gw_probing) {
         for (gw_slot *w=gw_list;w;w=w->next) {
-            w->checked += 24;
-            w->working += relay ? 1 : 20;
+            if (relay==2) w->evidence += gw_evidence(24,3,3000);
+            else if (relay==3) w->evidence += gw_evidence(3,3,3000);
+            else w->evidence += relay ? gw_evidence(24,1,4000) : gw_evidence(24,20,20000);
         }
     }
     dm_guest_worker_window(&s,frame,30,gpu);
@@ -110,6 +128,7 @@ int main(void) {
     check_signal();
     tick(41); tick(41); tick(41); tick(41); tick(41);
     assert(!gw_active && !gw_choice.last && !probes && masks[0]==0x3e && logs==1);
+    assert(strstr(latest,"skip_off=5 "));
     logs = 0;
     fast=1;
     dm_guest_workers_pause(-1);
@@ -131,6 +150,18 @@ int main(void) {
     relay=1;
     tick(41); tick(41); tick(41);
     assert(!gw_active && !gw_choice.last && masks[0]==0x3e);
+    assert(strstr(latest,"skip_work=2 "));
+    dm_guest_workers_pause(-1);
+    relay=3;
+    tick(41); tick(41); tick(41); tick(41); tick(41);
+    assert(!gw_active && !gw_choice.last && strstr(latest,"skip_cover=4 "));
+    // A few substantial bursts amid many unrelated signals may now
+    // qualify. One sender, two observations, no persistence on regression.
+    relay=2;
+    tick(41); assert(!gw_active && gw_choice.last==41);
+    tick(41); assert(gw_active==&gw_self && masks[1]==0x3f);
+    tick(41); tick(41); assert(!gw_active && gw_choice.cooldown==GW_COOLDOWN);
+    tick(41); assert(strstr(latest,"regressions=1") && strstr(latest,"active_steps=2 "));
     relay=0;
     dm_guest_workers_pause(-1);
     // Comparable alternation starts one trial, sustained change drops
@@ -177,9 +208,10 @@ int main(void) {
     thermal=0;
     tick(41); tick(41); tick(41); assert(gw_active==&gw_self);
     gpu=30.1;
-    tick(41); assert(!gw_active && masks[0]==0x3e);
+    tick(41); assert(!gw_active && masks[0]==0x3e && gw_probing);
     gpu=26.0;
-    tick(41); tick(41); tick(41); assert(gw_active==&gw_self);
+    tick(41); assert(!gw_active && gw_choice.last==41);
+    tick(41); assert(gw_active==&gw_self);
     lost=1;
     tick(41); assert(!gw_active && masks[0]==0x3e);
     lost=0;

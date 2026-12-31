@@ -55,6 +55,8 @@ typedef struct {
     int (*size_image)(VkImage,ia_spec *);
     void (*idle_once)(void);
     unsigned idle_queued;
+    unsigned idle_turns;
+    uint64_t idle_next;
     void *context;
     unsigned cursor, fill;
     uint64_t frame, reserved;
@@ -203,6 +205,7 @@ static void *ia_worker(void *arg) {
 static inline int ia_open(ia_pool *p,VkDevice dev) {
     if (!dev || atomic_load(&p->active)) return 0;
     p->dev=dev; p->stop=0; p->pressure=1; p->idle_queued=0;
+    p->idle_turns=0; p->idle_next=0;
     atomic_store(&p->suspend,1); atomic_store(&p->limit,0);
     if (pthread_create(&p->thread,NULL,ia_worker,p)) return 0;
     atomic_store(&p->active,1);
@@ -225,6 +228,14 @@ static inline int ia_queue_idle(ia_pool *p) {
     if (ok) { p->idle_queued=1; pthread_cond_signal(&p->cv); }
     pthread_mutex_unlock(&p->mu);
     return ok;
+}
+// Called only on the replay thread. Leave the idle worker available for
+// real image requests between expensive driver calls, even on a fast menu.
+static inline int ia_queue_stage(ia_pool *p,uint64_t frame,unsigned turns) {
+    if (p->idle_turns>=turns || frame<p->idle_next || !ia_queue_idle(p)) return 0;
+    ++p->idle_turns;
+    p->idle_next=frame+30;
+    return 1;
 }
 static inline void ia_tick(ia_pool *p,uint64_t frame,unsigned avail,int pressure) {
     if (!atomic_load(&p->active)) return;

@@ -11,6 +11,8 @@
 #include "image_large.h"
 static int image_ahead_on(void);
 static il_slot g_large_spare; // under g_spare_mu, included in g_spare_bytes
+static int g_mid_stage_on; // immutable after ia_boot_device
+static unsigned g_mid_bind_failed; // replay thread
 static uint64_t g_spare_explicit; // under g_bk
 #define SPARE_AGE ram_empty_frames(ram_level())
 #define SPARE_MIN (256u << 10)
@@ -55,24 +57,44 @@ static void ia_stage_first(void) {
     if (mt >= 32 || (g_vk.mp.memoryTypes[mt].propertyFlags &
         (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))) return;
     pthread_mutex_lock(&g_spare_mu);
-    int start = il_first_start(&g_large_spare, g_spare_bytes, atomic_load(&g_sp_avail));
+    uint64_t avail=atomic_load(&g_sp_avail);
+    int start = il_first_start(&g_large_spare, g_spare_bytes, avail);
+    uint64_t bytes = start ? IL_FIRST_BYTES :
+        (g_mid_stage_on ? il_mid_start(&g_large_spare,g_spare_bytes,avail) : 0);
     pthread_mutex_unlock(&g_spare_mu);
-    if (!start) return;
+    if (!bytes) return;
 
     VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = IL_FIRST_BYTES, .memoryTypeIndex = mt};
+        .allocationSize = bytes, .memoryTypeIndex = mt};
     VkDeviceMemory m = VK_NULL_HANDLE;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     VkResult r = vkAllocateMemory(g_vk.dev, &ma, NULL, &m);
     uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
     if (r != VK_SUCCESS) m = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_spare_mu);
-    int kept = il_first_finish(&g_large_spare, &g_spare_bytes, m, mt, atomic_load(&g_presents),
-        atomic_load(&g_reload_pressure) || atomic_load(&g_sp_avail) < 3072);
+    uint64_t end=atomic_load(&g_presents);
+    int stop=atomic_load(&g_reload_pressure) || atomic_load(&g_sp_avail)<3072 || end>IL_FIRST_LAST;
+    int kept = start ? il_first_finish(&g_large_spare, &g_spare_bytes, m, mt, end, stop) :
+        il_mid_finish(&g_large_spare,&g_spare_bytes,m,mt,stop);
     pthread_mutex_unlock(&g_spare_mu);
     if (!kept && m) vkFreeMemory(g_vk.dev, m, NULL);
     LOG("[perf] image_stage frame=%llu kib=%llu type=%u ready=%d result=%d alloc_ms=%.3f",
-        (unsigned long long)now, (unsigned long long)(IL_FIRST_BYTES >> 10), mt, kept, (int)r, dt * 1e-6);
+        (unsigned long long)now, (unsigned long long)(bytes >> 10), mt, kept, (int)r, dt * 1e-6);
+}
+// Only replay takes an unbound allocation, and only after checking the
+// actual driver's requirements. Fall back through vt_create_ on bind failure.
+static VkDeviceMemory ia_take_mid(const VkMemoryRequirements *mr, int dedicated, unsigned cls, uint32_t *type) {
+    int eligible=dedicated==0 && cls<=1 && !atomic_load(&g_reload_pressure) &&
+        atomic_load(&g_sp_avail)>=2240 && atomic_load(&g_presents)<=IL_FIRST_LAST;
+    pthread_mutex_lock(&g_spare_mu);
+    VkDeviceMemory mem=il_mid_take(&g_large_spare,&g_spare_bytes,mr->size,mr->memoryTypeBits,eligible,type);
+    if (mem) { ++g_spare_taken; g_spare_taken_bytes+=mr->size; }
+    pthread_mutex_unlock(&g_spare_mu);
+    return mem;
+}
+static void ia_trim_mid(uint64_t now) {
+    VkDeviceMemory m;
+    while ((m=il_mid_trim(&g_large_spare,&g_spare_bytes,now))) mem_free_later(m);
 }
 // An image's memory: a range of a heap block (gfx_vk_iheap.inc), else a spare that fits, else vkAllocateMemory (timed). The memory, the offset to bind the image at, its
 // size and type, and its block (NULL: memory of its own) through the pointers; VK_NULL_HANDLE when none could be had
@@ -100,7 +122,7 @@ static VkDeviceMemory img_mem(VkImage img, int dedicated, const VkMemoryRequirem
         }
         pthread_mutex_unlock(&g_spare_mu);
         if (ready) { *size = mr->size; return ready; }
-    } else if (spare_on() && mr->size >= SPARE_MIN) {
+    } else if (spare_on() && mr->size >= SPARE_MIN && !(il_mid_size(mr->size) && dedicated>0)) {
         pthread_mutex_lock(&g_spare_mu);
         int pick = -1;
         if (ih_reuse_on()) {
@@ -129,7 +151,7 @@ static VkDeviceMemory img_mem(VkImage img, int dedicated, const VkMemoryRequirem
     uint32_t mt = vkb_mem_type(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); if (mt == UINT32_MAX) mt = vkb_mem_type(mr->memoryTypeBits, 0);
     VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr->size, .memoryTypeIndex = mt};
     VkMemoryDedicatedAllocateInfo own = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = img};
-    if (large && dedicated > 0) ma.pNext = &own;
+    if ((large || il_mid_size(mr->size)) && dedicated > 0) { ma.pNext = &own; reusable=0; }
     VkDeviceMemory m = VK_NULL_HANDLE; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     VkResult r = vkAllocateMemory(g_vk.dev, &ma, NULL, &m);
     uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; g_ia_n++; g_ia_ns += dt; atomic_fetch_add(&g_ia_ns_a, dt);
@@ -157,7 +179,10 @@ static void spare_put(spare_mem *s) {   // dead kind 7, on the completion thread
     pthread_mutex_lock(&g_spare_mu);
     if (s->size > IL_MIN) {
         int kept = il_offer(&g_large_spare, &g_spare_bytes, s->mem, s->size, s->type, atomic_load(&g_presents));
-        if (kept) spare_trim_to(g_large_spare.limit);
+        if (kept) {
+            ia_trim_mid(atomic_load(&g_presents));
+            spare_trim_to(il_combined_cap(&g_large_spare, UINT64_MAX));
+        }
         pthread_mutex_unlock(&g_spare_mu);
         if (!kept) vkFreeMemory(g_vk.dev, s->mem, NULL);
         free(s);
@@ -165,7 +190,7 @@ static void spare_put(spare_mem *s) {   // dead kind 7, on the completion thread
     }
     if (g_spare_n == g_spare_cap) { uint32_t c = g_spare_cap ? 2 * g_spare_cap : 64; spare_mem **a = realloc(g_spare, c * sizeof *a); if (!a) { pthread_mutex_unlock(&g_spare_mu); vkFreeMemory(g_vk.dev, s->mem, NULL); free(s); return; } g_spare = a; g_spare_cap = c; }
     g_spare[g_spare_n++] = s; g_spare_bytes += s->size;
-    if (g_large_spare.mem || g_large_spare.pending)
+    if (g_large_spare.mem || g_large_spare.pending || g_large_spare.mid.held || g_large_spare.mid.pending)
         spare_trim_to(il_combined_cap(&g_large_spare, UINT64_MAX));
     pthread_mutex_unlock(&g_spare_mu);
 }
@@ -186,11 +211,13 @@ static void spare_sweep(uint64_t now) { uint64_t t0 = clock_gettime_nsec_np(CLOC
 static void spare_sweep_(uint64_t now) {   // under g_bk, at a present: spares unused for SPARE_AGE presents, then the oldest while over the cap
     const uint64_t age = SPARE_AGE;
     uint64_t cap = spare_cap();
-    const uint64_t limit = il_budget(spare_on() && image_ahead_on(), scene_high_end(ram_level(), ram_total_bytes()),
+    const uint64_t base = il_budget(spare_on() && image_ahead_on(), scene_high_end(ram_level(), ram_total_bytes()),
                                      ram_level(), g_mp_level, g_mp_avail, g_spare_explicit);
+    const uint64_t limit=il_scene_limit(base,g_spare_explicit,g_mid_stage_on,now,g_mp_avail);
     pthread_mutex_lock(&g_spare_mu);
     VkDeviceMemory gone = il_tick(&g_large_spare, &g_spare_bytes, limit, now);
     if (gone) mem_free_later(gone);
+    ia_trim_mid(now);
     for (uint32_t i = 0; i < g_spare_n;) {
         if (!spare_expired(g_spare[i]->freed_present, now, age)) { i++; continue; }
         spare_mem *s = g_spare[i]; g_spare[i] = g_spare[--g_spare_n]; g_spare_bytes -= s->size; g_spare_expired++; mem_free_later(s->mem); free(s);
@@ -202,14 +229,18 @@ static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
     pthread_mutex_lock(&g_spare_mu);
     il_slot ls = g_large_spare;
     uint32_t n = g_spare_n + !!ls.mem;
+    for (unsigned i=0;i<IL_MID_COUNT;i++) n+=!!ls.mid.mem[i];
     uint64_t b = g_spare_bytes, tk = g_spare_taken, tb = g_spare_taken_bytes, ex = g_spare_expired;
     pthread_mutex_unlock(&g_spare_mu);
-    LOG("[perf] image_large limit_mib=%llu held_kib=%llu requests=%llu kept=%llu hits=%llu hit_kib=%llu excluded=%llu rejected=%llu mismatch=%llu expired=%llu trimmed=%llu cumulative=1 staged_hits=%u pending_kib=%llu",
+    LOG("[perf] image_large limit_mib=%llu held_kib=%llu requests=%llu kept=%llu hits=%llu hit_kib=%llu excluded=%llu rejected=%llu mismatch=%llu expired=%llu trimmed=%llu cumulative=1 staged_hits=%u pending_kib=%llu "
+        "mid_stage=%d mid_pending_kib=%llu mid_held_kib=%llu mid_kept=%u mid_requests=%u mid_65792=%u mid_66048=%u mid_excluded=%u mid_mismatch=%u mid_trim=%u mid_failed=%u mid_bind_failed=%u",
         (unsigned long long)(ls.limit >> 20), (unsigned long long)(ls.bytes >> 10),
         (unsigned long long)ls.requests, (unsigned long long)ls.kept, (unsigned long long)ls.hits,
         (unsigned long long)(ls.hit_bytes >> 10), (unsigned long long)ls.excluded, (unsigned long long)ls.rejected,
         (unsigned long long)ls.mismatch, (unsigned long long)ls.expired, (unsigned long long)ls.trimmed,
-        ls.staged_hits, (unsigned long long)(ls.pending >> 10));
+        ls.staged_hits, (unsigned long long)(ls.pending >> 10),g_mid_stage_on,(unsigned long long)(ls.mid.pending>>10),
+        (unsigned long long)(ls.mid.held>>10),ls.mid.kept,ls.mid.requests,ls.mid.hits_a,ls.mid.hits_b,
+        ls.mid.excluded,ls.mid.mismatch,ls.mid.trimmed,ls.mid.failed,g_mid_bind_failed);
     LOG("[perf] image_reuse fast=%d combined=%llu existing_block=%llu exact=%llu blocks_skipped=%llu spare_hits=%llu cumulative=1",
         ih_reuse_on(), (unsigned long long)g_ih_combined, (unsigned long long)g_ih_reused, (unsigned long long)g_ih_exact,
         (unsigned long long)g_ih_skipped, (unsigned long long)tk);

@@ -9,6 +9,21 @@
 #define IL_MAX (UINT64_C(384) << 20)
 #define IL_AGE UINT64_C(3600)
 
+// The first scene on the measured Qualcomm profile requests one 64.5 MiB
+// and two 64.25 MiB allocations. These are unbound, not per-texture
+// predictions: the game's images are often announced too early for IA_LIFE.
+enum { IL_MID_COUNT = 3 };
+#define IL_MID_A (UINT64_C(65792) << 10)
+#define IL_MID_B (UINT64_C(66048) << 10)
+static inline uint64_t il_mid_bytes(unsigned i) { return i == 1 ? IL_MID_B : IL_MID_A; }
+static inline int il_mid_size(uint64_t bytes) { return bytes == IL_MID_A || bytes == IL_MID_B; }
+typedef struct {
+    VkDeviceMemory mem[IL_MID_COUNT];
+    uint32_t type[IL_MID_COUNT];
+    uint64_t held, pending;
+    unsigned tried, cancelled, requests, kept, hits_a, hits_b, excluded, mismatch, trimmed, failed;
+} il_mid;
+
 // This is the combined cap for the ordinary list, retired large images
 // and an outstanding first-scene allocation (including the driver call).
 static inline uint64_t il_budget(int enabled, int high_end, int saver, int pressure,
@@ -26,6 +41,7 @@ typedef struct {
     uint64_t requests, hits, hit_bytes, kept, rejected, expired, trimmed, mismatch, excluded;
     uint64_t pending;
     unsigned attempted, cancelled, staged, staged_hits;
+    il_mid mid;
 } il_slot;
 
 // The first non-dedicated target on the Adreno 830 profile has this same
@@ -33,6 +49,14 @@ typedef struct {
 // the real image must still pass il_take's exact size/type checks.
 #define IL_FIRST_BYTES (UINT64_C(297216) << 10)
 #define IL_FIRST_LAST UINT64_C(1800)
+// Additional headroom is available only for the short preallocation
+// window. Keep the existing pressure, RAM saver and explicit cap gates.
+static inline uint64_t il_scene_limit(uint64_t base, uint64_t user_cap, int enabled,
+                                      uint64_t frame, uint64_t available_mib) {
+    if (!enabled || base < (UINT64_C(448)<<20) || frame > IL_FIRST_LAST || available_mib < 5120) return base;
+    uint64_t cap=UINT64_C(512)<<20;
+    return user_cap && user_cap < cap ? user_cap : cap;
+}
 static inline int il_first_window(uint64_t frame, int compiling, int pressure, uint64_t available_mib) {
     return frame >= 300 && frame <= IL_FIRST_LAST && !compiling && !pressure && available_mib >= 4608;
 }
@@ -47,13 +71,68 @@ static inline int il_first_start(il_slot *s, uint64_t total, uint64_t available_
 // Includes the held allocation itself. Do not raise the ordinary spare
 // cap when the slot is empty or when only a small part of it is in use.
 static inline uint64_t il_combined_cap(const il_slot *s, uint64_t ordinary_cap) {
-    if (s->pending) {
-        uint64_t remaining = s->limit > s->pending ? s->limit - s->pending : 0;
-        return remaining < ordinary_cap ? remaining : ordinary_cap;
+    const uint64_t pending=s->pending+s->mid.pending, held=s->bytes+s->mid.held;
+    if (!pending && !held) return ordinary_cap;
+    uint64_t cap=s->limit>pending ? s->limit-pending : 0;
+    return held>=cap || ordinary_cap>=cap-held ? cap : held+ordinary_cap;
+}
+
+// One idle allocation per turn. Keep the two distinct sizes first so a
+// smaller budget can serve both. Never start after replay reaches the burst.
+static inline uint64_t il_mid_start(il_slot *s, uint64_t total, uint64_t avail) {
+    il_mid *p=&s->mid;
+    if (!s->staged || s->requests || p->requests || p->pending || p->cancelled ||
+        p->tried>=IL_MID_COUNT || avail<4608 || total>s->limit) return 0;
+    uint64_t n=il_mid_bytes(p->tried);
+    if (n>s->limit-total) return 0;
+    ++p->tried;
+    return p->pending=n;
+}
+static inline int il_mid_finish(il_slot *s, uint64_t *total, VkDeviceMemory mem, uint32_t type, int pressure) {
+    il_mid *p=&s->mid;
+    uint64_t n=p->pending;
+    p->pending=0;
+    if (!n || !p->tried || !mem || type>=32 || pressure || p->cancelled || p->requests || s->requests ||
+        !s->staged || *total>s->limit || n>s->limit-*total) { ++p->failed; return 0; }
+    unsigned i=p->tried-1;
+    p->mem[i]=mem;
+    p->type[i]=type;
+    p->held+=n; *total+=n; ++p->kept;
+    return 1;
+}
+static inline VkDeviceMemory il_mid_detach(il_mid *p, uint64_t *total, unsigned i) {
+    VkDeviceMemory m=p->mem[i];
+    p->mem[i]=VK_NULL_HANDLE;
+    p->held-=il_mid_bytes(i); *total-=il_mid_bytes(i);
+    return m;
+}
+// Trim the last prediction first, preserving the 290 MiB slot. Cancellation
+// is latched even if memory pressure recovers before a driver call returns.
+static inline VkDeviceMemory il_mid_trim(il_slot *s, uint64_t *total, uint64_t now) {
+    il_mid *p=&s->mid;
+    uint64_t held=s->bytes+p->held;
+    if (p->pending && (now>IL_FIRST_LAST || !s->limit || held+p->pending>s->limit)) p->cancelled=1;
+    if (!p->held || (now<=IL_FIRST_LAST && held<=s->limit)) return VK_NULL_HANDLE;
+    for (unsigned i=IL_MID_COUNT; i-- > 0;) if (p->mem[i]) {
+        ++p->trimmed;
+        return il_mid_detach(p,total,i);
     }
-    if (!s->mem) return ordinary_cap;
-    uint64_t room = s->limit - s->bytes;
-    return s->bytes + (ordinary_cap < room ? ordinary_cap : room);
+    return VK_NULL_HANDLE;
+}
+static inline VkDeviceMemory il_mid_take(il_slot *s, uint64_t *total, uint64_t bytes, uint32_t bits,
+                                         int eligible, uint32_t *type) {
+    il_mid *p=&s->mid;
+    if (!il_mid_size(bytes)) return VK_NULL_HANDLE;
+    ++p->requests;
+    if (!eligible) { ++p->excluded; return VK_NULL_HANDLE; }
+    for (unsigned i=0;i<IL_MID_COUNT;i++) {
+        if (!p->mem[i] || bytes!=il_mid_bytes(i)) continue;
+        if (!(bits & (1u<<p->type[i]))) { ++p->mismatch; continue; }
+        *type=p->type[i];
+        if (bytes==IL_MID_A) ++p->hits_a; else ++p->hits_b;
+        return il_mid_detach(p,total,i);
+    }
+    return VK_NULL_HANDLE;
 }
 
 // Return the detached handle exactly once. The caller either transfers

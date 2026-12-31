@@ -237,12 +237,20 @@ static void idle_window(VkDevice dev) {
     assert(ia_open(&pool,dev));
     assert(!ia_queue_idle(&pool));
     WAIT_FOR(window(300,5120,0));
-    WAIT_FOR(ia_queue_idle(&pool));
+    WAIT_FOR(ia_queue_stage(&pool,300,3));
     WAIT_FOR(idle_calls==1);
+    assert(!ia_queue_stage(&pool,329,3));
     WAIT_FOR(window(301,5120,1));
-    assert(!ia_queue_idle(&pool));
+    assert(!ia_queue_stage(&pool,330,3));
+    WAIT_FOR(window(335,5120,0));
+    WAIT_FOR(ia_queue_stage(&pool,335,3));
+    WAIT_FOR(idle_calls==2);
+    assert(!ia_queue_stage(&pool,364,3));
+    WAIT_FOR(ia_queue_stage(&pool,365,3));
+    WAIT_FOR(idle_calls==3);
+    assert(!ia_queue_stage(&pool,400,3));
     ia_close(&pool);
-    assert(idle_calls==1);
+    assert(idle_calls==3);
 }
 int main(void) {
     VkDevice dev=(VkDevice)(uintptr_t)1;

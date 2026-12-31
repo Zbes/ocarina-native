@@ -4,27 +4,37 @@
 #include <stdint.h>
 
 typedef struct {
-    uint64_t frame, gap_ns;
+    uint64_t frame, gap_ns, peak_ns;
     unsigned samples, quiet, backoff;
 } rb_gaps;
+
+// Count adjacent valid submissions, including overlapping ones (zero gap).
+// An isolated long gap must revoke a grant even in a very busy frame.
+static inline int rb_gap_note(rb_gaps *s, uint64_t ns) {
+    ++s->samples;
+    if (ns > s->peak_ns) s->peak_ns = ns;
+    s->gap_ns += ns;
+    return s->peak_ns > 1100000 || s->gap_ns > 2500000;
+}
 
 // Publish the last completed frame + 1 only after consecutive frames with
 // little idle time inside the frame. A timestamp reset, a missing frame or
 // an idle burst revokes the grant. Always ignore the inter-frame pace gap.
 static inline uint64_t rb_gap_close(rb_gaps *s, uint64_t next) {
     uint64_t grant = 0;
-    if (s->samples < 8 || next != s->frame + 1 || s->gap_ns > 500000) {
+    if (s->samples < 8 || next != s->frame + 1 || s->gap_ns > 2500000 ||
+        s->peak_ns > 1100000) {
         s->quiet = 0;
-        s->backoff = 30;
+        s->backoff = 4;
     } else if (s->backoff) {
         --s->backoff;
-    } else if (s->gap_ns <= 180000) {
-        if (s->quiet < 8) ++s->quiet;
-        if (s->quiet == 8) grant = next;
+    } else if (s->gap_ns <= 2250000 && s->gap_ns <= 55000ull * s->samples) {
+        if (s->quiet < 3) ++s->quiet;
+        if (s->quiet == 3) grant = next;
     } else s->quiet = 0;
     s->frame = next;
     s->samples = 0;
-    s->gap_ns = 0;
+    s->gap_ns = s->peak_ns = 0;
     return grant;
 }
 
@@ -33,7 +43,19 @@ static inline int rb_extend(uint64_t grant, uint64_t frame, unsigned draws,
     // One chunk ahead only. Preserve the early boundary, hard cap and
     // immediate cut with an empty queue. Stale timing cannot extend a pass.
     return grant && frame >= grant && frame - grant <= 2 && active && queued == 1 &&
-           draws >= mark && draws - mark < 16;
+           draws >= mark && draws - mark < 8;
+}
+
+typedef struct { uint64_t frame, seq; unsigned count; } rb_trials;
+// At most two distinct passes per frame. Rechecking the same chunk at
+// each draw still requires a fresh queue depth and a valid timing grant.
+static inline int rb_trial(rb_trials *t, uint64_t frame, uint64_t seq) {
+    if (frame != t->frame) { t->frame = frame; t->count = 0; }
+    if (t->count && seq == t->seq) return 1;
+    if (t->count >= 2) return 0;
+    t->seq = seq;
+    ++t->count;
+    return 2;
 }
 
 // Only age-based retirement can be spread. If memory is scarce or unknown,

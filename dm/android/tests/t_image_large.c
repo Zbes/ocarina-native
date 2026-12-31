@@ -4,7 +4,80 @@
 #include <stdio.h>
 #include "../image_large.h"
 
+static void first_scene(void) {
+    const uint64_t mib=UINT64_C(1)<<20, base=448*mib;
+    const VkDeviceMemory first=(VkDeviceMemory)(uintptr_t)1;
+    const VkDeviceMemory a=(VkDeviceMemory)(uintptr_t)2, b=(VkDeviceMemory)(uintptr_t)3, c=(VkDeviceMemory)(uintptr_t)4;
+    const VkDeviceMemory handles[]={a,b,c};
+    uint64_t total=16*mib;
+    uint32_t type=99;
+    assert(il_scene_limit(0,0,1,300,6000)==0);
+    assert(il_scene_limit(base,0,0,300,6000)==base);
+    assert(il_scene_limit(base,0,1,300,5119)==base);
+    assert(il_scene_limit(base,0,1,IL_FIRST_LAST+1,6000)==base);
+    assert(il_scene_limit(base,470*mib,1,300,6000)==470*mib);
+    il_slot s={.limit=il_scene_limit(base,0,1,300,5120)};
+    assert(s.limit==512*mib);
+    assert(!il_mid_start(&s,total,6000));
+    assert(il_first_start(&s,total,6000));
+    assert(il_first_finish(&s,&total,first,2,301,0));
+    assert(!il_mid_start(&s,total,4607));
+    assert(!il_mid_start(&s,s.limit-IL_MID_A+1,6000));
+    for (unsigned i=0;i<IL_MID_COUNT;i++) {
+        uint64_t n=i==1 ? IL_MID_B : IL_MID_A;
+        assert(il_mid_start(&s,total,5600)==n);
+        assert(!il_mid_start(&s,total,5600));
+        assert(il_combined_cap(&s,UINT64_MAX)==s.limit-n);
+        assert(il_mid_finish(&s,&total,handles[i],2,0));
+    }
+    assert(!il_mid_start(&s,total,5600));
+    assert(total==16*mib+IL_FIRST_BYTES+2*IL_MID_A+IL_MID_B);
+    il_slot copy=s;
+    uint64_t saved=total;
+    // A different size, a dedicated image and an unsupported type cannot consume the prediction.
+    assert(!il_mid_take(&s,&total,IL_MID_A-1,4,1,&type));
+    assert(!il_mid_take(&s,&total,IL_MID_A,4,0,&type));
+    assert(!il_mid_take(&s,&total,IL_MID_B,8,1,&type));
+    assert(type==99 && total==saved && s.mid.excluded==1 && s.mid.mismatch==1);
+    assert(il_mid_take(&s,&total,IL_MID_B,4,1,&type)==b && type==2);
+    assert(il_take(&s,&total,IL_FIRST_BYTES,4,1,&type)==first);
+    assert(il_mid_take(&s,&total,IL_MID_A,4,1,&type)==a);
+    assert(il_mid_take(&s,&total,IL_MID_A,4,1,&type)==c);
+    assert(!il_mid_take(&s,&total,IL_MID_A,4,1,&type));
+    assert(!s.mid.held && total==16*mib && s.mid.hits_a==2 && s.mid.hits_b==1);
+    // Shrinking headroom drops redundant slot first. Pressure drops all.
+    s=copy; total=saved;
+    assert(!il_tick(&s,&total,base,480));
+    assert(il_mid_trim(&s,&total,480)==c && !il_mid_trim(&s,&total,480));
+    assert(il_tick(&s,&total,0,490)==first);
+    assert(il_mid_trim(&s,&total,490)==b && il_mid_trim(&s,&total,490)==a);
+    assert(!il_mid_trim(&s,&total,490) && total==16*mib);
+    s=copy; total=saved;
+    assert(!il_mid_trim(&s,&total,IL_FIRST_LAST));
+    assert(il_mid_trim(&s,&total,IL_FIRST_LAST+1)==c);
+    assert(il_mid_trim(&s,&total,IL_FIRST_LAST+1)==b);
+    assert(il_mid_trim(&s,&total,IL_FIRST_LAST+1)==a);
+    assert(!il_mid_trim(&s,&total,IL_FIRST_LAST+1));
+    // Worker completion after the real request, a pressure pulse or failure
+    // never leaves memory owned by both the worker and the replay thread.
+    for (int mode=0;mode<3;mode++) {
+        s=(il_slot){.limit=base}; total=0;
+        assert(il_first_start(&s,total,6000));
+        assert(il_first_finish(&s,&total,first,2,301,0));
+        assert(il_mid_start(&s,total,5500)==IL_MID_A);
+        if (!mode) assert(!il_mid_take(&s,&total,IL_MID_A,4,1,&type));
+        if (mode==1) {
+            assert(il_tick(&s,&total,0,350)==first);
+            assert(!il_mid_trim(&s,&total,350) && s.mid.cancelled);
+            assert(!il_tick(&s,&total,base,351));
+        }
+        assert(!il_mid_finish(&s,&total,mode==2 ? VK_NULL_HANDLE : a,2,0));
+        assert(!s.mid.held && !s.mid.pending && s.mid.failed==1 && total==s.bytes);
+    }
+}
+
 int main(void) {
+    first_scene();
     const uint64_t mib = UINT64_C(1) << 20, bytes = UINT64_C(297216) << 10;
     const uint64_t limit = il_budget(1, 1, 0, 0, 2300, 0);
     assert(limit == 320 * mib);

@@ -1,8 +1,8 @@
-# Ocarina Android · 1.6.1
+# Ocarina Android · 1.6.2
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.6.1/ocarina-native-z-1.6.1.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.6.1) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.6.2/ocarina-native-z-1.6.2.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.6.2) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.6에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.6.1에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -12,7 +12,7 @@
 
 **Y700 4세대 권장 시작 설정**은 퀄컴 시스템 드라이버, 720p, 그림자 낮음, Snapdragon GSR, 30 FPS 제한입니다. 먼저 프레임 생성을 끈 상태로 확인하세요. 120Hz에서는 실험 기능인 2배 프레임 생성과 원본 30 FPS 우선 모드를 함께 시도할 수 있습니다.
 
-1.6까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.6.1의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.6.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.6.2의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -21,6 +21,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.6.2 변경 사항
+
+- 메모리에 여유가 있는 지원 기기에서 64.25MiB와 64.5MiB 이미지용 GPU 메모리를 미리 준비합니다. RAM 절약 모드와 메모리 압박 상태에서는 추가 준비를 중단합니다.
+- 연속된 텍스처·버퍼 연결 명령을 묶어서 처리합니다. CPU가 명령을 처리하는 도중 GPU에 작업을 넘길 때 걸린 시간도 기록합니다.
+- 반복 지연과 실제 CPU 활동을 함께 확인해 작업 스레드 한 개에 고성능 코어를 추가로 허용합니다. 발열이나 부하가 커지면 원래 배치로 복귀합니다.
+- GPU가 명령을 기다린 시간과 전송 횟수에 맞춰 한 프레임에 최대 두 번, 각 8개까지 그리기 명령을 더 모읍니다. 대기가 길어지면 바로 중단합니다.
+- 대형 텍스처의 일부 레이어를 빈 소형 슬롯에서 준비하고, 검증을 마친 레이어는 디스크 저장용 복사가 끝나기 전에도 사용합니다.
+- **텍스처 캐시 한도**는 끄기·4GB·**8GB(기본)** 중에서 선택합니다. 기존 2GB는 4GB로, 16GB와 32GB는 8GB로 바뀝니다. 끄기는 유지됩니다. 한도만큼 공간을 미리 차지하지 않습니다.
 
 ## 1.6.1 변경 사항
 
@@ -31,7 +40,7 @@
 
 ## 1.6 변경 사항
 
-- 런처에서 **텍스처 캐시 한도**를 끄기, 2, 4, **8(기본)**, 16, 32GB 중 선택합니다. 다음 게임 시작부터 적용되며 공간을 미리 차지하지 않습니다. 기기 여유 공간이 1GB 미만으로 줄어들면 저장을 건너뜁니다.
+- 런처에서 **텍스처 캐시 한도**를 끄기, 4, **8GB(기본)** 중 선택합니다. 다음 게임 시작부터 적용되며 공간을 미리 차지하지 않습니다. 기기 여유 공간이 1GB 미만으로 줄어들면 저장을 건너뜁니다.
 - 변환이 끝난 일부 정적 텍스처를 앱 내부에 저장합니다. 다음 실행에서도 원본과 변환 규격이 맞을 때만 사용합니다. 반복 구간을 줄여 5% 넘게 절약되는 경우에만 추가로 압축합니다. 저장이 밀리면 새 쓰기를 생략합니다.
 - **압축 후 사용량**에서 저장량을 확인하고 게임을 종료한 뒤 **캐시 삭제**를 누르면 저장된 텍스처와 로딩 순서 기록을 지웁니다. 게임 파일, 세이브, 셰이더는 유지됩니다. 한도를 끄면 기존 파일은 남습니다.
 - 반복해서 불러오는 순서를 학습하고, 큰 배열은 먼저 준비한 레이어부터 사용합니다. 빗나간 예측은 제한하고, 메모리가 충분한 일부 Adreno 830 기기에서 대형 이미지용 공간을 미리 준비합니다.
@@ -515,13 +524,15 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.6.1](https://github.com/Zbes/ocarina-native/releases/download/1.6.1/ocarina-native-z-1.6.1.apk). Install over versions 0.1 through 1.6 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.6.2](https://github.com/Zbes/ocarina-native/releases/download/1.6.2/ocarina-native-z-1.6.2.apk). Install over versions 0.1 through 1.6.1 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-Builds through 1.6 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.6.1 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+Builds through 1.6.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.6.2 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+
+Version **1.6.2** stages two more image sizes when memory allows, groups inline resource bindings and adapts worker placement and draw batching to measured load. Large textures can reuse ready layers while the cache writer is still copying. Choose Off, 4 GB or 8 GB (default). Existing 2 GB limits move to 4 GB, 16 and 32 GB to 8 GB. Off stays off.
 
 Version **1.6.1** schedules CPU-active workers, spreads age-based resource retirement when memory allows, prioritizes demand over speculative texture reads and reduces redundant Vulkan work. Frame generation evaluates completed GPU measurements from the same mode. Resolution and quality defaults are unchanged.
 
-Version **1.6** keeps validated static texture conversions and repeated load sequences in private storage across restarts. Choose Off, 2, 4, 8 (default), 16 or 32 GB. Check the stored size or clear only this cache after quitting. The background writer skips redundant compression and drops writes under load. First visits and GPU uploads can still stall. Delivery counts in the log are separate from disk hits and cold-cache estimates.
+Version **1.6** keeps validated static texture conversions and repeated load sequences in private storage across restarts. Check the stored size or clear only this cache after quitting. The background writer skips redundant compression and drops writes under load. First visits and GPU uploads can still stall. Delivery counts in the log are separate from disk hits and cold-cache estimates.
 
 Version **1.5.5** shows the previous NPU result in the launcher and the current run in the side menu. A successful inference is required for active status. The GPU reuses a prewarmed compute pipeline for split and ordinary dispatches. Large texture arrays get earlier file hints and demand copies take priority. Where GPU timestamps are available, sustained imbalance can change the split by one workgroup row on the next launch.
 
@@ -540,8 +551,8 @@ Version 1.3.9 uses the same label for the launcher, Android and GitHub. The rend
 Version 1.3.8 uses tag and package version 1.30.8. On first entry, the renderer can prepare complete layers from the start of a large texture array and validate the original bytes before reusing them. Registered textures get priority. Eligible pool merges share copying with an existing worker. Private staging cleanup can run after GPU completion is announced. RAM saver defaults to Off above 12 GB, Saver above 8 through 12 GB, and Strong up to 8 GB. You can override Auto in Game settings. It takes effect on the next game start and keeps resolution and texture detail unchanged. Smaller caches may reload more often. Support for 8 GB is experimental.
 
 Frame limits reflect the current display. A saved request stays available after a mode switch. The arrow gives the timing limit, not a measured frame rate. A 120 Hz display can space a 30 FPS source and its intermediate frames evenly. Odd refresh counts such as three at 90 Hz can yield uneven spacing.
-
 Version 1.3 prioritizes required pipeline jobs, remembers slow builds, reduces short command copy and wake overhead, batches compatible Vulkan state and retargets texture read-ahead.
+
 
 
 Version 1.2.1 targets texture stalls with limited read-ahead after a page fault and reuses idle Vulkan staging buffers for large arrays. It records which guest thread signalled long waits. Adaptive frame generation at 30 FPS / 120 Hz can advance an intermediate frame by about 0.52 ms when spacing is uneven and GPU readiness allows. Original frame targets, resolution and image quality settings are unchanged.

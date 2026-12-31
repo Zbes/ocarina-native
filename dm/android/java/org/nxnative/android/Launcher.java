@@ -518,6 +518,8 @@ public class Launcher extends Activity {
             // choices saved if this game's current rewrite only supports downscaling.
             if ("DM_RENDER_ROWS".equals(s.key) && ("540".equals(saved) || "648".equals(saved)) && !saved.equals(kept))
                 prefs.edit().putString(s.key, kept).apply();
+            if (TextureCache.KEY.equals(s.key) && !kept.equals(saved))
+                prefs.edit().putString(s.key, kept).apply();
             chosen.put(s.key, kept);
         }
         reconcileUpscaler();
@@ -542,7 +544,8 @@ public class Launcher extends Activity {
     static String nearest(Setting s, String v) {
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
-        if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER") || s.key.equals(TextureCache.KEY)) return s.def;
+        if (s.key.equals(TextureCache.KEY)) return "2".equals(v) ? "4" : s.def;
+        if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER")) return s.def;
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
         String best = null; float bd = Float.MAX_VALUE;
         for (String c : s.values) {   // (a choice that is not a number, as the 3D resolution's Dynamic, is never the nearest)
@@ -740,8 +743,8 @@ public class Launcher extends Activity {
         Setting s = new Setting(TextureCache.KEY, "choice", "Game", t("Texture cache limit", "텍스처 캐시 한도"),
             t("Keeps compressed textures on this device for reuse across launches. The limit applies next start. Turning it off keeps existing files.",
               "압축한 텍스처를 기기에 저장해 다음 실행 때 다시 사용합니다. 한도는 다음 실행부터 적용되고, 꺼도 기존 파일은 남습니다."));
-        s.values = new String[] {"0", "2", "4", "8", "16", "32"};
-        s.labels = new String[] {t("Off", "끄기"), "2 GB", "4 GB", "8 GB", "16 GB", "32 GB"};
+        s.values = new String[] {"0", "4", "8"};
+        s.labels = new String[] {t("Off", "끄기"), "4 GB", "8 GB"};
         s.def = "8";
         return s;
     }

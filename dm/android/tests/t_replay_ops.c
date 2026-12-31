@@ -4,7 +4,18 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF };
+enum { OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF,
+       OP_BIND_VBUF1, OP_BIND_UBO_SMALL, OP_BIND_TEX1, NTEX = 256 };
+typedef struct { uint64_t addr,size; } NVNbufferRange;
+typedef struct { uint32_t index,size; uint64_t addr; } p_bind_vbuf1;
+typedef struct { uint16_t stage,index; uint32_t size; uint64_t addr; } p_bind_ubo_small;
+typedef struct { int32_t stage,index; uint64_t addr,size; } p_bind_buf;
+typedef struct { int32_t stage,first; uint64_t h[1]; } p_bind_handles;
+static inline const p_bind_handles *bind_rec(uint32_t op, const void *a, p_bind_handles *t) {
+    assert(op==OP_BIND_TEX1);
+    memcpy(t,a,sizeof *t);
+    return t;
+}
 typedef struct { uint64_t target : 3, mask : 61; } blend_st;
 typedef struct { uint32_t stride, divisor; } vs_st;
 typedef struct { int32_t kind; uint8_t bytes[24]; } p_bind_state;
@@ -18,6 +29,9 @@ static struct {
     uint32_t color, chmask, ms, poly, ds, attr[16];
     int nattr, nstream;
     vs_st stream[16];
+    NVNbufferRange vbuf[16];
+    p_bind_buf ubo[6][16];
+    uint64_t tex[6][NTEX];
 } D;
 static uint64_t now;
 static int reads;
@@ -106,6 +120,27 @@ static void test_vertex_update(void) {
     assert(replay_cursor(300,299) == 300 && replay_cursor(300,301) == 301);
 }
 
+static void test_compact(void) {
+    p_bind_vbuf1 v = {15,65537,UINT64_C(0xabc123456)};
+    p_bind_ubo_small u = {5,15,32770,UINT64_C(0x9988776655)};
+    p_bind_handles b = {5,255,{77}};
+    uint64_t old = g_pso_gen;
+    assert(!replay_compact(OP_BIND_VBUF,NULL));
+    assert(replay_compact(OP_BIND_VBUF1,&v));
+    assert(replay_compact(OP_BIND_UBO_SMALL,&u));
+    assert(replay_compact(OP_BIND_TEX1,&b));
+    assert(D.vbuf[15].addr==v.addr && D.vbuf[15].size==v.size);
+    p_bind_buf p = D.ubo[5][15];
+    assert(p.stage==5 && p.index==15 && p.addr==u.addr && p.size==u.size);
+    assert(D.tex[5][255]==77);
+    D.tex[5][255]=0;
+    assert(replay_compact(OP_BIND_TEX1,&b) && D.tex[5][255]==77);
+    b.stage=-1; b.h[0]=1; v.index=16; u.stage=6;
+    assert(replay_compact(OP_BIND_TEX1,&b) && D.tex[5][255]==77);
+    assert(replay_compact(OP_BIND_VBUF1,&v) && replay_compact(OP_BIND_UBO_SMALL,&u));
+    assert(old==g_pso_gen);
+}
+
 static void test_phases(void) {
     replay_totals t = { .packets = 1 }, sum = {0};
     replay_walk w = { &t, replay_clock_ns(), RP_SETUP, 1, 1 };
@@ -136,11 +171,16 @@ static void test_phases(void) {
     t.vertex_updates = 5;
     t.checked = 9;
     t.reused = 4;
+    replay_submit_time(&t,125,1);
+    replay_submit_time(&t,55,0);
+    t.compact=12; t.groups=3;
     replay_accumulate(&sum, &t);
     replay_accumulate(&sum, &t);
     assert(sum.packets == 2 && sum.transitions == 12 && replay_elapsed(&sum) == 1260);
     assert(sum.image_ns == 22 && sum.upload_ns == 24 && sum.wait_ns == 26);
     assert(sum.fast_binds == 42 && sum.vertex_updates == 10);
+    assert(sum.compact==24 && sum.groups==6);
+    assert(sum.peak_ns==125 && sum.target_ns==250 && sum.mid_ns==110);
     assert(sum.checked == 18 && sum.reused == 8 && sum.work[RP_TRANSFER] == 2);
 }
 
@@ -148,6 +188,7 @@ int main(void) {
     test_state();
     test_phases();
     test_vertex_update();
+    test_compact();
     puts("replay_ops: OK");
     return 0;
 }

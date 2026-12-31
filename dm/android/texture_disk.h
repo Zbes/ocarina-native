@@ -71,10 +71,7 @@ static inline int tdc_poll(int *stop) {
 }
 static inline unsigned tdc_gb(const char *v) {
     if (v && !strcmp(v,"0")) return 0;
-    if (v && !strcmp(v,"2")) return 2;
-    if (v && !strcmp(v,"4")) return 4;
-    if (v && !strcmp(v,"16")) return 16;
-    if (v && !strcmp(v,"32")) return 32;
+    if (v && (!strcmp(v,"2") || !strcmp(v,"4"))) return 4;
     return 8;
 }
 static inline uint64_t tdc_now(void) {

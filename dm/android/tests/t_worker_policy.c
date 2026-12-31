@@ -17,13 +17,21 @@ int main(void) {
     assert(!gw_delta(1, 20, 60, 25));
     assert(gw_overlap(5000000,100,1000100));
     assert(!gw_overlap(5000000,100,1000099));
+    assert(gw_overlap(10000000,100,1000100));
+    assert(!gw_overlap(11000000,100,1000100));
     assert(!gw_overlap(2100000,100,500099));
     assert(!gw_overlap(40000000,100,10000100));
     assert(!gw_overlap(5000000,0,1000100));
     assert(!gw_overlap(5000000,100,6000100));
-    assert(!gw_supported(4,4,1) && gw_supported(4,4,2));
-    assert(!gw_supported(9,2,2) && !gw_supported(2,3,2));
-    assert(!gw_supported(4,1,2));
+    assert(!gw_supported(4,4,1,3000) && gw_supported(4,4,2,2000));
+    assert(!gw_supported(9,2,2,2000) && !gw_supported(2,3,2,2000));
+    assert(!gw_supported(4,1,2,2000));
+    assert(gw_supported(16,8,2,2000));  // eight unobserved signals
+    assert(!gw_supported(16,8,2,1999));
+    assert(!gw_supported(16,3,2,4000));
+    assert(!gw_supported(20,17,2,4000));
+    assert(gw_supported(12,13,5,2500)); // a signal across a snapshot
+    assert(!gw_supported(12,14,5,2500));
     assert(gw_eligible((gw_cost){41,60000000,30000000,3},30));
     assert(!gw_eligible((gw_cost){41,60000000,30000000,2},30));
     gw_cost boundary = {42, 300000000, 150000000, 12};

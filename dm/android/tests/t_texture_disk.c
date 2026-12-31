@@ -66,8 +66,8 @@ static void competing_writer(const char *dir) {
     close(fd);
 }
 int main(void) {
-    assert(tdc_gb(NULL)==8 && tdc_gb("8")==8 && tdc_gb("1")==8 && tdc_gb("32")==32);
-    assert(!tdc_gb("0") && tdc_gb("2")==2 && tdc_gb("4")==4 && tdc_gb("16")==16);
+    assert(tdc_gb(NULL)==8 && tdc_gb("8")==8 && tdc_gb("1")==8 && tdc_gb("32")==8);
+    assert(!tdc_gb("0") && tdc_gb("2")==4 && tdc_gb("4")==4 && tdc_gb("16")==8);
     uint32_t x=14831;
     for (unsigned i=0;i<N;i++) {
         x=x*1664525u+1013904223u;

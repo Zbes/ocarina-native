@@ -24,12 +24,25 @@ static inline uint64_t gw_delta(uint64_t previous, uint64_t now, uint64_t frames
 static inline int gw_overlap(uint64_t wall, uint64_t before, uint64_t after) {
     if (!before || after <= before || wall <= 2000000 || wall > 33333334) return 0;
     uint64_t cpu = after - before;
-    return cpu <= wall + 100000 && cpu >= 500000 && cpu >= wall / 5;
+    // A 1 ms CPU burst still matters in a long wait that also contains
+    // device work. Keep a proportional floor and reject loading stalls.
+    return cpu <= wall + 100000 && cpu >= 500000 &&
+        (cpu >= wall / 5 || (cpu >= 1000000 && cpu >= wall / 10));
 }
-static inline int gw_supported(uint64_t wakes, unsigned checked, unsigned active) {
-    // Unseen senders and a single burst are not enough to grant a trial.
-    return active >= 2 && active <= checked && checked <= wakes &&
-        active * 2 >= checked && active * 4 >= wakes;
+
+static inline int gw_covered(uint64_t wakes, unsigned checked) {
+    // Unknown samples are not inactive samples. Require real coverage
+    // and tolerate a signal racing the presenter's snapshot boundary.
+    return wakes && checked && checked <= wakes+1 && (uint64_t)checked * 4 >= wakes;
+}
+static inline int gw_supported(uint64_t wakes, unsigned checked, unsigned active, uint64_t cpu_us) {
+    if (!gw_covered(wakes,checked) || active > checked) return 0;
+    // A worker can signal many unrelated fences. Require repeated,
+    // substantial work instead of CPU overlap on half of all signals.
+    // With one extra snapshot, discount a whole burst and require that
+    // the remaining bursts alone establish at least 2 ms (4 x 0.5 ms).
+    if (checked > wakes) return active >= 5 && (active-1)*8 >= checked-1;
+    return active >= 2 && active*8 >= checked && cpu_us >= 2000;
 }
 
 static inline int gw_eligible(gw_cost c, unsigned frames) {
@@ -86,11 +99,13 @@ static inline int gw_bridge(const gw_policy *p, gw_cost incumbent, gw_cost leade
            old_late_ns >= new_late_ns - new_late_ns / 3;
 }
 
-static inline int gw_safe(int thermal, float heat, double gpu_ms) {
+static inline int gw_cool(int thermal, float heat) {
     // Some devices expose only Android status. Require nominal in that case.
-    int cool = (thermal == 0 && heat == -1.f) ||
-               (thermal >= 0 && thermal <= 1 && heat >= 0.f && heat < 0.85f);
-    return cool && gpu_ms > 0 && gpu_ms < 30.0;
+    return (thermal == 0 && heat == -1.f) ||
+           (thermal >= 0 && thermal <= 1 && heat >= 0.f && heat < 0.85f);
+}
+static inline int gw_safe(int thermal, float heat, double gpu_ms) {
+    return gw_cool(thermal,heat) && gpu_ms > 0 && gpu_ms < 30.0;
 }
 
 static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,

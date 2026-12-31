@@ -133,10 +133,12 @@ public class LauncherHomeTest {
     static void checkTextures(boolean ko) throws Exception {
         Launcher.Setting s = Launcher.textureCacheSetting();
         check("DM_VK_TEXTURE_CACHE_GB".equals(s.key) && "8".equals(s.def), "default texture limit");
-        check("choice".equals(s.kind) && java.util.Arrays.equals(s.values, new String[]{"0","2","4","8","16","32"}),
+        check("choice".equals(s.kind) && java.util.Arrays.equals(s.values, new String[]{"0","4","8"}),
             "texture cache limits");
         check(s.labels.length == s.values.length && s.labels[0].equals(ko ? "끄기" : "Off"), "localized off");
-        check(OptionHints.picker(s.key, s.values, s.labels)[3].contains(ko ? "기본" : "Default"), "8 GB default");
+        check(OptionHints.picker(s.key, s.values, s.labels)[2].contains(ko ? "기본" : "Default"), "8 GB default");
+        check("4".equals(Launcher.nearest(s,"2")) && "8".equals(Launcher.nearest(s,"16")) &&
+              "8".equals(Launcher.nearest(s,"32")), "migrate obsolete cache limits");
         for (String limit : s.values) check(limit.equals(Launcher.nearest(s, limit)), "keep texture limit");
         check("8".equals(Launcher.nearest(s, "7")) && "8".equals(Launcher.nearest(s, "bad")), "invalid cache limit");
         check("0 B".equals(TextureCache.format(0)) && "32.00 GB".equals(TextureCache.format(32L << 30)), "64-bit usage");

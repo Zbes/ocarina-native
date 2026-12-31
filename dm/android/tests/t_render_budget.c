@@ -5,21 +5,34 @@ int main(void) {
     rb_gaps s = {0};
     for (unsigned i=1;i<=8;++i) {
         s.samples=32; s.gap_ns=170000;
-        assert(rb_gap_close(&s,i)==(i<8 ? 0u : i));
+        assert(rb_gap_close(&s,i)==(i<3 ? 0u : i));
     }
     assert(rb_extend(8,9,64,64,1,1));
-    assert(rb_extend(8,10,79,64,1,1));
-    assert(!rb_extend(8,10,80,64,1,1));
+    assert(rb_extend(8,10,71,64,1,1));
+    assert(!rb_extend(8,10,72,64,1,1));
     assert(!rb_extend(8,11,64,64,1,1));
     assert(!rb_extend(8,7,64,64,1,1));
     assert(!rb_extend(0,0,64,64,1,1));
     assert(!rb_extend(8,8,64,64,0,1));
     assert(!rb_extend(8,8,64,64,1,0));
-    s.samples=32; s.gap_ns=500001;
-    assert(!rb_gap_close(&s,9) && s.backoff==30);
-    for(unsigned i=10;i<=39;++i) { s.samples=32; assert(!rb_gap_close(&s,i)); }
+    s.samples=32; assert(rb_gap_note(&s,1100001));
+    assert(!rb_gap_close(&s,9) && s.backoff==4);
+    for(unsigned i=10;i<=13;++i) { s.samples=32; assert(!rb_gap_close(&s,i)); }
     assert(!s.backoff);
     s.samples=32; assert(!rb_gap_close(&s,41) && s.backoff);
+    s=(rb_gaps){0};
+    for (unsigned i=1;i<=3;++i) {
+        for (int j=0;j<38;++j) assert(!rb_gap_note(&s,40000));
+        assert(rb_gap_close(&s,i)==(i==3 ? i : 0));
+    }
+    for(int j=0;j<20;++j) assert(!rb_gap_note(&s,76000));
+    assert(!rb_gap_close(&s,4)); // same total over fewer samples
+    for(int j=0;j<25;++j) assert(!rb_gap_note(&s,100000));
+    assert(rb_gap_note(&s,1));
+    rb_trials t={0};
+    assert(rb_trial(&t,4,1)==2 && rb_trial(&t,4,1)==1);
+    assert(rb_trial(&t,4,2)==2 && !rb_trial(&t,4,3));
+    assert(rb_trial(&t,5,4)==2);
     s=(rb_gaps){.samples=7,.quiet=8};
     assert(!rb_gap_close(&s,1));
     for (unsigned m=0;m<32;++m) {

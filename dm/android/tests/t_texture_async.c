@@ -19,6 +19,7 @@
 #define UA_TEST_DISK 1
 static pthread_t replay;
 static _Atomic int test_disk;
+static _Atomic int hold_write, writing;
 static unsigned disk_gets, disk_puts, disk_reuses;
 static uint64_t saved_key;
 static unsigned char *saved_src, *saved_out;
@@ -48,6 +49,8 @@ static int tdc_get(uint64_t shape,const void *src,size_t span,void *out,size_t b
 static void tdc_put(uint64_t shape,const void *src,size_t span,const void *out,size_t bytes) {
     assert(test_disk && !pthread_equal(pthread_self(),replay));
     assert(!saved_src && !saved_out && shape && span && bytes);
+    writing=1;
+    while (hold_write) nanosleep(&(struct timespec){.tv_nsec=1000000},NULL);
     saved_src=malloc(span);
     saved_out=malloc(bytes);
     assert(saved_src && saved_out);
@@ -325,11 +328,16 @@ static void check_durable(const char *dir,int fd) {
     WAIT_FOR(demand_known(&a,&prev,3));
     WAIT_FOR(demand_known(&a,&desc,4));
     WAIT_FOR(up_async_read(&a).order_saved);
+    // Keep the worker inside the simulated disk enqueue. Replay can
+    // already verify and consume the immutable data without waiting.
+    hold_write=1;
     WAIT_FOR(package_offer(&a,fd,1,100,1));
-    WAIT_FOR(up_async_read(&a).prepared==1);
+    WAIT_FOR(writing);
     memset(buffer,FILL,total+2*GUARD);
     WAIT_FOR(take(&a,&desc,1,101,total));
     assert(!memcmp(buffer,reference,total+2*GUARD));
+    assert(up_async_read(&a).disk_ready==1);
+    hold_write=0;
     up_async_stop(&a);
     assert(disk_gets==1 && disk_puts==1 && !disk_reuses && saved_total==total);
     assert(!memcmp(saved_out,reference+GUARD,total));
@@ -655,6 +663,48 @@ static void check_progressive(int fd) {
     pthread_mutex_destroy(&a.mu);
     puts("PASS: incremental mip-major publication, shared slot lifetime and dirty prefix");
 }
+static void check_compact(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    // Only the normal slots are open. Reserve both large slots, so
+    // registering the next array can use a compact first layer only.
+    assert(set_headroom(&a,1,4096));
+    a.slots[4].state=a.slots[5].state=UA_WORKING;
+    assert(!offer(&a,fd,811,2));
+    assert(registered(&a,fd,811,2));
+    up_async_slot *s=&a.slots[2];
+    assert(s->state==UA_PENDING && s->compact && s->layers==1 && !s->packaged);
+    assert(a.spent==layout.layer_size && a.offers==1 && !a.used_reserve);
+    s->state=UA_WORKING;
+    assert(ua_prepare(&a,s,2)==1);
+    s->state=UA_DONE;
+    memset(buffer,FILL,total+2*GUARD);
+    assert(up_async_take_prefix(&a,&desc,layout.size,811,3,source,buffer+GUARD,total,layout.layers)==1);
+    check_group(layout.layers,1);
+    assert(a.stats.compact_queued==1 && a.compact_reused==1);
+    // Never spend the emergency ticket or a partial layer for fallback.
+    a.spent=(12u<<20)-layout.layer_size+1;
+    assert(!registered(&a,fd,812,4));
+    assert(a.offers==1 && !a.used_reserve);
+    // A narrower first GPU group can still consume an intact subrange
+    // of a larger prepared mip-major prefix.
+    a.slots[4].state=UA_FREE;
+    assert(registered(&a,fd,813,40));
+    up_async_slot *larger=&a.slots[4];
+    assert(larger->state==UA_PENDING && larger->layers>2);
+    larger->state=UA_WORKING;
+    assert(ua_prepare(&a,larger,4)==1);
+    larger->state=UA_DONE;
+    memset(buffer,FILL,total+2*GUARD);
+    assert(up_async_take_prefix(&a,&desc,layout.size,813,41,source,buffer+GUARD,
+                                total/layout.layers*2,2)==2);
+    check_group(2,2);
+    free(larger->data);
+    free(s->data);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+}
 static void check_large(void) {
     // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
     desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
@@ -662,6 +712,7 @@ static void check_large(void) {
     int fd=make_file(11,4096);
     assert(layout.size>48u*1024*1024 && layout.layer_size<=(1u<<20));
     check_progressive(fd);
+    check_compact(fd);
     for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
     // Same layout, storage-image capability. Exercise a file hit, then
     // flip the last byte of the prefix to force the normal upload path.

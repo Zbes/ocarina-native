@@ -16,8 +16,7 @@ typedef struct gw_slot {
     uint64_t id, previous, step_cpu, original;
     int32_t tid;
     clockid_t clock;
-    _Atomic unsigned checked, working;
-    unsigned checked0, working0;
+    _Atomic uint64_t evidence;
 } gw_slot;
 static __thread gw_slot gw_self;
 static pthread_mutex_t gw_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -29,40 +28,65 @@ static uint64_t gw_step_frame, gw_step_wall;
 static gc_stats gw_base;
 static unsigned gw_trials, gw_reverts, gw_checks, gw_working;
 static _Atomic int gw_probing;
+typedef struct {
+    unsigned invalid, heat, gpu, quiet, cooling, off;
+    unsigned late, cpu, coverage, overlap, stall, selected, regress;
+    uint64_t work_us, last;
+} gw_reasons;
+static gw_reasons gw_reason;
+
+// One atomic update per measured signal. Separate counters could charge
+// a check and its CPU evidence to different decisions. At most 1200
+// non-overlapping waits >2 ms fit in a valid 2.4 s step.
+static inline uint64_t gw_evidence(unsigned checked, unsigned active, unsigned us) {
+    return checked | ((uint64_t)active << 16) | ((uint64_t)us << 32);
+}
 
 // Only the main guest's address waits enter these two functions, with
 // the existing scheduler lock held. Keep no thread pointers. A task that
 // exits or a recycled Linux tid cannot earn credit for another guest.
-// Recheck at most the last two long-wait senders for this address.
+// Keep two addresses per bucket. A new address can borrow one recent
+// sender. A sample must match the actual guest, clock and wait start.
 typedef struct { uint64_t id, cpu; clockid_t clock; } gw_probe;
-typedef struct { uint64_t addr, start; gw_probe recent[2]; } gw_address;
-static gw_address gw_addresses[16];
+typedef struct { uint64_t addr; gw_probe recent[2]; } gw_address;
+static gw_address gw_addresses[16][2];
+static gw_probe gw_latest;
+static struct { uint64_t addr, start; gw_probe p[2]; } gw_wait;
 static inline gw_address *gw_address_for(uint64_t addr) {
-    return &gw_addresses[((addr >> 2) ^ (addr >> 8)) & 15];
+    return gw_addresses[((addr >> 2) ^ (addr >> 8)) & 15];
 }
 static inline void gw_probe_wait(uint64_t addr, uint64_t start) {
     if (!atomic_load_explicit(&gw_probing, memory_order_relaxed)) return;
     gw_address *a = gw_address_for(addr);
-    if (a->addr != addr) return;
-    a->start = start;
-    for (unsigned i = 0; i < 2 && a->recent[i].id; ++i)
-        a->recent[i].cpu = gc_time_ns(a->recent[i].clock);
+    if (a[0].addr != addr) ++a;
+    gw_wait.addr = addr;
+    gw_wait.start = start;
+    gw_wait.p[0] = a->addr == addr ? a->recent[0] : gw_latest;
+    gw_wait.p[1] = a->addr == addr ? a->recent[1] : (gw_probe){0};
+    for (unsigned i = 0; i < 2 && gw_wait.p[i].id; ++i)
+        gw_wait.p[i].cpu = gc_time_ns(gw_wait.p[i].clock);
 }
 static inline void gw_probe_signal(uint64_t addr, uint64_t start, uint64_t at, uint64_t id) {
     if (!atomic_load_explicit(&gw_probing, memory_order_relaxed) ||
         !id || id != gw_self.id || !gc_excess(start, at)) return;
-    gw_address *a = gw_address_for(addr);
-    if (a->addr != addr) *a = (gw_address){.addr=addr};
-    unsigned i = a->recent[0].id == id ? 0 : 1;
-    gw_probe p = a->recent[i];
-    if (a->start == start && p.id == id && p.clock == gw_self.clock && p.cpu) {
+    gw_probe p = gw_wait.p[gw_wait.p[0].id == id ? 0 : 1];
+    if (gw_wait.start == start && gw_wait.addr == addr && p.id == id &&
+        p.clock == gw_self.clock && p.cpu) {
         uint64_t cpu = gc_time_ns(p.clock);
-        atomic_fetch_add_explicit(&gw_self.checked, 1, memory_order_relaxed);
-        if (gw_overlap(at-start, p.cpu, cpu))
-            atomic_fetch_add_explicit(&gw_self.working, 1, memory_order_relaxed);
+        if (cpu && cpu >= p.cpu) {
+            unsigned active = gw_overlap(at-start, p.cpu, cpu);
+            unsigned us = active ? (unsigned)((cpu-p.cpu)/1000) : 0;
+            atomic_fetch_add_explicit(&gw_self.evidence, gw_evidence(1,active,us), memory_order_relaxed);
+        }
     }
-    if (i) a->recent[1] = a->recent[0];
-    a->recent[0] = (gw_probe){.id=id, .clock=gw_self.clock};
+    gw_address *a = gw_address_for(addr);
+    if (a[0].addr != addr) {
+        gw_address old = a[1];
+        a[1] = a[0];
+        a[0] = old.addr == addr ? old : (gw_address){.addr=addr};
+    }
+    if (a->recent[0].id != id) a->recent[1] = a->recent[0];
+    gw_latest = a->recent[0] = (gw_probe){.id=id, .clock=gw_self.clock};
 }
 
 static void gw_init(int clock_enabled) {
@@ -111,6 +135,7 @@ void dm_guest_workers_pause(int on) {
     gw_frame = gw_wall = gw_step_frame = gw_step_wall = 0;
     gw_base = (gc_stats){0};
     gw_checks = gw_working = gw_trials = gw_reverts = 0;
+    gw_reason = (gw_reasons){0};
     atomic_store_explicit(&gw_probing, 0, memory_order_relaxed);
     gw_choice = (gw_policy){0};
     gw_restore();
@@ -176,8 +201,11 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
     gw_step_frame = frame;
     gw_step_wall = now;
     valid = valid && span == GW_STEP && dt && dt <= UINT64_C(2400000000);
-    int permit = requested && probe && !gw_refused && gw_safe(thermal,heat,gpu_ms);
-    atomic_store_explicit(&gw_probing, permit && gw_choice.cooldown <= 1, memory_order_relaxed);
+    // A GPU-bound interval must revoke affinity, but it must not blind
+    // CPU sampling in the *following* interval when the GPU recovers.
+    int observe = requested && probe && !gw_refused && gw_cool(thermal,heat);
+    int permit = observe && gw_safe(thermal,heat,gpu_ms);
+    unsigned passed = 0;
     uint64_t frames = gw_frame && frame > gw_frame ? frame - gw_frame : 0;
     uint64_t wall = gw_wall && now > gw_wall ? now - gw_wall : 0;
     if (report) { gw_wall = now; gw_frame = frame; }
@@ -191,14 +219,13 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
     gw_slot *sender = NULL, *selected = NULL, *prior = NULL;
     unsigned count = 0, index = 0, prior_index = 0, stalled = 0;
     for (gw_slot *w = gw_list; w; w = w->next) {
-        uint64_t cpu = (report || permit) ? gc_time_ns(w->clock) : 0;
+        uint64_t cpu = (report || observe) ? gc_time_ns(w->clock) : 0;
         uint64_t ns = valid ? gw_delta(w->step_cpu, cpu, span, dt) : 0;
         w->step_cpu = cpu;
-        unsigned checked = atomic_load_explicit(&w->checked, memory_order_relaxed);
-        unsigned working = atomic_load_explicit(&w->working, memory_order_relaxed);
-        unsigned checks = checked - w->checked0, active = working - w->working0;
-        w->checked0 = checked;
-        w->working0 = working;
+        uint64_t evidence = atomic_exchange_explicit(&w->evidence, 0, memory_order_relaxed);
+        unsigned checks = evidence & 65535, active = (evidence >> 16) & 65535;
+        uint64_t us = evidence >> 32;
+        gw_reason.work_us += us;
         gw_checks += checks;
         gw_working += active;
         uint64_t full = 0;
@@ -218,8 +245,14 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
                 other = (gw_cost){w->id,full,all->ns,all->n};
             // A relay with long elapsed waits can hide the actual worker.
             // Rank only recurrent senders doing measurable CPU work.
-            if (permit && gw_recurrent(s->slow_frames[j], s->slow) &&
-                    gw_eligible(cost, GW_STEP) && gw_supported(v->n, checks, active)) {
+            if (permit && gw_recurrent(s->slow_frames[j], s->slow)) {
+                if (passed < 1) passed = 1;
+                if (!gw_eligible(cost, GW_STEP)) break;
+                if (passed < 2) passed = 2;
+                if (!gw_covered(v->n,checks)) break;
+                if (passed < 3) passed = 3;
+                if (!gw_supported(v->n,checks,active,us)) break;
+                if (passed < 4) passed = 4;
                 if (gw_stalled(s->slow_frames[j], s->slow_excess[j])) {
                     ++stalled;
                     break;
@@ -260,15 +293,34 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
     uint64_t previous = gw_active ? gw_active->id : 0;
     uint64_t before = sender ? dm_worker_affinity(sender->tid) : 0;
     unsigned late = totals->slow_frames[totals->top];
+    // One outcome per 30 frames, including the four decisions between
+    // reports. On rejection show the furthest gate any sender reached.
+    if (!requested || !probe || gw_refused) ++gw_reason.off;
+    else if (!observe) ++gw_reason.heat;
+    else if (!permit) ++gw_reason.gpu;
+    else if (gw_choice.cooldown) ++gw_reason.cooling;
+    else if (!valid || s->n < GW_STEP-1) ++gw_reason.invalid;
+    else if (s->slow < 3) ++gw_reason.quiet;
+    else if (selected) { ++gw_reason.selected; gw_reason.last = candidate.id; }
+    else if (passed == 4) ++gw_reason.stall;
+    else if (passed == 3) ++gw_reason.overlap;
+    else if (passed == 2) ++gw_reason.coverage;
+    else if (passed == 1) ++gw_reason.cpu;
+    else ++gw_reason.late;
+    unsigned cooling = gw_choice.cooldown;
     uint64_t chosen = gw_pick(&gw_choice, candidate, permit && valid,
                               cap, s->n, s->slow, thermal, heat, gpu_ms);
+    if (!cooling && gw_choice.cooldown) ++gw_reason.regress;
     gw_choice.bridged = bridge && chosen;
     gw_apply(chosen ? selected : NULL);
+    atomic_store_explicit(&gw_probing, observe && !gw_refused && !gw_choice.cooldown, memory_order_relaxed);
     uint64_t active = gw_active ? gw_active->id : 0;
     if (previous && active != previous) ++gw_reverts;
     if (active) ++gw_trials;
     if (!report) { pthread_mutex_unlock(&gw_lock); return; }
     unsigned trials = gw_trials, reverts = gw_reverts, checks = gw_checks, working = gw_working;
+    gw_reasons r = gw_reason;
+    gw_reason = (gw_reasons){0};
     gw_checks = gw_working = gw_trials = gw_reverts = 0;
     uint64_t after = sender ? dm_worker_affinity(sender->tid) : 0;
     uint64_t active_mask = !gw_active ? 0 :
@@ -285,7 +337,10 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
         "candidate_tid=%llu candidate_cpu_ms=%.3f candidate_late=%u "
         "leader_tid=%llu prev_active_tid=%llu active_mask=%llx bridged=%d candidate_late_ms=%.3f "
         "stalled_senders=%u trial_pairs=%u reference_slow=%u decision_span=%u "
-        "probe_n=%u probe_active=%u active_steps=%u restores=%u",
+        "probe_n=%u probe_active=%u active_steps=%u restores=%u probe_cpu_ms=%.3f "
+        "skip_off=%u skip_heat=%u skip_gpu=%u skip_cool=%u skip_gap=%u skip_quiet=%u "
+        "skip_late=%u skip_cpu=%u skip_cover=%u skip_work=%u skip_stall=%u "
+        "eligible_steps=%u last_eligible=%llu regressions=%u",
         (unsigned long long)frame, cap, count, (unsigned long long)frames,
         (unsigned long long)busy.id, busy.cpu_ns*ms, (unsigned long long)first.id, first.cpu_ns*ms,
         (unsigned long long)other.id, other.cpu_ns*ms, other.wake_ns*ms,
@@ -294,5 +349,7 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
         (unsigned long long)candidate.id, candidate.cpu_ns*1e-6/GW_STEP, selected_late,
         (unsigned long long)leader, (unsigned long long)previous, (unsigned long long)active_mask,
         bridge && chosen, selected_late ? excess * 1e-6 / selected_late : 0.0,
-        stalled, pairs, reference, (unsigned)GW_STEP, checks, working, trials, reverts);
+        stalled, pairs, reference, (unsigned)GW_STEP, checks, working, trials, reverts,
+        r.work_us*1e-3, r.off, r.heat, r.gpu, r.cooling, r.invalid, r.quiet, r.late, r.cpu,
+        r.coverage, r.overlap, r.stall, r.selected, (unsigned long long)r.last, r.regress);
 }
