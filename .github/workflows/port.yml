@@ -1,0 +1,88 @@
+name: Publish Ocarina Android 1.8.2
+on:
+  push:
+    branches: [build-1.8.2]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.8.2
+          run-id: 52979328273
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo 'f83f0e8d92167cf1401fbcedeceb0406c4b5c11c412221d61824305c392d5cd2  ocarina-native-z-1.80.2.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.80.2.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.80.2.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='55' versionName='1.80.2'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '9ebf1acbe5af2cef9f7835fa653b7588da47f0bd'
+          test "$(gh api "$base/git/ref/heads/release/1.8.2" --jq .object.sha)" = '9ebf1acbe5af2cef9f7835fa653b7588da47f0bd'
+          test "$(gh api "$base/actions/runs/52980976618" --jq .head_sha)" = '9ebf1acbe5af2cef9f7835fa653b7588da47f0bd'
+          test "$(gh api "$base/actions/runs/52980976618" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/52979328273" --jq .head_sha)" = '9f2860d75e7846a80f1831b1bac1609f50f5532a'
+          test "$(gh api "$base/actions/runs/52979328273" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18337025654" --jq .digest)" = 'sha256:474556743a1c4ac7c637ae3c7a0bc2bc25d6b3873997cc90c8e2c873b71a728f'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.80.1'
+          if gh release view 1.80.2 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.80.2")'
+          cat > /tmp/notes.md <<'NOTES'
+          ## Ocarina Android 1.8.2
+
+          기존 앱 위에 설치할 수 있습니다. 런처에는 **1.8.2**, Android와 GitHub에는 업데이트 호환을 위해 **1.80.2**로 표시됩니다.
+
+          ### 변경 사항
+
+          - **점진적 텍스처 로딩**을 켜면 ID로 참조하는 압축 2D 텍스처와 배열에도 작은 밉을 먼저 사용할 수 있습니다. 셰이더가 크기나 특정 픽셀을 직접 읽는 경우에는 원본을 유지합니다.
+          - 배열에서 가장 큰 밉의 업로드를 여러 프레임으로 나눕니다. 모든 레이어를 채운 뒤 원본 화질로 전환합니다.
+          - 큰 배열을 미리 읽을 때 첫 묶음을 바로 쓸 수 있게 하고, 남은 데이터 준비를 다음 프레임으로 분산합니다.
+          - 작은 텍스처는 등록할 때 제한된 양을 우선 읽어 둡니다. 실제 업로드를 요청하면 그 작업에 우선권을 줍니다.
+          - 30 FPS에서 CPU 코어 최적화를 켰을 때, 프레임을 보내는 스레드가 연산으로 지연되면 고성능 코어 사용을 일시 허용합니다.
+
+          점진적 로딩은 기본으로 꺼져 있습니다. 밉이 하나인 텍스처는 원본을 바로 사용합니다. 진단 로그에서 `mip_pool`의 `published`와 `promoted`, `mip_layers`, `tex_wave`를 확인할 수 있습니다. Y700 실기에서의 적용 빈도와 지연 감소 폭은 아직 확인하지 못했습니다.
+
+          ### English
+
+          Opt-in progressive loading now covers eligible pool-ID reads and compressed arrays. A restricted view stays active until every base layer is ready. Large array preparation continues across frames and small reads get a bounded priority lane. The CPU option can temporarily widen core affinity for a measured CPU-bound frame producer at 30 FPS.
+
+          Install over your existing app. The launcher displays 1.8.2. Android and GitHub use 1.80.2 for compatibility. No game data is included. Gameplay performance on hardware is still unverified.
+          NOTES
+          gh release create 1.80.2 delivery/ocarina-native-z-1.80.2.apk --target 9ebf1acbe5af2cef9f7835fa653b7588da47f0bd --title 'Ocarina Android 1.8.2' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.80.2" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:f83f0e8d92167cf1401fbcedeceb0406c4b5c11c412221d61824305c392d5cd2" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.80.2" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:f83f0e8d92167cf1401fbcedeceb0406c4b5c11c412221d61824305c392d5cd2" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.80.2 --jq .object.sha)" = '9ebf1acbe5af2cef9f7835fa653b7588da47f0bd'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.80.2/ocarina-native-z-1.80.2.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.80.2/ocarina-native-z-1.80.2.apk' -o /tmp/public.apk
+          echo 'f83f0e8d92167cf1401fbcedeceb0406c4b5c11c412221d61824305c392d5cd2  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
