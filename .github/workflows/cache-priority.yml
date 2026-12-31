@@ -1,0 +1,138 @@
+name: Test texture streaming and redraw priority
+on:
+  push:
+    branches: ['test/cache-priority-1.6']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NDK_VERSION: 28.2.13676358   # build_android_from_nsp.py check()'s
+  CMAKE_VERSION: 3.22.1
+  GAME: 0400486024DEC000   # Ocarina of Time: the profile the host is built for
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    name: ARM64, Vulkan, cache and Android host checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the previously tested shader references
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1ed511bf3e47b2b67b6e180feb71be7f79a66244
+          persist-credentials: false
+          sparse-checkout: ci/base
+          path: .test-reference
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Python modules the packing script imports
+        run: python -m pip install lz4 capstone fonttools zbic
+      - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
+        run: |
+          opts=(-o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+          sudo timeout 180 apt-get "${opts[@]}" update -qq
+          sudo timeout 240 apt-get "${opts[@]}" install -y -qq --no-install-recommends spirv-tools glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          spirv-opt --version
+      - name: Validate 1.6 texture disk cache, learning, GPU preparation and NPU on host and ARM64
+        run: |
+          CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh
+          overlap=(-std=gnu11 -O2 -pthread -Idm/gfx/nvn/include dm/android/tests/t_nvn_overlap.c dm/gfx/nvn/nvn_capture.c)
+          cc "${overlap[@]}" -o /tmp/prompt-off
+          DM_NVN_PROMPT_RECEIPT=0 timeout 30 /tmp/prompt-off
+          aarch64-linux-gnu-gcc -static "${overlap[@]}" -o /tmp/prompt-off-arm
+          DM_NVN_PROMPT_RECEIPT=0 timeout 60 qemu-aarch64 /tmp/prompt-off-arm
+      - name: Test ARM64 index and texture paths, descriptor logic and prewarm policy
+        run: bash dm/android/tests/run_arm_replay.sh
+      - name: Check texture upload batches and pipeline restoration
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie dm/android/tests/t_upload_regions.c -o /tmp/t_upload_regions
+          /tmp/t_upload_regions
+          bash dm/android/tests/run_upload_stripes.sh
+          DM_VK_TEX_BULK=0 DM_VK_TEX_BURST=0 bash dm/android/tests/run_upload_stripes.sh
+          CC=clang sh dm/android/tests/run_aprestore.sh
+      - name: Validate frame interpolation on software Vulkan
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_bind_pair.c -o /tmp/t_bind_pair
+          /tmp/t_bind_pair
+          bash dm/android/tests/run_fg.sh
+          bash dm/android/tests/run_compose.sh
+          grep -Fx 'DM_VK_SCENE_PREP=1' dm/games/0400486024DEC000/android_defaults.txt
+          bash dm/android/tests/run_fg_ab.sh .test-reference/ci/base
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread dm/android/tests/t_pw_order.c -o /tmp/t_pw_order
+          /tmp/t_pw_order
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread dm/android/tests/t_format_cache.c -o /tmp/t_format_cache
+          /tmp/t_format_cache
+          cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_rt_early.c -o /tmp/t_rt_early && /tmp/t_rt_early
+          cc -std=c11 -O2 -Wall -Wextra -Werror dm/android/tests/t_front_hitch.c -o /tmp/t_front_hitch && /tmp/t_front_hitch
+          (
+              set -euo pipefail
+              cd dm/android
+              d=$(mktemp -d)
+              trap 'rm -rf "$d"' EXIT
+              for shader in sgsr fxaa; do
+                  for variant in tiled reference; do
+                      args=()
+                      if [[ "$variant" == reference ]]; then args=(-DUP_UNTILED=1); fi
+                      glslc --target-env=vulkan1.1 -O "${args[@]}" "shaders/up_$shader.comp" -o "$d/run.spv"
+                      spirv-val --target-env vulkan1.1 "$d/run.spv"
+                      spirv-dis "$d/run.spv" -o "$d/dis"
+                      barriers=$(grep -c OpControlBarrier "$d/dis" || true)
+                      echo "$shader $variant static SPIR-V instructions: texture=$(grep -Ec 'OpImage(Gather|SampleExplicitLod)' "$d/dis") barrier=$barriers dot=$(grep -c OpDot "$d/dis" || true)"
+                      if [[ "$variant" == tiled ]]; then
+                          test "$barriers" -eq 1
+                          grep -q 'OpVariable .* Workgroup' "$d/dis"
+                      else
+                          test "$barriers" -eq 0
+                      fi
+                  done
+              done
+          )
+          bash dm/android/tests/run_sgsr.sh .test-reference/ci/base
+      - name: Check launcher, locale, telemetry and preferences
+        run: |
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p /tmp/launcher-jvm
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar:$ANDROID_HOME/build-tools/36.0.0/core-lambda-stubs.jar" -d /tmp/launcher-jvm $(find dm/android/java -name '*.java') dm/android/tests/{GameLanguageTest,LauncherHomeTest,UpdateReleaseTest,RunLogTest,HudStatsTest}.java
+          for t in UpdateReleaseTest RunLogTest HudStatsTest GameLanguageTest; do java -ea -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.$t; done
+          for l in en ko; do java -ea -Duser.language=$l -cp "/tmp/launcher-jvm:$jar" org.nxnative.android.LauncherHomeTest; done
+      - name: NDK and CMake
+        if: ${{ !cancelled() }}
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdk" --licenses > /dev/null   # yes ends on a broken pipe once the licences are taken, which pipefail would count as a failure
+          "$sdk" --install "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
+      - name: Check shader input defaults and host tools
+        working-directory: dm/tools/tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc" && ln -sf "$(command -v clang)" "$RUNNER_TEMP/cc/cc"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
+          PATH="$RUNNER_TEMP/cc:$PATH" python -m unittest -v test_spv_dropin test_android_cli test_android_shaders
+      - name: Build the Android host (the game library, the loader and libadrenotools with its hooks)
+        if: ${{ !cancelled() }}
+        run: |
+          echo '1.6' > VERSION
+          CM="$ANDROID_HOME/cmake/$CMAKE_VERSION/bin"
+          "$CM/cmake" -G Ninja -S dm/android -B build -DCMAKE_MAKE_PROGRAM="$CM/ninja" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DGAME="$GAME" -DPython3_EXECUTABLE="$(command -v python)"
+          "$CM/ninja" -C build dmhost_app nxloader adrenotools hook_impl main_hook file_redirect_hook binder36_hook ocn_cdsp_on
+          python - <<'PY'
+          import json, shlex
+          commands=json.load(open("build/compile_commands.json"))
+          for src in ["nvn_tex.c","nvn_deswizzle.c","gfx_vk.c","front_android.c","hle_nvn.c"]:
+              calls=[x for x in commands if x['file'].endswith('/'+src) and ('dmcore.dir' in x['command'] or 'dmhost_app.dir' in x['command'])]
+              assert calls, src
+              for c in calls:
+                  opts=[o for o in shlex.split(c['command']) if o.startswith('-O')]
+                  assert opts[-1]=='-O2', (src, opts)
+              print("PASS: Android arm64",src,opts[-1])
+          PY
