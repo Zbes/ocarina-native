@@ -40,7 +40,14 @@ static up_async_slot *read_piece(int fd,unsigned count,unsigned mask) {
     s->file_segment=file_only && ua_file_verified(&a,s);
     assert(ua_prepare(&a,s,index_large)==1);
     assert(s->disk_step==((s->packaged || s->file_segment) ? step : 0) && s->disk_mask==mask);
-    assert(s->total==packed*count && s->ready_layers==count);
+    assert(s->total==packed*count);
+    // With no disk access the last layer is published by UA_DONE below.
+    // Only the earlier complete chunks are borrowable during decoding.
+    if (file_only && !s->file_segment) {
+        unsigned chunk=(512u<<10)/layout.layer_size;
+        if (!chunk) chunk=1;
+        assert(s->ready_layers==(count-1)/chunk*chunk);
+    } else assert(s->ready_layers==count);
     s->state=UA_DONE;
     return s;
 }
