@@ -427,31 +427,34 @@ assert locate(guard)[guard].get('checked')=='true'
 assert '성능 비교 · 1.2.1 기준' not in view()
 assert locate(weak)[weak].get('selected')=='true'
 print('PASS: adaptive 30 fps toggle and Korean light FXAA persist across restart')
-if previous:
+# On the wide AVD, three short choices render as inline segments.
+# Read the selected state before the first tap, including after restart.
+def cache_segments(selected):
     d=locate('4 GB')
-    touch(d['4 GB'])
-    touch(wait('8 GB · 기본')['8 GB · 기본'])
-    wait('8 GB')
+    assert all(k in d for k in ('끄기','4 GB','8 GB')),list(d)[-18:]
+    assert not any(k in d for k in ('2 GB','16 GB','32 GB')),list(d)[-18:]
+    for k in ('4 GB','8 GB'):
+        assert d[k].get('selected')==('true' if k==selected else 'false'),(k,selected,d[k].attrib)
+    return d
+d=cache_segments('4 GB' if previous else '8 GB')
+if previous:
     print('PASS: 1.6.1 legacy 2 GB limit migrated to 4 GB after upgrade')
-d=locate('8 GB')
-touch(d['8 GB'])
-choices=wait('끄기','4 GB','8 GB · 기본')
-assert not any(k in choices for k in ('2 GB','16 GB','32 GB'))
-touch(choices['4 GB'])
-wait('4 GB')
+    touch(d['8 GB'])
+    d=cache_segments('8 GB')
+touch(d['4 GB'])
+cache_segments('4 GB')
 time.sleep(.6)
 shell('am','force-stop',pkg)
 start('org.nxnative.android.RETURN_TO_LAUNCHER')
 wait('바로 실행','게임 시작')
-d=locate('4 GB')
-touch(d['4 GB'])
-touch(wait('8 GB · 기본')['8 GB · 기본'])
-wait('8 GB')
+d=cache_segments('4 GB')
+touch(d['8 GB'])
+cache_segments('8 GB')
 cache_controls=locate('캐시 삭제…')
 assert cache_controls['캐시 삭제…'].get('enabled')=='false'
 assert any('압축 후 사용량' in text and '0 B' in text for text in cache_controls),list(cache_controls)[:32]
 print('PASS: cache telemetry export and empty cache display with disabled clear action')
-print('PASS: 8 GB default, all cache limits, persisted 4 GB and restored default')
+print('PASS: Off/4/8 GB cache segments, persisted 4 GB and restored 8 GB')
 shell('am','force-stop',pkg)
 folder='/sdcard/Android/data/'+pkg+'/files/prepare/0400486024DEC000'
 shell('mkdir','-p',folder)
