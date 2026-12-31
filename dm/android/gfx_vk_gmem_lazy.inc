@@ -34,7 +34,7 @@ static uint64_t g_lz_pools, g_lz_bind, g_lz_res, g_lz_waited, g_lz_busy, g_lz_sc
 static pool_budget_cycle g_gm_pool_budget_cycle;
 static gm_prep_key g_gm_pool_budget_key;
 static struct {
-    uint64_t ticks, tried, offered, used, missed, retry, spared, delayed, probes, peak;
+    uint64_t ticks, tried, offered, used, missed, retry, spared, delayed, probes, peak, revisits;
 } g_gm_pool_budget;
 static int gm_pool_budget_enabled(void) {
     static int enabled = -1;
@@ -216,7 +216,15 @@ static void gm_lz_ptr_scan(uintptr_t addr, size_t n, int depth, gm_lz **hit, int
     for (size_t k = 0; k < nw; k++) {
         uint64_t v = w[k]; gm_lz *L = v >> 40 ? NULL : gm_lz_of((uintptr_t)v); if (!L) continue;
         g_lz_ptr_hits++; uint32_t c = (uint32_t)(((uintptr_t)v - L->lo) / GM_CHUNK); int got = 0;
-        if (!L->raw) { L->raw = 1; g_lz_raw_pools++; L->want = 1; g_lz_pend = 1; }   // the shader may index anywhere in the pool from here: its written chunks go at the next tick (gm_lz_scan)
+        if (!L->raw) {
+            L->raw = 1; g_lz_raw_pools++; L->want = 1; g_lz_pend = 1;
+            // Hint only. Immediate pointer chunks still go through
+            // gm_lz_place. Probe the rest before the next 200 ms scan.
+            if (L->hi-L->lo>=GM_POOL_BUDGET_MIN && gm_pool_budget_enabled() &&
+                pool_budget_revisit(&g_gm_pool_budget_cycle,(unsigned)(L-g_lz),
+                                    (unsigned)g_nlz,L->hi-L->lo,gm_now()))
+                ++g_gm_pool_budget.revisits;
+        }
         for (uint32_t x = c; x < L->nch && x <= c + 1; x++) if (L->st[x] == LZ_NO) { L->st[x] = LZ_WANT; L->want = 1; g_lz_ptr++; got = 1; g_lz_pend = 1; }
         if (got) { int dup = 0; for (int i = 0; i < *nhit && !dup; i++) dup = hit[i] == L; if (!dup && *nhit < 8) hit[(*nhit)++] = L; }
         if (!depth) gm_lz_ptr_scan((uintptr_t)v, L->hi - (uintptr_t)v, 1, hit, nhit);
@@ -309,6 +317,7 @@ static void gm_lz_merge(gm_lz *L) {
     uint64_t t2 = gm_now();
     gm_note fail = {0}, probe = {0}; int r = 0; memset(g_gp_ns, 0, sizeof g_gp_ns); g_gp_majflt = 0; g_fb_punch_ns = 0; uint64_t pre0 = g_prep_used;
     uint64_t kib0 = g_prep_kib, tails0 = g_prep_tails, ready0 = g_prep_tail_used;
+    uint64_t paired0 = g_prep_paired;
     g_prep_copy_kib = g_prep_join_ns = 0;
     g_prep_copy_major = g_prep_copy_minor = g_gp_minflt = 0;
     g_prep_warm = g_prep_retries = 0;
@@ -349,7 +358,7 @@ static void gm_lz_merge(gm_lz *L) {
             "pieces=%d prep_kib=%llu tail_offered=%llu tail_used=%llu alloc_ms=%.3f "
             "copy_helper_kib=%llu copy_join_ms=%.3f copy_backoff=%d "
             "direct=%d bypass_kib=%llu warm_kib=%llu warm_retry=%u copy_minflt=%ld copy_majflt=%ld "
-            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f keep_chunks=%d",
+            "import_ms=%.3f map_ms=%.3f populate_ms=%.3f keep_chunks=%d tail_paired=%d",
             (unsigned long long)(size >> 10), g_prep_used != pre0, (t1-t0)*1e-6,
             (t2-t1)*1e-6, (t3-t2)*1e-6, g_gp_ns[1]*1e-6, r,
             (unsigned long long)(g_prep_kib-kib0), (unsigned long long)(g_prep_tails-tails0),
@@ -357,7 +366,7 @@ static void gm_lz_merge(gm_lz *L) {
             (unsigned long long)g_prep_copy_kib, g_prep_join_ns*1e-6, g_prep_backoff,
             direct, (unsigned long long)(direct && r ? old_bytes >> 10 : 0),
             (unsigned long long)(g_prep_warm >> 10), g_prep_retries, g_gp_minflt, g_gp_majflt,
-            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6, keep_chunks);
+            g_gp_ns[2]*1e-6, g_gp_ns[3]*1e-6, g_gp_ns[4]*1e-6, keep_chunks, g_prep_paired!=paired0);
     }
     g_lz_merges++; g_lz_merge_ns += gm_now() - t0; g_lz_merge_bytes += size;
     if (keep_chunks) {
@@ -459,6 +468,7 @@ static void gm_lazy_tick(void) {
     int pend = 0, retry = 0, merged = 0;
     uint64_t scans = g_lz_scan_ns, merges = g_lz_merge_ns, waits = g_gm_waits;
     uint64_t place = 0, alloc = 0, copy = 0, peak = 0, placed = 0;
+    uint64_t cold0=g_prep_cold_kib;
     for (int pass = 0; pass == 0 || (pass == 1 && retry); ++pass) {
         for (int i = 0; i < g_nlz; i++) {
             gm_lz *L = &g_lz[i];
@@ -503,9 +513,10 @@ static void gm_lazy_tick(void) {
         LOG("[perf] pool_tick total_ms=%.3f scan_ms=%.3f merge_ms=%.3f pending=%d",
             work*1e-6, (g_lz_scan_ns-scans)*1e-6, (g_lz_merge_ns-merges)*1e-6, pend);
         LOG("[perf] pool_work frame=%llu chunks=%llu place_ms=%.3f peak_pool_ms=%.3f alloc_ms=%.3f "
-            "copy_ms=%.3f retry=%d drains=%llu",
+            "copy_ms=%.3f retry=%d drains=%llu cold_helper_kib=%llu",
             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)placed,
-            place*1e-6, peak*1e-6, alloc*1e-6, copy*1e-6, retry, (unsigned long long)(g_gm_waits-waits));
+            place*1e-6, peak*1e-6, alloc*1e-6, copy*1e-6, retry, (unsigned long long)(g_gm_waits-waits),
+            (unsigned long long)(g_prep_cold_kib-cold0));
     }
     pthread_mutex_unlock(&g_gm_pl);
 }
@@ -513,10 +524,10 @@ static void gm_lazy_stat(void) {
     LOG("[vk] arena blocks kept by the chunks: %llu, %.1f MiB (gfx_vk_draw.inc ar_new)", (unsigned long long)g_ar_blocks, g_ar_bytes / 1048576.0);
     if (!g_lz_pools) return;
     uint64_t placed = 0, all = 0; pthread_mutex_lock(&g_gm_pl);
-    LOG("[perf] pool_reuse stored=%u taken=%u trimmed=%u held_kib=%llu reused_kib=%llu resumed_probes=%u",
+    LOG("[perf] pool_reuse stored=%u taken=%u trimmed=%u held_kib=%llu reused_kib=%llu resumed_probes=%u raw_revisits=%llu paired=%llu",
         g_gm_reserve.stores,g_gm_reserve.takes,g_gm_reserve.trims,
         (unsigned long long)(g_gm_reserve.bytes>>10),(unsigned long long)(g_gm_reserve.reused_bytes>>10),
-        g_gm_reserve.resumed);
+        g_gm_reserve.resumed,(unsigned long long)g_gm_pool_budget.revisits,(unsigned long long)g_prep_paired);
     for (int i = 0; i < g_nlz; i++) for (uint32_t k = 0; k < g_lz[i].nch; k++) { uint64_t len = gm_lz_end(&g_lz[i], k) - (g_lz[i].lo + (uintptr_t)k * GM_CHUNK); all += len; if (g_lz[i].st[k] == LZ_PLACED) placed += len; }
     LOG("[perf] pool_budget ticks=%llu tried=%llu probes=%llu offered=%llu used=%llu missed=%llu "
         "retries=%llu spared=%llu merge_deferred=%llu peak_ms=%.3f",

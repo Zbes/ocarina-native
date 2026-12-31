@@ -39,7 +39,7 @@ typedef struct {
     uint64_t wake_ns, wake_count;
     uint64_t multi_ns, multi_parks, multi_heads, multi_timeouts, multi_relaxed;
     uint64_t multi_wakes, multi_submits, multi_wake_ns;
-    uint64_t multi_rechecks, multi_hits, multi_direct;
+    uint64_t multi_rechecks, multi_hits, multi_direct, multi_notified;
     uint64_t multi_feed_ns, multi_latch_ns;
 } nq_replay_frame;
 
@@ -91,6 +91,24 @@ static inline long nq_multi_poll_ns(nq_replay_frame *f, int all_ready, uint64_t 
     long tick = elapsed < 500000 ? 500000 : 1000000;
     if (tick > nq_poll_ns(NQ_WAIT_MAPPED, elapsed)) ++f->multi_relaxed;
     return tick;
+}
+
+// After repeated callback releases without a plain store, let the
+// notification end short multi-head sleeps. Still poll within 1 ms for
+// stores without a callback. Ordered releases alone cannot train this.
+enum { NQ_NOTIFY_CONFIRM = 32 };
+static inline unsigned nq_event_sample(unsigned streak, int latched, uint64_t fence) {
+    if (!latched) return fence ? streak : 0;
+    return streak < NQ_NOTIFY_CONFIRM ? streak + 1 : NQ_NOTIFY_CONFIRM;
+}
+static inline long nq_event_poll_ns(nq_replay_frame *f, int all_ready, int safe,
+                                    unsigned streak, uint64_t elapsed) {
+    if (all_ready && safe && streak == NQ_NOTIFY_CONFIRM && elapsed < 500000) {
+        ++f->multi_notified;
+        ++f->multi_relaxed;
+        return 1000000;
+    }
+    return nq_multi_poll_ns(f, all_ready, elapsed);
 }
 
 // A subset of mapped time, once per actual sleep, never once per queue.
@@ -327,6 +345,7 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.multi_rechecks += f->multi_rechecks;
         w->sum.multi_hits += f->multi_hits;
         w->sum.multi_direct += f->multi_direct;
+        w->sum.multi_notified += f->multi_notified;
         w->sum.multi_feed_ns += f->multi_feed_ns;
         w->sum.multi_latch_ns += f->multi_latch_ns;
     }

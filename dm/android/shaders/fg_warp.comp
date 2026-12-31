@@ -31,6 +31,15 @@ void main() {
 #endif
     if (any(greaterThanEqual(p,size))) return;
     vec4 b=texelFetch(currentFrame,p,0);
+#ifndef FG_WARP_PLAIN
+    // Every lane shares these four nonnegative confidences. A zero
+    // tile cannot interpolate. Keep the current texel, including alpha,
+    // without reading history. The barrier above remains unconditional.
+    if (all(equal(vec4(neighbors[0].z,neighbors[1].z,neighbors[2].z,neighbors[3].z),vec4(0.0)))) {
+        imageStore(middle,p,b);
+        return;
+    }
+#endif
     vec3 a=texelFetch(previousFrame,p,0).rgb;
     vec3 change=abs(a-b.rgb);
     // Static pixels are always copied. Skip the interpolation.

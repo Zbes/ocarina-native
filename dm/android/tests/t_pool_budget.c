@@ -30,6 +30,32 @@ int main(void) {
     assert(pool_budget_candidate(GM_POOL_BUDGET_MAX, GM_POOL_BUDGET_MAX));
     assert(!pool_budget_candidate(GM_POOL_BUDGET_MAX, GM_POOL_BUDGET_MAX-1));
     assert(!pool_budget_candidate(GM_POOL_BUDGET_MAX+1, UINT64_MAX));
+    {
+        pool_budget_cycle p={.next=now+3000000};
+        size_t m=1u<<20;
+        assert(!pool_budget_revisit(&p,5,5,16*m,now));
+        assert(!pool_budget_revisit(&p,2,5,4*m,now));
+        assert(pool_budget_revisit(&p,2,5,16*m,now));
+        assert(p.left==1 && p.next==now+200000 && pool_budget_next(&p,5)==2);
+        p.resume=1;
+        assert(!pool_budget_revisit(&p,4,5,16*m,now));
+        assert(pool_pair_allowed(305*m,256*m,0,49*m,2304,0,1));
+        assert(pool_pair_allowed(320*m,256*m,0,64*m,2304,0,1));
+        assert(!pool_pair_allowed(321*m,256*m,0,65*m,2304,0,1));
+        assert(!pool_pair_allowed(305*m,256*m,0,48*m,2304,0,1));
+        assert(!pool_pair_allowed(305*m,256*m,m,49*m,2304,0,1));
+        assert(!pool_pair_allowed(305*m,256*m,0,49*m,2303,0,1));
+        assert(!pool_pair_allowed(305*m,256*m,0,49*m,2304,1,1));
+        assert(!pool_pair_allowed(305*m,256*m,0,49*m,2304,0,0));
+        assert(!pool_pair_allowed(256*m,256*m,0,0,2304,0,1));
+        assert(pool_cold_split(226*m,226*m,1,1,0,2048,1));
+        assert(!pool_cold_split(226*m,225*m,1,1,0,2048,1));
+        assert(!pool_cold_split(226*m,226*m,1,0,0,2048,1));
+        assert(!pool_cold_split(226*m,226*m,0,1,0,2048,1));
+        assert(!pool_cold_split(226*m,226*m,1,1,1,2048,1));
+        assert(!pool_cold_split(226*m,226*m,1,1,0,2047,1));
+        assert(!pool_cold_split(226*m,226*m,1,1,0,2048,0));
+    }
     assert(GM_POOL_BUDGET_PROBES == 64);
     // A contiguous 116 x 2 MiB placement spans two bounded lookahead slices.
     pool_budget_cycle p = {0};

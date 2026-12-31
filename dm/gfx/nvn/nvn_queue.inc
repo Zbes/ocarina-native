@@ -676,13 +676,14 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)s->wake_count, s->wake_count ? s->wake_ns*1e-3/s->wake_count : 0.0);
     LOG("[perf] mapped_multi frame=%llu multi_ms=%.3f multi_parks=%llu multi_heads=%llu "
         "multi_timeouts=%llu multi_relaxed=%llu multi_wakes=%llu multi_submits=%llu multi_wake_us=%.1f "
-        "multi_rechecks=%llu multi_hits=%llu multi_direct=%llu feed_ms=%.3f latch_ms=%.3f",
+        "multi_rechecks=%llu multi_hits=%llu multi_direct=%llu feed_ms=%.3f latch_ms=%.3f notified_polls=%llu",
         (unsigned long long)frame, s->multi_ns*ms, (unsigned long long)s->multi_parks,
         (unsigned long long)s->multi_heads, (unsigned long long)s->multi_timeouts,
         (unsigned long long)s->multi_relaxed, (unsigned long long)s->multi_wakes,
         (unsigned long long)s->multi_submits, s->multi_wakes ? s->multi_wake_ns*1e-3/s->multi_wakes : 0.0,
         (unsigned long long)s->multi_rechecks, (unsigned long long)s->multi_hits,
-        (unsigned long long)s->multi_direct, s->multi_feed_ns*ms, s->multi_latch_ns*ms);
+        (unsigned long long)s->multi_direct, s->multi_feed_ns*ms, s->multi_latch_ns*ms,
+        (unsigned long long)s->multi_notified);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -725,6 +726,7 @@ static void *nq_worker(void *unused) {
     int tune_multi = tune_poll && !(multi_setting && *multi_setting == '0') && !getenv("DM_VK_SAFE");
     const char *wake_setting = getenv("DM_NVN_EVENT_WAKE");
     int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
+    unsigned notified=0;
 #endif
     for(;;) {
 #if DM_ANDROID
@@ -817,7 +819,9 @@ static void *nq_worker(void *unused) {
             nq_multi_parked=reasons==NQ_WAIT_MAPPED && mapped_count>1;
             if(nq_multi_parked) {
                 nq_wake=(nq_wake_state){.trained=tune_wake && all_ready};
-                tick.tv_nsec=nq_multi_poll_ns(&replay.frame,all_ready,parked-mapped_since);
+                tick.tv_nsec=nq_event_poll_ns(&replay.frame,all_ready,
+                    tune_wake && nq_same_heads(mapped_count,known,nq_test_held,watch_issue,nq_issue),
+                    notified,parked-mapped_since);
             }
             nq_park_reasons=reasons;
             nq_single_park=(reasons==NQ_WAIT_MAPPED && mapped_count==1) ? mapped_head : NULL;
@@ -868,7 +872,7 @@ static void *nq_worker(void *unused) {
                 }
                 q=watch[i]; j=q->first; n=j->first;
                 if (direct) ++replay.frame.multi_direct;
-                else ++replay.frame.multi_hits;
+                else { ++replay.frame.multi_hits; notified=0; }
                 break;
             }
 #else
@@ -878,6 +882,7 @@ static void *nq_worker(void *unused) {
         if(idle0) nq_idle_ns+=now_ns()-idle0;   // (Ocarina Native: the timeline above)
 #if DM_ANDROID
         if(n->kind==NQ_EVENT && n->mapped_word) {
+            notified=nq_event_sample(notified,!n->event,n->wait_fence);
             nq_mapped_release(&history,&replay.frame,n->mapped_word,!n->event,n->wait_fence,n==expired_head);
             if(tune_multi) nq_multi_release(&q->mapped_history,n->mapped_word,!n->event,n->wait_fence);
             nq_wait_cost(&replay.frame,!n->event,n->wait_fence,n->mapped_wait_ns);

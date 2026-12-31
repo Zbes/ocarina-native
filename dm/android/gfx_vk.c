@@ -2123,11 +2123,23 @@ static void bc_decode(int conv, const uint8_t *src, size_t src_pitch, uint32_t w
 }
 
 // ---------------- Textures ----------------
+#include "mip_stream.h"
+static mip_ledger g_mips;  // replay only, under g_bk
+static int mip_stream_enabled(void) {
+    static _Thread_local int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_MIP_STREAM");
+        v = e && !strcmp(e, "1") && !getenv("DM_VK_SAFE");
+    }
+    return v;
+}
 typedef struct {
     uint64_t serial; VkImage img; VkDeviceMemory mem; VkFormat fmt, nvfmt; VkImageAspectFlags aspect; int conv, px;
     const void *pool; const uint8_t *store; nvn_texdesc desc;   // what it was made from: a serial met again with other storage or another description is made anew
     uint32_t w, h, d, layers, levels; VkImageType type; VkSampleCountFlagBits samples;
     int pkg; uint64_t stamp, seen; const void *span; uint8_t *edge[2]; uint32_t edge_n[2];
+    uint64_t mip_born;  // nonzero: level zero is absent, sample via a level-one view
+    uint32_t mip_bytes;
     unsigned long long rt_last; unsigned rt_runs, rt_beats;   // the last present (+1) that drew into it as a pass's target, in how many presents in a row up to it, its beats (apipe_rule.h apr_note)
     int refs, shared, mutable_, fixed_fmt; uint64_t used;   // mutable_: views in another format of the same texel size (a texture view's format); fixed_fmt: only its format and its sRGB twin (vt_create)   // texture objects (serials) resolving to it; in the sharing table; g_fence at its last lookup
     uint64_t mem_bytes, last_present, last_w; uint8_t gpu_w, filled, pool_read, evict;   // eviction (gfx_vk_evict.inc): its memory's size, the presents of its last lookup and its last write by the GPU, written by the GPU since it was made, filled from its storage, read through the texture pool by ID, chosen
@@ -2778,6 +2790,11 @@ static int64_t up_cpu_us(const struct rusage *r) {
 static struct { uint64_t count, view, setup, copy, record, peak, regions, calls, small_chains; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
+    if (mip_stream_enabled())
+        LOG("[perf] mip_stream previews=%llu deferred_kib=%llu restored=%llu forced=%llu delays=%llu ready=%llu",
+            (unsigned long long)g_mips.previews, (unsigned long long)(g_mips.deferred >> 10),
+            (unsigned long long)g_mips.restored, (unsigned long long)g_mips.forced,
+            (unsigned long long)g_mips.delays, (unsigned long long)g_mips.ready);
     LOG("[perf] tex_stage reuse=%d current=%llu tail=%llu free=%llu new=%llu private=%llu chunk_ms=%.2f pool_ms=%.2f alloc_ms=%.2f",
         g_sp_reuse, (unsigned long long)g_sp_uploads.count[SP_CURRENT], (unsigned long long)g_sp_uploads.count[SP_TAIL],
         (unsigned long long)g_sp_uploads.count[SP_FREE], (unsigned long long)g_sp_uploads.count[SP_NEW],
@@ -2883,9 +2900,9 @@ static void upload_stat(void) {
                 samples,DISK_STAT(sim4)*100.0/samples,DISK_STAT(sim8)*100.0/samples,
                 DISK_STAT(sim16)*100.0/samples);
         LOG("[perf] tex_priority interrupted=%llu low_value_disk=%u page_backoff=%u page_limited=%u "
-            "large_first=%u extra_hint_kib=%u",
+            "large_first=%u extra_hint_kib=%u first_layers=%u file_segments=%u read_only_offers=%u",
             DISK_STAT(interrupted),ua.low_value_disk,ua.page_backoff,ua.page_limited,
-            ua.large_first,ua.large_extra_kib);
+            ua.large_first,ua.large_extra_kib,ua.first_layers,ua.file_segments,ua.read_only_offers);
 #undef DISK_STAT
         LOG("[perf] tex_order loaded=%u saved=%u promoted=%u errors=%u limited=%u slices=%u slice_hits=%u",
             ua.order_loaded,ua.order_saved,ua.order_promoted,ua.order_errors,ua.limited,ua.slices,ua.slice_hits);
@@ -2977,7 +2994,7 @@ static void upload_stat(void) {
     g_hint_bytes = 0;
     memset(&g_up_window, 0, sizeof g_up_window);
 }
-static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times);
+static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum mip_mode mode);
 // track 0: a one-time fill (tex_init_fill), with no write tracking: the pages are not protected and no dirty span is kept
 // DM_VK_UP_FAULTS=1 (diagnostic): each upload over 20 ms logged with the major page faults the uploading thread took in it (flash reads of a file-backed pool's dropped pages,
 // or swap back in), up to 300 lines
@@ -3027,11 +3044,11 @@ static int upload_chain_on(void) {
     }
     return enabled;
 }
-static int vt_upload(vtex *v, const tex_t *t, int track) {
+static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mode) {
     struct rusage ru0, ru1; int fl = up_faults_on() && !getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    int r = vt_upload_(v, t, track, &times);
+    int r = vt_upload_(v, t, track, &times, mode);
     up_async_upload_end(&g_async,times.upload_ticket);
     uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC), dt = end - t0;
     atomic_fetch_add(&g_up_ns, dt);
@@ -3421,25 +3438,33 @@ static int up_wide_copy(up_wide *w, const vtex *v, const uint8_t *src, size_t to
 static int up_advise_active(int fd, uint64_t off, size_t size) {
     return posix_fadvise(fd,(off_t)off,(off_t)size,POSIX_FADV_WILLNEED);
 }
-static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
+static int vt_upload(vtex *v, const tex_t *t, int track) {
+    return vt_upload_range(v, t, track, MIP_ALL);
+}
+static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum mip_mode mode) {
     up_view(v, t);
+    // A writeback may have landed in up_view. Never combine an old tail
+    // with a new base. Keep the original stamp on a clean promotion.
+    if (mode == MIP_TOP && (!v->span || nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp)))
+        mode = MIP_ALL;
     times->view_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     // a sparse pool's texture: its bytes through the page table, after the stamp, the generation and the protection of the pages behind it are taken (a write or a mapping
     // during the copy is then seen as a change)
     const uint8_t *src = t->mem; uint8_t *sp = NULL; v->sparse = (uint8_t)sparse_tex(t);
     if (!v->sparse && v->pkg && t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !mtl_addr((uint64_t)(uintptr_t)t->mem, t->L.size, NULL, NULL)) return 0;   // a pool that stopped being sparse: its old range is no memory
-    if (track) { v->stamp = nvn_dirty_now(); if (v->sparse) { v->vgen = v->vseen = nvn_sparse_gen(); nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); } else nvn_dirty_protect(t->mem, t->L.size); }
+    if (track && mode != MIP_TOP) { v->stamp = nvn_dirty_now(); if (v->sparse) { v->vgen = v->vseen = nvn_sparse_gen(); nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); } else nvn_dirty_protect(t->mem, t->L.size); }
     if (v->sparse) { if (!(sp = malloc(t->L.size ? t->L.size : 1))) return 0; nvn_sparse_copy(t->pool, sp, (uint64_t)(uintptr_t)t->mem, t->L.size); src = sp;
         g_sp_up++; g_sp_bytes += t->L.size; if (t->L.size > g_sp_max) g_sp_max = t->L.size; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { RED_ONCE(20, "packaged texture format %#x has no block size", t->d.format); free(sp); return 0; }
     nvn_row_layout mips[UP_MIP_LIMIT];
     size_t total = 0;
-    if (!v->conv && v->layers == 1 && v->type == VK_IMAGE_TYPE_2D && !is_linear(t) &&
+    mip_range range = mip_levels(mode, v->levels);
+    if (mode == MIP_ALL && !v->conv && v->layers == 1 && v->type == VK_IMAGE_TYPE_2D && !is_linear(t) &&
         t->L.size < UP_SERIAL_BYTES && v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels)
         total = up_small_mips(&t->d, mips, upload_parallel_on(), &times->strips);
     times->small_chain = total != 0;
-    if (!times->small_chain) for (unsigned l = 0; l < v->levels; l++) {
+    if (!times->small_chain) for (unsigned l = range.first; l < range.end; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         size_t pitch = v->conv ? (size_t)w * v->px : (size_t)((w + bw - 1) / bw) * bpb, rows = v->conv ? h : (h + bh - 1) / bh;
         total += pitch * rows * z * v->layers;
@@ -3480,7 +3505,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     times->sampled = probe && !getrusage(RUSAGE_THREAD, &times->before_copy);
     if (!detail && times->sampled) g_watch_stats.probes++;
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    int candidate = track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
+    int candidate = mode == MIP_ALL && track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
         v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels;
     int file_only=0;
@@ -3533,7 +3558,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     }
     if (file_only && prepared) atomic_fetch_add(&g_early.file_hits,1);
     int array_batch = prepared && prepared == v->layers;
-    if (!array_batch && total>UP_CHAIN_MAX && v->layers<64 && !v->conv && !v->sparse &&
+    if (mode == MIP_ALL && !array_batch && total>UP_CHAIN_MAX && v->layers<64 && !v->conv && !v->sparse &&
         !is_linear(t) && v->type==VK_IMAGE_TYPE_2D && v->w==t->d.width && v->h==t->d.height &&
         v->levels==t->d.levels && upload_parallel_on() && upload_array_on() && upload_chain_on() &&
         !atomic_load_explicit(&g_sp_pressure,memory_order_relaxed)) {
@@ -3560,7 +3585,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         if (up_plan_contiguous(&t->d, v->layers, t->L.size, total, &times->strips, &plan))
             array_batch = up_dispatch_array(&plan, src, s.p, total, &times->strips, NULL);
     }
-    if (!array_batch && !prepared && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
+    if (mode == MIP_ALL && !array_batch && !prepared && (v->layers >= 64 || (v->layers == 1 && total >= UP_CHAIN_MIN && total <= UP_CHAIN_MAX)) &&
         !v->conv && !v->sparse && !is_linear(t) && v->type == VK_IMAGE_TYPE_2D &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels) {
         static _Thread_local up_chain_budget budget;
@@ -3570,7 +3595,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         array_batch = up_strip_array(&t->d, v->layers, src, t->L.size, s.p, total, upload_array_on(),
                                      upload_chain_on(), &times->strips, share ? &budget : NULL);
     }
-    for (unsigned l = 0; l < v->levels; l++) {
+    for (unsigned l = range.first; l < range.end; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         const nvn_row_layout *mip = times->small_chain ? &mips[l] : NULL;
         size_t pitch = mip ? mip->row_bytes : (size_t)((w + bw - 1) / bw) * bpb;
@@ -3634,7 +3659,15 @@ upload_recorded:;
     free(tmp); free(sp);
     if (vk_debug()) LOG("[vk] upload ser=%llu mem=%p size %#llx levels %u layers %u total %zu first bytes %02x %02x %02x %02x", (unsigned long long)v->serial, t->mem, (unsigned long long)t->L.size, v->levels, v->layers, total, s.p[0], s.p[1], s.p[2], s.p[3]);
     g_up_bytes += total;
-    if (track) { v->span = v->sparse ? NULL : nvn_dirty_span(t->mem, t->L.size); v->seen = v->stamp; }
+    if (track && mode != MIP_TOP) { v->span = v->sparse ? NULL : nvn_dirty_span(t->mem, t->L.size); v->seen = v->stamp; }
+    if (mode == MIP_PREVIEW) {
+        v->mip_born = atomic_load(&g_presents) + 1;
+        g_mips.previews++;
+        g_mips.deferred += v->mip_bytes;
+    } else if (v->mip_born) {
+        v->mip_born = 0;
+        g_mips.restored++;
+    }
     return 1;
 }
 // A new GPU texture's initial content (nvn_mtl.m tex_init_fill): until the GPU first uses a texture it has not written it, so what its storage holds is its content when the
@@ -3826,7 +3859,34 @@ static void ev_made(vtex *v);   // gfx_vk_evict.inc
 // DM_VK_TBUF_ROWS=0 (env.txt): a buffer texture in a 2D texture slot reads 0, as before it was read as rows (gfx_vk_draw.inc tex_rows_slot; the A/B of that alone)
 static int tbuf_rows_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TBUF_ROWS"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TBUF_ROWS=0: a buffer texture in a 2D texture slot reads 0"); } return v; }
 // rows: the caller is a 2D texture slot that may read a buffer texture as rows (vt_get_s); any other lookup of a buffer texture has no image (its reads are texel buffers)
-static vtex *vt_get_(const tex_t *ct, int rows) {
+// A cold, tracked, file-backed single-layer block texture. Full decoded
+// cache hits keep their fast path. No waiting on the preparation worker.
+static uint32_t mip_candidate(vtex *v, const tex_t *t) {
+    if (!t->has_layout || !t->pool || !t->mem || t->d.target != 1 || t->d.depth != 1 ||
+        is_linear(t) || (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)) ||
+        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->d.samples > 1 ||
+        v->conv || v->layers != 1 || v->type != VK_IMAGE_TYPE_2D || v->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        v->w != t->d.width || v->h != t->d.height || v->levels != t->d.levels ||
+        atomic_load(&g_sp_pressure) || atomic_load(&g_reload_pressure)) return 0;
+    int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    size_t bytes = mip_base_bytes(v->w, v->h, v->levels, bw, bh, bpb);
+    if (!bytes || bytes >= t->L.size || !nvn_dirty_span(t->mem, t->L.size)) return 0;
+    up_file_hint h = {0};
+    if (!up_file_advice(t, &h, 0, 0)) return 0;
+    if (g_async.ready) {
+        if (pthread_mutex_trylock(&g_async.mu)) return 0;
+        int ready = 0;
+        for (unsigned i = 0; i < UA_N; ++i) {
+            const up_async_slot *s = &g_async.slots[i];
+            if (s->state == UA_DONE && s->serial == t->serial) { ready = 1; break; }
+        }
+        pthread_mutex_unlock(&g_async.mu);
+        if (ready) { g_mips.ready++; return 0; }
+        up_async_cancel(&g_async, t->serial);
+    }
+    return (uint32_t)bytes;
+}
+static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial || !vkb_up()) return NULL;
     if (t->magic != MAGIC('T', 'E', 'X', 0)) { RED_ONCE(30, "texture object no longer valid (magic %#x)", t->magic); return NULL; }
@@ -3845,6 +3905,27 @@ static vtex *vt_get_(const tex_t *ct, int rows) {
             uint64_t g = nvn_sparse_gen(); clean = (now == v->seen && g == v->vseen) || !nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, v->vgen, v->stamp); v->vseen = g;
         } else clean = v->span && (now == v->seen || !nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp));
         v->seen = now;
+        if (v->mip_born) {
+            // Only a simple fragment sampler can keep using the tail. A
+            // copy, image access, pool read or other shader needs level 0
+            // immediately. Re-read every level on any guest modification.
+            if (clean && preview && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) {
+                uint64_t frame = atomic_load(&g_presents);
+                if (!mip_grant(&g_mips, frame, v->mip_born, t->serial, v->mip_bytes)) {
+                    if (frame >= v->mip_born) g_mips.delays++;
+                    return v;
+                }
+            } else g_mips.forced++;
+            if (!vt_upload_range(v, t, 1, clean ? MIP_TOP : MIP_ALL)) {
+                // A failed full retry may already have changed the stamp.
+                // Force a full retry on the next lookup, never expose gaps.
+                v->span = NULL;
+                return NULL;
+            }
+            if (!clean) g_pkg_reuploads++;
+            edges_take(v, t);
+            return v;
+        }
         if (clean) return v;
         if (!v->sparse && edges_clean(v, t)) return v;
         { uint64_t t0 = v->sparse ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0; int sp0 = v->sparse;
@@ -3869,7 +3950,11 @@ static vtex *vt_get_(const tex_t *ct, int rows) {
     if (!v) return NULL;
     v->used = atomic_load(&g_fence); ev_made(v);
     if (pkg) { v->pkg = 1; v->taken = took == 2; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        if (vt_upload(v, t, 1)) { g_pkg_uploads++; if (!v->sparse) edges_take(v, t); }
+        if (preview && !took) v->mip_bytes = mip_candidate(v, t);
+        if ((v->mip_bytes && vt_upload_range(v, t, 1, MIP_PREVIEW)) || vt_upload(v, t, 1)) {
+            g_pkg_uploads++;
+            if (!v->sparse && !v->mip_born) edges_take(v, t);
+        } else if (v->mip_bytes) { vt_destroy(v); return NULL; }
         if (v->sparse) g_sp_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
         if (v->sparse) { static uint64_t n; if (n++ < 4) LOG("[vk] texture in a sparse pool: ser=%llu %ux%ux%u format %#x, uploaded through its page table, again when a mapping or a page behind it changes (%llu so far)",
                                                              (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)n); } }
@@ -3877,9 +3962,15 @@ static vtex *vt_get_(const tex_t *ct, int rows) {
     vt_ref(t->serial, v);
     return v;
 }
+static vtex *vt_get_(const tex_t *ct, int rows) { return vt_resolve(ct, rows, 0); }
 static vtex *vt_get(const tex_t *ct) { vtex *v = vt_get_(ct, 0); if (v) v->last_present = atomic_load(&g_presents); return v; }   // its last lookup, for eviction (gfx_vk_evict.inc)
 // A texture slot's lookup (gfx_vk_draw.inc stage_textures, stage_set): rows, the slot may read a buffer texture as rows of 16384 texels (tex_rows_slot), which it then gets
-static vtex *vt_get_s(const tex_t *ct, int rows) { vtex *v = vt_get_(ct, rows); if (v) v->last_present = atomic_load(&g_presents); return v; }
+static vtex *vt_get_sample(const tex_t *ct, int rows, int preview) {
+    vtex *v = vt_resolve(ct, rows, preview);
+    if (v) v->last_present = atomic_load(&g_presents);
+    return v;
+}
+static vtex *vt_get_s(const tex_t *ct, int rows) { return vt_get_sample(ct, rows, 0); }
 // A lookup for what the GPU writes (a pass's target, a copy's or a clear's destination): such an image's content is the GPU's from then on, not its storage's, so it is never evicted
 // A texture taken from its storage at its first use (storage_first_use) that the GPU then writes holds what the GPU drew, not what the storage holds: it becomes a GPU texture, so a CPU write
 // beside it no longer uploads the storage over the drawing (nvn_mtl.m cpu_unc_drop)
@@ -4303,7 +4394,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
 
 // ---------------- Clears ----------------
 static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg);
-static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a);
+static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a, const vtex *whole, const VkImageSubresourceRange *rg);
 static int clear_in_pass(const vtex *v, int slot, unsigned level, int depth);   // gfx_vk_draw.inc: whether a full clear of v (colour slot, -1 depth) can be made in the bound targets' pass
 static struct { p_set_rt rt; int has_rt; p_scissor sc; int has_sc; } R;
 static int full_scissor(const vtex *v, unsigned level) {
@@ -4350,9 +4441,9 @@ static void clear_ds(const p_clear_ds *cd) {
     vtex *v = vt_get_w(R.rt.depth); if (!v) return;
     VkImageAspectFlags a = (cd->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((cd->stencil_mask & 0xff) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     a &= v->aspect; if (!a) return;
-    if (((cd->stencil_mask & 0xff) && (cd->stencil_mask & 0xff) != 0xff) || !full_scissor(v, 0)) { clear_ds_pass(cd, a); return; }
+    if (((cd->stencil_mask & 0xff) && (cd->stencil_mask & 0xff) != 0xff) || !full_scissor(v, 0)) { clear_ds_pass(cd, a, NULL, NULL); return; }
     VkImageSubresourceRange rg = view_range(v, &R.rt.dview, R.rt.has_dview, a); rg.levelCount = 1;
-    if (rg.layerCount == 1 && clear_in_pass(v, -1, rg.baseMipLevel, 1)) { clear_ds_pass(cd, a); return; }   // in the pass, as colour clears
+    if (rg.layerCount == 1 && clear_in_pass(v, -1, rg.baseMipLevel, 1)) { clear_ds_pass(cd, a, v, &rg); return; }   // in the pass, as colour clears
     VkCommandBuffer c = cb(); if (!c) return;
     VkClearDepthStencilValue dv = {cd->depth, (uint32_t)cd->stencil};
     vkCmdClearDepthStencilImage(c, v->img, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rg); cb_barrier();
@@ -5504,12 +5595,15 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     const uint64_t reclaimed = replay_clock_ns();
     if ((atomic_load(&g_presents) + 1) % 150 == 0) {
         static uint64_t ext, cuts, clears, missed, spread;
-        static uint64_t candidates;
-        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu candidates=%llu grants=%u revoked=%u fence_only=%u",
+        static uint64_t candidates, mrt, ds, headers, writes;
+        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu candidates=%llu grants=%u revoked=%u fence_only=%u clear_mrt=%llu clear_ds=%llu header_hits=%llu header_writes=%llu",
             (unsigned long long)(g_mid_extended-ext), (unsigned long long)(g_mid_open-cuts),
             (unsigned long long)(g_clear_loads-clears), (unsigned long long)(g_clear_load_fallbacks-missed),
             (unsigned long long)(g_retire_spread-spread), (unsigned long long)(g_mid_candidates-candidates),
-            atomic_exchange(&g_mid_grants,0), atomic_exchange(&g_mid_revoked,0), atomic_exchange(&g_mid_fences,0));
+            atomic_exchange(&g_mid_grants,0), atomic_exchange(&g_mid_revoked,0), atomic_exchange(&g_mid_fences,0),
+            (unsigned long long)(g_clear_mrt-mrt), (unsigned long long)(g_clear_ds-ds),
+            (unsigned long long)(g_header_hits-headers), (unsigned long long)(g_header_writes-writes));
+        mrt=g_clear_mrt; ds=g_clear_ds; headers=g_header_hits; writes=g_header_writes;
         candidates=g_mid_candidates;
         ext=g_mid_extended; cuts=g_mid_open; clears=g_clear_loads; missed=g_clear_load_fallbacks; spread=g_retire_spread;
     }

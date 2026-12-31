@@ -2167,26 +2167,30 @@ static size_t spv_fit_harr(const uint32_t *code, size_t nw, const char *what, ui
 
 // ---------------- Render passes and framebuffers ----------------
 #include "load_clear.h"
+#include "load_clear_vk.h"
 typedef struct { VkFormat color[8]; VkFormat depth; uint32_t ncolor, samples; } rp_key;
 static nvn_hmap g_rps = {.klen = sizeof(rp_key)}, g_fbs = {.klen = 9 * sizeof(VkImageView) + 12};
 // Load/store ops do not affect render pass compatibility. Only the begin command
 // uses the variant. P.rp, the framebuffer and the persisted pipeline keys keep
 // using the ordinary LOAD pass, including when this same target is reopened.
-static nvn_hmap g_clear_rps = {.klen = sizeof(rp_key)};
-static VkRenderPass rp_variant(const rp_key *k, int clear_first) {
-    nvn_hmap *cache = clear_first ? &g_clear_rps : &g_rps;
+static nvn_hmap g_clear_rps[LC_BOTH];
+static VkRenderPass rp_variant(const rp_key *k, unsigned kind) {
+    if (kind > LC_BOTH) return VK_NULL_HANDLE;
+    nvn_hmap *cache = kind ? &g_clear_rps[kind - 1] : &g_rps;
+    if (kind && !cache->klen) cache->klen = sizeof(rp_key);
     VkRenderPass rp = nvn_hm_get(cache, k); if (rp) return rp;
     VkAttachmentDescription at[9]; VkAttachmentReference cr[8], dr; uint32_t na = 0;
     for (uint32_t i = 0; i < k->ncolor; i++) {
         if (!k->color[i]) { cr[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL}; continue; }
         at[na] = (VkAttachmentDescription){0, k->color[i], (VkSampleCountFlagBits)k->samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
-        if (clear_first && i == 0) at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        if (kind == i + 1) at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         cr[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     if (k->depth) {
         at[na] = (VkAttachmentDescription){0, k->depth, (VkSampleCountFlagBits)k->samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_LOAD,
                                            VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
+        load_clear_ds_ops(&at[na], kind);
         dr = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor, .pColorAttachments = cr, .pDepthStencilAttachment = k->depth ? &dr : NULL};
@@ -2202,7 +2206,7 @@ static struct { int active, layered; VkRenderPass rp; rp_key key; uint32_t w, h,
                 uint8_t dwrote, dread;   // dlv, dly: the depth attachment's level and layer; dwrote, dread: a draw of the open pass wrote its depth or stencil / sampled it directly (gfx_vk_dsfeed.inc)
                 uint8_t *snap[8]; size_t snap_cap[8], snap_n[8]; uint8_t *snap_dst[8]; VkImage snap_img[8]; } P;   // snap: a linear target's guest bytes at rp_prepare (lsnap_take), until its write-back takes them
 static uint64_t g_passes;
-static uint64_t g_clear_loads, g_clear_load_fallbacks;
+static uint64_t g_clear_loads, g_clear_load_fallbacks, g_clear_mrt, g_clear_ds;
 // DM_VK_DUMP=<frame>: every render pass of that frame (counted in presents from 1) has its colour targets copied out when it ends, written to
 // $DM_DUMP_DIR/f<frame>_p<pass>_a<attachment>_<w>x<h>_vk<format>_s<serial>.raw once the frame is presented, with a log line per draw (shaders, viewport, textures)
 typedef struct { stg_t s; uint32_t w, h; VkFormat f; int pass, att; uint64_t ser; } dump_t;   // att < 0: a texture the pass's draws read
@@ -2919,19 +2923,19 @@ static int rp_prepare_(int layered) {
 }
 static int rp_prepare(void) { return rp_prepare_(0); }
 static void copied_depth_pass(VkCommandBuffer c);   // gfx_vk_dscopy.inc
-static int rp_start_with(VkRenderPass rp, const VkClearValue *first) {
-    if (P.active) return !first;
+static int rp_start_with(VkRenderPass rp, const VkClearValue *values, uint32_t count) {
+    if (P.active) return !count;
     VkCommandBuffer c = cb(); if (!c) return 0;
     lsc_copy(0);   // the layers into their scratch images, each time the pass begins (gfx_vk_layerscratch.inc)
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = P.fb, .renderArea = {{0, 0}, {P.w, P.h}},
-                                .clearValueCount = first ? 1u : 0u, .pClearValues = first};
+                                .clearValueCount = count, .pClearValues = values};
     if (prof_on()) prof_pass_begin();
     vkCmdBeginRenderPass(c, &bi, VK_SUBPASS_CONTENTS_INLINE); bf_reset(); crumb('p', NULL, NULL, P.w, P.h);
     copied_depth_pass(c);   // a depth target a copy wrote: a draw Qualcomm's driver needs first (gfx_vk_dscopy.inc)
     P.active = 1; P.dwrote = P.dread = 0; g_passes++;
     return 1;
 }
-static int rp_start(void) { return rp_start_with(P.rp, NULL); }
+static int rp_start(void) { return rp_start_with(P.rp, NULL, 0); }
 // a completed chunk's draw resources (the completion thread, after its fence, before busy = 0): arena blocks kept for reuse, texel buffer views destroyed, and its descriptor
 // sets free again for its next recording (ds_chunk_done; DM_VK_SET_RECYCLE=0: its pools reset)
 static void ds_chunk_done(chunk *c);
@@ -5063,7 +5067,7 @@ static VkImageView dummy_ms(int depth) {
 // registration (g_scache, emptied by reg_samp under g_reg_mu; VkSamplers are never destroyed). The kept entries go with the draw or dispatch (tc_clear).
 // DM_VK_TEX_ONCE=0 (env.txt): every lookup again in stage_set, the lock per element, samp_get and vkb() for every texture, as before
 static int tex_once(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TEX_ONCE"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TEX_ONCE=0: stage_set resolves every texture again"); } return v; }
-typedef struct { int tid; treg_t r; vtex *v; uint8_t rows, lin; int8_t slot; } tc_ent;   // r: the registry entry when stage_textures read it (r.ok 0: none), v its image (vt_get); rows: a texture slot that reads a buffer texture as rows (tex_rows_slot); slot, lin: one of the first 16 texture slots, one texture, and its sampler filters linearly (gfx_vk_bilin.inc)
+typedef struct { int tid; treg_t r; vtex *v; uint8_t rows, lin, preview; int8_t slot; } tc_ent;   // r: the registry entry when stage_textures read it (r.ok 0: none), v its image (vt_get); rows: a texture slot that reads a buffer texture as rows (tex_rows_slot); slot, lin: one of the first 16 texture slots, one texture, and its sampler filters linearly (gfx_vk_bilin.inc)
 typedef struct { const vshader *s; uint64_t gen, tok, bl; int n, cap; tc_ent *e; } tc_stage;   // gen, tok: g_vt_gen and nvn_dirty_now() when stage_textures began; bl: the slots the shader must filter itself (gfx_vk_bilin.inc)
 static tc_stage g_tc[5];   // by stage slot (tc_slot); s NULL: nothing kept
 static uint64_t g_tc_hit, g_tc_again, g_sc_hit, g_sc_made;   // elements stage_set took from stage_textures / resolved again; samplers found per ID / made or looked up
@@ -5102,21 +5106,31 @@ static void stage_textures(vshader *s) {
         }
         if (nel > c->cap) { int nc = nel > 16 ? nel : 16; tc_ent *ne = realloc(c->e, (size_t)nc * sizeof *ne); if (!ne) goto each; c->e = ne; c->cap = nc; }
         uint8_t c2buf[C2_SIZE]; const uint8_t *c2p = c2_bank(nst, c2buf); int n = 0;
+        int stream = s->stage == SH_PS && !s->nim && !s->upsq && s->mod && s->mod->mip_implicit;
         pthread_mutex_lock(&g_reg_mu);
         for (int pass = 0; pass < 2; pass++) for (int i = 0; i < (pass ? s->nim : s->ntx); i++) {
             const rb_tex *t = pass ? &s->im[i] : &s->tx[i]; if ((t->type & 0xff) == 2) continue;
             int cnt = t->array > 1 ? (t->array > TEX_ARR_MAX ? TEX_ARR_MAX : t->array) : 1; uint32_t w0 = (uint32_t)t->handle & 0x3fff;
             for (int e = 0; e < cnt; e++, n++) { uint32_t hw = bank_word(nst, c2p, t->cbuf_slot, (w0 + 2u * e) * 4); int tid = (int)(hw & 0xfffff); if (tid && t->cbuf_slot >= 3) tid += D.tex_base;
                 tc_ent *x = &c->e[n]; x->tid = tid; x->rows = !pass && tex_rows_slot(t); if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) x->r = g_treg[tid]; else x->r.ok = 0;
-                x->slot = -1; x->lin = 0;
-                if (!pass && cnt == 1 && i < 16 && bl_on()) {   // its sampler, as stage_set finds it: does it filter linearly (gfx_vk_bilin.inc)?
+                x->slot = -1; x->lin = 0; x->preview = 0;
+                if (!pass && cnt == 1 && i < 16 && (stream || bl_on())) {
                     uint32_t w1 = ((uint32_t)t->handle >> 14) & 0x3fff, ty = (uint32_t)t->handle >> 28, sw = ty == 1 ? bank_word(nst, c2p, t->samp_slot, w1 * 4) : hw;
                     int sid = ty == 2 ? (int)w1 : (int)(sw >> 20); if (sid && (ty == 1 ? t->samp_slot : t->cbuf_slot) >= 3 && ty != 2) sid += D.samp_base;
-                    x->slot = (int8_t)i; x->lin = (uint8_t)bl_samp_lin(sid > 0 && sid < g_nsreg && g_sreg_ok[sid] ? &g_sreg[sid] : NULL); }
+                    const samp_par *sp = sid > 0 && sid < g_nsreg && g_sreg_ok[sid] ? &g_sreg[sid] : NULL;
+                    if (!stream || bl_on()) { x->slot = (int8_t)i; x->lin = (uint8_t)bl_samp_lin(sp); }
+                    if (stream && sp && x->r.ok && !sp->cmp_mode && sp->lod_min <= 0.f && sp->lod_max >= 1.f &&
+                        (sp->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || sp->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR) &&
+                        !(t->type & 0x600) && view_type_of(t->type) == VK_IMAGE_VIEW_TYPE_2D &&
+                        (!x->r.has_v || (!x->r.v.set_target && !x->r.v.set_format &&
+                                         !x->r.v.set_levels && !x->r.v.set_layers))) x->preview = 1;
+                }
                 if (x->rows && x->r.ok && x->r.t.d.target == NVN_TEXTURE_TARGET_BUFFER) s->tbrows = 1; }
         }
         pthread_mutex_unlock(&g_reg_mu);
-        for (int j = 0; j < n; j++) { vtex *v = c->e[j].r.ok ? vt_get_s(&c->e[j].r.t, c->e[j].rows) : NULL;
+        for (int j = 0; j < n; j++) {
+            tc_ent *x = &c->e[j];
+            vtex *v = x->r.ok ? vt_get_sample(&x->r.t, x->rows, x->preview) : NULL;
             // a packaged image whose seen is not the clock now is not kept: the clock is no landing token for it (vt_get looks at its pages again, and so does stage_set
             // then). It was for an image adopted from its own write-back (droidplay-core's DM_VK_WB_ABSORB), which came back with seen at an earlier stamp
             c->e[j].v = v && v->pkg && v->seen != nvn_dirty_now() ? NULL : v; }
@@ -5256,6 +5270,8 @@ static int c1_memo(const prog_t *pr, int st, uint32_t *o, uint32_t *e) {
 }
 static int has_c1(const vshader *s) { for (int i = 0; i < s->ncb; i++) if (s->cb[i].slot == 1) return 1; return 0; }
 #include "set_repeat.h"
+#include "descriptor_headers.h"
+static uint64_t g_header_hits, g_header_writes;
 // ---- Sets written in this recording, by what they hold (set_reuse) ----
 // Direct-mapped by a hash of the layout and the descriptors (binding, type, count, then each buffer, offset and range, sampler and view, or texel buffer view; a dynamic
 // buffer's offset is 0 there), compared whole on a hit. An entry holds only while its recording does (seq): a set is one chunk's, written once in a recording and free again
@@ -5317,7 +5333,21 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
     int nst = nvn_stage_of(s->stage);
     VkDescriptorSet set = VK_NULL_HANDLE; *pset = VK_NULL_HANDLE;   // the writes name their set once it is known (below)
     // one write per binding; every element of an array is written (an unwritten descriptor is undefined)
-    VkWriteDescriptorSet wr[1 + CB_MAX + 16 + 64 + 16 + 1]; VkDescriptorBufferInfo bi[1 + CB_MAX + 16 + 1]; VkDescriptorImageInfo *ii; VkBufferView *bvs; uint32_t nw = 0, nbi = 0, nii = 0, nbv = 0;
+    // As for the image scratch below, the replay thread owns these writes
+    // only until vkUpdateDescriptorSets returns. Rebuild every resource and
+    // still run the full descriptor/sequence comparison on each draw.
+    typedef struct {
+        VkWriteDescriptorSet wr[1 + CB_MAX + 16 + 64 + 16 + 1];
+        VkDescriptorBufferInfo bi[1 + CB_MAX + 16 + 1];
+    } stage_headers;
+    static stage_headers previous[2];
+    static int headers_on = -1;
+    if (headers_on < 0) { const char *e = getenv("DM_VK_DESC_HEADERS"); headers_on = !vk_safe() && !(e && *e == '0'); }
+    int keep = headers_on && !tf && (s->stage == SH_VS || s->stage == SH_PS);
+    stage_headers local, *tab = keep ? &previous[s->stage == SH_PS] : &local;
+    VkWriteDescriptorSet *wr = tab->wr;
+    VkDescriptorBufferInfo *bi = tab->bi;
+    VkDescriptorImageInfo *ii; VkBufferView *bvs; uint32_t nw = 0, nbi = 0, nii = 0, nbv = 0, repeated = 0;
     uint8_t c2buf[C2_SIZE]; const uint8_t *c2 = c2_bank(nst, c2buf);   // NULL: handle words read with c2_word, the whole bank made only for a c2 constant buffer (below)
     // support buffer: render scale 1, the viewport's inverse and size. Written only for a stage whose modules read it (sh_get spv_b0_used): a descriptor no instruction of the
     // pipeline uses need not be valid (Vulkan: VUID-vkCmdDraw-None-08114, valid "if they are statically used"), so binding 0 stays in the layout, unwritten. Breath of the Wild
@@ -5330,7 +5360,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         float vinv[4] = {vw ? 2.f / vw : 0, vh ? 2.f / vh : 0, 0, 0}, vsz[4] = {vw, vh, 1, 0}; memcpy(p + 144, vinv, 16); memcpy(p + 160, vsz, 16);
         if (!filled) { for (int i = 0; i < 73; i++) { float one = 1.f; memcpy(p + 192 + 16 * i, &one, 4); } filled = 1; }
         if (!ucopy(p, 1392, 1392, &b, &off)) return 0;
-        bi[nbi] = (VkDescriptorBufferInfo){b, off, 1392}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &bi[nbi++], NULL};
+        bi[nbi] = (VkDescriptorBufferInfo){b, off, 1392}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
         g_sup_written++;
     } else g_sup_skipped++;
     for (int i = 0; i < s->ncb; i++) {
@@ -5343,7 +5373,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             if (same) { b = g_c0m[nst].b; off = g_c0m[nst].off; g_c0m_hit++;
                 int dy = s->cbdyn[i] != 0xff; if (dy) dyn[s->cbdyn[i]] = (uint32_t)off;
                 bi[nbi] = (VkDescriptorBufferInfo){b, dy ? 0 : off, (n0 + 15) & ~(size_t)15};
-                wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)s->cb[i].binding, 0, 1, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &bi[nbi++], NULL};
+                repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)s->cb[i].binding, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
                 continue; } }
         if (slot == 0) { bank_c0(nst, bank, base_inst); src = bank; n = 0x800; }
         else if (slot == 2) { if (!c2) bank_c2(nst, bank); src = c2 ? c2 : bank; n = C2_SIZE; }
@@ -5393,7 +5423,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         if (c0m) { c0m_note(&g_c0m[nst], nst, base_inst, n, b, off, bank); g_c0m_miss++; }
         int dy = s->cbdyn[i] != 0xff; if (dy) dyn[s->cbdyn[i]] = (uint32_t)off;   // a dynamic one's offset goes to the bind, its descriptor at 0
         bi[nbi] = (VkDescriptorBufferInfo){b, dy ? 0 : off, al};
-        wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)s->cb[i].binding, 0, 1, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &bi[nbi++], NULL};
+        repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)s->cb[i].binding, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
     }
     for (int i = 0; i < s->nsb; i++) {   // the address in c0 at the translator's offset names one of the bound storage buffers
         // where the address is (dmsh_build.py reflect): c0's storage buffer table of the stage, compute's uniform buffer table (c0 + 0x210 + 16 r: a uniform buffer read through
@@ -5401,7 +5431,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         const rb_sbuf *sb = &s->sb[i]; uint32_t off = 4u * (uint32_t)sb->cb_off, base = (uint32_t)c_bases[nst] << 4;
         if (sb->cb_slot == DMSH_GMEM_MAP_CB_SLOT && gm_on()) {   // not a game buffer: the raw pool table or the stores' write log (gfx_vk_gmem.inc); off, 16 zero bytes as below
             VkDeviceSize ao, rng; if (!gm_bind(sb->cb_off, &b, &ao, &rng)) return 0;
-            bi[nbi] = (VkDescriptorBufferInfo){b, ao, rng}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)sb->binding, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nbi++], NULL};
+            bi[nbi] = (VkDescriptorBufferInfo){b, ao, rng}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
             continue; }
         p_bind_buf tmp = {0}; const p_bind_buf *u = NULL;
         if (sb->cb_slot == 0 && nst == 5 && off >= 0x210 && off < 0x310 && !((off - 0x210) % 16)) u = &D.ubo[5][(off - 0x210) / 16];
@@ -5432,14 +5462,14 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         else if (u && u->addr && !wr_ && gm_inplace(u->addr, n, &b, &ao, &ipr) && !(cpc = cpw_copy(u->addr, n, s->key))) {   // read only, in a placed pool: bound there, unless the CPU writes it (gfx_vk_gmem_inplace.inc)
             if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "read in place, in its pool");
             if (sb_inpl_check()) ubk_note_(u->addr, n, 1, s->key);   // DM_VK_SB_INPLACE_CHECK (gfx_vk_gmem_inplace.inc)
-            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)sb->binding, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nbi++], NULL};
+            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
             continue; }
         else if (u && u->addr && own_alias(s->key, u->addr, n, g_vk.props.limits.minStorageBufferOffsetAlignment, &b, &ao)) { if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "another binding's copy (own_alias)"); }   // a range another binding of this shader wrote
         else if (u && u->addr && !wr_ && cpc == 2) { if (!sbs_copy(u->addr, n, &b, &ao)) return 0; if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "a copy of guest memory as it is now, unstamped (sbs_copy)"); }   // small, written by the CPU (DM_VK_SB_CPU_SMALL)
         else if (u && u->addr && !wr_) { if (!sb_keep(u->addr, n, &b, &ao) && !sb_copy((const void *)(uintptr_t)u->addr, n, (n + 15) & ~(size_t)15, &b, &ao)) return 0; if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "a copy of guest memory as it is now (sb_keep / sb_copy)"); }   // read only: kept between frames (sb_keep), or shared as uniforms are
         else if (u && u->addr && gm_inplace_w(u->addr, n, disp_like(s), &b, &ao, &ipr)) {   // written, in a placed pool: bound there, its write-back only a note (gfx_vk_gmem_inplace.inc)
             if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "written in place, in its pool");
-            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)sb->binding, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nbi++], NULL};
+            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
             continue; }
         else if (u && u->addr && ofw_ok(sb, g_rd_cs, u->addr, n)) { if (!ofw_bind(sb, u->addr, n, &b, &ao)) return 0; if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "an order-free write's copy (ofw_bind)"); }   // written in an order-free way: on its chunk's copy, or a new one that starts as the identity (draw_view made no sync for it: never a copy of guest memory)
         else if (u && u->addr && wr_ && !disp_like(s) && g_wl_draw && wl_wbind(u->addr, n, &b, &ao)) {}   // a draw's write on a copy holding the range's bytes (wl_wplan: draw_view made no sync for it)
@@ -5452,7 +5482,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
                 if (w) { *w = (wb_t){-1 - C->ar_last, (size_t)ao, n, 1, n, n, (uint8_t *)(uintptr_t)u->addr, snap}; w->fwd = disp_like(s); w->vd = g_vdisp; if (w->fwd) C->nfwd++;
                          w->wlok = w->fwd || (g_wl_draw && wl_later(C->nwb - 1, WL_PLAIN)); } } }   // later draws may write it in place: a dispatch's, or a plain draw's noted as written (wb_live.h)
         else if (!ucopy(NULL, 16, 16, &b, &ao)) return 0;
-        bi[nbi] = (VkDescriptorBufferInfo){b, ao, (n + 15) & ~(size_t)15}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)sb->binding, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nbi++], NULL};
+        bi[nbi] = (VkDescriptorBufferInfo){b, ao, (n + 15) & ~(size_t)15}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
     }
     if (s->tgs) {   // the dispatch's shared memory (spv_tgspill): a region of the arena for each workgroup of it (g_cdim: indirect counts already read)
         VkDeviceSize sz = (VkDeviceSize)s->tgs * g_cdim[0] * g_cdim[1] * g_cdim[2];
@@ -5460,7 +5490,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         else { VkDeviceSize to;
             if (g_tgs_b) { b = g_tgs_b; to = g_tgs_off; }   // a task / mesh kernel in compute form: a range of that arena (gfx_vk_meshemu.inc memu_kernel)
             else if (!ar_alloc(sz, &b, &to)) return 0;
-            bi[nbi] = (VkDescriptorBufferInfo){b, to, sz}; wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, SPV_TGS_BINDING, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nbi++], NULL}; }
+            bi[nbi] = (VkDescriptorBufferInfo){b, to, sz}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], SPV_TGS_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep); }
     }
     size_t nel = (size_t)s->slots.all;
     // the texture and image descriptors' infos in a scratch kept from call to call, grown to nel + 1 here, before any pointer into it is in wr[], and never in the middle: a malloc
@@ -5512,7 +5542,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
                     vtex *sv = g_dsf_dsw >= 0 && v == P.dv ? dsf_tex(v, vv, vt, s->key) : v;   // its pass's depth attachment: a copy of it, or itself (gfx_vk_dsfeed.inc)
                     g_view_fmt = view_format(v, vv);
                     iv = sv != v ? view_get(sv, vt, 0, 1, 0, 1, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL)
-                                 : view_get(v, vt, vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
+                                 : view_get(v, vt, v->mip_born ? 1 : vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
                                             vv && vv->set_layers ? vv->nlayers : 0, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL);
                     g_view_fmt = VK_FORMAT_UNDEFINED;
                     if (s->upsq && !g_upsq_src) { g_upsq_src = v; g_upsq_src_iv = iv; } }   // a listed upscaler's input (gfx_vk_upsq.inc)
@@ -5577,6 +5607,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         uint32_t nd = 0; for (uint32_t i = 0; i < nw; i++) nd += wr[i].descriptorCount;
         g_ds_checked++; if (nd + (s->b0 || !support_skip() ? 0u : 1u) != s->ndesc && g_ds_short++ < 16) LOG("[RED] [vk] shader %s: its descriptor set written with %u of its layout's %u descriptors", s->key, nd, s->ndesc); }
     // the chunk dseq names, still recorded: with DM_VK_SET_RECYCLE=0 ds_moved is always 0, and a sync inside stage_set may have closed it (C NULL, or another chunk)
+    if (keep) { g_header_hits += repeated; g_header_writes += nbi; }
     int reuse = set_reuse(), hit = 0;
     sr_ent *e = !tf && reuse && C && C->seq == dseq ? sr_find(s->dsl, wr, nw, &hit) : NULL;
     if (hit) { *pset = e->set; g_sr_hit++; if (own) { free(ii); free(bvs); } return 1; }
@@ -7209,23 +7240,44 @@ static int clear_in_pass(const vtex *v, int slot, unsigned level, int depth) {
 static VkClearRect clear_rect_layers(VkRect2D r) { return (VkClearRect){r, 0, P.layers ? P.layers : 1}; }
 // At the start of a pass, a full clear can replace the tile load. Preserve the
 // usual ordering for copied depth, scratch targets, aliases and layered views.
-static int clear_at_load(const p_clear_color *cc, const vtex *v, const VkImageSubresourceRange *rg, VkRect2D r) {
+static int clear_at_load(const p_clear_color *cc, const p_clear_ds *cd, VkImageAspectFlags aspects,
+                         const vtex *v, const VkImageSubresourceRange *rg, VkRect2D r) {
+    const unsigned slot = cc ? (unsigned)cc->index : 0;
+    if (slot >= 8 || !rg || rg->levelCount != 1 || rg->layerCount != 1 || g_dup_mask) return 0;
     if (!load_clear_eligible((load_clear_scope){
-            .slot = cc->index, .active = P.active, .layered = P.layered, .copied_depth = P.dv && P.dv->ds_copied,
-            .mask = cc->mask, .samples = P.key.samples, .layers = P.layers, .w = P.w, .h = P.h,
+            .slot = (int)slot, .active = P.active, .layered = P.layered, .copied_depth = P.dv && P.dv->ds_copied,
+            .mask = cc ? (uint32_t)cc->mask : 15u, .samples = P.key.samples, .layers = P.layers, .w = P.w, .h = P.h,
             .x = r.offset.x, .y = r.offset.y, .width = r.extent.width, .height = r.extent.height})) return 0;
-    if (!P.key.ncolor || !P.key.color[0] || P.cv[0] != v || P.clv[0] != rg->baseMipLevel ||
-        P.cly[0] != rg->baseArrayLayer || g_dup_mask) return 0;
+    const unsigned kind = cc ? slot + 1 : load_clear_ds_kind(aspects);
+    if (cc) {
+        if (slot >= P.key.ncolor || !P.key.color[slot] || P.cv[slot] != v || P.clv[slot] != rg->baseMipLevel ||
+            P.cly[slot] != rg->baseArrayLayer || P.dv == v) return 0;
+    } else if (!cd || !kind || !P.key.depth || P.dv != v || P.dlv != rg->baseMipLevel || P.dly != rg->baseArrayLayer ||
+               ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && (cd->stencil_mask & 0xff) != 0xff)) return 0;
     for (uint32_t i = 0; i < P.key.ncolor; i++)
-        if (g_lsc_pend[i].sc || g_bcrt_pend[i].sh || (i && P.cv[i] == v)) return 0;
-    static int enabled = -1;
-    if (enabled < 0) { const char *e = getenv("DM_VK_LOAD_CLEAR"); enabled = !(e && *e == '0'); }
-    if (!enabled) return 0;
-    VkRenderPass rp = rp_variant(&P.key, 1);
+        if (g_lsc_pend[i].sc || g_bcrt_pend[i].sh || ((!cc || i != slot) && P.cv[i] == v)) return 0;
+    static int enabled = -1, extended;
+    static unsigned failed;
+    if (enabled < 0) {
+        const char *e = getenv("DM_VK_LOAD_CLEAR"), *ext = getenv("DM_VK_LOAD_CLEAR_EXT");
+        enabled = !(e && *e == '0');
+        extended = !vk_safe() && !(ext && *ext == '0');
+    }
+    if (!enabled || (kind != 1 && !extended) || (failed & (1u << kind))) return 0;
+    VkRenderPass rp = rp_variant(&P.key, kind);
     if (rp) {
-        VkClearValue first = {.color = clear_value(P.key.color[0], cc->rgba)};
-        if (rp_start_with(rp, &first)) { ++g_clear_loads; return 1; }
-    } else enabled = 0;   // creation failed: keep using LOAD and vkCmdClearAttachments
+        const unsigned idx = load_clear_index(P.key.color, cc ? slot : P.key.ncolor);
+        VkClearValue values[9];
+        if (idx) memset(values, 0, idx * sizeof(*values));
+        if (cc) values[idx].color = clear_value(P.key.color[slot], cc->rgba);
+        else values[idx] = (VkClearValue){.depthStencil = {cd->depth, (uint32_t)cd->stencil}};
+        if (rp_start_with(rp, values, idx + 1)) {
+            ++g_clear_loads;
+            if (!cc) { ++g_clear_ds; P.dwrote = 1; }
+            else if (slot) ++g_clear_mrt;
+            return 1;
+        }
+    } else failed |= 1u << kind;   // other pass kinds can still use CLEAR
     ++g_clear_load_fallbacks;
     return 0;
 }
@@ -7235,7 +7287,7 @@ static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const V
     bf_reset();   // its pipeline and dynamic state are set behind the bind filter (bf_*)
     uint32_t nl = 1; if (!whole && !clear_rp_prepare(cc->index, (cc->mask & 0xf) == 0xf, &nl)) return;
     VkRect2D r = clear_rect();
-    if (whole && clear_at_load(cc, whole, rg, r)) return;
+    if (whole && clear_at_load(cc, NULL, 0, whole, rg, r)) return;
     if (!rp_start() || !r.extent.width || !r.extent.height) return;
     int ci = dup_slot(cc->index); VkFormat f = P.key.color[ci];
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "clear of colour slot %d in a pass of %u layers, its view %u: the layers past the pass are not cleared", cc->index, P.layers, nl);
@@ -7252,12 +7304,16 @@ static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const V
     vkCmdBindPipeline(C->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); vkCmdSetViewport(C->cb, 0, 1, &vp); vkCmdSetScissor(C->cb, 0, 1, &r);
     vkCmdPushConstants(C->cb, g_clr_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc); vkCmdDraw(C->cb, 3, 1, 0, 0);
 }
-// A depth-stencil clear limited by the scissor and / or a partial stencil mask
-static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a) {
+// As above, only a verified whole clear can replace a load. The other
+// aspect keeps its LOAD even on a combined depth/stencil attachment.
+static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a, const vtex *whole, const VkImageSubresourceRange *rg) {
     bf_reset();   // as clear_color_pass
-    uint32_t nl; if (!clear_rp_prepare(-1, !(a & VK_IMAGE_ASPECT_STENCIL_BIT) || (cd->stencil_mask & 0xff) == 0xff, &nl) || !rp_start() || !P.key.depth) return;
+    uint32_t nl = 1;
+    if (!whole && !clear_rp_prepare(-1, !(a & VK_IMAGE_ASPECT_STENCIL_BIT) || (cd->stencil_mask & 0xff) == 0xff, &nl)) return;
+    VkRect2D r = clear_rect();
+    if (whole && clear_at_load(NULL, cd, a, whole, rg, r)) return;
+    if (!rp_start() || !P.key.depth || !r.extent.width || !r.extent.height) return;
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "depth-stencil clear in a pass of %u layers, its view %u: the layers past the pass are not cleared", P.layers, nl);
-    VkRect2D r = clear_rect(); if (!r.extent.width || !r.extent.height) return;
     uint32_t sm = (uint32_t)cd->stencil_mask & 0xff;
     if (!(a & VK_IMAGE_ASPECT_STENCIL_BIT) || sm == 0xff) {
         VkClearAttachment at = {a, 0, {.depthStencil = {cd->depth, (uint32_t)cd->stencil}}};

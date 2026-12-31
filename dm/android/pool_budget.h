@@ -37,6 +37,33 @@ static inline unsigned pool_budget_next(pool_budget_cycle *s, unsigned count) {
 static inline int pool_budget_candidate(uint64_t bytes, uint64_t max_piece) {
     return bytes >= GM_POOL_BUDGET_MIN && bytes <= GM_POOL_BUDGET_MAX && bytes <= max_piece;
 }
+// The ordinary lookahead often passes a pool before its first raw
+// reference. Offer that index one more bounded visit. This index is a
+// hint, never a saved pointer or a reason to skip a mandatory scan.
+static inline int pool_budget_revisit(pool_budget_cycle *s, unsigned index, unsigned count,
+                                       uint64_t bytes, uint64_t now) {
+    if (index>=count || bytes<GM_POOL_BUDGET_MIN || s->resume) return 0;
+    s->cursor=index;
+    if (!s->left) s->left=1;
+    if (s->next>now && s->next-now>UINT64_C(200000)) s->next=now+UINT64_C(200000);
+    return 1;
+}
+// A second buffer shares the first one's publication. gm_prep_bytes
+// already checked alignment, piece size, and head + two tails of cap
+// headroom. The worker must see a complete final piece, never a prefix.
+static inline int pool_pair_allowed(size_t total, size_t head, size_t offset, size_t tail,
+                                    uint64_t avail, int pressure, int high_end) {
+    return high_end && !pressure && avail>=2304 && !offset && head>=GM_POOL_BUDGET_MIN &&
+           head<=((size_t)256<<20) && total>head && tail==total-head && tail<=head &&
+           tail>=GM_POOL_BUDGET_MIN && tail<=((size_t)64<<20);
+}
+// A newly discovered run can also share the idle allocator. One
+// complete frozen mapping only. No helper reads an unfrozen owner.
+static inline int pool_cold_split(size_t total,size_t n,int frozen,int idle,
+                                 int pressure,uint64_t avail,int eligible) {
+    return frozen && idle && eligible && !pressure && avail>=2048 &&
+           n==total && n>=(32u<<20) && n<=(256u<<20);
+}
 // Carry just the scan position between bounded probes. Never retain L,
 // a pointer to its state, or the result of a placement decision.
 static inline void pool_probe_pause(pool_budget_cycle *s, unsigned i, uintptr_t owner,

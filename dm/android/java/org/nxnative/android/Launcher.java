@@ -504,6 +504,20 @@ public class Launcher extends Activity {
     String nameOf(String id) { for (Game g : scan()) if (g.id.equalsIgnoreCase(id)) return g.name; return id; }
 
     // ---------------- A game's settings ----------------
+    boolean dockedProfile() {
+        String override = envFile.get("DM_OPMODE");
+        return "1".equals(override != null ? override : prefs.getString("DM_OPMODE", "0"));
+    }
+    String preferenceKey(String key) {
+        return "DM_RENDER_ROWS".equals(key) && dockedProfile() ? "dock_render_rows" : key;
+    }
+    // Requests below the native level go through the game's own discrete
+    // picker. Show targets, not a fabricated ratio based on handheld output.
+    static String[][] dockSizes() {
+        return new String[][] {{"864","720","630"},
+            {t("864p (Original)", "864p (기본)"),t("720p target", "720p 목표"),t("630p target", "630p 목표")},
+            {"1.0","0.83333","0.72917"},{"864"}};
+    }
     void showSettings(Game g) {
         game = g;
         prefs = getSharedPreferences("launcher_" + g.id, MODE_PRIVATE);
@@ -512,11 +526,11 @@ public class Launcher extends Activity {
         define(g.nacp);
         mergePanel(g);
         for (Setting s : settings) {
-            String saved = prefs.getString(s.key, s.def);
+            String saved = prefs.getString(preferenceKey(s.key), s.def);
             String kept = LauncherDriver.kept(s, nearest(s, saved));
             // Resolve old fixed rows after merging the side menu and before quick play. Keep higher
             // choices saved if this game's current rewrite only supports downscaling.
-            if ("DM_RENDER_ROWS".equals(s.key) && ("540".equals(saved) || "648".equals(saved)) && !saved.equals(kept))
+            if ("DM_RENDER_ROWS".equals(s.key) && !dockedProfile() && ("540".equals(saved) || "648".equals(saved)) && !saved.equals(kept))
                 prefs.edit().putString(s.key, kept).apply();
             if (TextureCache.KEY.equals(s.key) && !kept.equals(saved))
                 prefs.edit().putString(s.key, kept).apply();
@@ -567,7 +581,7 @@ public class Launcher extends Activity {
             // A HUD change also snapshots the current upscaler and NPU values.
             // Do not turn a diagnostic override or its forced companion into a preference.
             if (UpscaleChoice.panelOverride(s.key, envFile)) continue;
-            e.putString(s.key, p.get(s.key));
+            e.putString(preferenceKey(s.key), p.get(s.key));
             Log.i(TAG, "in-game menu's " + s.key + "=" + p.get(s.key) + " taken into the settings");
         }
         e.apply(); if (!f.delete()) Log.w(TAG, "panel.txt not removed");
@@ -603,7 +617,7 @@ public class Launcher extends Activity {
     }
 
     void define(byte[] nacp) {
-        // No Console mode row: the profile's android_defaults.txt fixes the mode (DM_OPMODE=0: handheld, the screen's own 1080 rows)
+        boolean dock = dockedProfile();
         Setting s = gameLanguage(nacp, defaults.get("DM_LANG"));
         if (s != null) settings.add(s);
         // Decode the profile table once for all three capability checks.
@@ -612,6 +626,7 @@ public class Launcher extends Activity {
         int scaleMax = scaleFromText(capabilities);
         int out = (int) parse(defaults.get("DM_OUTPUT_HEIGHT"), 1080);
         String[][] sz = scaleMax >= 1 && defaults.containsKey("DM_RENDER_SIZES") ? withDynamic(renderSizes(defaults.get("DM_RENDER_SIZES"), out, scaleMax), defaults.get("DM_RENDER_LEVELS")) : null;
+        if (dock && sz != null) sz = dockSizes();
         if (sz != null) {
             // The game's 3D sizes at its output, from its android_defaults.txt (renderSizes): each in pixels and as a share of the output's rows, the game's own marked
             // Original and the default. The choice is the size's rows (DM_RENDER_ROWS; loader.c takes it over the game's own rows).
@@ -623,14 +638,32 @@ public class Launcher extends Activity {
                 "The size the 3D scene is drawn at before the upscaler takes it to the " + out + "-row output (the HUD is always drawn at the output's own size). Smaller is faster and softer"
                 + (scaleMax >= 2 ? "; above the Original the game draws more than it was made to: sharper, slower." : ".")
                 + (dyn ? " Dynamic: the game's own sizes, " + sz[4][1] + " to " + sz[4][0] + " rows, the largest the frame rate you chose holds at, moment to moment (30 fps's while Unlocked)." : ""));
+            if (dock) s = new Setting("DM_RENDER_ROWS", "choice", "Game", t("3D resolution", "3D 해상도"),
+                t("Docked mode uses its own levels. The game selects the closest supported size. Check the log for the actual size.",
+                  "독 모드에서 요청할 크기입니다. 게임이 지원하는 단계로 조정되며 실제 해상도는 로그에서 확인할 수 있습니다."));
             s.values = sz[0]; s.labels = sz[1]; s.def = sz[3][0]; s.alias = "DM_RENDER_SCALE"; settings.add(s);
             String was = prefs.getString("DM_RENDER_SCALE", null);   // a choice kept under the earlier key, the size's scale: the same size's rows
-            if (was != null) {
+            if (was != null && !dock) {
                 SharedPreferences.Editor ed = prefs.edit().remove("DM_RENDER_SCALE");
                 if (!prefs.contains("DM_RENDER_ROWS")) ed.putString("DM_RENDER_ROWS", rowsOfScale(sz, was));
                 ed.apply();
             }
         }
+        s = new Setting("DM_OPMODE", "choice", "Game", t("Console mode", "구동 모드"),
+            t("Handheld is recommended. Docked uses the game's own graphics profile and shadows and may increase load. Restart to apply.",
+              "휴대 모드를 권장합니다. 독 모드는 게임의 독 전용 그래픽과 그림자를 사용해 부하가 늘 수 있습니다. 재시작하면 적용됩니다."));
+        s.values = new String[]{"0","1"}; s.labels = new String[]{t("Handheld","휴대"),t("Docked (test)","독 (실험)")};
+        s.def = "0"; settings.add(s);
+        s = new Setting("DM_WINDOW_ROWS", "choice", "Game", t("Android window resolution", "Android 창 해상도"),
+            t("Caps the final 16:9 picture before Android scales it to the screen. Internal 3D and game upscaling stay unchanged. Restart to apply.",
+              "Android가 화면에 맞춰 확대하기 전 최종 영상의 높이를 제한합니다. 게임 내부 3D와 업스케일러 해상도는 그대로입니다. 재시작하면 적용됩니다."));
+        s.values = new String[]{"0","720","900","1080","1440"};
+        s.labels = new String[]{t("Native","기기 기본"),"720p","900p","1080p","1440p"};
+        s.def = "0"; settings.add(s);
+        s = new Setting("DM_VK_MIP_STREAM", "toggle", "Game", t("Progressive textures (test)", "점진적 텍스처 로딩 (실험)"),
+            t("Draw eligible textures at lower detail first, then restore detail over subsequent frames. Some surfaces may briefly look soft. Restart to apply.",
+              "지원하는 텍스처를 먼저 낮은 해상도로 표시하고 이후 프레임에서 선명하게 복원합니다. 잠시 흐리게 보일 수 있습니다. 재시작하면 적용됩니다."));
+        s.def = "0"; settings.add(s);
         if (capabilities.contains("# FPS_UNLOCK\t1")) {   // a build whose frame step stub takes it (patch_nso.py capability FPS_UNLOCK; loader.c DM_FPS_UNLOCK)
             settings.add(frameRateSetting(screenHz(), defaults.get("DM_FPS_CAP")));
         }
@@ -642,7 +675,7 @@ public class Launcher extends Activity {
             t("When 2× is on and the display allows a 30 FPS limit, pause interpolation under sustained GPU load. Keep it paused only while game FPS improves enough. Applies at game start.",
               "현재 주사율에서 30 FPS 제한이 적용되고 프레임 생성 2배를 켰을 때 GPU 부하가 높으면 프레임 생성을 잠깐 멈춥니다. 원본 프레임이 충분히 개선될 때만 중단을 유지합니다. 게임 시작 시 적용됩니다."));
         s.def = "0"; settings.add(s);
-        if (capabilities.contains("# SHADOW_TIER\t1")) {   // a build whose stub takes the shadow maps' tier (patches.py shadow_tier; loader.c DM_SHADOW_TIER):
+        if (!dock && capabilities.contains("# SHADOW_TIER\t1")) {
             // Ocarina of Time's sun cascades, 1000 px a side in handheld mode (the game's own), 1600 px as docked (its android_defaults.txt: no cost measured on the Odin 3), 3072 px its largest
             // named Low / Medium (Default) / High (2026-12-16), the sizes in the note
             s = new Setting("DM_SHADOW_TIER", "choice", "Game", t("Shadow quality", "그림자 품질"),
@@ -1047,9 +1080,7 @@ public class Launcher extends Activity {
         TextView reset = text(t("Restore default settings", "설정 초기화"), 14, READY, 500); reset.setGravity(Gravity.CENTER_VERTICAL); focus(reset, 12);
         reset.setOnClickListener(v -> {
             prefs.edit().clear().apply();
-            for (Setting s : settings) chosen.put(s.key, s.def);
-            reconcileUpscaler();
-            fill();
+            showSettings(game);
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, px(44)); lp.topMargin = px(12);
         list.addView(reset, lp);
@@ -1173,7 +1204,7 @@ public class Launcher extends Activity {
     boolean set(Setting s, String v) {
         UpscaleChoice.Action action = UpscaleChoice.action(s.key, v, chosen, envFile);
         if (action == UpscaleChoice.Action.LOCKED) { toast(UpscaleChoice.locked()); return false; }
-        SharedPreferences.Editor edit = prefs.edit().putString(s.key, v);
+        SharedPreferences.Editor edit = prefs.edit().putString(preferenceKey(s.key), v);
         chosen.put(s.key, v);
         if (action == UpscaleChoice.Action.USE_GAME && !envFile.containsKey(UpscaleChoice.UP)) {
             chosen.put(UpscaleChoice.UP, UpscaleChoice.GAME);
@@ -1187,6 +1218,7 @@ public class Launcher extends Activity {
             finally { updatingPair = false; }
         }
         edit.apply();
+        if ("DM_OPMODE".equals(s.key)) showSettings(game);
         if (action == UpscaleChoice.Action.USE_GAME) toast(UpscaleChoice.enabled());
         if (action == UpscaleChoice.Action.DISABLE_NPU) toast(UpscaleChoice.disabled());
         return true;

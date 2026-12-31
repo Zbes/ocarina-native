@@ -327,7 +327,9 @@ void front_android_present(const tex_t *t, const int crop[4]) {
 
 // ---------- Vulkan ----------
 static VkInstance g_inst; static VkPhysicalDevice g_pd; static VkDevice g_dev; static VkQueue g_q; static uint32_t g_qf;
+#include "window_extent.h"
 static VkSurfaceKHR g_surf; static VkSwapchainKHR g_sc; static VkImage g_img[8]; static uint32_t g_nimg; static VkFormat g_fmt; static VkExtent2D g_ext2;
+static VkExtent2D g_window_extent;
 static int g_sc_srgb, g_sc_has_srgb;   // the swapchain made in R8G8B8A8_SRGB; the surface lists it (sc_encoding)
 static VkCommandPool g_cpool; static VkCommandBuffer g_cb; static VkBuffer g_stg; static VkDeviceMemory g_stgm; static void *g_stgp; static VkDeviceSize g_stg_sz;
 // The submit fence protects the acquire semaphore. The compositor may
@@ -436,6 +438,12 @@ static int vk_window_up(ANativeWindow *w) {
     VkFormat want = g_sc_srgb && g_sc_has_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;   // the frame's encoding (sc_encoding)
     for (uint32_t i = 0; i < nf; i++) if (fm[i].format == want) { g_fmt = fm[i].format; cs = fm[i].colorSpace; }
     g_ext2 = cap.currentExtent.width != 0xFFFFFFFFu ? cap.currentExtent : (VkExtent2D){(uint32_t)ANativeWindow_getWidth(w), (uint32_t)ANativeWindow_getHeight(w)};
+    g_window_extent=g_ext2;
+    const char *window_rows=getenv("DM_WINDOW_ROWS");
+    unsigned requested_rows=window_rows ? (unsigned)strtoul(window_rows,NULL,10) : 0;
+    int scaled=window_extent(g_ext2.width,g_ext2.height,requested_rows,
+        cap.minImageExtent.width,cap.minImageExtent.height,cap.maxImageExtent.width,cap.maxImageExtent.height,
+        &g_ext2.width,&g_ext2.height);
     // The picture is drawn upright in the window's orientation (the extent above) with the identity transform, and the compositor rotates it for the
     // display; the current transform (90° in landscape) would ask for a picture drawn pre-rotated
     VkSurfaceTransformFlagBitsKHR xf = cap.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : cap.currentTransform;
@@ -444,7 +452,20 @@ static int vk_window_up(ANativeWindow *w) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = xf, .compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = 1};
     if (!(cap.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)) sc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (vk_driver_fail("swapchain")) { snprintf(g_vk_why, sizeof g_vk_why, "DM_VK_DRIVER_FAIL=swapchain"); return 0; }   // a test, with the surface made: its teardown is tried too
-    VKC(vkCreateSwapchainKHR(g_dev, &sc, NULL, &g_sc));
+    if (scaled) {
+        VkResult created=vkCreateSwapchainKHR(g_dev,&sc,NULL,&g_sc);
+        if (created!=VK_SUCCESS) {
+            LOG("[RED] window size rejected (%d), retrying native extent",created);
+            sc.imageExtent=g_ext2=g_window_extent;
+            g_sc=VK_NULL_HANDLE;
+            VKC(vkCreateSwapchainKHR(g_dev,&sc,NULL,&g_sc));
+        }
+    } else {
+        VKC(vkCreateSwapchainKHR(g_dev,&sc,NULL,&g_sc));
+    }
+    LOG("[perf] display_target docked=%d window_rows=%u surface=%ux%u swap=%ux%u",
+        getenv("DM_OPMODE") && !strcmp(getenv("DM_OPMODE"),"1"),requested_rows,
+        g_window_extent.width,g_window_extent.height,g_ext2.width,g_ext2.height);
     g_nimg = 8; VKC(vkGetSwapchainImagesKHR(g_dev, g_sc, &g_nimg, g_img));
     VkSemaphoreCreateInfo done = {.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i=0; i<g_nimg; ++i) {
@@ -719,7 +740,7 @@ static int sc_encoding(VkFormat f) {   // 1: the swapchain is to be made again (
 static void sc_follow_window(void) {
     if (!g_app || !g_app->window || !g_sc) return;
     int ww = ANativeWindow_getWidth(g_app->window), wh = ANativeWindow_getHeight(g_app->window);
-    if (!g_sc_stale && (ww <= 1 || wh <= 1 || ((uint32_t)ww == g_ext2.width && (uint32_t)wh == g_ext2.height))) return;
+    if (!g_sc_stale && (ww <= 1 || wh <= 1 || ((uint32_t)ww == g_window_extent.width && (uint32_t)wh == g_window_extent.height))) return;
     LOG("window now %dx%d (swapchain %ux%u%s): swapchain made again", ww, wh, g_ext2.width, g_ext2.height, g_sc_stale ? ", out of date" : "");
     g_sc_stale = 0; vk_window_down(); vk_window_up(g_app->window); g_shown = 0;
 }

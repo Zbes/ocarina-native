@@ -20,6 +20,7 @@ static uint8_t *source,*reference,*result;
 static const unsigned index_large=UA_BASE-1;
 static char dir[]="/tmp/ocarina-tseg-XXXXXX";
 
+static int file_only;
 static up_async_slot *read_piece(int fd,unsigned count,unsigned mask) {
     up_async_slot *s=a.slots+index_large;
     assert(s->state==UA_FREE);
@@ -28,15 +29,17 @@ static up_async_slot *read_piece(int fd,unsigned count,unsigned mask) {
     s->frame=12;
     s->fd=fd;
     s->d=d;
-    s->streaming=s->packaged=1;
+    s->streaming=1;
+    s->packaged=!file_only;
     s->bytes=layout.size;
     s->span=count*layout.layer_size;
     s->layers=count;
     s->ready_layers=0;
     s->cancelled=0;
     s->disk_hit=0;
+    s->file_segment=file_only && ua_file_verified(&a,s);
     assert(ua_prepare(&a,s,index_large)==1);
-    assert(s->disk_step==step && s->disk_mask==mask);
+    assert(s->disk_step==((s->packaged || s->file_segment) ? step : 0) && s->disk_mask==mask);
     assert(s->total==packed*count && s->ready_layers==count);
     s->state=UA_DONE;
     return s;
@@ -120,6 +123,20 @@ int main(void) {
     read_piece(fd,layers,5);
     take_piece(layers,layers);
     assert(tdc.stats.corrupt==1);
+    file_only=1;
+    read_piece(fd,step,0);
+    assert(!s->file_segment);
+    take_piece(step,step);
+    read_piece(fd,step,1);
+    assert(s->file_segment);
+    ++s->offset;
+    assert(!ua_file_verified(&a,s));
+    --s->offset;
+    source[0]^=1;
+    take_piece(step,0);
+    source[0]^=1;
+    assert(!ua_file_verified(&a,s));
+    file_only=0;
     tdc_close();
     tdc_open(dir);
     // Change the actual backing file in the last group. Only the first
@@ -128,7 +145,7 @@ int main(void) {
     assert(pwrite(fd,&changed,1,span-1)==1);
     read_piece(fd,layers,3);
     take_piece(layers,0);
-    assert(a.changed==2);
+    assert(a.changed==3);
     tdc_close();
     assert(!close(fd));
     char path[128];

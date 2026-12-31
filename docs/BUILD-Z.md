@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8 Presentation and streaming
+
+`DM_OPMODE` selects handheld (0) or docked (1). The launcher remembers `DM_RENDER_ROWS` separately. The profile targets 810 or 864 rows at native 3D, and the game has discrete levels. `DM_WINDOW_ROWS` caps the final 16:9 picture before the compositor (0 native, 720/900/1080/1440); preserve aspect and fall back to native on rejection. Check `display_target` against the game render and upscale sizes.
+
+`DM_VK_MIP_STREAM=1` opts into lower mips first for eligible read-only compressed textures, then a budgeted base mip on reuse. Explicit LOD, incompatible views and writes require full content. Check `mip_stream` counts, including forced restores, and compare image stability. This is mip selection, not screen tile prediction. The largest array stalls use a separate path. `tex_priority` tracks first_layers, file_segments and read_only_offers. A session-local file admission hint never replaces a live byte check. Cache size choices and format are unchanged.
+
+For a comparison, keep the same save, route, power mode and frame cap. Measure cold entry separately from revisits. Check late presentations and upload faults alongside header_hits, clear_mrt, clear_ds, cold_helper_kib and notified_polls. These counters are work counts, not milliseconds saved.
+
 ### 1.7 Scene streaming and frame stalls
 
 Use versionCode 52 and versionName/tag 1.7. Exercise a clean install and update from 1.6.2 (51), including the 4 GB preference. Run dm/android/tests/run_upload_stripes.sh on the host and ARM64. Compare the multi-level copy against the serial output, change or corrupt individual cache segments, and check reserve expiration and pool generation changes.

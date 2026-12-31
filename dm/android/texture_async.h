@@ -60,7 +60,7 @@ typedef struct {
     int fd;
     _Atomic int cancelled;
     unsigned rank, boosted, streaming, packaged, disk_hit, compact;
-    unsigned disk_step;
+    unsigned disk_step, file_segment, skip_store;
     _Atomic unsigned disk_mask;
     uint8_t *data;
 } up_async_slot;
@@ -79,6 +79,7 @@ typedef struct {
     unsigned stream_on, stream_demand, stream_queued, stream_reused;
     unsigned stream_kib, stream_fallback, stream_deferred;
     unsigned stream_headroom, stream_budget, stream_busy, stream_backoff;
+    unsigned first_layers, file_segments, read_only_offers;
     unsigned demand_lane, wide_slot, extra_kib, fault_queued, fault_matched;
     unsigned read_jobs, read_done, read_errors, read_cancel, read_kib, reserved_prefix;
     unsigned read_matched, read_before_kib;
@@ -104,6 +105,8 @@ typedef struct {
     // Fixed, session-local demand hints only. Registration can look these
     // up before it has a file piece, without grabbing the worker lock.
     _Atomic uint64_t stream_keys[UA_STREAM_KEYS];
+    _Atomic uint64_t verified_files[UA_STREAM_KEYS];
+    uint64_t next_first_layer; // under mu
     _Atomic uint64_t fault_keys[64];
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
     uint64_t stream_quiet_until, stream_mib; // protected by mu
@@ -194,7 +197,10 @@ static inline size_t ua_file_span(const up_async *a, const nvn_texdesc *d, size_
                                   uint64_t layer, int packaged) {
     if (packaged && !a->saver && bytes>(16u<<20) && ua_stream_seen(a,d,bytes,layer))
         return scene_layer_fit(bytes,layer,d->depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT);
-    return ua_span(a,d,bytes,layer);
+    size_t n=ua_span(a,d,bytes,layer);
+    if (!n && !a->saver && a->stats.stream_on && d->target==4)
+        return scene_first_layer(bytes,layer,d->depth);
+    return n;
 }
 static inline uint64_t ua_key(const nvn_texdesc *d, size_t bytes, uint64_t layer_size) {
     return up_history_key(d->width,d->height,d->depth,d->format,d->target,d->levels,bytes,layer_size);
@@ -776,6 +782,20 @@ static inline int ua_decode_piece(up_async *a,up_async_slot *s,const nvn_row_lay
     }
     return 1;
 }
+// File-only images may be written by the GPU. The fingerprint is a
+// session-local admission hint, never evidence of current content. Only
+// the reader's original file bytes can enter the disk cache. Replay still
+// checks every byte of every claimed layer against the live source.
+static inline uint64_t ua_file_id(const up_async_slot *s) {
+    if (s->fd<0 || s->packaged || s->bytes<=UA_MAX || !s->layers) return 0;
+    uint64_t id=ua_stream_key(&s->d,s->bytes,s->span/s->layers);
+    id=up_history_mix(up_history_mix(id,(unsigned)s->fd),s->offset);
+    return id ? id : 1;
+}
+static inline int ua_file_verified(const up_async *a,const up_async_slot *s) {
+    uint64_t id=ua_file_id(s);
+    return id && atomic_load(&a->verified_files[id%UA_STREAM_KEYS])==id;
+}
 static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
     nvn_tex_layout(&s->d, &lay);
@@ -808,7 +828,7 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     }
     s->total=total;
     if (s->cancelled || a->pressure) return -1;
-    int disk=s->packaged && s->fd>=0 && tdc_enabled();
+    int disk=(s->packaged || s->file_segment) && s->fd>=0 && tdc_enabled();
     s->disk_step=disk && s->bytes>UA_MAX ? tdc_segment_layers(lay.layer_size) : 0;
     s->disk_mask=0;
     unsigned step=s->disk_step ? s->disk_step : s->layers;
@@ -844,7 +864,7 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         if (ok!=1) return ok;
         if (key && !s->cancelled && !a->pressure) {
             atomic_store(&s->ready_layers,first+count);
-            tdc_put(key,raw,span,decoded,bytes);
+            if (!s->skip_store) tdc_put(key,raw,span,decoded,bytes);
         }
     }
     return 1;
@@ -1166,6 +1186,9 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     unsigned score=up_history_score(&a->history,key);
     int wide=span<bytes;
     int stream=wide && ua_stream_seen(a,d,bytes,layer_size);
+    int first_layer=wide && !stream && !ua_span(a,d,bytes,layer_size);
+    if (first_layer && (owned_source || frame<a->next_first_layer ||
+        !scene_first_room(a->stream_mib,layer_size,a->high_end,a->saver))) goto full;
     // ua_file_span is the lookup ceiling; only under mu do we know the
     // exact amount that past transfers and current headroom justify.
     uint64_t yield_key=stream ? ua_stream_key(d,bytes,layer_size) : key;
@@ -1264,7 +1287,7 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
              span<=ua_slot_limit(a,UA_BASE-2)))) { reserved=1; continue; }
         if (state==UA_FREE || ua_expired(s,frame)) {
             if (fit>best_span) { best=i; best_span=fit; }
-        } else if (s->rank<rank || (s->rank==rank && frame-s->frame>=16)) {
+        } else if (!first_layer && (s->rank<rank || (s->rank==rank && frame-s->frame>=16))) {
             // Bursts of unrelated registrations used to evict reads that
             // just finished. Give replay a chance before replacing them.
             if (state==UA_DONE && !useful && !wide &&
@@ -1361,6 +1384,7 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (ua_page_candidate(a,d,bytes)) ua_tiny_drop(a,serial,0,0);
     if (!wide || stream || a->stats.stream_on) up_yield_probe(&a->yield_table,yield_key,frame);
     s->streaming=stream;
+    if (first_layer) { a->next_first_layer=frame+8; ++a->stats.first_layers; }
     s->compact=best==compact;
     if (s->compact) ++a->stats.compact_queued;
     if (stream) {
@@ -1373,6 +1397,9 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
     s->boosted=boosted;
     s->packaged=packaged && !owned_source && fd>=0;
+    s->skip_store=s->packaged && a->stats.stream_on && a->stats.loading &&
+        !wide && !boosted && !useful && score<2 && span<=(512u<<10);
+    if (s->skip_store) ++a->stats.read_only_offers;
     if (s->packaged && !wide && !boosted && score<4 && balance<0 &&
         span<=(1u<<20) && a->stats.stream_on) {
         // Keep preparing the requested bytes. Skip the extra disk pass for
@@ -1385,7 +1412,11 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (boosted) ++a->stats.boosted;
     if (a->stats.loading) ++a->stats.burst_queued;
     s->span=span; s->layers=(unsigned)(span/layer_size);
-    s->offset=offset; s->fd=fd; s->cancelled=0; s->state=UA_PENDING;
+    s->offset=offset; s->fd=fd; s->cancelled=0;
+    s->file_segment=a->stats.stream_on && a->high_end && !a->saver && !owned_source &&
+        !packaged && wide && ua_file_verified(a,s);
+    if (s->file_segment) ++a->stats.file_segments;
+    s->state=UA_PENDING;
     if (span>UA_MAX) ++a->stats.wide_slot;
     if (lane) {
         a->demand_spent+=span;
@@ -1552,6 +1583,8 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                 }
             }
             taken=layers;
+            uint64_t id=ua_file_id(s);
+            if (id) atomic_store(&a->verified_files[id%UA_STREAM_KEYS],id);
             if (s->disk_hit) tdc_reused(copied);
             if (s->disk_step) tdc_segments_reused(atomic_load(&s->disk_mask),s->disk_step,
                                                   layers,s->total/s->layers);
@@ -1574,6 +1607,8 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             // serial + geometry + current byte-for-byte validation.
             if (ua_expired(s,frame)) atomic_fetch_add(&a->stale_hits,1);
         } else {
+            uint64_t id=ua_file_id(s);
+            if (id) (void)atomic_compare_exchange_strong(&a->verified_files[id%UA_STREAM_KEYS],&id,0);
             if (s->streaming) s->credit=2; // producer debits a dirty miss after release
             atomic_fetch_add(&a->changed,1);
         }

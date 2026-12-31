@@ -31,6 +31,25 @@ static void check_word_history(void) {
 }
 
 static void check_multi_history(void) {
+    {
+        nq_replay_frame p={0};
+        unsigned streak=0;
+        for (int i=0; i<64; ++i) streak=nq_event_sample(streak,0,7);
+        assert(!streak);
+        for (int i=0; i<NQ_NOTIFY_CONFIRM; ++i) {
+            assert(nq_event_poll_ns(&p,1,1,streak,0)==500000);
+            streak=nq_event_sample(streak,1,0);
+        }
+        assert(nq_event_sample(streak,1,0)==NQ_NOTIFY_CONFIRM);
+        assert(nq_event_poll_ns(&p,1,0,streak,0)==500000);
+        assert(nq_event_poll_ns(&p,0,1,streak,0)==250000);
+        assert(nq_event_poll_ns(&p,1,1,streak,0)==1000000);
+        assert(nq_event_poll_ns(&p,1,1,streak,500000)==1000000);
+        assert(nq_event_poll_ns(&p,1,1,streak,750000)==1000000);
+        assert(p.multi_notified==1);
+        streak=nq_event_sample(streak,0,0);
+        assert(!streak && nq_event_poll_ns(&p,1,1,streak,0)==500000);
+    }
     nq_replay_frame f = {0};
     nq_multi_history a = {0}, b = {0};
     for (unsigned i = 0; i < NQ_MULTI_CONFIRM; ++i) {

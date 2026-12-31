@@ -100,6 +100,17 @@ static inline size_t scene_stream_lead(size_t bytes, uint64_t layer, unsigned de
     return scene_stream_span(bytes,layer,depth,slot,cap);
 }
 
+// A file-backed array outside the old cold families can try ONE layer.
+// Its first encounter gets neither the extra demand lane nor a bigger slot.
+static inline size_t scene_first_layer(size_t bytes, uint64_t layer, unsigned depth) {
+    if (depth<8 || layer>(6u<<20)) return 0;
+    return scene_layer_fit(bytes,layer,depth,(size_t)layer,(size_t)layer);
+}
+static inline int scene_first_room(uint64_t mib, size_t layer, int high_end, unsigned saver) {
+    return high_end && !saver && layer && layer<=(6u<<20) &&
+           mib>=(layer>(2u<<20) ? 2560u : 2048u);
+}
+
 // Called only after an upload of this exact layout. A 4-6 MiB layer may
 // exceed every speculative tier at typical scene-entry headroom. Grant one
 // whole layer first. Only a validated transfer can earn the larger slot.
@@ -110,7 +121,8 @@ static inline size_t scene_demand_lead(size_t bytes, uint64_t layer, unsigned de
     if (!high_end || saver || mib<2048 || bytes<=(16u<<20) || layer>(6u<<20)) return lead;
     if (packaged && mib>=2560 && balance>=2 && (cost>=4 || balance>=4))
         return scene_layer_fit(bytes,layer,depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT);
-    if (!lead && depth>=8 && depth<=32 && bytes<=(48u<<20))
+    if (!lead && depth>=8 && ((depth<=32 && bytes<=(48u<<20)) ||
+        (mib>=2560 && bytes<=(128u<<20))))
         return scene_layer_fit(bytes,layer,depth,slot,(size_t)layer);
     return lead;
 }

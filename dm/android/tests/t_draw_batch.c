@@ -46,10 +46,10 @@ static void test_load_clear(void) {
         s.mask = mask;
         assert(load_clear_eligible(s) == (mask == 15));
     }
-    for (int slot = -1; slot < 8; ++slot) {
+    for (int slot = -1; slot <= 8; ++slot) {
         load_clear_scope s = full;
         s.slot = slot;
-        assert(load_clear_eligible(s) == (slot == 0));
+        assert(load_clear_eligible(s) == (slot >= 0 && slot < 8));
     }
     load_clear_scope s = full;
     s.active = 1; assert(!load_clear_eligible(s));

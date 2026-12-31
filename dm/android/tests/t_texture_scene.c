@@ -78,6 +78,11 @@ int main(void) {
     assert(!scene_read_budget(4096,1,1) && !scene_read_budget(4096,1,2));
     assert(!scene_read_budget(5000,0,0) && !scene_read_budget(2303,1,0));
     assert(scene_read_budget(2304,1,0)==(8u<<20));
+    assert(scene_first_layer(40u<<20,5u<<20,8)==(5u<<20));
+    assert(!scene_first_layer(40u<<20,5u<<20,7) && !scene_first_layer(56u<<20,7u<<20,8));
+    assert(scene_first_room(2560,5u<<20,1,0) && !scene_first_room(2559,5u<<20,1,0));
+    assert(!scene_first_room(4096,1u<<20,1,1) && !scene_first_room(4096,1u<<20,0,0));
+    assert(scene_demand_lead(80u<<20,5u<<20,16,8u<<20,2560,0,0,0,1,0)==(5u<<20));
     assert(scene_read_budget(2816,1,0)==(16u<<20));
     assert(scene_read_budget(4096,1,0)==(32u<<20));
     assert(scene_read_range(8*surface,surface,8*surface,8u<<20,0)==(4u<<20));

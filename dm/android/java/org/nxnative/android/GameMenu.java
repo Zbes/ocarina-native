@@ -390,6 +390,10 @@ final class GameMenu {
 
     // The 3D resolution's sizes: {rows, the drop-down's labels, the value box's (the pixels), the notes (the share and Original)}, the host's range kept; null: none
     String[][] sizes(int now) {
+        if (Gamepad.nativeOpMode() == 1) {
+            String[][] dock = Launcher.dockSizes();
+            return new String[][]{dock[0],dock[1],dock[1],new String[]{null,null,null}};
+        }
         String env = Gamepad.nativeEnv("DM_RENDER_SIZES"), oh = Gamepad.nativeEnv("DM_OUTPUT_HEIGHT"); if (env == null) return null;
         int out = 1080; try { if (oh != null) out = Integer.parseInt(oh.trim()); } catch (NumberFormatException e) {}
         String[][] sz = Launcher.withDynamic(Launcher.renderSizes(env, out, 2), Gamepad.nativeEnv("DM_RENDER_LEVELS")); if (sz == null) return null;
