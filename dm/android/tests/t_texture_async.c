@@ -776,16 +776,35 @@ static void check_compact(int fd) {
     pthread_mutex_destroy(&a.mu);
 }
 static void check_wave(int fd,unsigned count,unsigned group) {
-    for (unsigned pass=0;pass<3;++pass) {
+    for (unsigned pass=0;pass<5;++pass) {
         up_async a=UP_ASYNC_INIT;
         a.ready=1;
         a.stats.stream_on=1;
         size_t bytes=layout.size, layer=layout.layer_size;
         assert(set_headroom(&a,1,2200));
-        up_async_demand(&a,&desc,bytes,layer,1);
-        assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),110000000,1));
-        size_t want=ua_file_span(&a,&desc,bytes,layer,1);
-        assert(up_async_offer_package(&a,&desc,bytes,layer,900,2,fd,prefix,1,want,1));
+        if (pass<3) {
+            up_async_demand(&a,&desc,bytes,layer,1);
+            assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),110000000,1));
+            size_t want=ua_file_span(&a,&desc,bytes,layer,1);
+            assert(up_async_offer_package(&a,&desc,bytes,layer,900,2,fd,prefix,1,want,1));
+        } else {
+            // A first-use file-only registration has no demand history.
+            // An exact second group fits, a piece one byte shorter must
+            // keep the first group without crossing the mapping.
+            size_t want=ua_file_span(&a,&desc,bytes,layer,0);
+            assert(want==count*layer);
+            size_t extent=2*want-(pass==4);
+            assert(ua_offer_checked(&a,&desc,bytes,layer,900,2,fd,prefix,1,
+                                    want,NULL,0,extent));
+            assert(a.spent==want && !a.wave_spent);
+            if (pass==4) {
+                assert(!a.stats.wave_armed && a.stats.wave_short==1);
+                pthread_cond_destroy(&a.cv);
+                pthread_mutex_destroy(&a.mu);
+                continue;
+            }
+            assert(a.stats.wave_cold==1 && !a.slots[UA_BASE-1].file_segment);
+        }
         up_async_slot *s=&a.slots[UA_BASE-1];
         assert(s->wave==1 && s->layers==count && a.stats.wave_armed==1);
         s->state=UA_WORKING;
@@ -808,7 +827,7 @@ static void check_wave(int fd,unsigned count,unsigned group) {
         memset(buffer,FILL,total+2*GUARD);
         if (pass==1) source[2*count*layer-1]^=1;
         unsigned got=up_async_take_prefix(&a,&desc,bytes,900,4,source,buffer+GUARD,dst,group);
-        if (!pass) {
+        if (!pass || pass==3) {
             assert(got==2*count && a.wave_used==1);
             assert(a.wave_kib==((dst/group*count)>>10));
             check_group(group,2*count);
@@ -826,7 +845,7 @@ static void check_wave(int fd,unsigned count,unsigned group) {
         pthread_cond_destroy(&a.cv);
         pthread_mutex_destroy(&a.mu);
     }
-    puts("PASS: paced array extension, dirty second group, early prefix and slot ownership");
+    puts("PASS: paced array extension, cold file coverage, short mapping, dirty second group and early prefix");
 }
 static void check_scene_pair(int fd,unsigned count,unsigned group) {
     up_async a=UP_ASYNC_INIT;
@@ -1039,6 +1058,39 @@ static void check_fault_pages(int fd) {
     puts("PASS: observed fault pages, separate 64 KiB probes, mapping bounds and pressure");
 }
 static void check_registered_pages(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    assert(set_headroom(&a,1,2200));
+    nvn_texdesc small=desc;
+    small.width=small.height=128;
+    small.levels=1;
+    uint64_t lo=prefix, hi=lo+layout.size;
+    size_t n=16u<<10;
+    // This is a live mapped 2D chain larger than the registration
+    // budget's ordinary shape. Only its first read should be charged.
+    assert(layout.size>(256u<<10));
+    a.upload.live=1;
+    assert(!ua_offer_pages(&a,&desc,291,1,fd,lo,hi-1,lo,layout.size,1));
+    assert(ua_offer_pages(&a,&desc,291,1,fd,lo,hi,lo,layout.size,1));
+    for (unsigned i=0;i<3;++i)
+        assert(ua_offer_pages(&a,&small,292+i,1,fd,lo,hi,lo+(4+i)*n,n,1));
+    assert(a.stats.reg_heads==1 && a.stats.reg_deferred==4);
+    assert(a.reg_spent==UA_READ_CHUNK+3*n && a.tiny_spent==a.reg_spent);
+    pthread_mutex_lock(&a.mu);
+    assert(!ua_read_pages(&a,1));
+    a.upload.live=0;
+    assert(ua_read_pages(&a,1) && a.stats.tiny_kib==64);
+    assert(ua_read_pages(&a,1) && !ua_read_pages(&a,1));
+    assert(a.stats.tiny_reads==2 && a.stats.reg_joined==2);
+    assert(ua_tiny_drop(&a,0,1,1) && a.stats.reg_matched==4);
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: bounded heads and contiguous registered reads after active upload");
+}
+
+static void check_priority_pages(int fd) {
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
     a.stats.stream_on=1;
@@ -1377,6 +1429,7 @@ int main(void) {
     check_pages(fd);
     check_fault_pages(fd);
     check_registered_pages(fd);
+    check_priority_pages(fd);
     check_tiny(fd);
     check_early_advice();
     check_active_advice();

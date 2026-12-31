@@ -25,6 +25,10 @@ int main(void) {
     assert(!scene_tick(&w,107,2200,200,64,0,1));
     assert(w.starts==3 && w.frames==48);
     size_t layer=657920;
+    assert(scene_wave_extent(12*layer-1,90*layer,layer)==11*layer);
+    assert(scene_wave_extent(UINT64_MAX,90*layer,layer)==90*layer);
+    assert(!scene_wave_extent(12*layer,90*layer+1,layer));
+    assert(!scene_wave_extent(12*layer,90*layer,0));
     assert(scene_wave_fit(90*layer,6*layer,12*layer,8u<<20,90,6));
     assert(!scene_wave_fit(90*layer,6*layer,12*layer-1,8u<<20,90,6));
     assert(!scene_wave_fit(90*layer,6*layer,12*layer,4u<<20,90,6));

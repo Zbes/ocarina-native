@@ -89,16 +89,56 @@ static inline size_t mip_base_bytes(unsigned w, unsigned h, unsigned levels,
     return n >= (64u << 10) && n <= (4u << 20) ? n : 0;
 }
 
-// An advisory file lookup may miss a guest-owned, tracked upload, or
-// contend with registration. Only split smaller images for mapped files.
-static inline int mip_source_ok(size_t bytes, int tracked, int file_backed) {
-    return tracked && bytes && (file_backed || bytes >= (512u << 10));
+// This path is reached only after classification as CPU-sourced content.
+// The guest IMAGE flag alone is not a storage binding: block formats
+// without Vulkan storage support still reach the regular sampler.
+static inline int mip_source_ok(size_t bytes, int tracked, int storage) {
+    return tracked && bytes && !storage;
+}
+
+// A top-level promotion is optional. Charge the work already performed
+// by *all* texture uploads, including mandatory and non-streamed ones.
+// A burst can spill into one more present. Exact accesses bypass this gate.
+typedef struct {
+    uint64_t frame, bytes, ns, crowded, held, grace;
+    unsigned count, spill;
+} mip_traffic;
+static inline void mip_turn(mip_traffic *q, uint64_t frame) {
+    if (q->frame == frame) return;
+    q->spill = frame == q->frame + 1 &&
+        (q->bytes >= (16u << 20) || q->ns >= 8000000 || q->count >= 96);
+    q->frame = frame;
+    q->bytes = q->ns = 0;
+    q->count = 0;
+}
+static inline int mip_crowded(const mip_traffic *q) {
+    return q->bytes >= (4u << 20) || q->ns >= 3000000 || q->count >= 32;
+}
+static inline void mip_charge(mip_traffic *q, uint64_t frame, uint64_t bytes, uint64_t ns) {
+    mip_turn(q, frame);
+    int was = mip_crowded(q);
+    q->bytes += bytes;
+    q->ns += ns;
+    ++q->count;
+    if (!was && mip_crowded(q)) ++q->crowded;
+}
+static inline int mip_hold(mip_traffic *q, uint64_t frame, uint64_t born) {
+    mip_turn(q, frame);
+    if (frame < born) return 1;
+    if (!q->spill && !mip_crowded(q)) return 0;
+    // Do not leave actively used surfaces blurry during sustained pressure.
+    // The original byte budget and serial reservation still apply.
+    if (frame - born >= 3) { ++q->grace; return 0; }
+    ++q->held;
+    return 1;
 }
 
 typedef struct {
     uint64_t frame, previews, deferred, restored, forced, delays, ready;
     uint64_t pool_shaders, pool_reads, pool_filtered, pool_exact, pool_subset, pool_cold, pool_ready;
     uint64_t pool_views, pool_published, pool_promoted, pool_storage, pool_array;
+    uint64_t pool_target, pool_depth, pool_type, pool_base, pool_levels, pool_layer;
+    uint64_t pool_format, pool_stencil, pool_reused, pool_deferred, pool_resident;
     uint64_t layer_slices, layers_copied, slice_bytes;
     uint64_t ps, unsafe, mixed, slots, sampler, view, eligible;
     uint64_t cold, shape, pressure, size, untracked, unmapped, busy, failed;
@@ -115,22 +155,76 @@ static inline uint32_t mip_pool_bits(uint32_t marks) {
     return (marks & 511u) | ((marks & 512u) ? 2u : 0u) | ((marks & 1024u) ? 32u : 0u);
 }
 typedef struct { uint64_t serial; uint32_t pending; } mip_pool_id;
-// Pool IDs are recycled. Old marks remain useful for choosing a view
-// type, but they must never authorize a preview for a different image.
+// The previous registration's bits are not observations of the new
+// image. Zero means registration only, with no known shader use yet.
 static inline uint32_t mip_pool_merge(mip_pool_id *id, uint64_t serial, uint32_t prior) {
     uint32_t marks = id->pending;
     id->pending = 0;
-    if (id->serial == serial) return prior | marks;
-    if (!marks) return mip_pool_bits(prior);
+    if (serial && id->serial == serial) return prior | marks;
     id->serial = serial;
-    return marks;
+    // On removal keep only a type hint for the next registration.
+    return serial ? marks : mip_pool_bits(prior | marks);
+}
+// A previously read ID can wait for the new image's first shader mark
+// once. If the game registers that image again first, populate the
+// descriptor eagerly rather than leaving a repeated binding empty.
+static inline int mip_pool_repeat(const mip_pool_id *id, uint64_t serial, uint32_t prior) {
+    return serial && id->serial == serial && !id->pending && !prior;
+}
+enum mip_pool_gate {
+    MP_ACCEPT, MP_EXACT, MP_TARGET, MP_DEPTH, MP_TYPE, MP_BASE, MP_LEVELS,
+    MP_LAYER, MP_FORMAT, MP_STENCIL
+};
+// Tail uploads cover every layer. Views retain the requested layer range
+// and lose only the absent base level. With a zero base, view_get_ clamps
+// oversized counts (including the remaining-level sentinel) to the image.
+static inline unsigned mip_tail_count(unsigned levels, unsigned count) {
+    if (!count || count > levels) count = levels;
+    return count > 1 ? count - 1 : 0;
+}
+static inline enum mip_pool_gate mip_pool_check(uint32_t marks, unsigned target,
+        unsigned depth, unsigned levels, unsigned view_target, unsigned base,
+        unsigned count, unsigned first_layer, unsigned layers, int format_ok, int stencil) {
+    if (marks != 512u && marks != 1024u) return MP_EXACT;
+    if ((target != 1 && target != 4) || (view_target != 1 && view_target != 4)) return MP_TARGET;
+    if (!depth || depth > 128 || (target == 1 && depth != 1)) return MP_DEPTH;
+    if (base) return MP_BASE;
+    if (!mip_tail_count(levels, count)) return MP_LEVELS;
+    if (first_layer >= depth) return MP_LAYER;
+    unsigned remaining = depth - first_layer;
+    int all = !layers || layers == UINT32_MAX || (!first_layer && layers > depth);
+    if (!all && layers > remaining) return MP_LAYER;
+    // A 2D shader uses exactly one slice at first_layer. An array
+    // shader may also read a one-layer image. Do not reinterpret an
+    // explicit multi-layer selection as a single slice or vice versa.
+    if ((marks == 512u && !all && layers != 1) ||
+        (marks == 1024u && view_target == 1 && (all ? remaining : layers) > 1)) return MP_TYPE;
+    if (stencil) return MP_STENCIL;
+    if (!format_ok) return MP_FORMAT;
+    return MP_ACCEPT;
 }
 static inline int mip_pool_allowed(uint32_t marks, unsigned target, unsigned depth,
                                    unsigned levels, unsigned base, unsigned count,
                                    unsigned first_layer, unsigned layers) {
-    if (base || first_layer || (count && count != levels) || (layers && layers != depth)) return 0;
-    return (marks == 512u && target == 1 && depth == 1) ||
-           (marks == 1024u && target == 4 && depth >= 2 && depth <= 128);
+    return mip_pool_check(marks, target, depth, levels, target, base, count,
+                          first_layer, layers, 1, 0) == MP_ACCEPT;
+}
+static inline int mip_pool_count(mip_ledger *m, enum mip_pool_gate gate) {
+    ++m->pool_reads;
+    switch (gate) {
+        case MP_ACCEPT: ++m->pool_filtered; return 1;
+        case MP_EXACT: ++m->pool_exact; return 0;
+        case MP_TARGET: ++m->pool_target; break;
+        case MP_DEPTH: ++m->pool_depth; break;
+        case MP_TYPE: ++m->pool_type; break;
+        case MP_BASE: ++m->pool_base; break;
+        case MP_LEVELS: ++m->pool_levels; break;
+        case MP_LAYER: ++m->pool_layer; break;
+        case MP_FORMAT: ++m->pool_format; break;
+        case MP_STENCIL: ++m->pool_stencil; break;
+    }
+    ++m->pool_subset;
+    return 0;
 }
 
 // A slice contains whole top-level layers only. The sampled view stays

@@ -70,6 +70,13 @@ static inline int scene_wave_fit(size_t bytes, size_t span, size_t mapped, size_
     return bytes>=(24u<<20) && depth>=8 && layers && layers<=depth/4 &&
            span>=(1u<<20) && span<=(6u<<20) && span<=slot/2 && span<=mapped/2;
 }
+// A file lookup is allowed to cover more than the first decode ticket.
+// Count only complete layers within the same piece and the same image.
+static inline size_t scene_wave_extent(uint64_t remaining, size_t bytes, uint64_t layer) {
+    if (!layer || layer>bytes || bytes%layer) return 0;
+    uint64_t end=remaining<bytes ? remaining : bytes;
+    return (size_t)(end/layer*layer);
+}
 // The existing window still charges the first group. A bounded second
 // read is useful only for recently offered shapes with a real head start.
 static inline size_t scene_wave_budget(uint64_t available, int high, int saver) {

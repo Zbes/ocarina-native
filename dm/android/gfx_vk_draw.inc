@@ -67,6 +67,9 @@ static int js_int(const jv *o, const char *k, int def) { const jv *v = js_get(o,
 // On the second Odin 3, that content in one file and in two: 464 and 482 MB, the game's PSS about 30 MB more in the field and 47 in Kokiri Forest with two, the start-up list 19 to 22 s either way
 // DM_VK_PC_SHARDS=<1-8> (default 2; 1: one cache as before, in a file of its own name); a count is a generation of its own (pc_stamp)
 enum { PC_SHARDS_MAX = 8, PC_SHARDS = 2 };
+#include "pw_seed.h"
+_Static_assert(PC_SHARDS_MAX == (int)PW_SEED_MAX, "update the seed marker");
+static uint64_t g_pc_verified[PC_SHARDS_MAX];
 static VkPipelineCache g_pcs[PC_SHARDS_MAX]; static int g_pc_n = 1; static _Atomic int g_pc_tried;
 static size_t g_pcs_saved[PC_SHARDS_MAX];   // each shard's bytes as loaded or last written
 static size_t g_pc_saved;   // the bytes the files gave at the load; 0 when a shard started empty (a new generation, a file past the size, one the driver refused): the seeds' markers go
@@ -172,6 +175,9 @@ static VkPipelineCache pcache_load(void) {
         if (f) { fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET); data = n > 0 ? malloc((size_t)n) : NULL; if (!data || fread(data, 1, (size_t)n, f) != (size_t)n) n = 0; fclose(f); }
         VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = (size_t)n, .pInitialData = n ? data : NULL};
         if (vkCreatePipelineCache(g_vk.dev, &ci, NULL, &g_pcs[i]) != VK_SUCCESS) { ci.initialDataSize = 0; ci.pInitialData = NULL; vkCreatePipelineCache(g_vk.dev, &ci, NULL, &g_pcs[i]); n = 0; }   // a cache of another driver is refused: started empty
+        // Some drivers silently accept an incompatible blob as an empty cache.
+        g_pc_verified[i] = pw_driver_header(data, (size_t)n, g_vk.props.vendorID,
+            g_vk.props.deviceID, g_vk.props.pipelineCacheUUID) ? (uint64_t)n : 0;
         free(data); g_pcs_saved[i] = (size_t)n; total += (size_t)n; if (!n) fresh = 1;
         if (ml < sizeof mb) ml += (size_t)snprintf(mb + ml, sizeof mb - ml, "%s%.0f", i ? " + " : "", n / 1048576.0);
     }
@@ -2011,12 +2017,12 @@ static VkImageView view_get_(const vtex *v, VkImageViewType type, uint32_t level
     if (level >= v->levels) level = v->levels - 1;
     if (g_view_slice && v->type == VK_IMAGE_TYPE_3D) {   // a render target's slice of a 3D image (layer = the depth slice): a 2D view of it, which the image is 2D_ARRAY_COMPATIBLE for (gfx_vk.c vt_new);
         uint32_t dz = v->d >> level ? v->d >> level : 1; if (layer >= dz) layer = 0;   // nlayers > 1 (a layered pass, rp_prepare): those slices as a 2D array
-        if (!nlayers || layer + nlayers > dz) nlayers = dz - layer;
+        if (!nlayers || nlayers > dz - layer) nlayers = dz - layer;
         type = nlayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D; nlevels = 1; goto make;
     }
-    if (!nlevels || level + nlevels > v->levels) nlevels = v->levels - level;
+    if (!nlevels || nlevels > v->levels - level) nlevels = v->levels - level;
     if (layer >= v->layers) layer = 0;
-    if (!nlayers || layer + nlayers > v->layers) nlayers = v->layers - layer;
+    if (!nlayers || nlayers > v->layers - layer) nlayers = v->layers - layer;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE && (nlayers < 6 || !(v->layers % 6 == 0))) type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE) nlayers = 6;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) nlayers -= nlayers % 6;
@@ -3298,25 +3304,94 @@ static size_t ck_load(char **keys);
 // 25.8 s on average over 45 starts instead of 14.7, four workers beside the title and the first load). Entries leaving the seed's part for this device's list are made as its own, so the cache still has them all
 static uint32_t g_seed_id[2] = {2166136261u, 2166136261u};   // FNV-1a of the graphics seed's records and the compute seed's keys as read (pw_read, ck_read)
 static void seed_id_add(int cs, const void *b, size_t n) { for (size_t i = 0; i < n; i++) { g_seed_id[cs] ^= ((const uint8_t *)b)[i]; g_seed_id[cs] *= 16777619u; } }
-static int seed_marker(const char *ext, uint32_t id, int write) {
+static pw_marker g_pw_device;
+static enum pw_reuse g_pw_reuse[2];
+static int g_pw_portable;
+static uint64_t pw_asset(uint64_t h, const char *path) {
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        g_pw_portable = 0;
+        return pw_fold(h, NULL);
+    }
+    char value[112];
+    snprintf(value, sizeof value, "%llu:%llu:%lld:%ld", (unsigned long long)st.st_ino,
+        (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+    return pw_fold(h, value);
+}
+static void pw_device(void) {
+    // Profile and Vulkan switches affecting shader rewriting or pipeline state.
+    // Do not include performance diagnostics or the app version.
+    static const char *const keys[] = {
+        "DM_VK_MIP_STREAM","DM_VK_SAFE","DM_VK_DRIVER","DM_VK_SPV_OVER","DM_VK_SPV_QCOM",
+        "DM_VK_MODULE_ID","DM_VK_MOD_LOAD","DM_VK_NPU","DM_VK_UPSCALER","DM_OPMODE",
+        "DM_VK_POOL","DM_VK_POOL_PAIR","DM_VK_BIND_COMPACT","DM_VK_BLEND_ZERO","DM_VK_CB_EXT2",
+        "DM_VK_DBIAS_ANY","DM_VK_GATHER_CENTRE","DM_VK_GMC_RETRY","DM_VK_HARR","DM_VK_MESH",
+        "DM_VK_RAW_GMEM","DM_VK_RAW_GMEM_ANYGPU","DM_VK_RAW_GMEM_CODE","DM_VK_RAW_GMEM_AHB",
+        "DM_VK_RAW_GMEM_MAX","DM_VK_RAW_GMEM_SPLIT","DM_VK_RAW_GMEM_SYNC","DM_VK_RES_EXT",
+        "DM_VK_SHARED_MAX","DM_VK_LOCAL_MAX","DM_VK_STENCIL_EXPORT","DM_VK_TF_FRAG",
+        "DM_VK_VIN_DYN","DM_VK_VIN_ZERO","DM_VK_VS_FRAG","DM_VK_VS_LAYERS","DM_VK_E5_STORE",
+        "DM_SPV_FSUM","DM_SPV_GMCACHE","DM_SPV_GMLOOP","DM_SPV_GMPAGE","DM_SPV_INARR",
+        "DM_SPV_LAYER","DM_SPV_LBASE","DM_SPV_LIMITS","DM_SPV_NARROW","DM_SPV_NEGOFF",
+        "DM_SPV_NOPHYS","DM_SPV_PRECISE","DM_SPV_SHLDS","DM_SPV_SHLDS_KEEP","DM_SPV_SHX",
+        "DM_SPV_SINK","DM_SPV_TGSPILL","DM_SPV_VSINIT","DM_SPV_WG32","DM_SPV_WIDE",
+        "DM_SPV_WIDE_CS","DM_SPV_XOR"
+    };
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; ++k)
+        h = pw_fold(pw_fold(h, keys[k]), getenv(keys[k]));
+    g_pw_portable = !getenv("DM_VK_MOD_LOAD");
+    // Stat the installed pack and active overlays without reading packed data.
+    shmk_lock(); pthread_once(&g_spk_once, spk_init); pthread_mutex_unlock(&g_shmk);
+    char p[700];
+    snprintf(p, sizeof p, "%s.pack", g_spv_dir);
+    h = pw_asset(h, p);
+    if (g_spk.fd < 0) g_pw_portable = 0;
+    for (int i = 0; i < g_nover; i++) {
+        snprintf(p, sizeof p, "%s.over/%s", g_spv_dir, g_over[i]);
+        h = pw_asset(pw_fold(h, g_over[i]), p);
+    }
+    const char *dm_build_commit(void);
+    g_pw_device = (pw_marker){.magic=0x32535750u, .host=pgd_host(dm_build_commit()),
+        .abi=PW_SEED_ABI, .generation=pc_stamp(), .vendor=g_vk.props.vendorID,
+        .device=g_vk.props.deviceID, .driver=g_vk.props.driverVersion,
+        .pool=DM_GAME_VK_POOL_IDS, .count=(uint32_t)g_pc_n, .settings=h};
+    memcpy(g_pw_device.uuid, g_vk.props.pipelineCacheUUID, sizeof g_pw_device.uuid);
+    memcpy(g_pw_device.sizes, g_pc_verified, sizeof g_pw_device.sizes);
+}
+static int seed_marker(int cs, int write) {
     if (!g_pc_path[0]) return 0;
-    char p[640]; snprintf(p, sizeof p, "%s.%s", g_pc_path, ext);
-    if (write) { FILE *f = fopen(p, "w"); if (f) { fprintf(f, "seed %08x %08x\n", id, g_pgd_host); fclose(f); } return 1; }
+    char p[640]; snprintf(p, sizeof p, "%s.%s", g_pc_path, cs ? "csseed1" : "gseed1");
+    pw_marker now = g_pw_device;
+    now.id = g_seed_id[cs];
+    if (write) {
+        pthread_mutex_lock(&g_pc_mu);
+        for (int i = 0; i < g_pc_n; ++i) now.sizes[i] = g_pcs_saved[i];
+        pthread_mutex_unlock(&g_pc_mu);
+        for (int i = 0; i < g_pc_n; ++i) if (now.sizes[i] <= 32) return 0;
+        return pc_replace(p, &now, sizeof now);
+    }
     if (!g_pc_saved) { remove(p); return 0; }
-    FILE *f = fopen(p, "r"); unsigned i = 0, h = 0; int ok = f && fscanf(f, "seed %x %x", &i, &h) == 2 && i == id && h == g_pgd_host; if (f) fclose(f);
-    return ok;
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    pw_marker old;
+    size_t n = fread(&old, 1, sizeof old, f);
+    enum pw_reuse r = PW_COLD;
+    if (n == sizeof old && fgetc(f) == EOF && !ferror(f)) {
+        r = pw_accept(&old, &now, 1, g_pw_portable);
+    } else if (n > 0 && n < sizeof old && !ferror(f)) {
+        // Legacy fields identify the list only. Refresh beside play once.
+        rewind(f);
+        unsigned id, host;
+        int valid = 1;
+        for (int i = 0; i < g_pc_n; ++i) if (!g_pc_verified[i]) valid = 0;
+        if (valid && fscanf(f, "seed %8x %8x", &id, &host) == 2 && id == now.id) r = PW_REFRESH;
+    }
+    fclose(f);
+    g_pw_reuse[cs] = r;
+    return r == PW_SAME || r == PW_COMPATIBLE;
 }
-// The marker names this seed but another host build: an update of the app, whose seeds' pipelines the cache has from the build before (made again in a few
-// milliseconds each, as in the 23 s above), unless the new build's rewrites changed a shader. Such a list waits for the game's 30th present, beside play;
-// any other seed is compiled before the game (vk_prewarm_first)
-static int seed_marker_other(const char *ext, uint32_t id) {
-    if (!g_pc_path[0] || !g_pc_saved) return 0;
-    char p[640]; snprintf(p, sizeof p, "%s.%s", g_pc_path, ext);
-    FILE *f = fopen(p, "r"); unsigned i = 0, h = 0; int ok = f && fscanf(f, "seed %x %x", &i, &h) == 2 && i == id && h != g_pgd_host; if (f) fclose(f);
-    return ok;
-}
-static int cs_seed_done(int write) { return seed_marker("csseed1", g_seed_id[1], write); }
-static int cs_seed_done_g(int write) { return seed_marker("gseed1", g_seed_id[0], write); }   // the same for the graphics seed
+static int cs_seed_done(int write) { return seed_marker(1, write); }
+static int cs_seed_done_g(int write) { return seed_marker(0, write); }
 // Entries whose compile failed at an earlier start (<DM_PIPELINE_CACHE>.lfail1: play guard records, kind, driver version, host build and shaders, pk_guard.h): left out of the
 // list from then on, with that driver and host build; play's own builds still try them. Ocarina of Time's terrain library ships development shaders (tera_develop.sharcb:
 // e124fe4b4064ac83, 5c7a86728b475517) whose compiles ran Qualcomm's compiler out of memory for 3 to 9 s each and failed at every start the list met them; side by side in
@@ -3443,6 +3518,8 @@ int vk_prewarm_progress(int *done, int *total) {
     *total = (int)tot; *done = atomic_load(&g_pw.made) + atomic_load(&g_pw.had) + atomic_load(&g_pw.bad) + atomic_load(&g_pw.wrong) + atomic_load(&g_pw.nomesh) + atomic_load(&g_pw.lf) + atomic_load(&g_pw.cmade) + atomic_load(&g_pw.chad) + atomic_load(&g_pw.cbad);
     return left > 0 && tot > 0;
 }
+static _Atomic uint64_t g_pw_hit, g_pw_miss, g_pw_direct, g_pw_other, g_pw_fast;
+static _Atomic uint64_t g_pw_hit_ns, g_pw_build_ns;
 static void *pw_worker(void *arg) {
     int w = (int)(intptr_t)arg; t_pw_worker = 1; t_lm_bg = 1;   // (t_lm_bg: one large compile at a time, lm_heavy_begin)
     if (w) { char nm[16]; snprintf(nm, sizeof nm, "vk-prewarm%d", w); pthread_setname_np(pthread_self(), nm); setpriority(PRIO_PROCESS, (id_t)gettid(), 10); t_pw_nice = 1; }
@@ -3477,11 +3554,29 @@ static void *pw_worker(void *arg) {
         size_t ticket = atomic_fetch_add(&g_pw.next, 1);
         if (ticket >= g_pw.ccnt + g_pw.cnt) break;
         size_t j = pw_order(ticket, g_pw.ccnt, g_ck_own, g_pw.early_graphics);
+        pw_probe probe = {0};
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        t_pw_probe = &probe;
         if (j < g_pw.ccnt) pw_cs_one(g_pw.ck + j * 17, j < g_ck_own);
         else { size_t i = j - g_pw.ccnt; pw_one(w, g_pw.all + i * PK_REC, i < g_pk_keep); }
+        t_pw_probe = NULL;
+        uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        unsigned direct = probe.direct + probe.other;
+        if (probe.hit) atomic_fetch_add(&g_pw_hit, probe.hit);
+        if (probe.miss) atomic_fetch_add(&g_pw_miss, probe.miss);
+        if (probe.direct) atomic_fetch_add(&g_pw_direct, probe.direct);
+        if (probe.other) atomic_fetch_add(&g_pw_other, probe.other);
+        if (probe.miss || direct) atomic_fetch_add(&g_pw_build_ns, end - start);
+        else if (probe.hit) atomic_fetch_add(&g_pw_hit_ns, end - start);
+        int cs = j < g_pw.ccnt;
+        int cached = g_pw_reuse[cs] == PW_REFRESH &&
+            (cs ? j >= g_ck_own : j - g_pw.ccnt >= g_pk_own);
+        int pressure = end < atomic_load(&g_pw_yield_until) || atomic_load(&g_shmk_want) > 0;
         int dn, tot; if (vk_prewarm_progress(&dn, &tot) && !(dn % 250))
             LOG("[vk] start-up list: %d of %d pipelines made or found (%.0f s)", dn, tot, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - g_pw.t0) / 1e9);
-        usleep(1000);
+        if (pw_fast_hit(cached, pressure, end - start, probe.hit, probe.miss, direct))
+            atomic_fetch_add(&g_pw_fast, 1);
+        else usleep(1000);
     }
     if (atomic_fetch_sub(&g_pw.left, 1) != 1) return NULL;   // the last worker out reports
     atomic_store(&g_pw_watch, 0);
@@ -3493,11 +3588,21 @@ static void *pw_worker(void *arg) {
     // acknowledges a seed only after this snapshot succeeded.
     int seed_cs = g_pw.ccnt > g_ck_own, seed_g = g_pw.cnt > g_pk_own;
     int built = atomic_load(&g_pw.made) || atomic_load(&g_pw.cmade) || atomic_load(&g_pw.kern);
+    uint64_t save_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     int checkpoint = (seed_cs || seed_g || built) ? pcache_save_min(0) : -1;
+    int marked_cs = 0, marked_g = 0;
     if (checkpoint > 0) {
-        if (seed_cs) cs_seed_done(1);
-        if (seed_g) cs_seed_done_g(1);
+        if (seed_cs && !atomic_load(&g_pw.cbad)) marked_cs = cs_seed_done(1);
+        if (seed_g && !atomic_load(&g_pw.bad)) marked_g = cs_seed_done_g(1);
     }
+    // Per-ticket sums include the worker's lock wait. They overlap across
+    // workers and are not portions to subtract from the elapsed wall time.
+    LOG("[perf] prewarm_cache identifiers=%d hits=%llu misses=%llu direct=%llu other=%llu fast=%llu hit_worker_ms=%.1f build_worker_ms=%.1f save_ms=%.1f graphics_written=%d compute_written=%d",
+        !!g_smid, (unsigned long long)atomic_load(&g_pw_hit), (unsigned long long)atomic_load(&g_pw_miss),
+        (unsigned long long)atomic_load(&g_pw_direct), (unsigned long long)atomic_load(&g_pw_other),
+        (unsigned long long)atomic_load(&g_pw_fast), atomic_load(&g_pw_hit_ns) * 1e-6,
+        atomic_load(&g_pw_build_ns) * 1e-6, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - save_start) * 1e-6,
+        marked_g, marked_cs);
     // The export filter removes the detailed Vulkan line containing a slash.
     // Checkpoint -1 means there was nothing to save, 1 includes a no-growth check.
     LOG("[perf] prewarm_complete=1 graphics_made=%d compute_made=%d graphics_failed=%d compute_failed=%d checkpoint=%d elapsed_ms=%.1f",
@@ -3601,7 +3706,7 @@ static void pw_read(FILE *f, uint8_t **all, size_t *cnt, size_t *cap, int *n, in
 static int pw_plan(void);
 static void *pw_go(int nw);
 static int g_pw_nw;             // a plan made before the game that had nothing to compile: its workers, for prewarm_start
-static int g_pw_compile;        // the plan holds a seed this cache lacks, not one an earlier host build compiled into it (seed_marker_other)
+static int g_pw_compile;        // a seed the driver cache has no evidence of holding
 static _Atomic int g_pw_started;
 static void *prewarm_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-prewarm"); setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
@@ -3698,6 +3803,7 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
     }
     pthread_mutex_lock(&g_bk); (void)pcache(); pthread_mutex_unlock(&g_bk);   // loaded first: ck_load asks whether the driver took the file (cs_seed_done)
     pcx_seed_check(cnt > own ? cnt - own : 0);   // the seeds' markers of a shard rebuilt without them go first (gfx_vk_pcx.inc)
+    pw_device();
     char *ck = NULL; size_t ccnt = ck_load(&ck);
     // Kept made: the list's first PREWARM_MAX (DM_VK_PREWARM overrides), what every session meets early (menus, the map, common effects). The whole list of a Super Mario Bros.
     // Wonder save grew past 34,000 pipelines over a few sessions; keeping them all took about a gigabyte. The rest of this device's own list, up to PREWARM_ALL
@@ -3710,7 +3816,10 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
     pcx_decide((int64_t)cnt + (int64_t)g_ck_full);   // the whole list, the seeds' compiled pipelines too (gfx_vk_pcx.inc)
     if (cnt > own && cs_seed_done_g(0)) { LOG("[vk] start-up list: the graphics seed's %zu pipelines are in the driver's cache from an earlier start: not compiled again", cnt - own); cnt = own; }
     if (!cnt && !ccnt) { free(all); free(ck); atomic_store(&g_pw_state, 2); pcx_list_done(); pcx_start(); atomic_store(&g_pw_over, 1); return 0; }   // nothing to make (after the seeds' markers too): done
-    g_pw_compile = (cnt > own && !seed_marker_other("gseed1", g_seed_id[0])) || (ccnt > g_ck_own && !seed_marker_other("csseed1", g_seed_id[1]));
+    g_pw_compile = (cnt > own && g_pw_reuse[0] == PW_COLD) || (ccnt > g_ck_own && g_pw_reuse[1] == PW_COLD);
+    LOG("[perf] prewarm_seed graphics=%d compute=%d abi=%d portable=%d blocking=%d plan_ms=%.1f",
+        g_pw_reuse[0], g_pw_reuse[1], PW_SEED_ABI, g_pw_portable, g_pw_compile,
+        (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) * 1e-6);
     long ncpu = sysconf(_SC_NPROCESSORS_CONF); int nw = ncpu >= 4 ? (int)(ncpu / 2) : 1;
     { const char *e = getenv("DM_VK_PREWARM_THREADS"); if (e && *e) nw = atoi(e); } if (nw < 1) nw = 1; if (nw > PW_MAX) nw = PW_MAX; if ((size_t)nw > cnt + ccnt) nw = (int)(cnt + ccnt);
     g_pw.all = all; g_pw.cnt = cnt; g_pw.n = n; g_pw.rep = rep; g_pw.skip = skip; g_pw.seed = (int)(cnt > own ? cnt - own : 0); g_pw.t0 = t0;
@@ -5091,6 +5200,11 @@ static const tc_ent *tc_el(const tc_stage *c, int ci, int tid) {   // stage_set'
 }
 // A stage's textures and images made current before any descriptor of the draw is written: their uploads read guest memory, so pending write-backs land
 // first (cpu_view), and that must not close the chunk after this draw has added write-backs of its own
+static int mip_sample_ok(const samp_par *sp) {
+    return sp && !sp->cmp_mode && sp->lod_min <= 0.f && sp->lod_max >= 1.f &&
+        (sp->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST ||
+         sp->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR);
+}
 static void stage_textures(vshader *s) {
     int nst = nvn_stage_of(s->stage);
     if (tex_once()) {   // the entries copied under one lock, then made current outside it (an upload may wait for the GPU); kept for stage_set (tex_once)
@@ -5107,8 +5221,10 @@ static void stage_textures(vshader *s) {
         if (nel > c->cap) { int nc = nel > 16 ? nel : 16; tc_ent *ne = realloc(c->e, (size_t)nc * sizeof *ne); if (!ne) goto each; c->e = ne; c->cap = nc; }
         uint8_t c2buf[C2_SIZE]; const uint8_t *c2p = c2_bank(nst, c2buf); int n = 0;
         int ps = s->stage == SH_PS && mip_stream_enabled();
-        int stream = ps && !s->nim && !s->upsq && !s->pool && s->mod &&
-                     (s->mod->mip_implicit || (s->set == 1 && s->mod->mip_mixed));
+        // A pool-capable shader can also contain ordinary slots. Only allow
+        // these when the *whole* module uses implicit samples.
+        int stream = ps && !s->nim && !s->upsq && s->mod &&
+                     (s->mod->mip_implicit || (!s->pool && s->set == 1 && s->mod->mip_mixed));
         if (ps) {
             g_mips.ps++;
             if (!stream) g_mips.unsafe++;
@@ -5131,17 +5247,13 @@ static void stage_textures(vshader *s) {
                     const samp_par *sp = sid > 0 && sid < g_nsreg && g_sreg_ok[sid] ? &g_sreg[sid] : NULL;
                     if (i < 16 && (!allow || bl_on())) { x->slot = (int8_t)i; x->lin = (uint8_t)bl_samp_lin(sp); }
                     if (allow && x->r.ok) {
-                        const view_t *vv = x->r.has_v ? &x->r.v : NULL;
-                        const nvn_texdesc *d = &x->r.t.d;
+                        VkImageViewType mip_type = view_type_of(t->type);
                         g_mips.slots++;
-                        if (!sp || sp->cmp_mode || !(sp->lod_min <= 0.f && sp->lod_max >= 1.f) ||
-                            (sp->minf != NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST && sp->minf != NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR))
+                        if (!mip_sample_ok(sp))
                             g_mips.sampler++;
-                        else if ((t->type & 0x600) || view_type_of(t->type) != VK_IMAGE_VIEW_TYPE_2D ||
-                                 (vv && (vv->set_dsmode || (vv->set_target && vv->target != d->target) ||
-                                   (vv->set_format && vv->format != d->format) ||
-                                   !mip_whole_view(d->levels, vv->set_levels ? vv->base_level : 0, vv->set_levels ? vv->nlevels : 0,
-                                                   vv->set_layers ? vv->min_layer : 0, vv->set_layers ? vv->nlayers : 0))))
+                        else if ((t->type & 0x600) ||
+                                 (mip_type != VK_IMAGE_VIEW_TYPE_2D && mip_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
+                                 pool_gate(&x->r, mip_type == VK_IMAGE_VIEW_TYPE_2D ? 512u : 1024u) != MP_ACCEPT)
                             g_mips.view++;
                         else { x->preview = 1; g_mips.eligible++; }
                     }
@@ -5555,7 +5667,18 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             const tc_ent *ce = tex_once() ? tc_el(tc, ci++, tid) : NULL;   // as stage_textures resolved it, or from the registry again
             const treg_t *rg = ce ? (ce->r.ok ? &ce->r : NULL) : tid > 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid] : NULL;
             if (rg) {
-                vtex *v = ce ? ce->v : vt_get_s(&rg->t, tex_rows_slot(t));
+                // A global dirty clock or generation change invalidates tc_el,
+                // not the shader's access classification. Recheck the live
+                // registration and sampler and let vt_resolve test the span.
+                int preview = 0;
+                if (!ce && tc && ci > 0 && ci <= tc->n && tc->e[ci-1].preview &&
+                    tc->e[ci-1].tid == tid && tc->e[ci-1].r.t.serial == rg->t.serial &&
+                    sid > 0 && sid < g_nsreg && g_sreg_ok[sid] && mip_sample_ok(&g_sreg[sid]) &&
+                    pool_gate(rg, vt == VK_IMAGE_VIEW_TYPE_2D ? 512u : 1024u) == MP_ACCEPT) {
+                    preview = 1;
+                    ++g_mip_first.rechecked;
+                }
+                vtex *v = ce ? ce->v : vt_get_sample(&rg->t, tex_rows_slot(t), preview);
                 if (v && (v->samples > 1) != ms) { RED_ONCE(112, "a %s texture in a %s slot (shader %s): reads 0", v->samples > 1 ? "multisample" : "single-sample", ms ? "multisample" : "single-sample", s->key); v = NULL; }
                 if (v) { const view_t *vv = rg->has_v ? &rg->v : NULL;
                     uint8_t swz[4]; int has_swz = rg->t.set_swz || (vv && vv->set_swizzle);
@@ -5563,9 +5686,10 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
                     vtex *sv = g_dsf_dsw >= 0 && v == P.dv ? dsf_tex(v, vv, vt, s->key) : v;   // its pass's depth attachment: a copy of it, or itself (gfx_vk_dsfeed.inc)
                     g_view_fmt = view_format(v, vv);
                     iv = sv != v ? view_get(sv, vt, 0, 1, 0, 1, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL)
-                                 : view_get(v, vt, v->mip_born ? 1 : vv && vv->set_levels ? vv->base_level : 0, v->mip_born ? 0 : vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
+                                 : view_get(v, vt, v->mip_born ? 1 : vv && vv->set_levels ? vv->base_level : 0,
+                                            v->mip_born ? mip_tail_count(v->levels, vv && vv->set_levels ? vv->nlevels : 0) : vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
                                             vv && vv->set_layers ? vv->nlayers : 0, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL);
-                    if (v->mip_born && sv == v && iv) g_mips.preview_views++;
+                    if (v->mip_born && sv == v && iv) { ++g_mips.preview_views; ++g_mip_first.active; }
                     g_view_fmt = VK_FORMAT_UNDEFINED;
                     if (s->upsq && !g_upsq_src) { g_upsq_src = v; g_upsq_src_iv = iv; } }   // a listed upscaler's input (gfx_vk_upsq.inc)
             }

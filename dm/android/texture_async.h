@@ -88,9 +88,11 @@ typedef struct {
     unsigned upload_queued, upload_done, upload_kib, upload_errors;
     unsigned early_queued, early_kib, early_errors, prep_yields;
     unsigned wave_armed, wave_started, wave_done, wave_failed, wave_used, wave_kib;
+    unsigned wave_cold, wave_short, wave_slot, wave_policy;
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
     unsigned reg_pages, reg_promoted, reg_matched, reg_before_kib, reg_late;
+    unsigned reg_heads, reg_joined, reg_deferred;
     unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
     unsigned page_backoff, page_limited, large_first, large_extra_kib, low_value_disk;
 } up_async_stats;
@@ -205,8 +207,8 @@ static inline size_t ua_span(const up_async *a, const nvn_texdesc *d, size_t byt
     size_t prefix = max/2;
     return layer>prefix ? (size_t)layer : prefix/(size_t)layer*(size_t)layer;
 }
-// File-only sources must first pass live replay verification before a
-// second group may be prefetched. This never substitutes for a byte check.
+// File-only sources must pass live replay verification before increasing
+// their initial decode lead. A paced second read has a separate budget.
 static inline int ua_layout_matched(const up_async *a, const nvn_texdesc *d,
                                     size_t bytes, uint64_t layer) {
     uint64_t key=ua_stream_key(d,bytes,layer);
@@ -406,7 +408,14 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
         fd<0 || hi>INT64_MAX || offset<lo || offset>=hi || bytes>hi-offset ||
         !ua_page_candidate(a,d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
     unsigned urgent=ua_fault_seen(a,d,bytes);
-    unsigned mid=!urgent && !ua_tiny_shape(d,bytes);
+    // On a fresh registration, fault in just the leading 64 KiB of a
+    // larger mip chain. A full medium read may be too large or gated at
+    // 2 GiB headroom. This shares the small registration allowance.
+    size_t original=bytes;
+    int head=registered && !urgent && d->target==1 && d->levels>=2 && bytes>(256u<<10) &&
+        a->reg_offers<16 && a->reg_spent+UA_READ_CHUNK<=(512u<<10);
+    if (head) bytes=UA_READ_CHUNK;
+    unsigned mid=!urgent && !head && !ua_tiny_shape(d,bytes);
     size_t budget=mid ? ua_mid_limit(a) : ua_tiny_limit(a);
     size_t *spent=mid ? &a->mid_spent : &a->tiny_spent;
     if (!budget || a->stop || a->purge || a->pressure || frame<a->tiny_frame ||
@@ -425,18 +434,21 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
     // these registrations instead of more unproven initializations.
     unsigned near=registered && !urgent && !mid && d->target==1 &&
         bytes<=(256u<<10) && a->reg_offers<16 && a->reg_spent+bytes<=(512u<<10);
-    if (near && !a->upload.live) {
+    if (near) {
         for (unsigned i=0;i<UA_SMALL_N;++i) {
             ua_small_job *p=&a->tiny[i];
             if (p->serial!=serial) continue;
-            // Promotion never restarts a pending read or changes its range.
-            if (!p->registered && !p->urgent && !p->mid && p->left &&
+            // Promotion never restarts a read or widens its range.
+            if (!p->registered && !p->urgent && (!p->mid || head) && p->left &&
                 p->fd==fd && p->lo==lo && p->hi==hi && p->pos-p->read==offset &&
-                p->read+p->left==bytes && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
+                p->read+p->left==original && (!head || !p->read) &&
+                frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
                 p->registered=1;
+                if (head) { p->left=bytes; ++a->stats.reg_heads; }
                 ++a->reg_offers;
                 a->reg_spent+=p->left;
                 ++a->stats.reg_promoted;
+                a->stats.reg_deferred+=!!a->upload.live;
                 pthread_cond_signal(&a->cv);
                 pthread_mutex_unlock(&a->mu);
                 return 1;
@@ -447,7 +459,9 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
     int limited=urgent ? a->fault_offers>=8 :
         a->tiny_offers>=64 || *spent+bytes>budget || (!near && (frame<a->stream_quiet_until ||
         (a->stats.page_backoff && (a->tiny_offers>=32 || (*spent && *spent+bytes>budget/2)))));
-    if (a->upload.live || limited) {
+    // Keep the ticket during a real upload. The worker still checks
+    // upload.live before every read and always services that demand first.
+    if ((a->upload.live && !near) || limited) {
         ++a->stats.page_limited;
         goto skip;
     }
@@ -470,6 +484,8 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
         ++a->reg_offers;
         a->reg_spent+=bytes;
         ++a->stats.reg_pages;
+        a->stats.reg_heads+=head;
+        a->stats.reg_deferred+=!!a->upload.live;
     }
     ++a->stats.tiny_queued;
     a->stats.small_arrays+=d->target==4;
@@ -537,12 +553,16 @@ static inline int ua_read_pages(up_async *a, int priority_only) {
         uint64_t limit=next->pos+next->left;
         size_t piece=first->registered ? UA_READ_CHUNK : UA_SMALL_READ;
         if (limit>end) end=limit-start>piece ? start+piece : limit;
-        if (count==8 || first->urgent || first->registered) break;
+        if (count==8 || first->urgent || (first->registered && end-start==piece)) break;
         next=NULL;
         for (unsigned i=0;i<UA_SMALL_N;++i) {
             ua_small_job *p=&a->tiny[i];
-            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->urgent || p->registered || p->fd!=fd || p->mid!=first->mid ||
-                p->lo!=first->lo || p->hi!=first->hi || p->pos<start || p->pos-start>=UA_SMALL_READ) continue;
+            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->urgent || p->registered!=first->registered ||
+                p->fd!=fd || p->mid!=first->mid || p->lo!=first->lo || p->hi!=first->hi ||
+                p->pos<start || p->pos-start>=piece) continue;
+            // Only merge adjacent, complete registered surfaces. Preserve
+            // the 64 KiB interruption point and never read an extra gap.
+            if (first->registered && (p->pos!=end || p->left>piece-(end-start))) continue;
             uint64_t gap=p->pos>end ? p->pos-end : 0;
             if (gap>4096-padding || *spent+gap>budget) continue;
             if (!next || p->pos<next->pos) next=p;
@@ -565,7 +585,10 @@ static inline int ua_read_pages(up_async *a, int priority_only) {
         if (start+(uint64_t)got<=p->pos) continue;
         size_t n=(size_t)(start+(uint64_t)got-p->pos);
         if (n>p->left) n=p->left;
-        if (i) ++a->stats.tiny_joined;
+        if (i) {
+            ++a->stats.tiny_joined;
+            a->stats.reg_joined+=p->registered;
+        }
         p->pos+=n;
         p->read+=n;
         p->left-=n;
@@ -900,7 +923,7 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_tex_layout(&s->d, &lay);
     // Loading can end during the read. Only the fixed limit is immutable.
     size_t max=index<UA_BASE ? ua_slot_limit(a,index) : UA_EXTRA;
-    if (index==UA_BASE-1 && !a->saver && s->streaming && (s->packaged || s->wave) && s->fd>=0)
+    if (index==UA_BASE-1 && !a->saver && ((s->streaming && s->packaged) || s->wave) && s->fd>=0)
         max=SCENE_WIDE_SLOT;
     if (s->span>max || lay.size!=s->bytes || !lay.bpb ||
         lay.layers!=s->d.depth || !lay.layer_size || lay.layer_size>s->span ||
@@ -1340,12 +1363,15 @@ static inline int up_async_cancel(up_async *a, uint64_t serial) {
 static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t bytes,
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,
                                     int fd, uint64_t offset, int registered, size_t span,
-                                    const void *owned_source, int packaged) {
+                                    const void *owned_source, int packaged, uint64_t remaining) {
     if (owned_source && (fd!=-1 || d->target!=4 || span!=layer_size ||
         span>(1u<<20) || bytes<=UA_MAX || a->saver)) return 0;
     if (!a->ready || a->pressure || (!owned_source && fd<0) || !serial || !ua_shape(d,bytes) ||
         offset > INT64_MAX-bytes) return 0;
-    size_t mapped=span;
+    // Only the live file lookup supplies an extent. Legacy and owned
+    // callers cannot widen their original prefix by implication.
+    size_t mapped=remaining ? scene_wave_extent(remaining,bytes,layer_size) : span;
+    if (mapped<span) return 0;
     size_t max=ua_file_span(a,d,bytes,layer_size,packaged);
     if (!span || span>max || span%layer_size || pthread_mutex_trylock(&a->mu)) return 0;
     int ok=0;
@@ -1398,8 +1424,12 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (!rank || (rank==1 && frame<a->next_probe)) goto out;
     // Small unproven shapes may not occupy the last full-size slot.
     int small=!wide && !useful && score<6 && span<=ua_slot_limit(a,3);
-    int pace=stream && fd>=0 && !owned_source && balance>=0 &&
-        (packaged || ua_layout_matched(a,d,bytes,layer_size)) &&
+    // A first encounter used to pass only one prefix as its mapping
+    // limit. Permit a second bounded file read on the next present even
+    // without a history hit. This never authorizes a disk entry or
+    // skips the live byte comparison at demand.
+    int pace=wide && a->stats.stream_on && fd>=0 && !owned_source && balance>=0 &&
+        (remaining || (stream && (packaged || ua_layout_matched(a,d,bytes,layer_size)))) &&
         scene_wave_budget(a->stream_mib,a->high_end,a->saver);
     unsigned best=UA_N, victim=UA_N, guarded=0, reserved=0, recent=0;
     unsigned compact=UA_N;
@@ -1608,6 +1638,12 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     s->wave=pace && best<UA_BASE && scene_wave_fit(bytes,span,mapped,
         best==UA_BASE-1 ? SCENE_WIDE_SLOT : ua_slot_limit(a,best),d->depth,s->layers);
     a->stats.wave_armed+=s->wave;
+    if (wide && remaining && bytes>=(24u<<20) && d->depth>=8) {
+        if (s->wave) a->stats.wave_cold+=!stream;
+        else if (!pace) ++a->stats.wave_policy;
+        else if (mapped/2<span) ++a->stats.wave_short;
+        else ++a->stats.wave_slot;
+    }
     s->state=UA_PENDING;
     if (span>UA_MAX) ++a->stats.wide_slot;
     if (lane) {
@@ -1661,12 +1697,12 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,
                                     int fd, uint64_t offset, int registered, size_t span,
                                     const void *owned_source) {
-    return ua_offer_checked(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,owned_source,0);
+    return ua_offer_checked(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,owned_source,0,0);
 }
 static inline int up_async_offer_package(up_async *a,const nvn_texdesc *d,size_t bytes,
                                     uint64_t layer_size,uint64_t serial,uint64_t frame,
                                     int fd,uint64_t offset,int registered,size_t span,int packaged) {
-    return ua_offer_checked(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,NULL,packaged);
+    return ua_offer_checked(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,NULL,packaged,0);
 }
 static inline int up_async_offer_span(up_async *a, const nvn_texdesc *d, size_t bytes,
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,

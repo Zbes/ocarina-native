@@ -14,10 +14,10 @@ static void test_levels(void) {
     assert(mip_base_bytes(1024, 1024, 11, 4, 4, 16) == 1048576);
     assert(mip_base_bytes(512, 512, 10, 8, 8, 16) == 65536);
     assert(!mip_base_bytes(512, 512, 10, 10, 10, 16));
-    assert(mip_source_ok(65536, 1, 1));
-    assert(!mip_source_ok(65536, 1, 0));
-    assert(!mip_source_ok(524288, 0, 1));
-    assert(!mip_source_ok(524287, 1, 0));
+    assert(!mip_source_ok(65536, 1, 1));
+    assert(mip_source_ok(65536, 1, 0));
+    assert(!mip_source_ok(524288, 0, 0));
+    assert(mip_source_ok(524287, 1, 0));
     assert(mip_source_ok(524288, 1, 0));
     assert(mip_base_bytes(2048, 2048, 12, 4, 4, 16) == 4194304);
     assert(mip_base_bytes(1001, 1001, 9, 4, 4, 8) == 251 * 251 * 8);
@@ -110,6 +110,19 @@ static void test_mixed(void) {
     assert(!mip_mixed_bindings(w, n));
 }
 
+static void test_traffic(void) {
+    mip_traffic t = {0};
+    for (int n = 0; n < 697; ++n) mip_charge(&t, 10, 648340, 452682);
+    assert(t.crowded == 1 && mip_hold(&t,10,9));
+    assert(mip_hold(&t,11,10) && !mip_hold(&t,12,10));
+    mip_charge(&t,12,65536,93000000);
+    assert(t.crowded == 2 && mip_hold(&t,12,11));
+    assert(!mip_hold(&t,13,10) && t.grace == 1 && t.held == 3);
+    assert(!mip_hold(&t,16,15) && mip_hold(&t,16,17));
+    for (int n=0; n<32; ++n) mip_charge(&t,16,1024,1);
+    assert(mip_hold(&t,16,15) && !mip_hold(&t,17,15));
+}
+
 static void test_views(void) {
     assert(mip_whole_view(11, 0, 0, 0, 0));
     assert(mip_whole_view(11, 0, 11, 0, 1));
@@ -126,15 +139,54 @@ static void test_pool(void) {
     id.pending = 2;
     mask = mip_pool_merge(&id, 11, mask);
     assert(!mip_pool_allowed(mask,1,1,8,0,8,0,1));
-    assert(mip_pool_merge(&id, 12, mask) == 2);
+    // A recycled slot has no live read until its new ID is sampled.
+    assert(!mip_pool_repeat(&id, 12, mask));
+    mask = mip_pool_merge(&id, 12, mask);
+    assert(!mask && mip_pool_repeat(&id, 12, mask));
     id.pending = 1024;
+    assert(!mip_pool_repeat(&id, 12, mask));
     mask = mip_pool_merge(&id, 12, mask);
     assert(mip_pool_bits(mask) == 32 && mip_pool_allowed(mask,4,90,11,0,11,0,90));
-    assert(!mip_pool_allowed(mask | 32,4,90,11,0,11,0,90));
+    assert(mip_pool_allowed(mask,4,90,11,0,3,1,89));
+    assert(mip_tail_count(11,3) == 2 && mip_tail_count(11,0) == 10);
+    assert(mip_tail_count(11,UINT32_MAX) == 10 && mip_tail_count(11,12) == 10);
+    assert(!mip_tail_count(1,0) && !mip_tail_count(11,1));
+    assert(mip_pool_allowed(mask,4,90,11,0,2,89,UINT32_MAX));
+    assert(!mip_pool_allowed(mask,4,90,11,0,1,1,89));
+    assert(mip_pool_allowed(mask,4,90,11,0,12,0,91));
     assert(!mip_pool_allowed(mask,4,90,11,1,10,0,90));
-    assert(!mip_pool_allowed(mask,4,90,11,0,11,1,89));
+    assert(!mip_pool_allowed(mask,4,90,11,0,11,1,90));
+    assert(!mip_pool_allowed(mask,4,90,11,0,11,90,0));
     assert(!mip_pool_allowed(mask,4,129,11,0,11,0,129));
+    assert(mip_pool_allowed(512,4,90,11,0,7,47,1));
+    assert(mip_pool_allowed(512,4,1,11,0,0,0,1));
+    assert(mip_pool_allowed(1024,1,1,11,0,0,0,0));
+    assert(!mip_pool_allowed(512,4,90,11,0,7,47,2));
+    assert(!mip_pool_allowed(512|1024,4,1,11,0,7,0,1));
+    assert(mip_pool_check(512,4,90,11,1,0,7,47,1,1,0) == MP_ACCEPT);
+    assert(mip_pool_check(1024,1,1,11,4,0,0,0,1,1,0) == MP_ACCEPT);
+    assert(mip_pool_check(1024,4,90,11,1,0,0,0,90,1,0) == MP_TYPE);
+    assert(mip_pool_check(1024,4,90,11,4,0,0,0,90,0,0) == MP_FORMAT);
+    assert(mip_pool_check(1024,4,90,11,4,0,0,0,90,1,1) == MP_STENCIL);
+    assert(mip_pool_check(512,1,1,11,8,0,0,0,1,1,0) == MP_TARGET);
+    // A later exact read overrides even an established preview. It
+    // remains authoritative until the slot changes registration.
+    id.pending = 32;
+    mask = mip_pool_merge(&id, 12, mask);
+    assert(mask == (1024 | 32) && !mip_pool_allowed(mask,4,90,11,0,11,0,90));
+    id.pending = 1024;
+    mask = mip_pool_merge(&id, 12, mask);
+    assert(!mip_pool_allowed(mask,4,90,11,0,11,0,90));
+    mask = mip_pool_merge(&id, 0, mask);
+    assert(mask == 32 && id.serial == 0 && !id.pending);
     assert(!mip_pool_allowed(mip_pool_merge(&id,13,mask),4,90,11,0,11,0,90));
+    mip_ledger stats = {0};
+    for (int i=MP_ACCEPT;i<=MP_STENCIL;i++)
+        assert(mip_pool_count(&stats, (enum mip_pool_gate)i) == (i==MP_ACCEPT));
+    assert(stats.pool_reads == 10 && stats.pool_filtered == 1 && stats.pool_exact == 1);
+    assert(stats.pool_subset == 8 && stats.pool_target == 1 && stats.pool_depth == 1 &&
+           stats.pool_type == 1 && stats.pool_base == 1 && stats.pool_levels == 1 &&
+           stats.pool_layer == 1 && stats.pool_format == 1 && stats.pool_stencil == 1);
     assert(mip_slice_layers(0,4) == 0 && mip_slice_layers(262144,0) == 0);
     assert(mip_slice_layers(262144,90) == 8 && mip_slice_layers(262144,3) == 3);
     assert(mip_slice_layers(3u<<20,7) == 1);
@@ -144,6 +196,7 @@ static void test_pool(void) {
 int main(void) {
     test_pool();
     test_levels();
+    test_traffic();
     test_budget();
     test_module();
     test_mixed();

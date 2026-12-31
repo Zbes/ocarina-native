@@ -62,7 +62,14 @@ static void upload(VkCommandBuffer cmd,VkBuffer buf,VkImage image,uint8_t *mappe
 }
 
 int main(int argc,char **argv) {
-    CHECK(argc==2);
+    CHECK(argc==2 || argc==3);
+    const unsigned subset=argc==3;
+    const unsigned first=subset ? 1 : 0, layers=subset ? 3 : LAYERS;
+    const unsigned visible=subset ? 3 : LEVELS;
+    mip_pool_id id={.serial=1};
+    CHECK(!mip_pool_merge(&id,2,32));
+    id.pending=1024;
+    CHECK(mip_pool_allowed(mip_pool_merge(&id,2,0),4,LAYERS,LEVELS,0,visible,first,layers));
     FILE *fp=fopen(argv[1],"rb");
     CHECK(fp && !fseek(fp,0,SEEK_END));
     long len=ftell(fp);
@@ -136,7 +143,8 @@ int main(int argc,char **argv) {
         CHECK(base==preview);
         VkImageViewCreateInfo vi={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image=image,.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY,.format=ii.format,
-            .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,base,LEVELS-base,0,LAYERS}};
+            .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,base,
+                preview ? mip_tail_count(LEVELS,visible) : visible,first,layers}};
         VK(vkCreateImageView(dev,&vi,NULL,&view[preview]));
     }
 
@@ -173,24 +181,28 @@ int main(int argc,char **argv) {
 
     mip_ledger ledger={0};
     unsigned copied=0,frame=0;
+    mip_traffic traffic={0};
     do {
         ++frame;
-        CHECK(frame<=4);
+        CHECK(frame<=4+subset);
         VK(vkResetCommandBuffer(cmd,0));
         VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK(vkBeginCommandBuffer(cmd,&begin));
         memset(mapped,0xff,OUTPUT);
         if (frame==1) {
             upload(cmd,buf,image,mapped,MIP_PREVIEW,0,LAYERS);
+            if (subset) mip_charge(&traffic,frame,431u<<20,315510000);
             CHECK(!mip_grant(&ledger,frame,frame,77,2*bytes));
+        } else if (mip_hold(&traffic,frame,2)) {
+            CHECK(subset && frame==2 && !copied);
         } else {
             unsigned count=mip_slice_layers(bytes,LAYERS-copied);
-            CHECK(count==(frame==4 ? 1u : 2u));
+            CHECK(count==(frame==4+subset ? 1u : 2u));
             CHECK(mip_grant(&ledger,frame,1,77,count*bytes));
             upload(cmd,buf,image,mapped,MIP_TOP,copied,count);
             copied+=count;
         }
-        unsigned preview=copied<LAYERS,levels=LEVELS-preview;
+        unsigned preview=copied<LAYERS,levels=visible-preview;
         VkDescriptorImageInfo src={sampler,view[preview],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo dst={buf,0,OUTPUT};
         VkWriteDescriptorSet updates[]={
@@ -201,7 +213,7 @@ int main(int argc,char **argv) {
         vkUpdateDescriptorSets(dev,2,updates,0,NULL);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&set,0,NULL);
-        vkCmdDispatch(cmd,LAYERS,levels,2);
+        vkCmdDispatch(cmd,layers,levels,2);
         VkMemoryBarrier read={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
@@ -214,11 +226,12 @@ int main(int argc,char **argv) {
         const uint32_t *out=mapped;
         for (unsigned right=0;right<2;++right)
             for (unsigned mip=0;mip<levels;++mip)
-                for (unsigned layer=0;layer<LAYERS;++layer)
-                    CHECK(*out++==value(layer,mip+preview,right));
+                for (unsigned layer=0;layer<layers;++layer)
+                    CHECK(*out++==value(first+layer,mip+preview,right));
         printf("Frame %u: %u top layers uploaded, sampled all %u visible levels\n",frame,copied,levels);
     } while (copied<LAYERS);
-    CHECK(frame==4);
+    CHECK(frame==4+subset && traffic.held==subset);
+    if (subset) puts("PASS: reused ID, burst hold and restricted layer/mip range on Vulkan");
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyPipeline(dev,pipeline,NULL);
     vkDestroyShaderModule(dev,module,NULL);

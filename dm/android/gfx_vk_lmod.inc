@@ -355,6 +355,9 @@ static VkResult lm_retry(VkGraphicsPipelineCreateInfo *gp, VkComputePipelineCrea
 // pipeline, else with the modules made now. Called with or without the replay's lock, as pipe_make and cpipe_get are. A module the driver refused with spv_gmcache
 // is taken as its twin without it (lm_retry)
 static VkResult lm_pipeline_lean(VkGraphicsPipelineCreateInfo *gp, VkComputePipelineCreateInfo *cp, VkPipelineShaderStageCreateInfo *st, lmod *const *lms, uint32_t ns, VkPipeline *out);
+// Count actual worker cache probes without including concurrent game builds.
+typedef struct { unsigned hit, miss, direct, other; } pw_probe;
+static _Thread_local pw_probe *t_pw_probe;
 static VkResult lm_pipeline(VkGraphicsPipelineCreateInfo *gp, VkComputePipelineCreateInfo *cp, VkPipelineShaderStageCreateInfo *st, lmod *const *lms0, uint32_t ns, VkPipeline *out) {
     if (ns > 5) ns = 5;
     lmod *lms[5]; for (uint32_t i = 0; i < ns; i++) { lmod *t = atomic_load(&lms0[i]->lite); lms[i] = t ? t : lms0[i]; }
@@ -373,11 +376,17 @@ static VkResult lm_pipeline(VkGraphicsPipelineCreateInfo *gp, VkComputePipelineC
         *fl |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
         pr = gp ? vkCreateGraphicsPipelines(g_vk.dev, pc, 1, gp, NULL, out) : vkCreateComputePipelines(g_vk.dev, pc, 1, cp, NULL, out);
         *fl &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+        if (t_pw_probe) {
+            if (pr == VK_SUCCESS) ++t_pw_probe->hit;
+            else if (pr == VK_PIPELINE_COMPILE_REQUIRED_EXT) ++t_pw_probe->miss;
+            else ++t_pw_probe->other;
+        }
         if (pr == VK_SUCCESS) { atomic_fetch_add(&g_lm_hit, 1); t_lm_big = t_mr_pipe_big; t_lm_mem = t_mr_pipe; lm_pstats(*out, lms, ns); return pr; }
         // VK_PIPELINE_COMPILE_REQUIRED, the cache's answer for a pipeline it does not have (any other answer is taken as that too): the modules, then a compile
         atomic_fetch_add(&g_lm_miss, 1); *out = VK_NULL_HANDLE;
         for (uint32_t i = 0; i < ns; i++) if (!st[i].module) { st[i].pNext = NULL; if (!(st[i].module = lm_module(lms[i]))) return VK_ERROR_INITIALIZATION_FAILED; }
     }
+    if (!byid && t_pw_probe) ++t_pw_probe->direct;
     int live = lm_live_begin(lms, ns);
     pr = gp ? vkCreateGraphicsPipelines(g_vk.dev, pc, 1, gp, NULL, out) : vkCreateComputePipelines(g_vk.dev, pc, 1, cp, NULL, out);
     lm_live_end(live);

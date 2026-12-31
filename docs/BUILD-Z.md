@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8.3 Streaming and pipeline verification
+
+- With progressive loading enabled, check `mip_pool_gate` for rejection reasons. An ID marked as filtered is only an access classification. `mip_stream previews` counts recorded tails. `mip_pool published` counts descriptor changes, and `mip_stream restored` includes forced restores. Multiple IDs may refer to one image.
+- `mip_traffic` reports burst frames, optional work held, expired holds, first-use routes and immediate restores. Direct reads and dirty content bypass the optional budget. A single-level image has no smaller mip.
+- Check `tex_wave` for cold candidates, short mappings, slot limits and actually consumed groups. Check `tex_small_read` for read heads, merged requests and deferrals. Compare the same route and driver with and without a warm cache.
+- Compare `prewarm_seed`, `prewarm_cache` and `prewarm_complete`. Worker timings overlap. Elapsed time includes background work. Preserve the shader rewrite ABI on compatible changes and bump `PW_SEED_ABI` whenever generated modules, layouts or pipeline creation become incompatible outside the existing chain stamp.
+- The Lavapipe test also reuses a pool ID and samples a restricted view through a simulated burst. This is separate from actual device measurements.
+
 ### 1.8.2 Progressive pool reads
 
 Turn on progressive texture loading and collect a log after entering and revisiting a busy area. Use the same camera path, system driver, window size, 3D resolution and power mode. Compare cold and warm sessions separately.

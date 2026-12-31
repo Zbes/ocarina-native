@@ -25,3 +25,4 @@ glslc --target-env=vulkan1.0 "$tmp/sample.comp" -o "$tmp/sample.spv"
 spirv-val --target-env vulkan1.0 "$tmp/sample.spv"
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror t_mip_vk.c -lvulkan -o "$tmp/test"
 "$tmp/test" "$tmp/sample.spv"
+"$tmp/test" "$tmp/sample.spv" subset

@@ -133,11 +133,56 @@ static int pool_fits(const vtex *v, VkImageViewType vt, const view_t *vv) {   //
 // DM_VK_POOL_TRACE=1 (a diagnostic): a line per ID a sync finds read with a view it did not have yet (first read, or its registration changed since it was made)
 static uint64_t *g_ptr_mem; static uint64_t g_ptr_n; static const vtex *g_ptr_v; static int g_ptr_how;   // the image pool_view took last, and how (1 its own, 2 shared, 3 vt_get)
 static int pool_trace(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_POOL_TRACE"); v = e && *e == '1' && (g_ptr_mem = calloc(g_pool_n, 8)) != NULL; } return v; }
+// Test the source/view pair without materializing an image. Storage
+// reinterpretations other than the same Vulkan format or its supported
+// UNORM/sRGB twin stay on the ordinary view_format path.
+static int pool_format_ok(const nvn_texdesc *d, const view_t *vv) {
+    if (!vv || !vv->set_format || vv->format == d->format) return 1;
+    uint32_t a = 0, b = 0;
+    uint8_t sw[4];
+    if (!nvn_fmt_to_mtl(d->format, &a, sw) || !a ||
+        !nvn_fmt_to_mtl(vv->format, &b, sw) || !b) return 0;
+    VkFormat f = vk_of_mtl(a), g = vk_of_mtl(b);
+    return f && g && (f == g || srgb_twin(f) == g);
+}
+static enum mip_pool_gate pool_gate(const treg_t *rg, uint32_t marks) {
+    if (marks != 512u && marks != 1024u) return MP_EXACT;
+    const nvn_texdesc *d = &rg->t.d;
+    const view_t *v = rg->has_v ? &rg->v : NULL;
+    return mip_pool_check(marks, d->target, tex_layers(d), d->levels,
+        v && v->set_target ? v->target : d->target,
+        v && v->set_levels ? v->base_level : 0, v && v->set_levels ? v->nlevels : 0,
+        v && v->set_layers ? v->min_layer : 0, v && v->set_layers ? v->nlayers : 0,
+        pool_format_ok(d, v), v && v->set_dsmode && v->dsmode != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH);
+}
+// Reusing an ID must not force a cold, streamable image to be uploaded
+// at full resolution before the first mark. Restrict this to tracked
+// packaged block textures. Dynamic targets (including the Ice Cavern
+// surfaces), copies and unsupported registrations keep eager resolution.
+static int pool_defer_registration(const treg_t *rg) {
+    const tex_t *t = &rg->t;
+    const nvn_texdesc *d = &t->d;
+    if (!t->has_layout || !t->mem || !t->pool || d->levels < 4 || d->samples > 1 ||
+        (d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) ||
+        !mtl_addr((uint64_t)(uintptr_t)t->mem, 1, NULL, NULL) ||
+        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || is_linear(t) ||
+        pool_gate(rg, tex_layers(d) > 1 ? 1024u : 512u) != MP_ACCEPT) return 0;
+    int bw = 0, bh = 0, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
+    size_t bytes = mip_base_bytes(d->width, d->height, d->levels, bw, bh, bpb) * tex_layers(d);
+    if (!bytes || bytes >= t->L.size || bytes > (64u << 20)) return 0;
+    // RegisterImage also sets IMAGE on formats with no storage support.
+    // Follow the Vulkan usage decision, without allocating a speculative image.
+    if (d->flags & NVN_TEXTURE_FLAGS_IMAGE) {
+        ia_spec spec = {.desc = *d};
+        if (!ia_plan_first(&spec) || (spec.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return 0;
+    }
+    return nvn_dirty_span(t->mem, t->L.size) != NULL;
+}
 // The view of a registration (a copy, taken under g_reg_mu: vt_get may upload, and the game's threads register meanwhile, as stage_textures does) as the reads asked (bits:
 // their view types), made now if need be; NULL: none of that type, or its storage is in no memory pool the host maps (the game finalized it: vt_create would read the freed
 // pool object; the first byte, as a sparse texture's later pages may be unmapped)
 // ahead: for a registration no draw has read yet (pool_sync), only from an image the texture already has: none is made or uploaded for it, nor kept from eviction
-static VkImageView pool_view(const treg_t *rg, uint32_t marks, int ahead) {
+static VkImageView pool_view(const treg_t *rg, uint32_t marks, int ahead, int registration) {
     uint32_t bits = mip_pool_bits(marks);
     if (!bits) return VK_NULL_HANDLE;
     if (!rg->t.mem || !mtl_addr((uint64_t)(uintptr_t)rg->t.mem, 1, NULL, NULL)) { if (!ahead) g_pool_gone++; return VK_NULL_HANDLE; }
@@ -156,18 +201,10 @@ static VkImageView pool_view(const treg_t *rg, uint32_t marks, int ahead) {
     if ((bits & (bits - 1)) && !(bits >> nat & 1)) RED_ONCE(152, "a texture pool ID read as view types %#x, none its own (%u): the first is made", bits, nat);
     g_ptr_how = v ? 2 : ahead ? 1 : 3;
     int preview = 0;
-    if (!ahead && mip_stream_enabled()) {
-        ++g_mips.pool_reads;
-        const nvn_texdesc *d = &rg->t.d;
-        if (marks != 512u && marks != 1024u) ++g_mips.pool_exact;
-        else if ((vv && (vv->set_dsmode || (vv->set_target && vv->target != d->target) ||
-                          (vv->set_format && vv->format != d->format))) ||
-                 !mip_pool_allowed(marks, d->target, d->depth, d->levels,
-                     vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0,
-                     vv && vv->set_layers ? vv->min_layer : 0, vv && vv->set_layers ? vv->nlayers : 0)) ++g_mips.pool_subset;
-        else { preview = 2; ++g_mips.pool_filtered; }
-    }
+    if (!ahead && !registration && g_pmip && mip_pool_count(&g_mips, pool_gate(rg, marks))) preview = 2;
+    uint64_t cold = g_mips.pool_cold;
     if (!v && !(v = vt_get_sample(&rg->t, 0, preview))) return VK_NULL_HANDLE;
+    if (preview && g_mips.pool_cold == cold && !v->mip_born) ++g_mips.pool_resident;
     g_ptr_v = v;
     if (!ahead) v->pool_read = 1;   // kept from eviction: a view dropped from the pool set reads 0 until the next sync after a draw reads its ID again (gfx_vk_evict.inc)
     int ms = code >= 7; VkImageViewType vt = ms ? (code == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : (VkImageViewType)code;
@@ -177,10 +214,14 @@ static VkImageView pool_view(const treg_t *rg, uint32_t marks, int ahead) {
     if (ahead) { g_vf_probe = 1; VkFormat f = view_format(v, vv); g_vf_probe = 0; if (f == VK_FORMAT_MAX_ENUM) return VK_NULL_HANDLE; }   // a view format the image lacks: left to a read
     g_view_fmt = view_format(v, vv);
     // A pool read starts on mip 1 only when all layers of the tail exist.
-    // pool_sync versions the changed descriptor again on promotion.
+    // Keep the same last level and layer window on both sides of promotion.
+    unsigned count = vv && vv->set_levels ? vv->nlevels : 0;
+    unsigned layer = vv && vv->set_layers ? vv->min_layer : 0;
+    unsigned layers = vv && vv->set_layers ? vv->nlayers : 0;
+    if (layers == UINT32_MAX) layers = 0;
     VkImageView iv = view_get(v, vt, v->mip_born ? mip_view_base(1) : vv && vv->set_levels ? vv->base_level : 0,
-                              v->mip_born ? v->levels - 1 : vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
-                              vv && vv->set_layers ? vv->nlayers : 0, v->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, has_swz ? swz : NULL);
+                              v->mip_born ? mip_tail_count(v->levels, count) : count, layer, layers,
+                              v->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, has_swz ? swz : NULL);
     g_view_fmt = VK_FORMAT_UNDEFINED;
     if (iv && v->mip_born && !ahead) { ++g_mips.pool_views; ++g_mips.preview_views; }
     return iv;
@@ -253,8 +294,28 @@ static void pool_sync(void) {
     for (uint32_t q = 0; q < nread; q++) {
         uint32_t i = g_pread[q] & 0x3fffffffu; int ahead = (int)(g_pread[q] >> 30 & 1); int tid = base + (int)i; treg_t r; int ok, fresh = (int)(g_pread[q] >> 31);
         pthread_mutex_lock(&g_reg_mu); ok = tid > 0 && tid < g_ntreg && g_treg[tid].ok; if (ok) r = g_treg[tid]; pthread_mutex_unlock(&g_reg_mu);
-        if (g_pmip && !ahead) g_pwant[i] = mip_pool_merge(&g_pmip[i], ok ? r.t.serial : 0, g_pwant[i]);
-        VkImageView iv = ok ? pool_view(&r, ahead ? pool_ahead_bits(&r) : g_pwant[i], ahead) : VK_NULL_HANDLE;
+        int registration = 0;
+        int repeat = g_pmip && ok && ahead && mip_pool_repeat(&g_pmip[i], r.t.serial, g_pwant[i]);
+        if (repeat) ahead = 0;
+        if (g_pmip && !ahead) {
+            uint32_t prior = g_pwant[i];
+            g_pwant[i] = mip_pool_merge(&g_pmip[i], ok ? r.t.serial : 0, prior);
+            if (ok && !g_pwant[i]) {
+                registration = 1;
+                ++g_mips.pool_reused;
+                if (!repeat && pool_defer_registration(&r)) {
+                    ahead = 1;
+                    ++g_mips.pool_deferred;
+                } else {
+                    // Preserve the eager binding for non-streamable content.
+                    // The next real mark replaces this type hint outright.
+                    g_pmip[i].serial = 0;
+                    g_pwant[i] = pool_ahead_bits(&r);
+                    if (!g_pwant[i]) g_pwant[i] = mip_pool_bits(prior);
+                }
+            }
+        }
+        VkImageView iv = ok ? pool_view(&r, ahead ? pool_ahead_bits(&r) : g_pwant[i], ahead, registration) : VK_NULL_HANDLE;
         if (ahead && iv && !g_pinl[i]) { g_pinl[i] = 1; g_plist[g_nplist++] = i; }   // (on the list: pool_drop_views finds it)
         if (ahead && iv && iv != g_pimg[i]) g_pool_ahead++;
         if (iv != g_pimg[i] && pool_trace() && g_ptr_n++ < 200000) {
