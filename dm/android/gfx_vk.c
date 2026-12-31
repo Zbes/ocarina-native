@@ -3551,7 +3551,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
             array_batch = up_dispatch_array(&plan,src,s.p,total,&times->strips,NULL);
         }
     }
-    if (!prepared && v->layers >= 8 && (v->layers < 64 || v->levels == 1) &&
+    if (!array_batch && !prepared && v->layers >= 8 && (v->layers < 64 || v->levels == 1) &&
         total >= SP_BLOCK && !v->conv && !v->sparse && !is_linear(t) &&
         v->type == VK_IMAGE_TYPE_2D && v->w == t->d.width && v->h == t->d.height &&
         v->levels == t->d.levels && upload_array_on() && upload_chain_on() &&
