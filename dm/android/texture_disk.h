@@ -34,7 +34,7 @@ typedef struct {
 typedef struct {
     _Atomic uint64_t limit, used, requests, hits, delivered, delivered_bytes;
     _Atomic uint64_t stored, raw_bytes, file_bytes, packed, evicted, skipped, corrupt, errors;
-    _Atomic uint64_t read_us, hit_us, write_us, lookup_bytes, hit_bytes;
+    _Atomic uint64_t read_us, hit_us, write_us, lookup_bytes, hit_bytes, interrupted;
     _Atomic uint64_t sim4, sim8, sim16, simulated;
 } tdc_stats;
 typedef struct { tdc_key key; uint8_t *data; } tdc_write;
@@ -51,6 +51,24 @@ typedef struct {
 } tdc_cache;
 static tdc_cache tdc = {.dirfd=-1,.lockfd=-1,.mu=PTHREAD_MUTEX_INITIALIZER,.cv=PTHREAD_COND_INITIALIZER};
 static inline int tdc_enabled(void) { return atomic_load(&tdc.enabled); }
+
+// Only the reader may service a foreground upload. The independent writer
+// and standalone codec calls never invoke a reader's callback.
+#define TDC_SLICE (256u<<10)
+static _Thread_local int (*tdc_yield_fn)(void *);
+static _Thread_local void *tdc_yield_user;
+static inline void tdc_set_yield(int (*fn)(void *),void *user) {
+    tdc_yield_fn=fn;
+    tdc_yield_user=user;
+}
+static inline int tdc_poll(int *stop) {
+    if (!stop) return 0;
+    if (!*stop && tdc_yield_fn && tdc_yield_fn(tdc_yield_user)) {
+        *stop=1;
+        ++tdc.stats.interrupted;
+    }
+    return *stop;
+}
 static inline unsigned tdc_gb(const char *v) {
     if (v && !strcmp(v,"0")) return 0;
     if (v && !strcmp(v,"2")) return 2;
@@ -71,26 +89,36 @@ static inline uint64_t tdc_mix(uint64_t x) {
     x ^= x>>27; x *= UINT64_C(0x94d049bb133111eb);
     return x^(x>>31);
 }
-static inline uint64_t tdc_fingerprint(const void *buf, size_t n, uint64_t seed) {
+static inline uint64_t tdc_digest(const void *buf,size_t n,uint64_t seed,int *stop) {
     const unsigned char *p=buf;
     uint64_t a=seed^n, b=~seed+n, c=seed+7, d=seed-3;
     const uint64_t m=UINT64_C(0x9e3779b185ebca87);
     while (n>=32) {
-        uint64_t v[4]; memcpy(v,p,32);
-        a=(a^v[0])*m; b=(b^v[1])*m; c=(c^v[2])*m; d=(d^v[3])*m;
-        a=(a<<21)|(a>>43); b=(b<<19)|(b>>45);
-        c=(c<<17)|(c>>47); d=(d<<27)|(d>>37);
-        p+=32; n-=32;
+        if (tdc_poll(stop)) return 0;
+        size_t chunk=n>TDC_SLICE ? TDC_SLICE : n-n%32;
+        n-=chunk;
+        for (;chunk;chunk-=32,p+=32) {
+            uint64_t v[4]; memcpy(v,p,32);
+            a=(a^v[0])*m; b=(b^v[1])*m; c=(c^v[2])*m; d=(d^v[3])*m;
+            a=(a<<21)|(a>>43); b=(b<<19)|(b>>45);
+            c=(c<<17)|(c>>47); d=(d<<27)|(d>>37);
+        }
     }
     a=tdc_mix(a+tdc_mix(b))^tdc_mix(c+tdc_mix(d));
     for (size_t i=0;i<n;i++) a=(a^p[i])*m;
     return tdc_mix(a);
 }
-static inline tdc_key tdc_make_key(uint64_t shape,const void *src,size_t span,size_t size) {
+static inline uint64_t tdc_fingerprint(const void *buf,size_t n,uint64_t seed) {
+    return tdc_digest(buf,n,seed,NULL);
+}
+static inline tdc_key tdc_build_key(uint64_t shape,const void *src,size_t span,size_t size,int *stop) {
     tdc_key k={TDC_MAGIC,shape,span,size,0,0};
-    k.a=tdc_fingerprint(src,span,shape);
-    k.b=tdc_fingerprint(src,span,k.a^TDC_MAGIC);
+    k.a=tdc_digest(src,span,shape,stop);
+    k.b=tdc_digest(src,span,k.a^TDC_MAGIC,stop);
     return k;
+}
+static inline tdc_key tdc_make_key(uint64_t shape,const void *src,size_t span,size_t size) {
+    return tdc_build_key(shape,src,span,size,NULL);
 }
 static inline void tdc_name(char name[48], const tdc_key *k) {
     snprintf(name,48,"%016llx%016llx.tdc",(unsigned long long)k->a,
@@ -108,7 +136,7 @@ static inline int tdc_repeat(const uint8_t *p) {
 static inline size_t tdc_pack(const uint8_t *src,size_t n,uint8_t **result) {
     *result=NULL;
     size_t blocks=n/256, map=(blocks+7)/8;
-    if (blocks<32) return n;
+    if (n<TDC_SLICE) return n; // Keep small entries literal. Older packed entries remain readable.
     unsigned good=0;
     for (size_t i=0;i<32;i++) good+=tdc_repeat(src+(i*blocks/32)*256);
     if (good<2) return n;
@@ -125,10 +153,11 @@ static inline size_t tdc_pack(const uint8_t *src,size_t n,uint8_t **result) {
     if (at>=n-n/20) { free(buf); return n; }
     *result=buf; return at;
 }
-static inline int tdc_unpack(const uint8_t *src,size_t len,uint8_t *dst,size_t n) {
+static inline int tdc_expand(const uint8_t *src,size_t len,uint8_t *dst,size_t n,int *stop) {
     size_t blocks=n/256, at=(blocks+7)/8;
     if (at>len) return 0;
     for (size_t i=0;i<blocks;i++,dst+=256) {
+        if (i%(TDC_SLICE/256)==0 && tdc_poll(stop)) return 0;
         size_t take=(src[i/8]&(1u<<(i%8)))?16u:256u;
         if (take>len-at) return 0;
         if (take==16) {
@@ -139,6 +168,9 @@ static inline int tdc_unpack(const uint8_t *src,size_t len,uint8_t *dst,size_t n
     if (len-at!=n%256) return 0;
     memcpy(dst,src+at,n%256); return 1;
 }
+static inline int tdc_unpack(const uint8_t *src,size_t len,uint8_t *dst,size_t n) {
+    return tdc_expand(src,len,dst,n,NULL);
+}
 static inline int tdc_io(int fd,void *buf,size_t n,int put) {
     uint8_t *p=buf;
     while (n) {
@@ -146,6 +178,16 @@ static inline int tdc_io(int fd,void *buf,size_t n,int put) {
         if (k<0 && errno==EINTR) continue;
         if (k<=0) return 0;
         p+=k; n-=(size_t)k;
+    }
+    return 1;
+}
+
+static inline int tdc_read_payload(int fd,void *buf,size_t n,int *stop) {
+    uint8_t *p=buf;
+    while (n) {
+        size_t step=n>TDC_SLICE ? TDC_SLICE : n;
+        if (tdc_poll(stop) || !tdc_io(fd,p,step,0)) return 0;
+        n-=step; p+=step;
     }
     return 1;
 }
@@ -305,26 +347,49 @@ static inline void tdc_close(void) {
 
 // Reference-only cold LRU estimates, independent of real cache hits. Bounded
 // history of requested decoded sizes. No game data is retained by this model.
-typedef struct { uint64_t id; uint32_t size; } tdc_reference;
+// Keep a hash index and LRU links rather than shifting up to 128 KiB per
+// lookup. Zero is the end marker. Only hits in a working set larger than
+// 4 GiB need a stack-distance walk.
+typedef struct { uint64_t id; uint32_t size; uint16_t newer,older; } tdc_reference;
 static inline void tdc_trace(tdc_key k) {
-    enum { N=8192 };
-    static tdc_reference recent[N];
-    static unsigned count;
-    uint64_t hash=k.a^k.b, distance=k.size;
-    unsigned j=0;
-    for (;j<count;j++) {
-        if (recent[j].id==hash && recent[j].size==k.size) {
-            if (distance<=4096*TDC_MIB) ++tdc.stats.sim4;
-            if (distance<=8192*TDC_MIB) ++tdc.stats.sim8;
-            if (distance<=16384*TDC_MIB) ++tdc.stats.sim16;
-            break;
+    enum { N=8192, B=4096 };
+    static tdc_reference recent[N+1];
+    static uint16_t bucket[B], chain[N+1], count, newest, oldest;
+    static uint64_t total;
+    uint64_t hash=k.a^k.b;
+    uint16_t *slot=&bucket[hash%B], j=*slot;
+    while (j && (recent[j].id!=hash || recent[j].size!=k.size)) j=chain[j];
+    if (j) {
+        uint64_t distance=k.size;
+        if (total>4096*TDC_MIB) {
+            for (uint16_t i=newest;i && i!=j && distance<=16384*TDC_MIB;i=recent[i].older)
+                distance+=recent[i].size;
         }
-        distance+=recent[j].size;
+        if (distance<=4096*TDC_MIB) ++tdc.stats.sim4;
+        if (distance<=8192*TDC_MIB) ++tdc.stats.sim8;
+        if (distance<=16384*TDC_MIB) ++tdc.stats.sim16;
+    } else {
+        if (count<N) j=++count;
+        else {
+            j=oldest;
+            uint16_t *previous=&bucket[recent[j].id%B];
+            while (*previous!=j) previous=&chain[*previous];
+            *previous=chain[j];
+            total-=recent[j].size;
+        }
+        chain[j]=*slot; *slot=j;
+        recent[j].id=hash; recent[j].size=(uint32_t)k.size;
+        total+=k.size;
     }
-    if (j==count && count<N) ++count;
-    if (j==N) --j;
-    memmove(recent+1,recent,j*sizeof *recent);
-    recent[0]=(tdc_reference){hash,(uint32_t)k.size}; ++tdc.stats.simulated;
+    ++tdc.stats.simulated;
+    if (j==newest) return;
+    if (recent[j].newer) recent[recent[j].newer].older=recent[j].older;
+    if (recent[j].older) recent[recent[j].older].newer=recent[j].newer;
+    if (oldest==j) oldest=recent[j].newer;
+    recent[j].older=newest; recent[j].newer=0;
+    if (newest) recent[newest].newer=j;
+    newest=j;
+    if (!oldest) oldest=j;
 }
 static _Thread_local tdc_key tdc_miss;
 static _Thread_local const void *tdc_source;
@@ -333,10 +398,12 @@ static inline int tdc_get(uint64_t shape,const void *src,size_t span,void *out,s
     if (!tdc_enabled() || !src || !out || !shape || bytes<TDC_MIN || bytes>TDC_MAX ||
         !span || span>TDC_MAX) return 0;
     uint64_t start=tdc_now();
-    tdc_key key=tdc_make_key(shape,src,span,bytes);
-    tdc_trace(key);
-    ++tdc.stats.requests;
-    atomic_fetch_add(&tdc.stats.lookup_bytes,bytes);
+    int stop=0;
+    tdc_key key=tdc_build_key(shape,src,span,bytes,&stop);
+    if (tdc_poll(&stop)) {
+        atomic_fetch_add(&tdc.stats.read_us,tdc_now()-start);
+        return 0;
+    }
     char name[48]; tdc_name(name,&key);
     int fd=openat(tdc.dirfd,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     int ok=0;
@@ -345,20 +412,27 @@ static inline int tdc_get(uint64_t shape,const void *src,size_t span,void *out,s
         if (!fstat(fd,&st) && S_ISREG(st.st_mode) && tdc_io(fd,&h,sizeof h,0) &&
             !memcmp(&key,&h.key,sizeof key) && h.stored && h.stored<=bytes &&
             (uint64_t)st.st_size==sizeof h+h.stored) {
-            if (h.stored==bytes) ok=tdc_io(fd,out,bytes,0);
+            if (h.stored==bytes) ok=tdc_read_payload(fd,out,bytes,&stop);
             else {
                 uint8_t *data=malloc(h.stored);
-                ok=data && tdc_io(fd,data,h.stored,0) && tdc_unpack(data,h.stored,out,bytes);
+                ok=data && tdc_read_payload(fd,data,h.stored,&stop) &&
+                   tdc_expand(data,h.stored,out,bytes,&stop);
                 free(data);
             }
-            if (ok) ok=tdc_fingerprint(out,bytes,key.b)==h.check;
+            if (ok) ok=tdc_digest(out,bytes,key.b,&stop)==h.check && !stop;
             if (ok && time(NULL)-st.st_mtime>3600) (void)futimens(fd,NULL);
         }
-        if (!ok) ++tdc.stats.corrupt;
+        if (!ok && !stop) ++tdc.stats.corrupt;
         close(fd);
     } else if (errno!=ENOENT) ++tdc.stats.errors;
     uint64_t dt=tdc_now()-start;
     atomic_fetch_add(&tdc.stats.read_us,dt);
+    // A cancelled read never grants permission to overwrite an existing
+    // entry, nor does it depress the hit rate for completed lookups.
+    if (stop) return 0;
+    tdc_trace(key);
+    ++tdc.stats.requests;
+    atomic_fetch_add(&tdc.stats.lookup_bytes,bytes);
     if (ok) {
         ++tdc.stats.hits; atomic_fetch_add(&tdc.stats.hit_bytes,bytes);
         atomic_fetch_add(&tdc.stats.hit_us,dt);
@@ -377,7 +451,14 @@ static inline void tdc_put(uint64_t shape,const void *src,size_t span,const void
     if (full) { ++tdc.stats.skipped; return; }
     uint8_t *copy=malloc(bytes);
     if (!copy) { ++tdc.stats.skipped; return; }
-    memcpy(copy,out,bytes);
+    int stop=0;
+    for (size_t at=0;at<bytes;) {
+        if (tdc_poll(&stop)) { free(copy); return; }
+        size_t n=bytes-at>TDC_SLICE ? TDC_SLICE : bytes-at;
+        memcpy(copy+at,(const uint8_t *)out+at,n);
+        at+=n;
+    }
+    if (tdc_poll(&stop)) { free(copy); return; }
     pthread_mutex_lock(&tdc.mu);
     tdc.jobs[tdc.tail++%3]=(tdc_write){tdc_miss,copy};
     tdc.queued+=bytes;

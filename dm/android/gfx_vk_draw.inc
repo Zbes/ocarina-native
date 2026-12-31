@@ -3523,6 +3523,10 @@ static int pp_active(void) {
 static pthread_mutex_t g_pp_lock = PTHREAD_MUTEX_INITIALIZER;
 static pp_history g_pp_history;
 static char g_pp_path[700];
+static pp_redraw g_pp_redraw;
+static char g_pp_redraw_path[700];
+static unsigned g_pp_redraw_writes;   // under g_pp_lock, at most four attempts per run
+static _Atomic unsigned g_pp_redraw_saved;
 static _Atomic uint64_t g_pp_issued, g_pp_queue_ns, g_pp_work_ns, g_pp_saved, g_pp_bypass;
 // Called by a builder after publishing the completed pipeline and releasing
 // the queue lock. Neither the recorder nor the replay performs hint I/O.
@@ -3533,6 +3537,16 @@ static void pp_remember(const pipe_key *k) {
     pthread_mutex_lock(&g_pp_lock);
     if (g_pp_path[0] && pp_note(&g_pp_history, hash) && pc_replace(g_pp_path, &g_pp_history, sizeof g_pp_history))
         atomic_fetch_add(&g_pp_saved, 1);
+    pthread_mutex_unlock(&g_pp_lock);
+}
+static void pp_remember_redraw(uint64_t hash) {
+    pthread_mutex_lock(&g_pp_lock);
+    if (g_pp_redraw_path[0] && g_pp_redraw_writes < PP_REDRAWS &&
+        pp_redraw_note(&g_pp_redraw, &g_pp_history, hash)) {
+        ++g_pp_redraw_writes;
+        if (pc_replace(g_pp_redraw_path, &g_pp_redraw, sizeof g_pp_redraw))
+            atomic_fetch_add(&g_pp_redraw_saved, 1);
+    }
     pthread_mutex_unlock(&g_pp_lock);
 }
 static int pk_header_valid(const uint8_t *r) {
@@ -3604,6 +3618,7 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
         }
     }
     size_t own = cnt;
+    size_t lim = 3000; { const char *e = getenv("DM_VK_PREWARM"); if (e) lim = (size_t)strtoul(e, NULL, 10); }
     {   // Rank local keys only. Seeds, keep limits and worker dispatch follow as before.
         const char *c = getenv("DM_PIPELINE_CACHE");
         char a[700], b[700];
@@ -3635,9 +3650,17 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
                 pp_load(&g_pp_history, hints);
                 if (hints) fclose(hints);
                 pp_history snapshot = g_pp_history;
+                if (pp_redraw_room(&snapshot)) {
+                    snprintf(g_pp_redraw_path, sizeof g_pp_redraw_path, "%s.rdr4", c);
+                    FILE *redraws = fopen(g_pp_redraw_path, "rb");
+                    pp_redraw_load(&g_pp_redraw, redraws);
+                    if (redraws) fclose(redraws);
+                }
+                pp_redraw optional = g_pp_redraw;
                 pthread_mutex_unlock(&g_pp_lock);
                 size_t promoted = pp_promote(&snapshot, all, own, PK_REC);
-                LOG("[perf] prewarm_priority=%zu history_rotated=%d", promoted, rotate && record);
+                size_t redraw = pp_redraw_promote(&optional, &snapshot, promoted, all, own < lim ? own : lim, PK_REC);
+                LOG("[perf] prewarm_priority=%zu history_rotated=%d redraw_promoted=%zu", promoted, rotate && record, redraw);
             }
         }
     }
@@ -3666,7 +3689,6 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
     // (DM_VK_PREWARM_ALL), is made too but let go, as the seed's: its shaders' modules are made now and its pipelines are in the driver's cache, so play meets each in a
     // few milliseconds. Before (2026-12-02), records past the first 3,000 of the Odin 3's 9,254 were left to play: an area met for the first time in a session made their
     // shaders' modules and pipelines on the replay thread, the game's frame waiting (leaving the Ice Cavern: frames of 12, 33 and 42 s, 115 pipelines and 105 shaders)
-    size_t lim = 3000; { const char *e = getenv("DM_VK_PREWARM"); if (e) lim = (size_t)strtoul(e, NULL, 10); }
     size_t all_lim = 20000; { const char *e = getenv("DM_VK_PREWARM_ALL"); if (e) all_lim = (size_t)strtoul(e, NULL, 10); } if (all_lim < lim) all_lim = lim;
     if (own > all_lim) { memmove(all + all_lim * PK_REC, all + own * PK_REC, (cnt - own) * PK_REC); cnt -= own - all_lim; own = all_lim; }   // the cap on this device's own list; the seed after it
     g_pk_own = own; g_pk_keep = own < lim ? own : lim;
@@ -4028,6 +4050,11 @@ static void *apipe_thread(void *arg) {
         double ms = work_ns / 1e6;
         if (q.w) {   // a waited or needed build: handed over, the replay takes it in (apw_take) with what a build's result brings (the list record, the cache file's turn)
             int required = q.w->need && pp_active();
+            uint64_t redraw = 0;
+            if (!q.w->need && pr == VK_SUCCESS && work_ns >= 150000000ull && !q.k.tf && pp_active()) {
+                uint8_t r[PK_REC]; pk_rec(&q.k, r); pk_vin_norm(r);
+                redraw = nvn_hm_hash(r, PK_REC);
+            }
             const char *what = q.w->need ? "a pipeline a frame needs" : "a depth-equal re-draw's pipeline";   // (read before the hand-over, after which the replay may free it)
             pthread_mutex_lock(&g_apq_mu); q.w->res = tmp; q.w->pr = pr; q.w->done = 1; pthread_cond_broadcast(&g_apw_cv);
             if (pr == VK_SUCCESS) apw_rec_add(&q.k, t_lm_ns >= LM_LONG_NS ? PC_EVERY : 1, (q.w->restore || required) ? q.pp : NULL);   // listed by the next present (apw_rec_drain), not at the take
@@ -4037,7 +4064,7 @@ static void *apipe_thread(void *arg) {
                 atomic_fetch_add(&g_pp_queue_ns, t0 - q.queued_ns);
                 atomic_fetch_add(&g_pp_work_ns, work_ns);
                 if (pr == VK_SUCCESS && work_ns >= 33000000ull) pp_remember(&q.k);
-            }
+            } else if (redraw) pp_remember_redraw(redraw);
             if (pr != VK_SUCCESS) { static int n; if (n++ < 16) LOG("[RED] [vk] pipeline creation failed in the background (%s): VkResult %d (shaders %s %s)", what, pr, q.k.sh[0] ? q.k.sh[0]->key : "-", q.k.sh[1] ? q.k.sh[1]->key : "-"); }
             else if (ms > 250) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 64) LOG("[vk] %s built in the background in %.1f ms (shaders %s %s)", what, ms, q.k.sh[0] ? q.k.sh[0]->key : "-", q.k.sh[1] ? q.k.sh[1]->key : "-"); }
             continue; }
@@ -4112,6 +4139,7 @@ static int apipe_queue_w(const pipe_key *k, pipe_t *pp, vshader *kern, apw_t *w)
 static int apipe_queue(const pipe_key *k, pipe_t *pp, vshader *kern) { return apipe_queue_w(k, pp, kern, NULL); }
 static uint64_t g_apw_queued, g_apw_in_time, g_apw_late, g_apw_left;   // waited builds: queued, taken within the budget, taken at a later draw, draws left out meanwhile
 static uint64_t g_apw_wait_ns, g_apw_wait_frame;   // what the present g_apw_wait_frame has waited for them
+static __thread pp_redraw_wait t_redraw_wait;
 static uint64_t apw_budget(void) { static uint64_t b = 1; if (b == 1) { const char *e = getenv("DM_VK_REDRAW_WAIT_MS"); long v = e ? atol(e) : 150; b = v > 0 ? (uint64_t)v * 1000000ull : 0; } return b; }
 // under g_bk: a waited build's result into its pipe_t once its thread has made it → 1 taken (pp->p set, or left empty when the build failed), 0 still building
 static int apw_take(const pipe_key *k, pipe_t *pp) {
@@ -4138,14 +4166,19 @@ static void apw_rec_drain(void) {   // the present, under g_bk: the waited and n
 }
 static int apw_wait(const pipe_key *k, pipe_t *pp) {   // under g_bk: waits for it while the present has some of the budget left → as apw_take
     apw_t *w = pp->apw; uint64_t fr = atomic_load(&g_presents); if (fr != g_apw_wait_frame) { g_apw_wait_frame = fr; g_apw_wait_ns = 0; }
-    if (g_apw_wait_ns < apw_budget()) {
+    int rc = 0, budget = g_apw_wait_ns < apw_budget();
+    uint64_t elapsed = 0;
+    if (budget) {
         uint64_t left = apw_budget() - g_apw_wait_ns, t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);   // (pthread_cond_timedwait's clock)
         ts.tv_nsec += (long)(left % 1000000000ull); ts.tv_sec += (time_t)(left / 1000000000ull); if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
-        pthread_mutex_lock(&g_apq_mu); while (!w->done && !pthread_cond_timedwait(&g_apw_cv, &g_apq_mu, &ts)) {} pthread_mutex_unlock(&g_apq_mu);
-        g_apw_wait_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        pthread_mutex_lock(&g_apq_mu); while (!w->done && !(rc = pthread_cond_timedwait(&g_apw_cv, &g_apq_mu, &ts))) {} pthread_mutex_unlock(&g_apq_mu);
+        elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+        g_apw_wait_ns += elapsed;
     }
-    return apw_take(k, pp);
+    int taken = apw_take(k, pp);
+    pp_wait_note(&t_redraw_wait, fr + 1, elapsed, budget, rc, taken, taken && pp->p != VK_NULL_HANDLE);
+    return taken;
 }
 // ---- Pipelines a frame needs, built side by side ----
 // A pipeline apipe_ok will not leave a draw out for (a target drawn for the first time, a linear target, a depth-equal re-draw on a target not drawn every frame) was built
@@ -4160,6 +4193,8 @@ static int g_pg_need;   // under g_bk: the caller of pipe_get binds a pipeline s
 static uint64_t g_apn_queued, g_apn_binds; static _Atomic uint64_t g_apn_wait_ns, g_apn_waits;   // needed builds queued, their binds recorded; the recorder's waits for them
 static _Atomic uint64_t g_restore_queued, g_restore_sync, g_restore_waits, g_restore_ns;
 static void restore_stat(void) {   // since the last line
+    unsigned redraw_saved = atomic_exchange(&g_pp_redraw_saved, 0);
+    if (redraw_saved) LOG("[perf] pipeline_redraw saved=%u", redraw_saved);
     uint64_t done = atomic_exchange(&g_pp_issued, 0), saved = atomic_exchange(&g_pp_saved, 0);
     uint64_t queue_ns = atomic_exchange(&g_pp_queue_ns, 0), work_ns = atomic_exchange(&g_pp_work_ns, 0);
     uint64_t bypass = atomic_exchange(&g_pp_bypass, 0);
@@ -6050,6 +6085,22 @@ static inline void draw_phase_mark(uint64_t *stamp, uint64_t *bucket) {
     if (stamp) draw_phase_add(bucket, stamp, clock_gettime_nsec_np(CLOCK_MONOTONIC));
 }
 static void draw_phase_finish(uint64_t frame, uint64_t ns) {
+    // Same replay frame as exec_slow, independent of draw sampling. Avoid
+    // logging under the build queue mutex or once for every skipped draw.
+    if (t_redraw_wait.calls) {
+        static uint64_t last_report;
+        static unsigned skipped;
+        const pp_redraw_wait *w = &t_redraw_wait;
+        if (!last_report || frame - last_report >= 30 || w->ns >= 50000000ull) {
+            LOG("[perf] redraw_wait frame=%llu present=%llu calls=%u wait_ms=%.3f peak_ms=%.3f "
+                "expired=%u exhausted=%u ready=%u failed=%u pending=%u errors=%u suppressed=%u",
+                (unsigned long long)frame, (unsigned long long)w->present, w->calls, w->ns / 1e6, w->peak / 1e6,
+                w->expired, w->exhausted, w->ready, w->failed, w->pending, w->errors, skipped);
+            last_report = frame;
+            skipped = 0;
+        } else ++skipped;
+        t_redraw_wait = (pp_redraw_wait){0};
+    }
     static uint64_t slow, window;
     draw_phase_stats *s = &g_draw_phase;
     if (s->samples && (ns >= 200000000 || (ns >= 50000000 && (!slow || frame - slow >= 30)))) {

@@ -3,8 +3,50 @@
 #include <assert.h>
 #include <sys/wait.h>
 
-enum { N=131113 };
+enum { N=524329 }; // Two full 256 KiB slices and an unaligned tail.
 static uint8_t src[N], plain[N], mixed[N], dst[N];
+typedef struct { unsigned count, cancel; pthread_t reader; } probe;
+static int service_upload(void *user) {
+    probe *p=user;
+    assert(pthread_equal(p->reader,pthread_self()));
+    return ++p->count==p->cancel;
+}
+static void interrupt_reader(unsigned shape,const uint8_t *expected) {
+    probe p={0,0,pthread_self()};
+    tdc_set_yield(service_upload,&p);
+    assert(tdc_get(shape,src,N,dst,N) && !memcmp(dst,expected,N));
+    unsigned checkpoints=p.count;
+    assert(checkpoints>=12);
+    uint64_t req=tdc.stats.requests, stopped=tdc.stats.interrupted;
+    // Interrupt every reader phase: source identity, payload, optional
+    // expansion and checksum. A fallback must not overwrite the good entry.
+    for (unsigned i=1;i<=checkpoints;i++) {
+        p.count=0;
+        p.cancel=i;
+        assert(!tdc_get(shape,src,N,dst,N) && p.count==i);
+        tdc_put(shape,src,N,src,N);
+        assert(tdc.stats.requests==req && tdc.stats.interrupted==stopped+i);
+        assert(!tdc.stats.corrupt && !tdc.stats.errors);
+    }
+    tdc_set_yield(NULL,NULL);
+}
+static void check_lru(void) {
+    tdc_key k={.size=TDC_MIN};
+    for (unsigned i=0;i<8192;i++) { k.a=i; tdc_trace(k); }
+    uint64_t s4=tdc.stats.sim4,s8=tdc.stats.sim8,s16=tdc.stats.sim16;
+    k.a=8192; tdc_trace(k); // same bucket as the evicted tail
+    k.a=0; tdc_trace(k);
+    assert(tdc.stats.sim4==s4);
+    k.a=8192; tdc_trace(k);
+    assert(tdc.stats.sim4==s4+1 && tdc.stats.sim8==s8+1 && tdc.stats.sim16==s16+1);
+    k.size=TDC_MAX;
+    for (unsigned i=1;i<=2049;i++) { k.a=i; tdc_trace(k); }
+    s4=tdc.stats.sim4; s8=tdc.stats.sim8; s16=tdc.stats.sim16;
+    // Exact stack distances. Every earlier probe was already more recent.
+    unsigned distance[]={512,513,1024,1025,2048,2049};
+    for (unsigned i=0;i<6;i++) { k.a=2050-distance[i]; tdc_trace(k); }
+    assert(tdc.stats.sim4==s4+1 && tdc.stats.sim8==s8+3 && tdc.stats.sim16==s16+5);
+}
 static void competing_writer(const char *dir) {
     // Separate process, same advisory lock as the Java launcher.
     char path[256];
@@ -33,7 +75,15 @@ int main(void) {
         plain[i]=x>>24;
         mixed[i]=(i/256)%3 ? (i&15) : plain[i];
     }
+    // Preserve version 1.6 identities when chunking the hash. APK targets
+    // and both test architectures are little-endian.
+    tdc_key original=tdc_make_key(1,src,N,N);
+    assert(original.a==UINT64_C(0x16ef6726f5b419ad) && original.b==UINT64_C(0xd6e0013e8e25719b));
+    assert(tdc_fingerprint(plain,N,original.b)==UINT64_C(0x8a5d2bd64db4dd3f));
     uint8_t *buf;
+    assert(tdc_pack(mixed,TDC_SLICE-1,&buf)==TDC_SLICE-1 && !buf);
+    assert(tdc_pack(mixed,TDC_SLICE,&buf)<TDC_SLICE && buf);
+    free(buf);
     assert(tdc_pack(plain,N,&buf)==N && !buf);
     size_t len=tdc_pack(mixed,N,&buf);
     assert(buf && len<N/2 && tdc_unpack(buf,len,dst,N) && !memcmp(mixed,dst,N));
@@ -64,6 +114,22 @@ int main(void) {
     assert(tdc_get(2,src,N,dst,N) && !memcmp(dst,mixed,N));
     assert(tdc.stats.delivered==1 && tdc.stats.delivered_bytes==N);
     assert(tdc.stats.hits==2 && tdc.stats.requests==4 && tdc.stats.sim8==2);
+    interrupt_reader(1,plain);
+    interrupt_reader(2,mixed);
+    assert(!tdc_get(3,src,N,dst,N));
+    probe p={0,2,pthread_self()};
+    uint64_t stops=tdc.stats.interrupted;
+    tdc_set_yield(service_upload,&p);
+    tdc_put(3,src,N,mixed,N);
+    assert(p.count==2 && tdc.stats.interrupted==stops+1);
+    tdc_set_yield(NULL,NULL);
+    tdc_put(3,src,N,mixed,N); // cancelled copy cannot be resubmitted
+    tdc_close();
+    assert(tdc.stats.stored==2 && !tdc.queued);
+    tdc_open(dir);
+    assert(tdc_enabled());
+    assert(tdc_get(1,src,N,dst,N) && !memcmp(dst,plain,N));
+    assert(tdc_get(2,src,N,dst,N) && !memcmp(dst,mixed,N));
     src[N/2]^=1;
     assert(!tdc_get(1,src,N,dst,N));
     src[N/2]^=1;
@@ -90,6 +156,8 @@ int main(void) {
     assert(!unlink(path));
     snprintf(path,sizeof path,"%s/cache",dir);
     assert(!rmdir(path) && !rmdir(dir));
+    check_lru();
     puts("PASS: texture cache restart, exact raw and packed bytes, contention, invalidation, corruption and eviction");
+    puts("PASS: foreground upload preemption, cancelled write isolation, 1.6 keys and indexed LRU");
     return 0;
 }

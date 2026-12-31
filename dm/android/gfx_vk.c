@@ -2583,6 +2583,8 @@ static struct {
 // are included in copy_record_ms. Neither measures GPU execution time.
 typedef struct {
     uint64_t view_end, staging, copy_start, copy_end, record, upload_ticket;
+    uint64_t cache_check_ns;
+    unsigned cached_layers, from_disk;
     sp_trace stage;
     uint32_t regions, calls;
     int small_chain, pooled, sampled;
@@ -2827,6 +2829,10 @@ static void upload_stat(void) {
             LOG("[perf] tex_disk_est cold_samples=%llu raw_4g_pct=%.2f raw_8g_pct=%.2f raw_16g_pct=%.2f",
                 samples,DISK_STAT(sim4)*100.0/samples,DISK_STAT(sim8)*100.0/samples,
                 DISK_STAT(sim16)*100.0/samples);
+        LOG("[perf] tex_priority interrupted=%llu low_value_disk=%u page_backoff=%u page_limited=%u "
+            "large_first=%u extra_hint_kib=%u",
+            DISK_STAT(interrupted),ua.low_value_disk,ua.page_backoff,ua.page_limited,
+            ua.large_first,ua.large_extra_kib);
 #undef DISK_STAT
         LOG("[perf] tex_order loaded=%u saved=%u promoted=%u errors=%u limited=%u slices=%u slice_hits=%u",
             ua.order_loaded,ua.order_saved,ua.order_promoted,ua.order_errors,ua.limited,ua.slices,ua.slice_hits);
@@ -3080,7 +3086,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                 up_slow_logged++;
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
                     " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu"
-                    " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f spread=%llu",
+                    " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f spread=%llu"
+                    " frame=%llu cache_check_ms=%.3f cached_layers=%u from_disk=%u active_hint=%u",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
@@ -3091,7 +3098,9 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
                     (end - times.copy_end) / 1e6, cpu, offcpu, minor, major, vol, invol,
                     (unsigned long long)times.strips.array_jobs, (unsigned long long)(times.strips.burst_bytes >> 10),
                     sp_path[times.stage.path], times.stage.chunk_ns / 1e6, times.stage.pool_ns / 1e6, times.stage.alloc_ns / 1e6,
-                    (unsigned long long)times.strips.spread_arrays);
+                    (unsigned long long)times.strips.spread_arrays,
+                    (unsigned long long)atomic_load(&g_presents),times.cache_check_ns*1e-6,
+                    times.cached_layers,times.from_disk,(unsigned)(times.upload_ticket!=0));
             }
         }
         if (track && t->has_layout && !v->conv && !v->sparse && times.copy_end > times.copy_start)
@@ -3421,11 +3430,21 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     }
     if (candidate && t->L.size>=32768)
         up_async_demand(&g_async,&t->d,t->L.size,t->L.layer_size,atomic_load(&g_presents));
+    // Separate live source validation and staging copy from deswizzle work.
+    // Only the replay thread consumes a prepared result. No I/O here.
+    int measure_cache=times->sampled && candidate && t->L.size>=32768;
+    uint64_t disk_before=measure_cache ? atomic_load(&tdc.stats.delivered) : 0;
+    uint64_t check_start=measure_cache ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     if (grouped) {
         if (candidate) {
             up_layer_group *first = &wide.group[0];
             wide.plan.prepared_layers = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
                 atomic_load(&g_presents),src,first->dst,first->bytes,first->count);
+            if (measure_cache) {
+                times->cache_check_ns=clock_gettime_nsec_np(CLOCK_MONOTONIC)-check_start;
+                times->cached_layers=wide.plan.prepared_layers;
+                times->from_disk=times->cached_layers && atomic_load(&tdc.stats.delivered)!=disk_before;
+            }
             if (file_only && wide.plan.prepared_layers) atomic_fetch_add(&g_early.file_hits,1);
         }
         if (!up_wide_copy(&wide, v, src, total, c, &copies, times)) {
@@ -3442,6 +3461,11 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
         if (v->layers > 1) prepared = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
             atomic_load(&g_presents),src,s.p,total,v->layers);
         else prepared = up_async_take(&g_async,&t->d,t->L.size,t->serial,atomic_load(&g_presents),src,s.p,total);
+        if (measure_cache) {
+            times->cache_check_ns=clock_gettime_nsec_np(CLOCK_MONOTONIC)-check_start;
+            times->cached_layers=prepared;
+            times->from_disk=prepared && atomic_load(&tdc.stats.delivered)!=disk_before;
+        }
     }
     if (file_only && prepared) atomic_fetch_add(&g_early.file_hits,1);
     int array_batch = prepared && prepared == v->layers;
@@ -4347,8 +4371,9 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
                                fd,off,registered,span,!r->file_only);
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
-    if (large) up_async_lead_hint(&g_async,r->serial,frame,fd,off,r->bytes,remaining,
-        r->desc.depth>=8 && atomic_load(&g_cold_enabled) ? up_advise_active : NULL);
+    if (large) ua_array_lead(&g_async,r->serial,frame,fd,off,r->bytes,remaining,
+        r->desc.depth>=8 && atomic_load(&g_cold_enabled) ? up_advise_active : NULL,
+        ua_key(&r->desc,r->bytes,r->layer));
     else if (!ok && remaining<=INT64_MAX && off<=INT64_MAX-remaining)
         return up_async_tiny(&g_async,&r->desc,r->serial,frame,fd,piece,off+remaining,off,r->bytes);
     if (large && ok) {

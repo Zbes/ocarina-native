@@ -72,10 +72,61 @@ static void hints(void) {
     assert(pp_promote(&h, (uint8_t *)keys, 257, sizeof *keys) == 64 && keys[63] == 256);
 }
 
+static void redraws(void) {
+    pp_history required = {0};
+    pp_redraw h = {0}, copy;
+    unsigned keys[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    assert(pp_note(&required, key_hash(2)));
+    assert(pp_note(&required, key_hash(5)));
+    assert(!pp_redraw_note(&h, &required, 0));
+    assert(!pp_redraw_note(&h, &required, key_hash(5)));
+    assert(pp_redraw_note(&h, &required, key_hash(1)));
+    assert(pp_redraw_note(&h, &required, key_hash(3)));
+    assert(pp_redraw_note(&h, &required, key_hash(4)));
+    assert(pp_redraw_note(&h, &required, key_hash(6)));
+    assert(pp_redraw_note(&h, &required, key_hash(7)));
+    assert(!pp_redraw_note(&h, &required, key_hash(3)));
+    assert(h.hash[3] == key_hash(3) && required.hash[0] == key_hash(5));
+    FILE *f = tmpfile();
+    assert(f && fwrite(&h, 1, sizeof h - 1, f) == sizeof h - 1);
+    rewind(f);
+    pp_redraw_load(&copy, f);
+    assert(!copy.hash[0]);
+    rewind(f);
+    assert(fwrite(&h, 1, sizeof h, f) == sizeof h);
+    rewind(f);
+    pp_redraw_load(&copy, f);
+    assert(!memcmp(&copy, &h, sizeof h));
+    fclose(f);
+    // No optional promotion when the required pass returned no matches.
+    assert(!pp_redraw_promote(&copy, &required, 0, (uint8_t *)keys, 6, sizeof *keys));
+    size_t first = pp_promote(&required, (uint8_t *)keys, 7, sizeof *keys);
+    assert(first == 2 && pp_redraw_promote(&copy, &required, first, (uint8_t *)keys, 6, sizeof *keys) == 2);
+    unsigned expected[] = {2, 5, 3, 4, 0, 1, 6, 7};
+    assert(!memcmp(keys, expected, sizeof keys)); // required, redraw, other, nonresident, seed
+    for (unsigned i = 0; i < PP_HISTORY - 10; ++i) assert(pp_note(&required, key_hash(i + 100)));
+    assert(pp_redraw_room(&required));
+    assert(pp_note(&required, key_hash(999)) && !pp_redraw_room(&required));
+    assert(!pp_redraw_note(&h, &required, key_hash(12)));
+    assert(!pp_redraw_promote(&h, &required, first, (uint8_t *)keys, 6, sizeof *keys));
+    assert(!memcmp(&copy, &h, sizeof h));
+
+    pp_redraw_wait w = {0};
+    pp_wait_note(&w, 85, 149000000, 1, ETIMEDOUT, 0, 0);
+    pp_wait_note(&w, 85, 1000000, 1, ETIMEDOUT, 1, 1); // done before take
+    pp_wait_note(&w, 85, 0, 0, 0, 0, 0);
+    pp_wait_note(&w, 85, 0, 0, 0, 1, 0);
+    assert(w.present == 85 && w.ns == 150000000 && w.peak == 149000000);
+    assert(w.calls == 4 && w.expired == 2 && w.exhausted == 2 && !w.errors);
+    assert(w.ready == 1 && w.pending == 2 && w.failed == 1);
+    puts("PASS: redraw wait accounting, bounded hints, required precedence and resident-only promotion");
+}
+
 int main(void) {
     exercise(0);
     exercise(UINT_MAX - 90);
     hints();
+    redraws();
     assert(!pp_rotate(0, 1428) && !pp_rotate(100, 1428));
     assert(pp_rotate(64, 0) && pp_rotate(256, 1428) && pp_rotate(96, 320));
     puts("pipeline priority: FIFO, fairness, wrap, history and local-only promotion passed");

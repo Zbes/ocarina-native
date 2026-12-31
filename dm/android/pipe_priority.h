@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include "../gfx/nvn/nvn_hmap.h"
 
 enum { PP_CAP = 256, PP_BURST = 4, PP_HISTORY = 64 };
@@ -88,4 +89,55 @@ static inline size_t pp_promote(const pp_history *h, uint8_t *keys, size_t count
     memcpy(keys, block, found * width);
     free(block);
     return found;
+}
+
+// Keep the optional hints separate. A redraw must never age a required key
+// out of wait4 or promote a seed, an invalid key or a non-resident record.
+enum { PP_REDRAWS = 4 };
+typedef struct { uint64_t hash[PP_REDRAWS]; } pp_redraw;
+static inline int pp_redraw_room(const pp_history *required) {
+    for (unsigned i = PP_HISTORY - 2 * PP_REDRAWS; i < PP_HISTORY; ++i)
+        if (required->hash[i]) return 0;
+    return 1;
+}
+static inline void pp_redraw_load(pp_redraw *h, FILE *f) {
+    if (!f || fread(h, 1, sizeof *h, f) != sizeof *h || fgetc(f) != EOF || ferror(f))
+        memset(h, 0, sizeof *h);
+}
+static inline int pp_redraw_note(pp_redraw *h, const pp_history *required, uint64_t hash) {
+    if (!hash || !pp_redraw_room(required)) return 0;
+    for (unsigned i = 0; i < PP_HISTORY && required->hash[i]; ++i)
+        if (required->hash[i] == hash) return 0;
+    for (unsigned i = 0; i < PP_REDRAWS; ++i) if (h->hash[i] == hash) return 0;
+    memmove(h->hash + 1, h->hash, (PP_REDRAWS - 1) * sizeof hash);
+    h->hash[0] = hash;
+    return 1;
+}
+static inline size_t pp_redraw_promote(const pp_redraw *h, const pp_history *required, size_t prefix,
+                                       uint8_t *keys, size_t keep, uint32_t width) {
+    if (!h->hash[0] || !pp_redraw_room(required) || (required->hash[0] && !prefix) ||
+        !keys || !width || keep > 65536 || keep > SIZE_MAX / width || prefix >= keep) return 0;
+    pp_history optional = {0};
+    memcpy(optional.hash, h->hash, sizeof h->hash);
+    return pp_promote(&optional, keys + prefix * width, keep - prefix, width);
+}
+
+// One replay frame. A timed-out wait and a successful take can coincide
+// when the builder publishes just before apw_take checks again.
+typedef struct {
+    uint64_t ns, peak, present;
+    unsigned calls, expired, exhausted, errors, ready, failed, pending;
+} pp_redraw_wait;
+static inline void pp_wait_note(pp_redraw_wait *s, uint64_t present, uint64_t ns,
+                                int budget, int rc, int taken, int valid) {
+    s->present = present;
+    s->ns += ns;
+    if (s->peak < ns) s->peak = ns;
+    ++s->calls;
+    if (!budget) ++s->exhausted;
+    else if (rc == ETIMEDOUT) ++s->expired;
+    else if (rc) ++s->errors;
+    if (!taken) ++s->pending;
+    else if (valid) ++s->ready;
+    else ++s->failed;
 }

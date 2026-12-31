@@ -28,8 +28,17 @@ static void tdc_open(const char *dir) {
     assert(!pthread_equal(pthread_self(),replay));
 }
 static int tdc_enabled(void) { return test_disk; }
+static _Thread_local int (*disk_checkpoint)(void *);
+static _Thread_local void *disk_context;
+static void tdc_set_yield(int (*fn)(void *),void *ctx) {
+    assert(!pthread_equal(pthread_self(),replay));
+    disk_checkpoint=fn;
+    disk_context=ctx;
+}
 static int tdc_get(uint64_t shape,const void *src,size_t span,void *out,size_t bytes) {
     assert(test_disk && !pthread_equal(pthread_self(),replay));
+    assert(disk_checkpoint && disk_context);
+    (void)disk_checkpoint(disk_context);
     ++disk_gets;
     if (!saved_src || shape!=saved_key || span!=saved_span || bytes!=saved_total ||
         memcmp(src,saved_src,span)) return 0;
@@ -912,6 +921,55 @@ static void check_early_advice(void) {
     pthread_mutex_destroy(&a.mu);
     puts("PASS: early advice stays in budget, alternates arrays and stops on demand or pressure");
 }
+static unsigned warm_calls;
+static int warm_advice(int fd,uint64_t off,size_t n) {
+    assert(fd==88 && n==UA_UPLOAD_PIECE && off==(uint64_t)warm_calls*n);
+    assert(off+n<=(12u<<20));
+    ++warm_calls;
+    return 0;
+}
+static void check_priority(void) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    assert(set_headroom(&a,1,2400));
+    const size_t bytes=56u<<20;
+    assert(up_history_observe(&a.history,999,130000000,0));
+    assert(!ua_array_lead(&a,1,1,88,0,bytes,bytes-1,warm_advice,999));
+    assert(ua_array_lead(&a,1,1,88,0,bytes,bytes,warm_advice,999));
+    pthread_mutex_lock(&a.mu);
+    while (ua_advise_lead(&a)) {}
+    assert(warm_calls==(12u<<20)/UA_UPLOAD_PIECE);
+    assert(a.stats.large_extra_kib==8192 && a.lead_spent==(4u<<20));
+    ua_drop_lead(&a,1);
+    pthread_mutex_unlock(&a.mu);
+    assert(ua_array_lead(&a,2,2,88,0,bytes,bytes,warm_advice,999));
+    assert(a.stats.large_extra_kib==8192);
+    ua_drop_lead(&a,2);
+    assert(!ua_advise_lead(&a));
+    a.stats.tiny_done=64;
+    a.stats.tiny_matched=5;
+    ua_page_feedback(&a);
+    assert(a.stats.page_backoff);
+    a.stats.tiny_done+=64;
+    a.stats.tiny_matched+=12;
+    ua_page_feedback(&a);
+    assert(a.stats.page_backoff);
+    a.stats.tiny_done+=64;
+    a.stats.tiny_matched+=20;
+    ua_page_feedback(&a);
+    assert(!a.stats.page_backoff);
+    a.preparing=&a.slots[0];
+    assert(!ua_disk_checkpoint(&a));
+    a.preparing->cancelled=1;
+    assert(ua_disk_checkpoint(&a));
+    a.preparing=NULL;
+    a.pressure=1;
+    assert(ua_disk_checkpoint(&a));
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: measured array lead, bounded hints, page backoff and cancellable disk work");
+}
 static void check_active_advice(void) {
     const size_t bytes=56u<<20;
     up_async *a=&active;
@@ -974,6 +1032,7 @@ int main(void) {
     nvn_gob_switch2=1;
     int fd=make_file(9,16384);
     check_durable(dir,fd);
+    check_priority();
     check_pages(fd);
     check_tiny(fd);
     check_early_advice();

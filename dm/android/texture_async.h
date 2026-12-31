@@ -82,6 +82,7 @@ typedef struct {
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
     unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
+    unsigned page_backoff, page_limited, large_first, large_extra_kib, low_value_disk;
 } up_async_stats;
 
 typedef struct {
@@ -106,8 +107,10 @@ typedef struct {
     uint64_t tiny_frame, tiny_counter;
     size_t tiny_spent, mid_spent;
     unsigned tiny_offers;
+    unsigned page_sample_done, page_sample_hits;
+    up_async_slot *preparing; // used only by the reader's thread-local disk callback
     uint64_t lead_frame;
-    size_t lead_spent;
+    size_t lead_spent, early_extra;
     unsigned high_end, used_reserve;
     uint64_t id, base, next_probe;
     size_t spent;
@@ -301,6 +304,18 @@ static inline int ua_tiny_drop(up_async *a, uint64_t serial, uint64_t frame, int
     }
     return found;
 }
+// Re-evaluate after a batch of completed page reads, not on every miss.
+// Count both tiny and medium pages. Hysteresis lets a different scene
+// restore the original allowance. Never disable probing altogether.
+static inline void ua_page_feedback(up_async *a) {
+    unsigned done=a->stats.tiny_done-a->page_sample_done;
+    if (done<64) return;
+    unsigned hits=a->stats.tiny_matched-a->page_sample_hits;
+    if (hits<done/8) a->stats.page_backoff=1;
+    else if (hits>=done/4) a->stats.page_backoff=0;
+    a->page_sample_done=a->stats.tiny_done;
+    a->page_sample_hits=a->stats.tiny_matched;
+}
 // Queue only a range wholly inside one live file piece. No replay I/O,
 // no guest pointer, and no consumption of the large decode-slot budget.
 static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t serial,
@@ -317,6 +332,12 @@ static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t seri
     if (frame-a->tiny_frame>=30) {
         a->tiny_frame=frame;
         a->mid_spent=a->tiny_spent=a->tiny_offers=0;
+    }
+    ua_page_feedback(a);
+    if (frame<a->stream_quiet_until || a->upload.live ||
+        (a->stats.page_backoff && (a->tiny_offers>=32 || (*spent && *spent+bytes>budget/2)))) {
+        ++a->stats.page_limited;
+        goto skip;
     }
     if (a->tiny_offers>=64 || *spent+bytes>budget) goto skip;
     for (unsigned i=0;i<UA_N;++i) {
@@ -497,9 +518,9 @@ static inline int ua_advise_upload(up_async *a) {
     }
     return 1;
 }
-static inline int up_async_lead_hint(up_async *a, uint64_t serial, uint64_t frame, int fd,
-                                     uint64_t offset, size_t bytes, uint64_t remaining,
-                                     ua_advise_fn issue) {
+static inline int ua_array_lead(up_async *a, uint64_t serial, uint64_t frame, int fd,
+                                uint64_t offset, size_t bytes, uint64_t remaining,
+                                ua_advise_fn issue, uint64_t shape) {
     if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial || fd<0 ||
         bytes>(128u<<20) || offset>INT64_MAX-bytes || pthread_mutex_trylock(&a->mu)) return 0;
     int sent=0;
@@ -509,6 +530,7 @@ static inline int up_async_lead_hint(up_async *a, uint64_t serial, uint64_t fram
     if (frame-a->lead_frame>=30) {
         a->lead_frame=frame;
         a->lead_spent=0;
+        a->early_extra=0;
     }
     ua_file_lead *pick=NULL;
     for (unsigned i=0;i<UA_LEADS;++i) {
@@ -532,6 +554,19 @@ static inline int up_async_lead_hint(up_async *a, uint64_t serial, uint64_t fram
     if (issue && bytes>=(16u<<20) && n>=pad+UA_UPLOAD_PIECE) {
         pick->early_offset=pick->offset+pad;
         pick->early_left=(n-pad)&~(size_t)(UA_UPLOAD_PIECE-1);
+        // Previously expensive arrays often exceed the entire read budget.
+        // Extend only nonblocking file hints for a previously slow layout,
+        // never the actual pread or decoded buffer. The full backing range
+        // was checked by scene_read_range. Cancel remaining hints at demand.
+        if (shape && bytes>=(24u<<20) && up_history_score(&a->history,shape)>=6) {
+            size_t limit=budget<(16u<<20) ? budget : (16u<<20);
+            size_t room=limit>a->early_extra ? limit-a->early_extra : 0;
+            size_t left=bytes-skip-pad-pick->early_left;
+            size_t extra=(left<room ? left : room)&~(size_t)(UA_UPLOAD_PIECE-1);
+            pick->early_left+=extra;
+            a->early_extra+=extra;
+            a->stats.large_extra_kib+=(unsigned)(extra>>10);
+        }
         pick->issue=issue;
         ++a->stats.early_queued;
     }
@@ -544,6 +579,11 @@ out:
     return sent;
 }
 
+static inline int up_async_lead_hint(up_async *a, uint64_t serial, uint64_t frame, int fd,
+                                     uint64_t offset, size_t bytes, uint64_t remaining,
+                                     ua_advise_fn issue) {
+    return ua_array_lead(a,serial,frame,fd,offset,bytes,remaining,issue,0);
+}
 static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, int fd,
                                 uint64_t offset, size_t bytes, uint64_t remaining) {
     return up_async_lead_hint(a,serial,frame,fd,offset,bytes,remaining,NULL);
@@ -621,6 +661,11 @@ static inline void ua_yield_to_upload(up_async *a) {
         while (a->upload.ticket==ticket && ua_advise_upload(a)) {}
     }
     pthread_mutex_unlock(&a->mu);
+}
+static inline int ua_disk_checkpoint(void *ctx) {
+    up_async *a=ctx;
+    ua_yield_to_upload(a);
+    return a->pressure || (a->preparing && a->preparing->cancelled);
 }
 // A running decoder owns its slot until it exits. If replay borrows an
 // immutable prefix, the last of the two owners releases it. Neither waits.
@@ -727,6 +772,7 @@ static void *ua_run(void *arg) {
     up_shape_history snapshot;
     int loaded = up_history_load(&snapshot,a->dir,a->id);
     tdc_open(a->dir);
+    tdc_set_yield(ua_disk_checkpoint,a);
     up_order order={0};
     uint64_t order_id=up_history_id("ocarina-native","order-v1");
     unsigned learned=tdc_enabled() ? ua_order_load(&order,a->dir,order_id) : 0;
@@ -782,11 +828,25 @@ static void *ua_run(void *arg) {
             if (a->upload.live || a->pressure || a->purge || a->stop || a->trim ||
                 a->slots[best].state!=UA_PENDING) continue;
         }
+        // Give a large source the first 1 MiB before unproven 2D work.
+        // Pending decodes of actual arrays or promoted shapes keep priority.
+        if (best<UA_N && !a->stop && !a->pressure && !a->slots[best].boosted &&
+            a->slots[best].d.target==1 && a->slots[best].rank<40) {
+            int first=0;
+            for (unsigned i=0;i<UA_LEADS;++i) {
+                if (!a->lead[i].bytes) continue;
+                first=a->lead[i].read<(1u<<20);
+                break;
+            }
+            if (first && ua_read_chunk(a)) { ++a->stats.large_first; continue; }
+        }
         if (best < UA_N) {
             up_async_slot *s = &a->slots[best];
             s->state = UA_WORKING;
             pthread_mutex_unlock(&a->mu);
+            a->preparing=s;
             int ok = ua_prepare(a,s,best);
+            a->preparing=NULL;
             pthread_mutex_lock(&a->mu);
             a->stats.allocated_kib=0;
             for (unsigned i=0;i<UA_N;++i) a->stats.allocated_kib+=(unsigned)(2*a->slots[i].capacity>>10);
@@ -804,7 +864,7 @@ static void *ua_run(void *arg) {
                 a->stats.prepared++;
                 if (s->span<s->bytes) a->stats.large_prepared++;
             }
-        } else if (!a->stop && !a->pressure && (ua_read_tiny(a) || ua_read_chunk(a))) {
+        } else if (!a->stop && !a->pressure && (ua_read_chunk(a) || ua_read_tiny(a))) {
             continue;
         } else if (a->dirty) {
             snapshot = a->history;
@@ -827,6 +887,7 @@ static void *ua_run(void *arg) {
         else if (!a->purge && !a->trim) pthread_cond_wait(&a->cv,&a->mu);
     }
     pthread_mutex_unlock(&a->mu);
+    tdc_set_yield(NULL,NULL);
     return NULL;
 }
 // Called once from automatic upload initialization, never from texture init.
@@ -1183,6 +1244,13 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
     s->boosted=boosted;
     s->packaged=packaged && !owned_source && fd>=0;
+    if (s->packaged && !wide && !boosted && score<4 && balance<0 &&
+        span<=(1u<<20) && a->stats.stream_on) {
+        // Keep preparing the requested bytes. Skip the extra disk pass for
+        // cheap shapes that were repeatedly prepared but never consumed.
+        s->packaged=0;
+        ++a->stats.low_value_disk;
+    }
     s->ready_layers=0;
     s->disk_hit=0;
     if (boosted) ++a->stats.boosted;
