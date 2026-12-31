@@ -1,0 +1,90 @@
+name: Publish Ocarina Android 1.7
+on:
+  push:
+    branches: [build-1.7]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.7
+          run-id: 52920018827
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo '059149bf360f6e057570fe75f9f3578421e9ce41dfd2c1780fa0d9adfa43bd03  ocarina-native-z-1.7.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.7.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.7.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='52' versionName='1.7'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '136685651bec798f6bc8832786e982e8ccd32139'
+          test "$(gh api "$base/git/ref/heads/release/1.7" --jq .object.sha)" = '136685651bec798f6bc8832786e982e8ccd32139'
+          test "$(gh api "$base/actions/runs/52921093543" --jq .head_sha)" = '136685651bec798f6bc8832786e982e8ccd32139'
+          test "$(gh api "$base/actions/runs/52921093543" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/52920018827" --jq .head_sha)" = 'fc79ec96a9ffbefe8069a34598f60e4e2a27dcf1'
+          test "$(gh api "$base/actions/runs/52920018827" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18311716154" --jq .digest)" = 'sha256:86cbc6c707d46c28daec92827070bc38b64ed43a6c8cf83789a2968cace72de7'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.6.2'
+          if gh release view 1.7 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.7")'
+          cat > /tmp/notes.md <<'NOTES'
+          ## Ocarina Android 1.7
+
+          새 지역에 들어갈 때 텍스처 준비와 메모리 할당이 한 프레임에 몰리는 현상을 줄이는 데 초점을 맞췄습니다. 해상도, 그림자, 업스케일러 설정은 그대로 유지합니다.
+
+          - 대형 텍스처는 가용 메모리에 맞춰 일부 레이어부터 준비합니다. 저장장치에서 읽느라 오래 걸린 작은 텍스처와 같은 형태가 다시 나타나면 첫 부분을 먼저 읽습니다.
+          - 8MiB를 넘는 배열 텍스처도 레이어 단위로 나눠 저장할 수 있습니다. 원본과 일치하는 구간만 재사용합니다. 디스크 캐시는 끄기, 4GB, 8GB(기본) 중 선택합니다.
+          - 여유 메모리가 충분한 고사양 기기에서는 GPU가 사용을 끝낸 버퍼 하나를 같은 크기의 요청에 재사용합니다. 메모리가 부족해지면 반환합니다.
+          - 큰 텍스처의 여러 해상도 단계를 한 번에 나눠 처리해 단계마다 작업 완료를 기다리는 횟수를 줄였습니다.
+          - 게임 스레드가 다른 작업자를 오래 기다릴 때 해당 작업자의 CPU 시간과 다음 대기 대상을 기록합니다. CPU 부하가 반복해서 확인된 작업자에 한해 코어 배치를 조절합니다.
+
+          ### 설치와 확인 범위
+
+          게임을 저장하고 종료한 뒤 런처에서 **업데이트**를 선택하거나 아래 APK를 기존 앱 위에 설치하세요. 기존 앱이나 캐시를 삭제할 필요가 없습니다. 게임 파일은 포함되지 않습니다.
+
+          Android 14 에뮬레이터에서 새 설치와 1.6.2 덮어 설치를 확인했고 ARM64 테스트와 소프트웨어 Vulkan 출력 비교를 통과했습니다. 이전 버전의 실기 플레이는 Lenovo Legion Y700 4세대(16GB)에서만 확인했습니다. 1.7의 실기 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않아 추가 오류나 지연이 있을 수 있습니다.
+
+          ### English
+
+          Version **1.7** prioritizes slow source reads, splits large array textures into reusable disk segments and recycles one matching buffer after GPU retirement when memory allows. Large mip chains share a parallel upload batch. Worker placement responds to repeated CPU activity and the logs identify nested waits.
+
+          Save and close the game, then update from the launcher or install the APK over the existing app. No game files are included. Clean installation and upgrade from 1.6.2 were tested on an Android 14 emulator. ARM64 tests and software Vulkan output comparisons passed. Earlier builds were played only on the Lenovo Legion Y700 Gen 4 (16 GB). Gameplay performance on 1.7, other devices and a full playthrough remain unverified.
+          NOTES
+          gh release create 1.7 delivery/ocarina-native-z-1.7.apk --target 136685651bec798f6bc8832786e982e8ccd32139 --title 'Ocarina Android 1.7' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.7" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:059149bf360f6e057570fe75f9f3578421e9ce41dfd2c1780fa0d9adfa43bd03" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.7" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:059149bf360f6e057570fe75f9f3578421e9ce41dfd2c1780fa0d9adfa43bd03" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.7 --jq .object.sha)" = '136685651bec798f6bc8832786e982e8ccd32139'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.7/ocarina-native-z-1.7.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.7/ocarina-native-z-1.7.apk' -o /tmp/public.apk
+          echo '059149bf360f6e057570fe75f9f3578421e9ce41dfd2c1780fa0d9adfa43bd03  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
