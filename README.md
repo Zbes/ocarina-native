@@ -1,6 +1,8 @@
 # Ocarina Android · 1.8
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.8/ocarina-native-z-1.8.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.8) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.80/ocarina-native-z-1.80.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.80) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+
+기존 1.7 런처에서 앱 내 업데이트를 인식하도록 GitHub 태그와 Android 버전은 **1.80**, 런처 표시는 **1.8**로 사용합니다.
 
 **기존 0.1~1.7에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
@@ -542,7 +544,9 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.8](https://github.com/Zbes/ocarina-native/releases/download/1.8/ocarina-native-z-1.8.apk). Install over versions 0.1 through 1.7 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.8](https://github.com/Zbes/ocarina-native/releases/download/1.80/ocarina-native-z-1.80.apk). Install over versions 0.1 through 1.7 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+
+The launcher shows **1.8**. The Android version and GitHub tag are **1.80** so that 1.7 can discover the update.
 
 Builds through 1.7 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.8 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
 
