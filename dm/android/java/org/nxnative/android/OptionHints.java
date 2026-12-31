@@ -50,6 +50,7 @@ final class OptionHints {
                 if ("game".equals(v)) return t("Fast", "성능 우선");
                 return "fxaa_light".equals(v) ? t("Balanced pick", "균형 권장") : null;
             case "DM_VK_RAM_SAVER": return "auto".equals(v) ? rec : null;
+            case TextureCache.KEY: return "8".equals(v) ? t("Default", "기본") : null;
             default: return null;
         }
     }

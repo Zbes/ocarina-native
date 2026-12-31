@@ -234,9 +234,11 @@ public class Launcher extends Activity {
         if (npu.lastRun != null) npu.lastRun.refresh();
         saves.incoming();
         quickPlay();
+        if (!launchQueued) measureTextures();
         updates.foreground();
     }
     @Override protected void onPause() {
+        if (textureScan != null) { textureScan.interrupt(); textureScan = null; }
         updates.stopProbe();
         super.onPause();
     }
@@ -388,6 +390,7 @@ public class Launcher extends Activity {
     // Start with an actual action, regardless of whether the player has installed a game yet.
     void showGames() {
         game = null;
+        textureUsage = textureClear = null;
         if (prepare.active()) { prepare.show(); return; }
         if (prepare.stale()) { prepare.again(); return; }
         prepare.hide();
@@ -461,7 +464,18 @@ public class Launcher extends Activity {
             toast(path == null ? t("Nothing to back up", "백업할 저장 데이터가 없습니다.")
                     : t("Saves backed up to ", "저장 데이터 백업 위치  ") + path);
         } });
-        row.addView(backupButton); actions.addView(row); col.addView(actions);
+        row.addView(backupButton);
+        // A cache can outlive a removed game. Keep it accessible without a game file.
+        TextView textures = pill(t("Texture cache", "텍스처 캐시"), 0, TEXT2);
+        textures.setOnClickListener(v -> {
+            View usage = textureUsageRow();
+            usage.setBackgroundColor(PANEL);
+            usage.setPadding(px(16), px(14), px(16), px(14));
+            new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle(textures.getText()).setView(usage)
+                .setNegativeButton(t("Close", "닫기"), null).show();
+        });
+        row.addView(textures); actions.addView(row); col.addView(actions);
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
     }
@@ -528,7 +542,7 @@ public class Launcher extends Activity {
     static String nearest(Setting s, String v) {
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
-        if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER")) return s.def;
+        if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER") || s.key.equals(TextureCache.KEY)) return s.def;
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
         String best = null; float bd = Float.MAX_VALUE;
         for (String c : s.values) {   // (a choice that is not a number, as the 3D resolution's Dynamic, is never the nearest)
@@ -690,6 +704,7 @@ public class Launcher extends Activity {
             s.def = defaults.containsKey("DM_FAST_CORES") ? defaults.get("DM_FAST_CORES") : "0"; settings.add(s);
         }
         settings.add(ramSaverSetting(deviceMemory()));
+        settings.add(textureCacheSetting());
         if (AUTOTDP_ROW && AutoTdp.seen == 1) {   // an AYN handheld: its root helper, PServerBinder (AutoTdp.java), lets the game set the CPU and GPU clocks itself while it is in front (autotdp.c);
                                    // looked up at the launcher's start on a thread of its own, the list drawn again when it answers (AutoTdp.lookup)
             s = new Setting("DM_AUTOTDP", "toggle", "Game", t("CPU/GPU AutoTDP for AYN devices", "AYN 기기 CPU·GPU 자동 전력 조절"),
@@ -719,6 +734,16 @@ public class Launcher extends Activity {
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
         for (Setting t : settings) if (defaults.containsKey(t.key)) t.def = defaults.get(t.key);
+    }
+
+    static Setting textureCacheSetting() {
+        Setting s = new Setting(TextureCache.KEY, "choice", "Game", t("Texture cache limit", "텍스처 캐시 한도"),
+            t("Keeps compressed textures on this device for reuse across launches. The limit applies next start. Turning it off keeps existing files.",
+              "압축한 텍스처를 기기에 저장해 다음 실행 때 다시 사용합니다. 한도는 다음 실행부터 적용되고, 꺼도 기존 파일은 남습니다."));
+        s.values = new String[] {"0", "2", "4", "8", "16", "32"};
+        s.labels = new String[] {t("Off", "끄기"), "2 GB", "4 GB", "8 GB", "16 GB", "32 GB"};
+        s.def = "8";
+        return s;
     }
 
     // Preview Auto using total physical RAM, not the free RAM of this launch.
@@ -840,6 +865,87 @@ public class Launcher extends Activity {
         return root;
     }
 
+    private TextView textureUsage, textureClear;
+    private Thread textureScan;
+    private boolean clearingTextures;
+
+    private View textureUsageRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, 0, 0, px(8));
+        textureUsage = text("", 13, READY, 500);
+        textureUsage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        textureUsage.setPadding(0, px(6), px(12), px(6));
+        textureClear = pill(t("Clear cache…", "캐시 삭제…"), LIFT, READY);
+        textureClear.setMinHeight(px(48));
+        textureClear.setEnabled(false);
+        textureClear.setOnClickListener(v -> new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(t("Clear the texture cache?", "텍스처 캐시를 삭제할까요?"))
+            .setMessage(t("Only cached textures will be removed. Saves, game files and shaders will stay. Rebuilding textures may cause brief pauses.",
+                          "저장 데이터, 게임 파일, 셰이더는 그대로 두고 텍스처 캐시만 삭제합니다. 캐시를 다시 만드는 동안 잠시 끊길 수 있습니다."))
+            .setNegativeButton(t("Cancel", "취소"), null)
+            .setPositiveButton(t("Clear", "삭제"), (dialog, which) -> clearTextures()).show());
+        row.addView(textureUsage, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(textureClear);
+        if (clearingTextures) textureUsage.setText(t("Clearing…", "삭제 중…"));
+        else row.post(() -> { if (row.isAttachedToWindow() && !launchQueued) measureTextures(); });
+        return row;
+    }
+
+    private void measureTextures() {
+        // First show is posted by the row when attached. Also refresh an
+        // open cache dialog on resume after a scan cancelled in onPause.
+        if (textureUsage == null || !textureUsage.isAttachedToWindow() || clearingTextures
+                || isFinishing() || isDestroyed()) return;
+        textureUsage.setText(t("Checking storage…", "사용량 확인 중…"));
+        textureClear.setEnabled(false);
+        if (textureScan != null) return; // a redraw can use the in-flight result
+        textureScan = new Thread(() -> {
+            Thread scan = Thread.currentThread();
+            long bytes = -1;
+            try { bytes = TextureCache.size(internal); }
+            catch (IOException | RuntimeException ex) {
+                if (!scan.isInterrupted()) Log.w(TAG, "Texture cache scan", ex);
+            }
+            final long used = bytes;
+            ui.post(() -> {
+                if (scan != textureScan) return;
+                textureScan = null;
+                if (textureUsage == null || isFinishing() || isDestroyed()) return;
+                textureUsage.setText(used < 0 ? t("Storage unavailable", "사용량 확인 불가")
+                    : t("Compressed size  ", "압축 후 사용량  ") + TextureCache.format(used));
+                textureClear.setEnabled(used > 0);
+                textureClear.setAlpha(used > 0 ? 1f : .55f);
+            });
+        }, "texture-cache-size");
+        textureScan.start();
+    }
+
+    private void clearTextures() {
+        if (clearingTextures || textureScan != null || textureUsage == null) return;
+        final String busy = t("Close the game before clearing the cache.", "게임을 종료한 후 캐시를 삭제하세요.");
+        if (launchQueued || runningGame() != null) { toast(busy); return; }
+        clearingTextures = true;
+        textureUsage.setText(t("Clearing…", "삭제 중…"));
+        textureClear.setEnabled(false);
+        new Thread(() -> {
+            String message;
+            try {
+                message = TextureCache.clear(internal) ? t("Texture cache cleared.", "텍스처 캐시를 삭제했습니다.") : busy;
+            } catch (IOException | RuntimeException ex) {
+                Log.w(TAG, "Texture cache clear", ex);
+                message = t("Could not clear the texture cache.", "텍스처 캐시를 모두 삭제하지 못했습니다.");
+            }
+            final String result = message;
+            ui.post(() -> {
+                clearingTextures = false;
+                if (isFinishing() || isDestroyed()) return;
+                toast(result);
+                measureTextures();
+            });
+        }, "texture-cache-clear").start();
+    }
+
     private View rumbleTestRow() {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -930,6 +1036,7 @@ public class Launcher extends Activity {
             line.setBackgroundColor(LINE);
             list.addView(line, new LinearLayout.LayoutParams(-1, Math.max(1, px(.6f))));
             list.addView(row(s));
+            if (TextureCache.KEY.equals(s.key)) list.addView(textureUsageRow());
             if ("DM_RUMBLE_GAIN".equals(s.key)) list.addView(rumbleTestRow());
         }
         if (drv && !drvDone) list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section)));   // the GPU driver's packages: add, state, remove (LauncherDriver.java)
@@ -1093,6 +1200,7 @@ public class Launcher extends Activity {
     void play(final boolean desktop) {
         final Game g = game;
         if (launchQueued) return;
+        if (clearingTextures) { toast(t("Wait for the cache to clear.", "캐시 삭제가 끝날 때까지 기다려 주세요.")); return; }
         if (returningFromGame() && runningGame() != null) {
             toast(t("Closing the previous game. Try again shortly.", "이전 게임을 종료하는 중입니다. 잠시 후 다시 시도하세요."));
             return;
@@ -1184,6 +1292,7 @@ public class Launcher extends Activity {
         } }, 600);   // after the old process is gone
     }
     void start(String id, boolean selftest) {
+        if (clearingTextures) { toast(t("Wait for the cache to clear.", "캐시 삭제가 끝날 때까지 기다려 주세요.")); return; }
         app.edit().putString("running", id).apply();
         File dir = PackService.gameDir(this, id), lt = new File(dir, "launcher.txt");   // what this start takes: resumeOrRestart compares later choices with it
         try { if (lt.isFile()) writeText(new File(dir, "launcher.started.txt"), new String(readAll(lt), StandardCharsets.UTF_8)); else new File(dir, "launcher.started.txt").delete(); }

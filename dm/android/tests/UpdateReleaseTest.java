@@ -190,6 +190,14 @@ public final class UpdateReleaseTest {
         assert UpdateRelease.showBadge("1.5.4", "1.5.4", "1.5.5", now, now);
         assert !UpdateRelease.newer("1.5.4", "1.5.5");
         assert UpdateRelease.newer("1.5.6", "1.5.5");
+        assert UpdateRelease.newer("1.6", "1.5.5");
+        assert UpdateRelease.showBadge("1.5.5", "1.5.5", "1.6", now, now);
+        assert !UpdateRelease.newer("1.5.5", "1.6");
+        assert !UpdateRelease.newer("1.60", "1.6");
+        assert !UpdateRelease.newer("1.6", "1.60");
+        assert UpdateRelease.label("1.60").equals("1.6");
+        assert UpdateRelease.newer("1.6.1", "1.6");
+        assert UpdateRelease.newer("1.7", "1.6.1");
         assert UpdateRelease.newer("1.6", "1.50.1");
         assert UpdateRelease.label("1.50").equals("1.5");
         assert UpdateRelease.label("1.50.1").equals("1.5.1");
@@ -224,6 +232,8 @@ public final class UpdateReleaseTest {
         assert !UpdateRelease.newer("0.1", "0.2");
         String link = "https://github.com/Zbes/ocarina-native/releases/download/0.3/ocarina-native-z-0.3.apk";
         String digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        assert new UpdateRelease("1.6", link.replace("0.3", "1.6"), digest, 100).version.equals("1.6");
+        reject("1.6", link.replace("0.3", "1.60"), digest, 100);
         assert new UpdateRelease("1.11", link.replace("0.3", "1.11"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.12", link.replace("0.3", "1.12"), digest, 100).bytes == 100;
         assert new UpdateRelease("1.13", link.replace("0.3", "1.13"), digest, 100).bytes == 100;

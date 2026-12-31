@@ -2,6 +2,10 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.6 Persistent texture conversions and load order
+
+Build versionCode 49 and versionName/tag 1.6. Test the 1.5.5 (48) upgrade and fresh install. Run the texture_disk test under host sanitizers and ARM64 QEMU and check launcher cache ownership, limits and deletion isolation. On device, run the same route twice with the same driver, resolution, power mode and upscaler. Compare long frames, tex_disk hit_pct and delivered_kib, tex_disk_store file_bytes versus raw_bytes, tex_order slice_hits and image_slow allocation and bind times. Counters are cumulative per process. The 4/8/16 GB estimates model only the last 8192 distinct requests by uncompressed size in this run. They exclude earlier runs and cannot measure frame savings.
+
 ### 1.5.5 NPU pipeline reuse, status and upload scheduling
 
 Use versionCode 48 and versionName/tag 1.5.5. Test a fresh installation and an update from 1.5.4 (47). Check both launcher languages and the GPU-only path. On supported hardware, check the first split after a cold and warm launch. Compare `npu_pipeline` build times, `npu_split` samples and `npu_success`. The game menu reports only successful work from this activation. Check the early hints and copy yields in `tex_active` during large scene transitions.

@@ -225,6 +225,25 @@ static void first_scene(VkDevice dev,ia_spec s) {
     assert(made==freed && allocated==released && !pool.reserved);
     puts("PASS: first-scene prediction with empty history, cap, cancellation and unsupported format");
 }
+static _Atomic int idle_calls;
+static void idle_callback(void) {
+    pthread_mutex_lock(&pool.mu); // callbacks may not run under the pool lock
+    ++idle_calls;
+    pthread_mutex_unlock(&pool.mu);
+}
+static void idle_window(VkDevice dev) {
+    pool.idle_once=idle_callback;
+    assert(!ia_queue_idle(&pool));
+    assert(ia_open(&pool,dev));
+    assert(!ia_queue_idle(&pool));
+    WAIT_FOR(window(300,5120,0));
+    WAIT_FOR(ia_queue_idle(&pool));
+    WAIT_FOR(idle_calls==1);
+    WAIT_FOR(window(301,5120,1));
+    assert(!ia_queue_idle(&pool));
+    ia_close(&pool);
+    assert(idle_calls==1);
+}
 int main(void) {
     VkDevice dev=(VkDevice)(uintptr_t)1;
     nvn_texdesc d={.target=4,.width=256,.height=256,.levels=1,.depth=4};
@@ -302,5 +321,6 @@ int main(void) {
     puts("PASS: image prediction, cancellation, pressure, fallback and single ownership");
     check_windows(dev,&s);
     first_scene(dev,s);
+    idle_window(dev);
     return 0;
 }

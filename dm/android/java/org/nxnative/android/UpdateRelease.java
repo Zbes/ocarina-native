@@ -21,6 +21,7 @@ final class UpdateRelease {
         if (tag.equals("1.30") || tag.startsWith("1.30.")) return "1.3" + tag.substring(4);
         if (tag.equals("1.40") || tag.startsWith("1.40.")) return "1.4" + tag.substring(4);
         if (tag.equals("1.50") || tag.startsWith("1.50.")) return "1.5" + tag.substring(4);
+        if (tag.equals("1.60") || tag.startsWith("1.60.")) return "1.6" + tag.substring(4);
         return tag;
     }
 
@@ -33,9 +34,9 @@ final class UpdateRelease {
         // Keep tags and APK names literal. In the 1.19 series the final
         // digit is the patch level, and the next milestone is labelled 1.2.
         if (version.matches("1\\.19[1-9]")) version = "1.19." + version.charAt(4);
-        // 1.5 and 1.50 name the same milestone. Preserve the patch number
+        // 1.6 and 1.60 name the same milestone. Preserve the patch number
         // for either spelling, and keep the next short milestone above it.
-        if (version.startsWith("1.") && version.charAt(2) >= '2' && version.charAt(2) <= '6'
+        if (version.startsWith("1.") && version.charAt(2) >= '2' && version.charAt(2) <= '7'
                 && (version.length() == 3 || version.charAt(3) == '.'))
             version = version.substring(0, 3) + "0" + version.substring(3);
         String[] parts = version.split("\\.");

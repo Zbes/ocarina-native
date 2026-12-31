@@ -53,6 +53,8 @@ typedef struct {
     // single descriptor yet. Neither callback may dereference guest data.
     int (*plan)(ia_spec *);
     int (*size_image)(VkImage,ia_spec *);
+    void (*idle_once)(void);
+    unsigned idle_queued;
     void *context;
     unsigned cursor, fill;
     uint64_t frame, reserved;
@@ -136,7 +138,17 @@ static void *ia_worker(void *arg) {
             if (s->state==IA_DISCARD) { j=s; break; }
             if (s->state==IA_ASKED && (!j || s->frame<j->frame)) j=s;
         }
-        if (!j) { pthread_cond_wait(&p->cv,&p->mu); continue; }
+        if (!j) {
+            // Speculation gets only an idle worker, after real requests
+            // and outstanding releases. Never call a driver under mu.
+            if (p->idle_queued) {
+                p->idle_queued=0;
+                pthread_mutex_unlock(&p->mu);
+                if (!atomic_load(&p->suspend)) p->idle_once();
+                pthread_mutex_lock(&p->mu);
+            } else pthread_cond_wait(&p->cv,&p->mu);
+            continue;
+        }
         if (j->state==IA_DISCARD) {
             ia_handles h=j->h;
             j->state=IA_EMPTY; p->reserved-=j->reserve;
@@ -190,7 +202,7 @@ static void *ia_worker(void *arg) {
 }
 static inline int ia_open(ia_pool *p,VkDevice dev) {
     if (!dev || atomic_load(&p->active)) return 0;
-    p->dev=dev; p->stop=0; p->pressure=1;
+    p->dev=dev; p->stop=0; p->pressure=1; p->idle_queued=0;
     atomic_store(&p->suspend,1); atomic_store(&p->limit,0);
     if (pthread_create(&p->thread,NULL,ia_worker,p)) return 0;
     atomic_store(&p->active,1);
@@ -206,6 +218,13 @@ static inline void ia_close(ia_pool *p) {
         *j=(ia_slot){0};
     }
     p->cursor=p->fill=0; p->reserved=0; p->dev=VK_NULL_HANDLE;
+}
+static inline int ia_queue_idle(ia_pool *p) {
+    if (!atomic_load(&p->active) || !p->idle_once || pthread_mutex_trylock(&p->mu)) return 0;
+    int ok=!p->stop && !p->idle_queued && !atomic_load(&p->suspend);
+    if (ok) { p->idle_queued=1; pthread_cond_signal(&p->cv); }
+    pthread_mutex_unlock(&p->mu);
+    return ok;
 }
 static inline void ia_tick(ia_pool *p,uint64_t frame,unsigned avail,int pressure) {
     if (!atomic_load(&p->active)) return;

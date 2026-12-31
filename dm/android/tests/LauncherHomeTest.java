@@ -2,6 +2,8 @@ package org.nxnative.android;
 
 import android.content.Intent;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Locale;
 
 /** JVM-only checks, using android.jar for constants. No app data or network needed. */
@@ -37,6 +39,7 @@ public class LauncherHomeTest {
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
         checkUpscaling(ko);
         checkNpuStatus(ko);
+        checkTextures(ko);
         check(Launcher.gsrLabels().length == 4, "GSR sharpness presets");
         long[] classes = {16L << 30, 12L << 30, 8L << 30};
         for (int i = 1; i <= classes.length; i++) {
@@ -125,6 +128,61 @@ public class LauncherHomeTest {
         }
         System.out.println("PASS: display-aware FPS choices, preserved requests and effective labels");
         System.out.println("PASS: launcher skip, return, recovery and display settings in " + (ko ? "Korean" : "English"));
+    }
+
+    static void checkTextures(boolean ko) throws Exception {
+        Launcher.Setting s = Launcher.textureCacheSetting();
+        check("DM_VK_TEXTURE_CACHE_GB".equals(s.key) && "8".equals(s.def), "default texture limit");
+        check("choice".equals(s.kind) && java.util.Arrays.equals(s.values, new String[]{"0","2","4","8","16","32"}),
+            "texture cache limits");
+        check(s.labels.length == s.values.length && s.labels[0].equals(ko ? "끄기" : "Off"), "localized off");
+        check(OptionHints.picker(s.key, s.values, s.labels)[3].contains(ko ? "기본" : "Default"), "8 GB default");
+        for (String limit : s.values) check(limit.equals(Launcher.nearest(s, limit)), "keep texture limit");
+        check("8".equals(Launcher.nearest(s, "7")) && "8".equals(Launcher.nearest(s, "bad")), "invalid cache limit");
+        check("0 B".equals(TextureCache.format(0)) && "32.00 GB".equals(TextureCache.format(32L << 30)), "64-bit usage");
+
+        Path home = Files.createTempDirectory("texture-test");
+        try {
+            Path parent = home.resolve("cache"), dir = parent.resolve("textures-v1");
+            Path lock = parent.resolve("textures-v1.lock");
+            check(TextureCache.size(home.toFile()) == 0 && !Files.exists(parent), "read-only empty scan");
+            Path saves = Files.createDirectory(home.resolve("saves"));
+            Path save = Files.write(saves.resolve("slot0"), new byte[]{7});
+            Path data = Files.createDirectories(dir.resolve("shard")).resolve("sample.tdc");
+            Files.write(parent.resolve("pipeline.cache"), new byte[]{9});
+            Files.write(data, new byte[1256]);
+            Files.write(dir.resolve("order.v1"), new byte[24]);
+            Files.createSymbolicLink(dir.resolve("link"), saves);
+            check(TextureCache.size(home.toFile()) == 1280, "count only stored bytes, including index");
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(lock,
+                    java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.CREATE);
+                 java.nio.channels.FileLock held = ch.lock()) {
+                check(!TextureCache.clear(home.toFile()) && Files.exists(data), "active cache stays intact");
+            }
+            check(TextureCache.clear(home.toFile()) && TextureCache.size(home.toFile()) == 0, "clear stored textures");
+            check(Files.exists(lock) && !Files.exists(data) && !Files.exists(dir.resolve("order.v1")), "keep lock outside store");
+            Files.delete(dir);
+            Files.createSymbolicLink(dir, saves);
+            try { TextureCache.clear(home.toFile()); throw new AssertionError("followed linked store"); }
+            catch (java.io.IOException expected) {}
+            Files.delete(dir);
+            Files.createDirectory(dir);
+            Files.delete(lock);
+            Files.createSymbolicLink(lock, save);
+            try { TextureCache.clear(home.toFile()); throw new AssertionError("followed linked lock"); }
+            catch (java.io.IOException expected) {}
+            Files.move(parent, home.resolve("parked"));
+            Files.createSymbolicLink(parent, saves);
+            try { TextureCache.clear(home.toFile()); throw new AssertionError("followed linked parent"); }
+            catch (java.io.IOException expected) {}
+            check(Files.readAllBytes(save)[0] == 7 && Files.readAllBytes(home.resolve("parked/pipeline.cache"))[0] == 9,
+                  "saves and shader cache preserved");
+            System.out.println("PASS: texture limits, compressed size, exclusive clearing and path isolation");
+        } finally {
+            try (java.util.stream.Stream<Path> files = Files.walk(home)) {
+                for (Path path : files.sorted(java.util.Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(path);
+            }
+        }
     }
 
     static void checkNpuStatus(boolean ko) {

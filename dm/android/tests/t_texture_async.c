@@ -12,6 +12,45 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdatomic.h>
+
+// The disk format has a separate test. Intercept only the staging API
+// here, so hits, dirty data and actual transfers are deterministic.
+#define UA_TEST_DISK 1
+static pthread_t replay;
+static _Atomic int test_disk;
+static unsigned disk_gets, disk_puts, disk_reuses;
+static uint64_t saved_key;
+static unsigned char *saved_src, *saved_out;
+static size_t saved_span, saved_total;
+static void tdc_open(const char *dir) {
+    (void)dir;
+    assert(!pthread_equal(pthread_self(),replay));
+}
+static int tdc_enabled(void) { return test_disk; }
+static int tdc_get(uint64_t shape,const void *src,size_t span,void *out,size_t bytes) {
+    assert(test_disk && !pthread_equal(pthread_self(),replay));
+    ++disk_gets;
+    if (!saved_src || shape!=saved_key || span!=saved_span || bytes!=saved_total ||
+        memcmp(src,saved_src,span)) return 0;
+    memcpy(out,saved_out,bytes);
+    return 1;
+}
+static void tdc_put(uint64_t shape,const void *src,size_t span,const void *out,size_t bytes) {
+    assert(test_disk && !pthread_equal(pthread_self(),replay));
+    assert(!saved_src && !saved_out && shape && span && bytes);
+    saved_src=malloc(span);
+    saved_out=malloc(bytes);
+    assert(saved_src && saved_out);
+    memcpy(saved_src,src,span);
+    memcpy(saved_out,out,bytes);
+    saved_key=shape; saved_span=span; saved_total=bytes;
+    ++disk_puts;
+}
+static void tdc_reused(size_t bytes) {
+    assert(test_disk && pthread_equal(pthread_self(),replay) && bytes==saved_total);
+    ++disk_reuses;
+}
 #include "../texture_async.h"
 
 static up_async first = UP_ASYNC_INIT, second = UP_ASYNC_INIT, cold = UP_ASYNC_INIT;
@@ -257,6 +296,80 @@ static int demand_known(up_async *a, const nvn_texdesc *d, uint64_t frame) {
     pthread_mutex_unlock(&a->mu);
     return known;
 }
+static int package_offer(up_async *a,int fd,uint64_t serial,uint64_t frame,int packaged) {
+    return up_async_offer_package(a,&desc,layout.size,layout.layer_size,serial,frame,
+                                  fd,prefix,1,layout.size,packaged);
+}
+static void check_durable(const char *dir,int fd) {
+    char sub[UP_HISTORY_PATH],path[UP_HISTORY_PATH];
+    assert(snprintf(sub,sizeof sub,"%s/cache/textures-v1",dir)>0 && !mkdir(sub,0700));
+    assert(ua_order_path(path,dir,""));
+    up_async a=UP_ASYNC_INIT, b=UP_ASYNC_INIT;
+    test_disk=1;
+    assert(up_async_start(&a,dir,100));
+    WAIT_FOR(up_async_read(&a).ready);
+    nvn_texdesc prev=desc;
+    uint64_t key=ua_key(&desc,layout.size,layout.layer_size);
+    do { ++prev.format; } while (ua_key(&prev,layout.size,layout.layer_size)%UP_ORDER_CAP==key%UP_ORDER_CAP);
+    WAIT_FOR(demand_known(&a,&prev,1));
+    WAIT_FOR(demand_known(&a,&desc,2));
+    WAIT_FOR(demand_known(&a,&prev,3));
+    WAIT_FOR(demand_known(&a,&desc,4));
+    WAIT_FOR(up_async_read(&a).order_saved);
+    WAIT_FOR(package_offer(&a,fd,1,100,1));
+    WAIT_FOR(up_async_read(&a).prepared==1);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(take(&a,&desc,1,101,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    up_async_stop(&a);
+    assert(disk_gets==1 && disk_puts==1 && !disk_reuses && saved_total==total);
+    assert(!memcmp(saved_out,reference+GUARD,total));
+    // New build ID, new serial. Only confirmed shape transitions survive.
+    assert(up_async_start(&b,dir,200));
+    WAIT_FOR(up_async_read(&b).ready);
+    assert(b.stats.order_loaded==1 && !b.order.previous);
+    WAIT_FOR(demand_known(&b,&prev,7));
+    WAIT_FOR(package_offer(&b,fd,2,8,1));
+    WAIT_FOR(up_async_read(&b).prepared==1);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(take(&b,&desc,2,9,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    WAIT_FOR(package_offer(&b,fd,3,100,1));
+    WAIT_FOR(up_async_read(&b).prepared==2);
+    memset(buffer,FILL,total+2*GUARD);
+    source[tail]^=1;
+    WAIT_FOR((assert(!take(&b,&desc,3,101,total)),up_async_read(&b).changed));
+    source[tail]^=1;
+    untouched();
+    WAIT_FOR(package_offer(&b,fd,4,200,0));
+    WAIT_FOR(up_async_read(&b).prepared==3);
+    WAIT_FOR(take(&b,&desc,4,201,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    up_async_stop(&b);
+    assert(disk_gets==3 && disk_puts==1 && disk_reuses==1 && b.stats.boosted==1);
+    test_disk=0;
+    free(saved_src); free(saved_out);
+    saved_src=saved_out=NULL;
+    // Simulate registration before the previous shape enters replay.
+    up_async pending=UP_ASYNC_INIT;
+    pending.ready=1;
+    pending.order=b.order;
+    pending.order.previous=0;
+    pending.stats.stream_on=1;
+    assert(offer(&pending,fd,11,1) && offer(&pending,fd,12,1));
+    assert(!offer(&pending,fd,13,1) && pending.stats.limited==1);
+    assert(demand_known(&pending,&prev,2) && pending.stats.order_promoted==2);
+    assert(!up_order_confident(&pending.order,key,15));
+    pthread_cond_destroy(&pending.cv);
+    pthread_mutex_destroy(&pending.mu);
+    up_order empty;
+    assert(!ua_order_load(&empty,dir,99) && !empty.previous);
+    int corrupt=open(path,O_WRONLY);
+    assert(corrupt>=0 && !ftruncate(corrupt,7) && !close(corrupt));
+    assert(!ua_order_load(&empty,dir,up_history_id("ocarina-native","order-v1")));
+    assert(!unlink(path) && !rmdir(sub));
+    puts("PASS: worker-only disk lookup, live validation, persistent transitions and duplicate throttle");
+}
 static void check_window(int fd) {
     up_async a=UP_ASYNC_INIT;
     assert(up_async_start(&a,NULL,0));
@@ -490,12 +603,56 @@ static void check_source_reads(int fd) {
     assert(!unsetenv("DM_VK_SCENE_PREP"));
     puts("PASS: large-array source reader, reserved prefix, deduplication, EOF and pressure");
 }
+static void check_progressive(int fd) {
+    // Hold the worker reference until after replay releases its prefix.
+    // Simulate the boundary after two of three completed mip chains.
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    const size_t layer=layout.layer_size, group_bytes=total/layout.layers*24;
+    for (unsigned dirty=0;dirty<2;++dirty) {
+        uint64_t serial=80+dirty, frame=100+dirty*50;
+        assert(up_async_offer_package(&a,&desc,layout.size,layer,serial,frame,fd,prefix,1,3*layer,1));
+        unsigned i=0;
+        while (i<UA_BASE && a.slots[i].state!=UA_PENDING) ++i;
+        assert(i<UA_BASE);
+        up_async_slot *s=&a.slots[i];
+        s->state=UA_WORKING;
+        assert(ua_prepare(&a,s,i)==1 && s->ready_layers==2);
+        uint64_t shape=ua_disk_shape(s,layer);
+        ++s->layers;
+        assert(ua_disk_shape(s,layer)!=shape);
+        --s->layers;
+        memset(buffer,FILL,total+2*GUARD);
+        if (dirty) source[2*layer-1]^=1;
+        unsigned got=up_async_take_prefix(&a,&desc,layout.size,serial,frame+1,
+                                           source,buffer+GUARD,group_bytes,24);
+        if (dirty) {
+            source[2*layer-1]^=1;
+            assert(!got);
+            untouched();
+        } else {
+            assert(got==2);
+            check_group(24,2);
+        }
+        assert(s->state==UA_BORROWED && s->owners==1 && s->cancelled);
+        assert(!up_async_cancel(&a,serial));
+        ua_release_owner(s);
+        assert(s->state==UA_FREE && !s->owners);
+    }
+    assert(a.stats.slices==2 && a.slice_hits==1 && a.changed==1);
+    for (unsigned i=0;i<UA_N;++i) free(a.slots[i].data);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: incremental mip-major publication, shared slot lifetime and dirty prefix");
+}
 static void check_large(void) {
     // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
     desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
                        .levels=11,.pkg_block_h=1};
     int fd=make_file(11,4096);
     assert(layout.size>48u*1024*1024 && layout.layer_size<=(1u<<20));
+    check_progressive(fd);
     for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
     // Same layout, storage-image capability. Exercise a file hit, then
     // flip the last byte of the prefix to force the normal upload path.
@@ -808,6 +965,7 @@ static void check_active_advice(void) {
     puts("PASS: active-array hints, exact bounds, replacement, pressure, cancellation and worker wakeup");
 }
 int main(void) {
+    replay=pthread_self();
     assert(!unsetenv("DM_VK_SCENE_PREP"));
     char dir[]="/tmp/ocarina-history-XXXXXX", cache[128], path[UP_HISTORY_PATH];
     assert(mkdtemp(dir));
@@ -815,6 +973,7 @@ int main(void) {
     uint64_t id=up_history_id("synthetic","test");
     nvn_gob_switch2=1;
     int fd=make_file(9,16384);
+    check_durable(dir,fd);
     check_pages(fd);
     check_tiny(fd);
     check_early_advice();

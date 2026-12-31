@@ -16,6 +16,9 @@
 #include "../gfx/tex/nvn_deswizzle.h"
 #include "texture_history.h"
 #include "texture_scene.h"
+#ifndef UA_TEST_DISK
+#include "texture_disk.h"
+#endif
 
 enum { UA_BASE=6, UA_N=8, UA_STREAM_KEYS=128, UA_EXTRA=6*1024*1024, UA_MAX=8*1024*1024, UA_TTL=120 };
 enum { UA_FREE, UA_PENDING, UA_WORKING, UA_DONE, UA_BORROWED };
@@ -47,6 +50,7 @@ typedef struct {
 } ua_upload_hint;
 typedef struct {
     _Atomic int state; // transitions under mu except BORROWED -> FREE
+    _Atomic unsigned ready_layers, owners;
     nvn_texdesc d;
     uint64_t serial, frame, offset, key, yield_key;
     unsigned credit; // replay publishes only with BORROWED -> FREE
@@ -55,7 +59,7 @@ typedef struct {
     size_t stride[16];
     int fd;
     _Atomic int cancelled;
-    unsigned rank, boosted, streaming;
+    unsigned rank, boosted, streaming, packaged, disk_hit;
     uint8_t *data;
 } up_async_slot;
 
@@ -66,6 +70,7 @@ typedef struct {
     unsigned large_queued, large_prepared, large_reused, prefix_kib;
     unsigned cancelled, promoted, duplicates, stale_hits, budget_skip, slots_busy;
     unsigned transitions, boosted, boost_hits, guarded, burst_queued, trimmed;
+    unsigned order_loaded, order_saved, order_promoted, order_errors, limited, slices, slice_hits;
     unsigned unused, throttled, rewarded, reserved, weak_order;
     unsigned allocated_kib, limit_kib, loading;
     unsigned stream_on, stream_demand, stream_queued, stream_reused;
@@ -86,6 +91,7 @@ typedef struct {
     _Atomic int ready, pressure;
     _Atomic unsigned reused, changed, reused_kib;
     _Atomic unsigned large_reused, prefix_kib, stale_hits, boost_hits;
+    _Atomic unsigned slice_hits;
     int started, stop, dirty, purge, trim;
     unsigned saver;
     // Fixed, session-local demand hints only. Registration can look these
@@ -109,6 +115,8 @@ typedef struct {
     char dir[UP_HISTORY_PATH];
     up_shape_history history;
     up_order order;
+    uint64_t order_next_save;
+    unsigned order_dirty;
     up_yield_table yield_table;
     uint64_t last_frame;
     up_async_stats stats;
@@ -170,6 +178,78 @@ static inline size_t ua_span(const up_async *a, const nvn_texdesc *d, size_t byt
 }
 static inline uint64_t ua_key(const nvn_texdesc *d, size_t bytes, uint64_t layer_size) {
     return up_history_key(d->width,d->height,d->depth,d->format,d->target,d->levels,bytes,layer_size);
+}
+// Persist only transitions confirmed by actual uploads on two occasions.
+// A restart must see a fresh demand before it can predict anything. No
+// serial, source location or in-flight registration enters this file.
+enum { UA_ORDER_WORDS=3+3*UP_ORDER_CAP };
+#define UA_ORDER_V1 UINT64_C(0x55414f5244455201)
+static inline int ua_order_path(char *path,const char *root,const char *suffix) {
+    if (!root || root[0]!='/' || !root[1]) return 0;
+    int n=snprintf(path,UP_HISTORY_PATH,"%s/cache/textures-v1/order.v1%s",root,suffix);
+    return n>0 && n<UP_HISTORY_PATH;
+}
+static inline uint64_t ua_order_check(const uint64_t *words) {
+    uint64_t h=1;
+    for (unsigned i=0;i<UA_ORDER_WORDS-1;i++) h=up_history_mix(h,words[i]);
+    return h;
+}
+static int ua_order_save(const up_order *o,const char *dir,uint64_t id) {
+    char path[UP_HISTORY_PATH], tmp[UP_HISTORY_PATH];
+    if (!id || !ua_order_path(path,dir,"") || !ua_order_path(tmp,dir,".XXXXXX")) return 0;
+    uint64_t words[UA_ORDER_WORDS]={UA_ORDER_V1,id};
+    for (unsigned i=0;i<UP_ORDER_CAP;++i) {
+        const up_order_edge *e=&o->edges[i];
+        if (e->strength<2) continue;
+        words[2+i*3]=e->from;
+        words[3+i*3]=e->to;
+        words[4+i*3]=e->strength;
+    }
+    words[UA_ORDER_WORDS-1]=ua_order_check(words);
+    int fd=mkstemp(tmp);
+    if (fd<0) return 0;
+    size_t n=0;
+    while (n<sizeof words) {
+        ssize_t wrote=write(fd,(const uint8_t *)words+n,sizeof words-n);
+        if (wrote<0 && errno==EINTR) continue;
+        if (wrote<=0) break;
+        n+=(size_t)wrote;
+    }
+    if (!close(fd) && n==sizeof words && !rename(tmp,path)) return 1;
+    unlink(tmp);
+    return 0;
+}
+static unsigned ua_order_load(up_order *o,const char *dir,uint64_t id) {
+    *o=(up_order){0};
+    char path[UP_HISTORY_PATH];
+    if (!id || !ua_order_path(path,dir,"")) return 0;
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return 0;
+    struct stat st;
+    uint64_t words[UA_ORDER_WORDS];
+    size_t n=0;
+    if (!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size==(off_t)sizeof words)
+        while (n<sizeof words) {
+            ssize_t got=read(fd,(uint8_t *)words+n,sizeof words-n);
+            if (got<0 && errno==EINTR) continue;
+            if (got<=0) break;
+            n+=(size_t)got;
+        }
+    close(fd);
+    if (n!=sizeof words || words[0]!=UA_ORDER_V1 || words[1]!=id ||
+        words[UA_ORDER_WORDS-1]!=ua_order_check(words)) return 0;
+    up_order restored={0};
+    unsigned count=0;
+    for (unsigned i=0;i<UP_ORDER_CAP;++i) {
+        uint64_t from=words[2+i*3], to=words[3+i*3], strength=words[4+i*3];
+        if (!from && !to && !strength) continue;
+        if (!from || !to || from==to || from%UP_ORDER_CAP!=i || strength<2 || strength>3)
+            return 0;
+        restored.edges[i]=(up_order_edge){from,to,(unsigned)strength};
+        ++count;
+    }
+    *o=restored;
+    return count;
 }
 static inline int ua_same(const nvn_texdesc *a, const nvn_texdesc *b) {
     return a->width == b->width && a->height == b->height && a->depth == b->depth &&
@@ -542,6 +622,19 @@ static inline void ua_yield_to_upload(up_async *a) {
     }
     pthread_mutex_unlock(&a->mu);
 }
+// A running decoder owns its slot until it exits. If replay borrows an
+// immutable prefix, the last of the two owners releases it. Neither waits.
+static inline void ua_release_owner(up_async_slot *s) {
+    if (atomic_fetch_sub(&s->owners,1)==1) atomic_store(&s->state,UA_FREE);
+}
+static inline uint64_t ua_disk_shape(const up_async_slot *s, uint64_t layer) {
+    uint64_t h=ua_stream_key(&s->d,s->bytes,layer);
+    h=up_history_mix(h,s->layers);
+    h=up_history_mix(h,s->span);
+    h=up_history_mix(h,nvn_gob_switch2!=0);
+    for (unsigned l=0; l<s->d.levels; ++l) h=up_history_mix(h,s->stride[l]);
+    return h ? h : 1;
+}
 static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
     nvn_tex_layout(&s->d, &lay);
@@ -568,6 +661,7 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         if (got<=0) return 0;
         n+=(size_t)got;
     }
+    nvn_row_layout rows[16];
     size_t total=0;
     for (unsigned l=0; l<s->d.levels; ++l) {
         nvn_row_layout r;
@@ -575,8 +669,33 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
             !r.row_bytes || !r.rows || r.rows>(lay.layer_size-r.base)/r.row_bytes) return 0;
         size_t stride=(size_t)r.row_bytes*r.rows;
         if (stride>(s->span-total)/s->layers) return 0;
+        rows[l]=r;
         s->stride[l]=stride;
-        for (unsigned y=0; y<s->layers; ++y) {
+        total+=stride*s->layers;
+    }
+    s->total=total;
+    if (s->cancelled || a->pressure) return -1;
+    uint64_t disk_key=s->packaged && s->fd>=0 && tdc_enabled() ?
+        ua_disk_shape(s,lay.layer_size) : 0;
+    uint8_t *decoded=s->data+s->capacity;
+    if (disk_key && tdc_get(disk_key,s->data,s->span,decoded,total)) {
+        s->disk_hit=1;
+        return 1;
+    }
+    // Finish every mip of a small group of layers before moving on.
+    // Destination layout remains mip-major. The reader never writes to a
+    // published layer again, even if later layers are cancelled.
+    unsigned chunk=s->layers;
+    if (a->stats.stream_on && s->span<s->bytes && s->layers>1) {
+        chunk=(unsigned)((512u<<10)/lay.layer_size);
+        if (!chunk) chunk=1;
+    }
+    for (unsigned begin=0; begin<s->layers; begin+=chunk) {
+        unsigned limit=begin+chunk<s->layers ? begin+chunk : s->layers;
+        size_t base=0;
+        for (unsigned l=0; l<s->d.levels; ++l) {
+            nvn_row_layout r=rows[l];
+            size_t stride=s->stride[l];
             // Let demand cancel a multi-MiB layer between GOB-aligned
             // stripes. Keep the same base pointer for every row range.
             unsigned step=r.rows;
@@ -584,18 +703,20 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
                 step=((256u<<10)/r.row_bytes)&~7u;
                 if (!step) step=8;
             }
-            for (unsigned row=0;row<r.rows;) {
+            for (unsigned y=begin; y<limit; ++y) for (unsigned row=0;row<r.rows;) {
                 ua_yield_to_upload(a);
                 if (s->cancelled || a->pressure) return -1;
                 unsigned end=r.rows-row>step ? row+step : r.rows;
-                if (nvn_deswizzle_rows(&r,s->data+y*lay.layer_size,s->data+s->capacity+total,
+                if (nvn_deswizzle_rows(&r,s->data+y*lay.layer_size,decoded+base+y*stride,
                                         r.row_bytes,row,end)) return 0;
                 row=end;
             }
-            total+=stride;
+            base+=stride*s->layers;
         }
+        if (limit<s->layers) atomic_store(&s->ready_layers,limit);
     }
-    s->total=total;
+    if (disk_key && !s->cancelled && !a->pressure)
+        tdc_put(disk_key,s->data,s->span,decoded,total);
     return 1;
 }
 static void *ua_run(void *arg) {
@@ -605,8 +726,14 @@ static void *ua_run(void *arg) {
 #endif
     up_shape_history snapshot;
     int loaded = up_history_load(&snapshot,a->dir,a->id);
+    tdc_open(a->dir);
+    up_order order={0};
+    uint64_t order_id=up_history_id("ocarina-native","order-v1");
+    unsigned learned=tdc_enabled() ? ua_order_load(&order,a->dir,order_id) : 0;
     pthread_mutex_lock(&a->mu);
     a->history = snapshot;
+    a->order=order;
+    a->stats.order_loaded=learned;
     a->stats.loaded = loaded ? snapshot.count : 0;
     for (unsigned i=0; i<UA_N; ++i) a->stats.limit_kib+=(unsigned)(2*ua_slot_limit(a,i)>>10);
     a->stats.ready = 1;
@@ -642,12 +769,19 @@ static void *ua_run(void *arg) {
         }
         // Real uploads take priority over speculative decodes and tiny reads.
         if (ua_advise_upload(a)) continue;
-        if (ua_advise_lead(a)) continue;
         unsigned best = UA_N;
         if (!a->stop && !a->pressure)
             for (unsigned i=0; i<(a->stats.loading ? UA_N : UA_BASE); ++i)
                 if (a->slots[i].state == UA_PENDING &&
                     (best == UA_N || a->slots[i].rank > a->slots[best].rank)) best=i;
+        // Bound speculative page bursts when a decoder is waiting.
+        if (best==UA_N) {
+            if (ua_advise_lead(a)) continue;
+        } else if (!a->slots[best].boosted) {
+            for (unsigned n=0;n<4 && !a->upload.live && ua_advise_lead(a);++n) {}
+            if (a->upload.live || a->pressure || a->purge || a->stop || a->trim ||
+                a->slots[best].state!=UA_PENDING) continue;
+        }
         if (best < UA_N) {
             up_async_slot *s = &a->slots[best];
             s->state = UA_WORKING;
@@ -656,7 +790,10 @@ static void *ua_run(void *arg) {
             pthread_mutex_lock(&a->mu);
             a->stats.allocated_kib=0;
             for (unsigned i=0;i<UA_N;++i) a->stats.allocated_kib+=(unsigned)(2*a->slots[i].capacity>>10);
-            if (ok<0 || s->cancelled || a->pressure || a->purge) {
+            if (s->state==UA_BORROWED) {
+                ua_release_owner(s);
+                continue;
+            } else if (ok<0 || s->cancelled || a->pressure || a->purge) {
                 a->stats.cancelled++;
                 s->state=UA_FREE;
             } else if (!ok) {
@@ -677,6 +814,15 @@ static void *ua_run(void *arg) {
             pthread_mutex_lock(&a->mu);
             if (ok) a->stats.saved++;
             else a->stats.store_errors++;
+        } else if (a->order_dirty && (a->stop || (!a->pressure && a->last_frame>=a->order_next_save))) {
+            order=a->order;
+            a->order_dirty=0;
+            a->order_next_save=a->last_frame+120;
+            pthread_mutex_unlock(&a->mu);
+            int ok=ua_order_save(&order,a->dir,order_id);
+            pthread_mutex_lock(&a->mu);
+            if (ok) ++a->stats.order_saved;
+            else ++a->stats.order_errors;
         } else if (a->stop) break;
         else if (!a->purge && !a->trim) pthread_cond_wait(&a->cv,&a->mu);
     }
@@ -758,7 +904,27 @@ static inline void up_async_demand(up_async *a, const nvn_texdesc *d, size_t byt
     }
     if (pthread_mutex_trylock(&a->mu)) return;
     if (stream) a->stream_quiet_until=frame+2;
-    if (up_order_note(&a->order,ua_key(d,bytes,layer_size),frame)) ++a->stats.transitions;
+    up_order_edge *edge=&a->order.edges[a->order.previous%UP_ORDER_CAP];
+    unsigned prior=edge->strength;
+    if (up_order_note(&a->order,ua_key(d,bytes,layer_size),frame)) {
+        ++a->stats.transitions;
+        if (tdc_enabled() && a->dir[0] && prior!=edge->strength && (prior>=2 || edge->strength>=2))
+            a->order_dirty=1;
+    }
+    if (a->last_frame<frame) a->last_frame=frame;
+    if (a->order_dirty && a->last_frame>=a->order_next_save) pthread_cond_signal(&a->cv);
+    // The successor may already have been registered before this upload.
+    // Promote pending work only. Never steal a completed or borrowed slot.
+    for (unsigned i=0;i<UA_N;++i) {
+        up_async_slot *s=&a->slots[i];
+        if (s->state==UA_PENDING && !s->boosted && frame>=s->frame &&
+            !ua_expired(s,frame) && up_order_confident(&a->order,s->key,frame)) {
+            s->boosted=1;
+            s->rank+=12;
+            ++a->stats.boosted;
+            ++a->stats.order_promoted;
+        }
+    }
     pthread_mutex_unlock(&a->mu);
 }
 static inline void up_async_pressure(up_async *a, int high) {
@@ -829,9 +995,10 @@ static inline int up_async_cancel(up_async *a, uint64_t serial) {
     pthread_mutex_unlock(&a->mu);
     return found;
 }
-static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t bytes,
+static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t bytes,
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,
-                                    int fd, uint64_t offset, int registered, size_t span, const void *owned_source) {
+                                    int fd, uint64_t offset, int registered, size_t span,
+                                    const void *owned_source, int packaged) {
     if (owned_source && (fd!=-1 || d->target!=4 || span!=layer_size ||
         span>(1u<<20) || bytes<=UA_MAX || a->saver)) return 0;
     if (!a->ready || a->pressure || (!owned_source && fd<0) || !serial || !ua_shape(d,bytes) ||
@@ -932,6 +1099,15 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
         }
     }
     if (best==UA_N && victim==UA_N && guarded) ++a->stats.guarded;
+    // Completed but unused speculative arrays used to bypass the normal
+    // backoff until the first real upload. Likewise, a burst of duplicate
+    // unregistered small shapes should leave a slot for proven requests.
+    if (a->stats.stream_on && !stream && !useful &&
+        ((wide && up_yield_defer(&a->yield_table,key,frame)) ||
+         (!wide && !registered && !boosted && score<6 && recent>=(balance<0 ? 1u : 2u)))) {
+        ++a->stats.limited;
+        goto full;
+    }
     // Always admit duplicate promotions above, without re-reading. Wide
     // prefixes have a separate high priority even on their first encounter.
     // Leave the foreground upload bandwidth for two presents. Existing
@@ -995,7 +1171,7 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     ua_credit(a,s);
     ua_unused(a,s);
     if (ua_page_shape(d,bytes)) ua_tiny_drop(a,serial,0,0);
-    if (!wide || stream) up_yield_probe(&a->yield_table,yield_key,frame);
+    if (!wide || stream || a->stats.stream_on) up_yield_probe(&a->yield_table,yield_key,frame);
     s->streaming=stream;
     if (stream) {
         ++a->stats.stream_queued;
@@ -1006,6 +1182,9 @@ static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t byte
     if (s->state!=UA_FREE) a->stats.replaced++;
     s->d=*d; s->serial=serial; s->frame=frame; s->bytes=bytes; s->rank=rank;
     s->boosted=boosted;
+    s->packaged=packaged && !owned_source && fd>=0;
+    s->ready_layers=0;
+    s->disk_hit=0;
     if (boosted) ++a->stats.boosted;
     if (a->stats.loading) ++a->stats.burst_queued;
     s->span=span; s->layers=(unsigned)(span/layer_size);
@@ -1028,6 +1207,17 @@ full:
 out:
     pthread_mutex_unlock(&a->mu);
     return ok;
+}
+static inline int ua_offer_source(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                    uint64_t layer_size, uint64_t serial, uint64_t frame,
+                                    int fd, uint64_t offset, int registered, size_t span,
+                                    const void *owned_source) {
+    return ua_offer_checked(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,owned_source,0);
+}
+static inline int up_async_offer_package(up_async *a,const nvn_texdesc *d,size_t bytes,
+                                    uint64_t layer_size,uint64_t serial,uint64_t frame,
+                                    int fd,uint64_t offset,int registered,size_t span,int packaged) {
+    return ua_offer_checked(a,d,bytes,layer_size,serial,frame,fd,offset,registered,span,NULL,packaged);
 }
 static inline int up_async_offer_span(up_async *a, const nvn_texdesc *d, size_t bytes,
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,
@@ -1077,7 +1267,11 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
         up_async_slot *s=&a->slots[i];
         int state=s->state;
         if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
-        if (state==UA_PENDING || state==UA_WORKING) {
+        // The release-store of ready_layers publishes the validated
+        // layout, raw bytes and all mips of these completed layers only.
+        unsigned ready=(state==UA_WORKING && partial && !s->cancelled) ?
+            atomic_load(&s->ready_layers) : 0;
+        if (state==UA_PENDING || (state==UA_WORKING && !ready)) {
             if (s->streaming && !s->cancelled)
                 up_yield_record(&a->yield_table,s->yield_key,0,frame);
             if (state==UA_PENDING) { s->state=UA_FREE; a->stats.cancelled++; }
@@ -1085,37 +1279,51 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             a->stats.late++;
             break;
         }
-        if (frame<s->frame || s->bytes!=bytes || !s->layers || s->layers>group_layers ||
+        unsigned layers=ready ? ready : s->layers;
+        if (frame<s->frame || s->bytes!=bytes || !layers || layers>s->layers || layers>group_layers ||
             (!partial && s->span!=bytes) || s->total%s->layers ||
             (s->total/s->layers)*group_layers!=total ||
-            !ua_same(d,&s->d) || a->pressure || a->purge) { s->state=UA_FREE; break; }
+            !ua_same(d,&s->d) || a->pressure || a->purge) {
+            if (ready) s->cancelled=1;
+            else s->state=UA_FREE;
+            break;
+        }
+        if (ready) {
+            ++a->stats.slices;
+            atomic_store(&s->owners,2);
+            s->cancelled=1;
+        }
         s->state=UA_BORROWED;
         pthread_mutex_unlock(&a->mu);
         unsigned taken=0;
-        if (!memcmp(src,s->data,s->span)) {
+        size_t verified=(s->span/s->layers)*layers;
+        size_t copied=(s->total/s->layers)*layers;
+        if (!memcmp(src,s->data,verified)) {
             const uint8_t *from=s->data+s->capacity;
-            if (s->layers==group_layers) memcpy(dst,from,total);
+            if (layers==s->layers && layers==group_layers) memcpy(dst,from,total);
             else {
                 uint8_t *to=dst;
                 for (unsigned l=0; l<d->levels; ++l) {
-                    size_t n=s->stride[l]*s->layers;
+                    size_t n=s->stride[l]*layers;
                     memcpy(to,from,n);
-                    from+=n;
+                    from+=s->stride[l]*s->layers;
                     to+=s->stride[l]*group_layers;
                 }
             }
-            taken=s->layers;
+            taken=layers;
+            if (s->disk_hit) tdc_reused(copied);
+            if (ready) atomic_fetch_add(&a->slice_hits,1);
             s->credit=1;
             if (s->streaming) {
                 atomic_fetch_add(&a->stream_reused,1);
-                atomic_fetch_add(&a->stream_kib,(unsigned)(s->total>>10));
+                atomic_fetch_add(&a->stream_kib,(unsigned)(copied>>10));
             }
             if (s->boosted) atomic_fetch_add(&a->boost_hits,1);
             atomic_fetch_add(&a->reused,1);
-            atomic_fetch_add(&a->reused_kib,(unsigned)(s->total>>10));
+            atomic_fetch_add(&a->reused_kib,(unsigned)(copied>>10));
             if (s->span<bytes) {
                 atomic_fetch_add(&a->large_reused,1);
-                atomic_fetch_add(&a->prefix_kib,(unsigned)(s->total>>10));
+                atomic_fetch_add(&a->prefix_kib,(unsigned)(copied>>10));
             }
             // TTL chooses replacement victims, never overrides a successful
             // serial + geometry + current byte-for-byte validation.
@@ -1124,7 +1332,8 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             if (s->streaming) s->credit=2; // producer debits a dirty miss after release
             atomic_fetch_add(&a->changed,1);
         }
-        atomic_store(&s->state,UA_FREE);
+        if (ready) ua_release_owner(s);
+        else atomic_store(&s->state,UA_FREE);
         return taken;
     }
     pthread_mutex_unlock(&a->mu);
@@ -1153,6 +1362,7 @@ static inline up_async_stats up_async_read(up_async *a) {
         r.stream_demand=a->stream_demand;
         r.stream_reused=a->stream_reused;
         r.stream_kib=a->stream_kib;
+        r.slice_hits=a->slice_hits;
         pthread_mutex_unlock(&a->mu);
     }
     return r;

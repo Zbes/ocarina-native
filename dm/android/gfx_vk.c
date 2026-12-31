@@ -2304,6 +2304,13 @@ static void ia_boot_device(void) {
     g_image_ahead.spare=spare_on() ? ia_probe_retired : NULL;
     g_image_ahead.plan=ia_plan_first;
     g_image_ahead.size_image=ia_size_first;
+    const char *max_image=getenv("DM_VK_IMAGE_MAX_MB");
+    long mib=max_image ? atol(max_image) : 0;
+    int stage=spare_on() && ih_get_query2() && scene_high_end(ram_level(),ram_total_bytes()) &&
+        g_vk.props.vendorID==0x5143 && g_vk.props.deviceID==0x44050001 &&
+        g_driver_id==VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
+        (mib<=0 || (uint64_t)mib>=((IL_FIRST_BYTES+1048575)>>20));
+    g_image_ahead.idle_once=stage ? ia_stage_first : NULL;
     if (ia_open(&g_image_ahead,g_vk.dev))
         ia_tick(&g_image_ahead,atomic_load(&g_presents),atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure));
 }
@@ -2431,6 +2438,7 @@ static vtex *vt_create_(const tex_t *t) {
     uint64_t msz = 0;
     // a block-compressed GPU texture: vt_clear_new can't clear it and nothing may fill it, so its memory is fresh as before (the spare path), not a heap range's old bytes
     uint64_t ia_req=ia_start ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    uint64_t ia_mem=ia_req, ia_alloc0=g_ia_ns, ia_heap0=g_ih_alloc_ns;
     if (prepared.mem && vkBindImageMemory(g_vk.dev,v->img,prepared.mem,0)==VK_SUCCESS) {
         v->mem=prepared.mem; v->mem_type=prior.type; msz=mr.size;
         v->mem_off=0; v->mem_blk=NULL;
@@ -2442,6 +2450,7 @@ static vtex *vt_create_(const tex_t *t) {
         // from worker predictions that lost it to an intervening draw.
         uint64_t taken_before=g_spare_taken;
         v->mem = img_mem(v->img, dedicated, &mr, &msz, &v->mem_type, &v->mem_off, &v->mem_blk); g_ih_cls = cls0;
+        if (ia_start) ia_mem=clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (prepared.spare_hint==1) {
             if (g_spare_taken!=taken_before) ++g_ia_spare_hits;
             else ++g_ia_spare_misses;
@@ -2468,10 +2477,11 @@ static vtex *vt_create_(const tex_t *t) {
         uint64_t ia_end=clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (ia_end-ia_start>=5000000) {
             ++slow_image_reports;
-            LOG("[perf] image_slow frame=%llu kib=%llu predicted=%d prealloc=%d create_ms=%.3f requirements_ms=%.3f memory_bind_ms=%.3f clear_ms=%.3f",
+            LOG("[perf] image_slow frame=%llu kib=%llu predicted=%d prealloc=%d create_ms=%.3f requirements_ms=%.3f memory_bind_ms=%.3f clear_ms=%.3f alloc_ms=%.3f heap_alloc_ms=%.3f bind_ms=%.3f",
                 (unsigned long long)atomic_load(&g_presents),(unsigned long long)(mr.size>>10),
                 !!prepared.img,!!prepared.mem,(ia_created-ia_start)*1e-6,(ia_req-ia_created)*1e-6,
-                (ia_bound-ia_req)*1e-6,(ia_end-ia_bound)*1e-6);
+                (ia_bound-ia_req)*1e-6,(ia_end-ia_bound)*1e-6,
+                (g_ia_ns-ia_alloc0)*1e-6,(g_ih_alloc_ns-ia_heap0)*1e-6,(ia_bound-ia_mem)*1e-6);
         }
     }
     return v;
@@ -2799,6 +2809,28 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_matches, 0), atomic_exchange(&g_cold_busy, 0),
         atomic_exchange(&g_cold_kib, 0));
     up_async_stats ua = up_async_read(&g_async);
+    if (ua.ready) {
+#define DISK_STAT(field) ((unsigned long long)atomic_load(&tdc.stats.field))
+        unsigned long long hits=DISK_STAT(hits), queries=DISK_STAT(requests);
+        unsigned long long samples=DISK_STAT(simulated);
+        LOG("[perf] tex_disk enabled=%d requests=%llu hits=%llu hit_pct=%.2f delivered=%llu "
+            "delivered_kib=%llu lookup_kib=%llu hit_kib=%llu read_us=%llu hit_us=%llu",
+            tdc_enabled(),queries,hits,queries ? (double)hits*100.0/queries : 0.0,
+            DISK_STAT(delivered),DISK_STAT(delivered_bytes)/1024,DISK_STAT(lookup_bytes)/1024,
+            DISK_STAT(hit_bytes)/1024,DISK_STAT(read_us),DISK_STAT(hit_us));
+        LOG("[perf] tex_disk_store limit_mib=%llu used_bytes=%llu writes=%llu packed=%llu raw_bytes=%llu "
+            "file_bytes=%llu write_us=%llu evicted=%llu skipped=%llu corrupt=%llu errors=%llu",
+            (DISK_STAT(limit)+65536)/TDC_MIB,DISK_STAT(used),DISK_STAT(stored),DISK_STAT(packed),
+            DISK_STAT(raw_bytes),DISK_STAT(file_bytes),DISK_STAT(write_us),DISK_STAT(evicted),
+            DISK_STAT(skipped),DISK_STAT(corrupt),DISK_STAT(errors));
+        if (samples)
+            LOG("[perf] tex_disk_est cold_samples=%llu raw_4g_pct=%.2f raw_8g_pct=%.2f raw_16g_pct=%.2f",
+                samples,DISK_STAT(sim4)*100.0/samples,DISK_STAT(sim8)*100.0/samples,
+                DISK_STAT(sim16)*100.0/samples);
+#undef DISK_STAT
+        LOG("[perf] tex_order loaded=%u saved=%u promoted=%u errors=%u limited=%u slices=%u slice_hits=%u",
+            ua.order_loaded,ua.order_saved,ua.order_promoted,ua.order_errors,ua.limited,ua.slices,ua.slice_hits);
+    }
     if (ua.stream_on)
         LOG("[perf] tex_active queued=%u done=%u advised_kib=%u errors=%u "
             "early_queued=%u early_kib=%u early_errors=%u prep_yields=%u copy_yields=%u",
@@ -4311,8 +4343,8 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     }
     // A late map can be a replacement. Page retries never populate a
     // decoded slot or look at any bytes of the texture's guest address.
-    int ok=!r->page_only && up_async_offer_span(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
-                               fd,off,registered,span);
+    int ok=!r->page_only && up_async_offer_package(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
+                               fd,off,registered,span,!r->file_only);
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
     if (large) up_async_lead_hint(&g_async,r->serial,frame,fd,off,r->bytes,remaining,
@@ -5304,6 +5336,15 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass
     ph_sweep();   // pipelines with scratch blocks no draw has bound for a while (gfx_vk_pheavy.inc)
     spare_sweep(atomic_load(&g_presents));   // spare image memory unused for a while (gfx_vk_spare.inc)
+    // Avoid the first pipeline compilation burst. Never queue a new
+    // allocation once the first scene has started requesting large images.
+    {
+        static int queued;
+        uint64_t frame=atomic_load(&g_presents);
+        if (!queued && g_image_ahead.idle_once &&
+            il_first_window(frame,vk_prewarm_state()==1,g_mp_level,g_mp_avail))
+            queued=ia_queue_idle(&g_image_ahead);
+    }
     dump_poll(atomic_load(&g_presents)); prof_poll(atomic_load(&g_presents)); mid_poll(atomic_load(&g_presents)); fl_poll(atomic_load(&g_presents));
     if (prof_on()) { if (g_prof_auto) g_prof_wait = atomic_load(&g_presents) + 1; else { all_wait(); prof_write(); } }   // the slow-places journal's: written once its chunks completed
     else if (g_prof_wait && (prof_all_read() || atomic_load(&g_presents) > g_prof_wait + 60)) prof_write();

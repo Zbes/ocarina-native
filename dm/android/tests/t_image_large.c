@@ -60,6 +60,46 @@ int main(void) {
     assert(!il_tick(&s, &total, limit, 8010 + IL_AGE - 1));
     assert(il_tick(&s, &total, limit, 8010 + IL_AGE) == b);
     assert(total == 16 * mib && s.expired == 1 && s.trimmed == 2);
+    // A staged allocation shares the real spare's cap from the instant
+    // it is requested. The foreground always wins a race with the worker.
+    il_slot w = {.limit=448*mib};
+    assert(!il_first_window(299,0,0,5200));
+    assert(!il_first_window(300,1,0,5200));
+    assert(!il_first_window(300,0,1,5200));
+    assert(!il_first_window(300,0,0,4607));
+    assert(il_first_window(300,0,0,4608));
+    assert(il_first_window(1350,0,0,5200));
+    assert(!il_first_window(IL_FIRST_LAST+1,0,0,5200));
+    assert(!il_first_start(&w, total, 4607));
+    assert(!il_first_start(&w, w.limit+1, 6000));
+    assert(!il_first_start(&w, w.limit-bytes+1, 6000));
+    assert(il_first_start(&w, total, 4608));
+    assert(!il_first_start(&w, total, 4608));
+    assert(w.pending==bytes && il_combined_cap(&w, 256*mib)==w.limit-bytes);
+    assert(!il_offer(&w, &total, b, bytes, 2, 301));
+    assert(il_first_finish(&w, &total, a, 2, 302, 0));
+    assert(w.staged && !w.pending && total==16*mib+bytes);
+    assert(il_take(&w, &total, bytes, 4, 1, &type)==a);
+    assert(w.staged_hits==1 && !w.staged && type==2 && total==16*mib);
+    assert(!il_first_start(&w, total, 6000));
+    assert(il_offer(&w, &total, b, bytes, 2, 501));
+    assert(il_take(&w, &total, bytes, 4, 1, &type)==b && w.staged_hits==1);
+    w=(il_slot){.limit=448*mib};
+    assert(il_first_start(&w, total, 6000));
+    assert(!il_take(&w, &total, bytes, 4, 1, &type));
+    assert(!il_first_finish(&w, &total, a, 2, 302, 0));
+    assert(!w.mem && !w.pending && total==16*mib);
+    w=(il_slot){.limit=448*mib};
+    assert(il_first_start(&w, total, 6000));
+    assert(!il_tick(&w, &total, 0, 302));
+    assert(!il_combined_cap(&w, 256*mib));
+    assert(!il_tick(&w, &total, 448*mib, 303));
+    assert(!il_first_finish(&w, &total, a, 2, 304, 0)); // pressure latched
+    assert(!w.mem && !w.pending && total==16*mib);
+    w=(il_slot){.limit=448*mib};
+    assert(il_first_start(&w, total, 6000));
+    assert(!il_first_finish(&w, &total, VK_NULL_HANDLE, 2, 304, 0));
+    assert(!w.mem && !w.pending && total==16*mib);
     puts("large image spare: retirement, two 290 MiB transfers, TTL and memory limits passed");
     return 0;
 }

@@ -45,6 +45,35 @@ static uint64_t spare_cap(void) {
     }
     return c;
 }
+// On the observed Qualcomm profile the first large target is reached
+// hundreds of presents after the menu. Stage one *unbound* allocation
+// there. No VkImage, queue work or live transfer is moved to this thread.
+static void ia_stage_first(void) {
+    uint64_t now = atomic_load(&g_presents);
+    if (now > IL_FIRST_LAST || atomic_load(&g_reload_pressure)) return;
+    uint32_t mt = vkb_mem_type(UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt >= 32 || (g_vk.mp.memoryTypes[mt].propertyFlags &
+        (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))) return;
+    pthread_mutex_lock(&g_spare_mu);
+    int start = il_first_start(&g_large_spare, g_spare_bytes, atomic_load(&g_sp_avail));
+    pthread_mutex_unlock(&g_spare_mu);
+    if (!start) return;
+
+    VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = IL_FIRST_BYTES, .memoryTypeIndex = mt};
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    VkResult r = vkAllocateMemory(g_vk.dev, &ma, NULL, &m);
+    uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+    if (r != VK_SUCCESS) m = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_spare_mu);
+    int kept = il_first_finish(&g_large_spare, &g_spare_bytes, m, mt, atomic_load(&g_presents),
+        atomic_load(&g_reload_pressure) || atomic_load(&g_sp_avail) < 3072);
+    pthread_mutex_unlock(&g_spare_mu);
+    if (!kept && m) vkFreeMemory(g_vk.dev, m, NULL);
+    LOG("[perf] image_stage frame=%llu kib=%llu type=%u ready=%d result=%d alloc_ms=%.3f",
+        (unsigned long long)now, (unsigned long long)(IL_FIRST_BYTES >> 10), mt, kept, (int)r, dt * 1e-6);
+}
 // An image's memory: a range of a heap block (gfx_vk_iheap.inc), else a spare that fits, else vkAllocateMemory (timed). The memory, the offset to bind the image at, its
 // size and type, and its block (NULL: memory of its own) through the pointers; VK_NULL_HANDLE when none could be had
 static VkDeviceMemory img_mem(VkImage img, int dedicated, const VkMemoryRequirements *mr, uint64_t *size, uint32_t *type, uint64_t *off, ih_blk **blk) {
@@ -136,7 +165,8 @@ static void spare_put(spare_mem *s) {   // dead kind 7, on the completion thread
     }
     if (g_spare_n == g_spare_cap) { uint32_t c = g_spare_cap ? 2 * g_spare_cap : 64; spare_mem **a = realloc(g_spare, c * sizeof *a); if (!a) { pthread_mutex_unlock(&g_spare_mu); vkFreeMemory(g_vk.dev, s->mem, NULL); free(s); return; } g_spare = a; g_spare_cap = c; }
     g_spare[g_spare_n++] = s; g_spare_bytes += s->size;
-    if (g_large_spare.mem) spare_trim_to(g_large_spare.limit);
+    if (g_large_spare.mem || g_large_spare.pending)
+        spare_trim_to(il_combined_cap(&g_large_spare, UINT64_MAX));
     pthread_mutex_unlock(&g_spare_mu);
 }
 // The image's memory goes (vt_destroy, vt_storage_up) when the chunks that may use it complete: to the spare list, or freed
@@ -174,11 +204,12 @@ static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
     uint32_t n = g_spare_n + !!ls.mem;
     uint64_t b = g_spare_bytes, tk = g_spare_taken, tb = g_spare_taken_bytes, ex = g_spare_expired;
     pthread_mutex_unlock(&g_spare_mu);
-    LOG("[perf] image_large limit_mib=%llu held_kib=%llu requests=%llu kept=%llu hits=%llu hit_kib=%llu excluded=%llu rejected=%llu mismatch=%llu expired=%llu trimmed=%llu cumulative=1",
+    LOG("[perf] image_large limit_mib=%llu held_kib=%llu requests=%llu kept=%llu hits=%llu hit_kib=%llu excluded=%llu rejected=%llu mismatch=%llu expired=%llu trimmed=%llu cumulative=1 staged_hits=%u pending_kib=%llu",
         (unsigned long long)(ls.limit >> 20), (unsigned long long)(ls.bytes >> 10),
         (unsigned long long)ls.requests, (unsigned long long)ls.kept, (unsigned long long)ls.hits,
         (unsigned long long)(ls.hit_bytes >> 10), (unsigned long long)ls.excluded, (unsigned long long)ls.rejected,
-        (unsigned long long)ls.mismatch, (unsigned long long)ls.expired, (unsigned long long)ls.trimmed);
+        (unsigned long long)ls.mismatch, (unsigned long long)ls.expired, (unsigned long long)ls.trimmed,
+        ls.staged_hits, (unsigned long long)(ls.pending >> 10));
     LOG("[perf] image_reuse fast=%d combined=%llu existing_block=%llu exact=%llu blocks_skipped=%llu spare_hits=%llu cumulative=1",
         ih_reuse_on(), (unsigned long long)g_ih_combined, (unsigned long long)g_ih_reused, (unsigned long long)g_ih_exact,
         (unsigned long long)g_ih_skipped, (unsigned long long)tk);

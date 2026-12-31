@@ -3,6 +3,8 @@
 The [README](../README.md) has the short path: pick your `.nup`, let the phone prepare the game, press Play. This page has the rest: every screen of the app, the
 settings, the NPU, another graphics driver, saves, logs, and building the app.
 
+**Texture cache limit** applies on the next game launch. The default 8 GB is a ceiling, not a reservation. Off preserves existing files. The display counts stored file bytes, including metadata. Use **Clear cache** after quitting the game to remove only texture blocks and their load order. Save data and the shader cache stay intact. Repeated blocks are packed losslessly on a background thread only when worthwhile. Incomplete or invalid entries fall back to normal conversion.
+
 The app is **Ocarina Native**, package `dev.ocarinanative`. Its files on the phone are in `Android/data/dev.ocarinanative/files/` (the log, `env.txt`, the game's
 folder `games/0400486024DEC000/`, the Prepare's reports); its save, the shaders' cache and the Prepare's work are in its own storage, which only the app reads.
 
