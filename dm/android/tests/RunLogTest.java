@@ -21,7 +21,12 @@ public final class RunLogTest {
         // Match log_reader("%8.3f"), LOG("[dm] ...") and native FG reports.
         String prefix = "[  34.567] [dm] ";
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
+        require(RunLog.event(prefix + "[perf] serial=12345") == null);
         for (String diagnostic : new String[] {
+                "[perf] tex_pair_offer tex_ref=19 frame=537 size=1775x1175 reg=1 file_only=1 mapped=8 score=5 balance=0 reason=compare_only selected=2 retry=0",
+                "[perf] tex_pair reserved=3 promoted=1 deferred=2 full=2 partial=1 failed=0",
+                "[perf] tex_slow=1775x1175 cached_layers=2 tex_ref=19",
+                "[perf] caller_producer frame=538 secondary_tail_ms=124.000 secondary_tail_cpu_ms=1.000",
                 "[perf] tex_history loaded=77 imported=1 upgraded=1 shapes=82 saves=14 errors=0",
                 "[perf] tex_priority_array queued=24 hits=12 kib=94208 short_map=2",
                 "[perf] tex_demand preview_queued=43 preview_blocked=5 retry_wait=2 reclaimed=6",

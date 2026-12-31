@@ -3257,7 +3257,7 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
                 LOG("[perf] tex_slow=%ux%u fmt=%#x mib=%.2f total_ms=%.2f view_ms=%.2f setup_ms=%.2f copy_record_ms=%.2f strip_mib=%.2f helper_mib=%.2f layers=%u levels=%u join_ms=%.2f record_ms=%.2f conv=%d bc_jobs=%llu"
                     " staging_ms=%.2f pooled=%d small_chain=%d copy_work_ms=%.2f tail_ms=%.2f replay_cpu_ms=%.2f replay_offcpu_ms=%.2f minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld array_jobs=%llu second_kib=%llu"
                     " stage_path=%s stage_chunk_ms=%.2f stage_pool_ms=%.2f stage_alloc_ms=%.2f spread=%llu"
-                    " frame=%llu cache_check_ms=%.3f cached_layers=%u from_disk=%u active_hint=%u serial=%llu",
+                    " frame=%llu cache_check_ms=%.3f cached_layers=%u from_disk=%u active_hint=%u tex_ref=%u",
                     t->d.width, t->d.height, t->d.format, t->L.size / 1048576.0, dt / 1e6, (times.view_end - t0) / 1e6,
                     (times.copy_start - times.view_end) / 1e6, (end - times.copy_start) / 1e6,
                     times.strips.bytes / 1048576.0, times.strips.helper_bytes / 1048576.0,
@@ -3271,7 +3271,7 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
                     (unsigned long long)times.strips.spread_arrays,
                     (unsigned long long)atomic_load(&g_presents),times.cache_check_ns*1e-6,
                     times.cached_layers,times.from_disk,(unsigned)(times.upload_ticket!=0),
-                    (unsigned long long)t->serial);
+                    (unsigned)(t->serial & 0xffffffu));
             }
         }
         if (track && t->has_layout && !v->conv && !v->sparse && times.copy_end > times.copy_start)
@@ -4718,8 +4718,8 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     if (pair.reason) {
         static _Atomic unsigned logged;
         if (atomic_fetch_add(&logged,1)<96)
-            LOG("[perf] tex_pair_offer serial=%llu frame=%llu size=%ux%u reg=%d file_only=%u mapped=%u score=%u balance=%d reason=%s selected=%u retry=%u",
-                (unsigned long long)r->serial,(unsigned long long)frame,r->desc.width,r->desc.height,
+            LOG("[perf] tex_pair_offer tex_ref=%u frame=%llu size=%ux%u reg=%d file_only=%u mapped=%u score=%u balance=%d reason=%s selected=%u retry=%u",
+                (unsigned)(r->serial & 0xffffffu),(unsigned long long)frame,r->desc.width,r->desc.height,
                 registered,r->file_only,pair.mapped,pair.score,pair.balance,pair.reason,pair.selected,pair.retry);
     }
     if (ok && r->desc.levels==1) atomic_fetch_add(&g_early.flat_queued,1);
