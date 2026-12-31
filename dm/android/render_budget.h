@@ -8,6 +8,15 @@ typedef struct {
     unsigned samples, quiet, backoff;
 } rb_gaps;
 
+// A successful fence-only submission has no command buffer or timestamps.
+// Preserve continuity over it, but never count it as either work or idle.
+enum { RB_INVALID, RB_TIMED, RB_FENCE };
+static inline int rb_completion(int ok, int empty, int tagged, int timestamps) {
+    if (!ok) return RB_INVALID;
+    if (empty && !tagged && !timestamps) return RB_FENCE;
+    return !empty && tagged && timestamps ? RB_TIMED : RB_INVALID;
+}
+
 // Count adjacent valid submissions, including overlapping ones (zero gap).
 // An isolated long gap must revoke a grant even in a very busy frame.
 static inline int rb_gap_note(rb_gaps *s, uint64_t ns) {

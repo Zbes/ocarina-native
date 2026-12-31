@@ -550,6 +550,7 @@ typedef struct chunk {
     VkQueryPool pq; int npq;   // render pass timestamps of a profiled frame (prof_* in gfx_vk_draw.inc)
     VkQueryPool tq; int ntq; uint64_t t_end;   // timestamps of the game's counter reports (kind 4 posts); the GPU time the chunk ended (g_tsq)   // hold: a later chunk reads this one's arena on the GPU (gfx_vk_draw.inc fwd_find): kept busy (held) until that one completes   // ndraw: draws and dispatches recorded (early submission: mtl_exec)   // ts: GPU timestamps written at its start and end (g_tsq)
     uint64_t gf; int gtag;   // gtag: its GPU time counts toward frame gf's (g_fgpu, mtl_gpu_ms)
+    int fence_only;
     stg_t *stg; int nstg, capstg; wb_t *wb; int nwb, capwb, nfwd, nipw; post_op *post; int npost, cappost; dead_t *dead; int ndead, capdead; cop_t *cop; int ncop, capcop;
     stg_t *sb; int nsb, csb;   // the staging pool blocks it took while recorded, the last one being cut (stg_take); back to the free list in chunk_done
     arena_blk *ar; int nar, car, ar_cur, ar_last;   // gfx_vk_draw.inc
@@ -607,6 +608,12 @@ static int g_nchunk = NCHUNK_DEF;   // set in chunks_init, before the first chun
 static int g_nchunk_fixed;   // DM_VK_CHUNKS: no growth
 static chunk g_ch[NCHUNK_MAX], *C;   // C: the chunk being recorded (NULL: none yet)
 static chunk *g_fifo[NCHUNK_MAX]; static int g_fifo_n;   // submitted, oldest first
+// A single snapshot for the replay thread. -1 means just a fence, no work.
+static _Atomic int g_mid_queue;
+static inline void mid_queue_publish(void) {
+    int depth = g_fifo_n == 1 && g_fifo[0]->fence_only ? -1 : g_fifo_n;
+    atomic_store_explicit(&g_mid_queue,depth,memory_order_relaxed);
+}
 // a pass ('p': its size), draw ('d', 'D' indirect: vertex and fragment shader, vertices or indices, instances; 'M' a task / mesh draw's part in compute form: mesh and fragment
 // shader, workgroups, its launch list header's trace slot + 1) or dispatch ('c', 'C' indirect: groups) the chunk recorded now made (gpu_slow)
 static void crumb(char kind, const char *a, const char *b, uint32_t n, uint32_t m) {
@@ -1169,6 +1176,7 @@ static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   /
     g_cs_chain = 0;   // (the chunk's end barrier closes a run of dispatches)
     if (rec) { cb_barrier(); rb_record(C); if (C->ts) vkCmdWriteTimestamp(C->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)(C - g_ch) + 1); if (!deferred) vkEndCommandBuffer(C->cb); C->open = 0; }
     C->nvn_fence = nvn_fence;
+    C->fence_only = !rec;
     chunk *c = C; C = NULL;
     wbf_build(c);   // its lists are complete: before it is in g_fifo, where the lookups find it
     c->wf_posts = c->gm_st || c->ip_wr || c->nipw;
@@ -1193,6 +1201,7 @@ static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   /
     if (c->nipw) atomic_fetch_add(&g_inflight_ipw, 1);   // and with a draw's in-place write-back (nipw: gm_inplace_w), which a dispatch reads where it lies (fwd_hit)
     if (c->ts && g_fgpu_on > 0) { c->gf = atomic_load(&g_cur_frame); c->gtag = 1; fgpu_begin(c->gf); }
     g_fifo[g_fifo_n++] = c; uint64_t seq = c->seq; atomic_store(&g_seq_sub_a, seq);
+    mid_queue_publish();
     wbf_union();
     // Only vk-done waits for submission, and only when the FIFO was
     // empty. Completion still wakes all fence, free-slot and drain waiters.
@@ -1805,7 +1814,7 @@ static void cg_stat(unsigned long long frame) {
 #include "rt_gap.h"
 #include "render_budget.h"
 static _Atomic uint64_t g_mid_grant;
-static _Atomic unsigned g_mid_grants, g_mid_revoked;
+static _Atomic unsigned g_mid_grants, g_mid_revoked, g_mid_fences;
 static void *chunk_thread(void *arg) {
     const char *filter = getenv("DM_VK_FENCE_NOTIFY");
     const int notify_ready = !(filter && *filter == '0');
@@ -1869,6 +1878,7 @@ static void *chunk_thread(void *arg) {
         qr_done(c, fr == VK_SUCCESS, ts, nq, ntq, npq);   // after every read of them, after the NVN fence (the game waits on it), before busy = 0
         pthread_mutex_lock(&g_cmu);
         memmove(g_fifo, g_fifo + 1, --g_fifo_n * sizeof *g_fifo);
+        mid_queue_publish();
         wbf_union();
         if (had_wb) atomic_fetch_sub(&g_inflight_wb, 1);
         if (had_cop) atomic_fetch_sub(&g_inflight_cop, 1);
@@ -1877,8 +1887,13 @@ static void *chunk_thread(void *arg) {
         { unsigned di = (unsigned)(c->seq & (DGEN_N - 1)); atomic_store(&g_dgen_seq[di], 0); atomic_store(&g_dgen[di], nvn_dirty_now()); atomic_store(&g_dgen_seq[di], c->seq); }   // (cpw_copy)
         atomic_fetch_add_explicit(&g_q_done, 1, memory_order_relaxed);   // (dm_sprof_tag)
         g_seq_done = c->seq; atomic_store(&g_seq_done_a, c->seq);   // (g_seq_done_a, g_seq_sub_a: read without g_cmu in the fault handler, DM_VK_SB_INPLACE_CHECK sbw_hook)
-        last_tagged = c->gtag && tg[1] > tg[0] && fr == VK_SUCCESS;
-        if (!last_tagged) {
+        int timing = rb_completion(fr == VK_SUCCESS,c->fence_only,c->gtag,tg[1] > tg[0]);
+        if (timing == RB_FENCE) {
+            atomic_fetch_add_explicit(&g_mid_fences,1,memory_order_relaxed);
+        } else if (timing == RB_TIMED) {
+            last_tagged = 1;
+        } else {
+            last_tagged = 0;
             pacing = (rb_gaps){.backoff = 4};
             atomic_store_explicit(&g_mid_grant, 0, memory_order_relaxed);
         }
@@ -4871,7 +4886,8 @@ static int mid_cut(int mark) {   // the chunk being recorded has reached a cut's
         LOG("[vk] chunks are cut at their marks (%d draws at new targets, %d in a pass) %s, up to %d draws", EARLY_DRAWS, g_mid_draws, ahead > 0 ? "while fewer than DM_VK_MID_AHEAD chunks are queued ahead" : "whatever is queued (DM_VK_MID_AHEAD=0)", cap);
         if (ahead > 0) LOG("[vk] DM_VK_MID_AHEAD=%d", ahead); }
     if (!C || C->ndraw < mark || vk_safe()) return 0;
-    int queued = __atomic_load_n(&g_fifo_n, __ATOMIC_RELAXED);
+    int snapshot = atomic_load_explicit(&g_mid_queue,memory_order_relaxed);
+    int queued = snapshot < 0 ? 1 : snapshot; // preserve manual depth thresholds
     if (ahead <= 0 || C->ndraw >= cap || queued < ahead) {
         static int adapt = -1;
         if (adapt < 0) {
@@ -4879,7 +4895,7 @@ static int mid_cut(int mark) {   // the chunk being recorded has reached a cut's
             adapt = !(v && *v == '0') && !getenv("DM_VK_MID_AHEAD") &&
                     !getenv("DM_VK_MID_DRAWS") && !getenv("DM_VK_MID_CAP");
         }
-        if (adapt && mark == MID_DRAWS && C->ndraw < cap && C->ndraw-mark < 8 && queued == 1 && P.active) {
+        if (adapt && mark == MID_DRAWS && C->ndraw < cap && C->ndraw-mark < 8 && snapshot == 1 && P.active) {
             static rb_trials trials;
             static uint64_t candidate;
             if (candidate != C->seq) { candidate = C->seq; ++g_mid_candidates; }
@@ -5457,11 +5473,11 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if ((atomic_load(&g_presents) + 1) % 150 == 0) {
         static uint64_t ext, cuts, clears, missed, spread;
         static uint64_t candidates;
-        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu candidates=%llu grants=%u revoked=%u",
+        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu candidates=%llu grants=%u revoked=%u fence_only=%u",
             (unsigned long long)(g_mid_extended-ext), (unsigned long long)(g_mid_open-cuts),
             (unsigned long long)(g_clear_loads-clears), (unsigned long long)(g_clear_load_fallbacks-missed),
             (unsigned long long)(g_retire_spread-spread), (unsigned long long)(g_mid_candidates-candidates),
-            atomic_exchange(&g_mid_grants,0), atomic_exchange(&g_mid_revoked,0));
+            atomic_exchange(&g_mid_grants,0), atomic_exchange(&g_mid_revoked,0), atomic_exchange(&g_mid_fences,0));
         candidates=g_mid_candidates;
         ext=g_mid_extended; cuts=g_mid_open; clears=g_clear_loads; missed=g_clear_load_fallbacks; spread=g_retire_spread;
     }
