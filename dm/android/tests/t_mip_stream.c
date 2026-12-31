@@ -119,7 +119,30 @@ static void test_views(void) {
     assert(!mip_whole_view(11, 0, 11, 0, 2));
 }
 
+static void test_pool(void) {
+    mip_pool_id id = {.pending = 512};
+    uint32_t mask = mip_pool_merge(&id, 11, 0);
+    assert(mip_pool_bits(mask) == 2 && mip_pool_allowed(mask,1,1,8,0,8,0,1));
+    id.pending = 2;
+    mask = mip_pool_merge(&id, 11, mask);
+    assert(!mip_pool_allowed(mask,1,1,8,0,8,0,1));
+    assert(mip_pool_merge(&id, 12, mask) == 2);
+    id.pending = 1024;
+    mask = mip_pool_merge(&id, 12, mask);
+    assert(mip_pool_bits(mask) == 32 && mip_pool_allowed(mask,4,90,11,0,11,0,90));
+    assert(!mip_pool_allowed(mask | 32,4,90,11,0,11,0,90));
+    assert(!mip_pool_allowed(mask,4,90,11,1,10,0,90));
+    assert(!mip_pool_allowed(mask,4,90,11,0,11,1,89));
+    assert(!mip_pool_allowed(mask,4,129,11,0,11,0,129));
+    assert(!mip_pool_allowed(mip_pool_merge(&id,13,mask),4,90,11,0,11,0,90));
+    assert(mip_slice_layers(0,4) == 0 && mip_slice_layers(262144,0) == 0);
+    assert(mip_slice_layers(262144,90) == 8 && mip_slice_layers(262144,3) == 3);
+    assert(mip_slice_layers(3u<<20,7) == 1);
+    assert(mip_view_base(1) == 1 && mip_view_base(0) == 0);
+}
+
 int main(void) {
+    test_pool();
     test_levels();
     test_budget();
     test_module();

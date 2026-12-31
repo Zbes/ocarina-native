@@ -97,6 +97,9 @@ static inline int mip_source_ok(size_t bytes, int tracked, int file_backed) {
 
 typedef struct {
     uint64_t frame, previews, deferred, restored, forced, delays, ready;
+    uint64_t pool_shaders, pool_reads, pool_filtered, pool_exact, pool_subset, pool_cold, pool_ready;
+    uint64_t pool_views, pool_published, pool_promoted, pool_storage, pool_array;
+    uint64_t layer_slices, layers_copied, slice_bytes;
     uint64_t ps, unsafe, mixed, slots, sampler, view, eligible;
     uint64_t cold, shape, pressure, size, untracked, unmapped, busy, failed;
     uint64_t preview_views, tracked_only;
@@ -104,6 +107,41 @@ typedef struct {
     size_t bytes;
     unsigned jobs;
 } mip_ledger;
+
+// The GPU can mark several uses for an ID. Legacy marks 0..8 and
+// filtered-only 9/10 must produce the same Vulkan type. Never downgrade
+// an ID with an exact read, even when a different shader also marked it.
+static inline uint32_t mip_pool_bits(uint32_t marks) {
+    return (marks & 511u) | ((marks & 512u) ? 2u : 0u) | ((marks & 1024u) ? 32u : 0u);
+}
+typedef struct { uint64_t serial; uint32_t pending; } mip_pool_id;
+// Pool IDs are recycled. Old marks remain useful for choosing a view
+// type, but they must never authorize a preview for a different image.
+static inline uint32_t mip_pool_merge(mip_pool_id *id, uint64_t serial, uint32_t prior) {
+    uint32_t marks = id->pending;
+    id->pending = 0;
+    if (id->serial == serial) return prior | marks;
+    if (!marks) return mip_pool_bits(prior);
+    id->serial = serial;
+    return marks;
+}
+static inline int mip_pool_allowed(uint32_t marks, unsigned target, unsigned depth,
+                                   unsigned levels, unsigned base, unsigned count,
+                                   unsigned first_layer, unsigned layers) {
+    if (base || first_layer || (count && count != levels) || (layers && layers != depth)) return 0;
+    return (marks == 512u && target == 1 && depth == 1) ||
+           (marks == 1024u && target == 4 && depth >= 2 && depth <= 128);
+}
+
+// A slice contains whole top-level layers only. The sampled view stays
+// on the complete tail until the very last base layer has been recorded.
+static inline unsigned mip_slice_layers(size_t bytes, unsigned remaining) {
+    if (!bytes || !remaining) return 0;
+    size_t n = (2u << 20) / bytes;
+    if (!n) n = 1;
+    return n > remaining ? remaining : (unsigned)n;
+}
+static inline unsigned mip_view_base(int preview) { return preview ? 1u : 0u; }
 
 // Up to four 512-square BC7 images or one larger image in a present.
 // Reserve the next present for the first repeatedly blocked image. Store

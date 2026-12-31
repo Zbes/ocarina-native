@@ -2,6 +2,17 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8.2 Progressive pool reads
+
+Turn on progressive texture loading and collect a log after entering and revisiting a busy area. Use the same camera path, system driver, window size, 3D resolution and power mode. Compare cold and warm sessions separately.
+
+1. Check `mip_pool shaders`, `filtered` and `cold`. They count rewritten shaders, eligible accesses and new images. `ready` skips an already prepared image. Exact and subset accesses keep the full image.
+2. `published` counts restricted descriptor changes. `promoted` counts pool images restored to full resolution, including forced restores. Different IDs can share an image. Neither counter alone measures visible pixels. Check `mip_stream forced` and `mip_gate failed` alongside them.
+3. `mip_layers` counts arrays, base layer slices and transferred layers. Single-level textures have no tail. For those, check `tex_wave` for background extensions and actual use. `tex_small_read` reports prioritized registrations and late reads.
+4. `producer_kind` identifies the source of long waits. `producer_help_ms` measures the time a wider CPU mask was permitted. It cannot establish which core Android actually scheduled.
+
+From dm/android, run `bash tests/run_pool_stream.sh` and `bash tests/run_mip_vk.sh` with glslc, spirv-val, a C compiler, Vulkan headers and Lavapipe. The former checks actual rewritten marks. The latter samples synthetic array data at each upload boundary.
+
 ### 1.8.1 Texture diagnostics and controller checks
 
 With `DM_VK_MIP_STREAM=1`, check cumulative `mip_bind` (shader and sampler eligibility), `mip_gate` (cold image exclusions) and `mip_stream`. A preview upload increments `previews`. Successful lower-resolution image view lookups increment `preview_views`, which may count several bindings of one image. Neither proves that a pixel reached the display. Compare `restored`, `forced` and `failed` after revisiting a scene. Large tracked images do not need a successful file hint. An untracked upload never qualifies.

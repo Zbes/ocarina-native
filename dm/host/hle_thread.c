@@ -71,6 +71,7 @@ typedef struct thr {
     uint64_t worker_sender; // Guest ID only. A return without a signal has no sender.
     pw_point producer_start;
     pw_producer producer_work;
+    uint64_t last_main_signal;
 #endif
     _Atomic int sleeping;      // inside SleepThread's timed sleep (not runnable; used by dm_yield_to_core_peers)
     int yield_pending;         // this caller woke a higher-priority thread pinned to its core: hand off before returning to guest code
@@ -419,8 +420,12 @@ static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
             if (g_guest_clock.long_signals != serial) gw_chains[serial%GC_HISTORY]=trace;
         }
         if (t->track_present) { t->present_signal = at; t->present_sender = tid; }
-        if (t->track_present && t->wkind == 3 && sender && g_clock_owner && !res)
-            pw_main_signal(t, at);
+        if (t->track_present && t->wkind == PW_ADDRESS) {
+            int main_signal = sender && g_clock_owner && !res;
+            t->last_main_signal = main_signal ? at : 0;
+            if (main_signal) pw_main_signal(t, at);
+            t->producer_work.help = gw_finish_producer(t->producer_start.wall, at);
+        }
     }
 #endif
     t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
@@ -473,6 +478,7 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
         if (t->track_present && kind == PW_ADDRESS && !g_clock_owner) {
             t->producer_start = pw_main_point(start);
             t->producer_work = (pw_producer){0};
+            gw_watch_producer(t->producer_start, t->last_main_signal);
         }
         if (g_clock_owner) gc_enter(&g_guest_clock, (unsigned)kind, start);
         if (t->track_address) gw_probe_wait(t->waddr, start);
@@ -481,6 +487,10 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
         if (gw_self.id) pw_remember(&gw_blocks,(unsigned)kind,start,end,t->worker_sender);
         if (g_clock_owner) gc_finish(&g_guest_clock, end, result == R_TIMEOUT);
         if (t->track_present) {
+            if (!g_clock_owner && kind == PW_ADDRESS && !t->present_signal) {
+                t->last_main_signal = 0;
+                gw_finish_producer(start, end);
+            }
             uint64_t previous=t_present_wait->peak;
             pw_record(t_present_wait, kind, start, end, t->present_signal, t->present_sender,
                       result == R_TIMEOUT ? PW_TIMEOUT : result == R_CANCELLED ? PW_CANCEL : PW_RETURN);
@@ -590,7 +600,11 @@ static void exit_on_host(void) { pthread_exit(NULL); }
 static void thread_exit(thr_t *t) {
 #if defined(__ANDROID__)
     gw_unregister();
-    if (g_clock_owner) { gc_close(&g_guest_clock); g_clock_owner = 0; }
+    if (g_clock_owner) {
+        gw_primary_set(0, 0, 0);
+        gc_close(&g_guest_clock);
+        g_clock_owner = 0;
+    }
 #endif
     uintptr_t hsp = t->host_sp;   // read before t may be freed below
     t->exit_ns = now_ns(); t->exit_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
@@ -788,13 +802,14 @@ uint32_t svc_thread_main_init(void) {
     const char *bin_mode = getenv("DM_ADDRESS_BINS");
     g_address_bins = g_address_pick && (!bin_mode || *bin_mode != '0');
     const char *profile_main = getenv("DM_GAME_CLOCK");
-    clockid_t main_id;
+    clockid_t main_id = 0;
     if ((!profile_main || *profile_main != '0') &&
         pthread_getcpuclockid(t->pt, &main_id) == 0 && main_id != CLOCK_THREAD_CPUTIME_ID) {
         gc_open(&g_guest_clock, main_id);
         g_clock_owner = 1;
     }
     gw_init(g_clock_owner);
+    if (g_clock_owner) gw_primary_set(t->id, gettid(), main_id);
 #endif
     dm_plat_guest_thread(t->prio, t->mask);
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);

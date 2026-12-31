@@ -19,9 +19,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { SPV_POOL_IMG = 1, SPV_POOL_SMP = 2, SPV_POOL_CMP = 4, SPV_POOL_MARK = 8, SPV_POOL_EARLY = 16, SPV_POOL_LOOPMARK = 32, SPV_POOL_FAIL = 64 };
+enum { SPV_POOL_IMG = 1, SPV_POOL_SMP = 2, SPV_POOL_CMP = 4, SPV_POOL_MARK = 8, SPV_POOL_EARLY = 16, SPV_POOL_LOOPMARK = 32, SPV_POOL_FAIL = 64, SPV_POOL_FILTER = 128 };
 // n: the image binding's elements; set and bindings in the replay's pool set; mark: add the reads' marks (the GPU stores from fragment and compute shaders);
 // mark_vtx: also from vertex, tessellation, geometry, task and mesh shaders (vertexPipelineStoresAndAtomics)
+// mark=3 opts into distinct marks 9/10 for filtered 2D/array accesses.
+// A regular mark always wins over a filtered one for the same ID.
+enum { SPV_POOL_MIP_2D = 9, SPV_POOL_MIP_ARRAY = 10 };
 struct spv_pool_cfg { uint32_t n, set, b_img, b_smp, b_cmp, b_seen; int mark, mark_vtx; };
 #define SPV_POOL_SCRATCH 9   // scratch words per id of the module's bound (w[3])
 
@@ -46,7 +49,7 @@ static uint32_t spv_pool_code(uint32_t packed) {
 // w[n]: the module. scratch: SPV_POOL_SCRATCH × bound words. o[cap]: the result. → its word count, or 0: *info 0 (no pool variable), SPV_POOL_FAIL (left as it is), or
 // with *need set above cap (o too small; *need is the size to give). *info: what was done (SPV_POOL_*)
 static size_t spv_pool(const uint32_t *w, size_t n, const struct spv_pool_cfg *cfg, uint32_t *scratch, uint32_t *o, size_t cap, size_t *need, int *info) {
-    enum { F_PIMG = 1, F_PSMP = 2, F_ACI = 4, F_ACS = 8, F_LDI = 16, F_LDS = 32, F_NU = 64, F_LOOP = 128, F_SET = 256, F_BIND = 512, F_SMASK = 1024 };
+    enum { F_PIMG = 1, F_PSMP = 2, F_ACI = 4, F_ACS = 8, F_LDI = 16, F_LDS = 32, F_NU = 64, F_LOOP = 128, F_SET = 256, F_BIND = 512, F_SMASK = 1024, F_FILTERED = 2048, F_EXACT = 4096 };
     *info = 0; *need = 0;
     if (n < 5 || w[0] != 0x07230203) return 0;
     uint32_t bound = w[3], ver = w[1];
@@ -137,18 +140,49 @@ static size_t spv_pool(const uint32_t *w, size_t n, const struct spv_pool_cfg *c
         if (op == 86 && len > 4 && ID(w[i + 2])) {   // OpSampledImage type result image sampler
             uint32_t r = w[i + 2], img = w[i + 3], smp = w[i + 4];
             if ((ID(img) && (fl[img] & F_NU)) || (ID(smp) && (fl[smp] & F_NU))) { fl[r] |= F_NU; nnu++; }
+            if (ID(img) && (fl[img] & F_LDI)) x1[r] = x1[img];
             uint32_t itp = ID(img) ? a1[img] : 0;
             if (ID(smp) && (fl[smp] & F_LDS) && ID(itp) && def[itp] == 25 && ((a1[itp] >> 4) & 15) == 1 && !x3[r]) { x3[r] = nb; nb += 2; nredir++; }   // a depth image: compare
         }
         if (op == 100 && len > 3 && ID(w[i + 2]) && ID(w[i + 3]) && (fl[w[i + 3]] & F_NU)) { fl[w[i + 2]] |= F_NU; nnu++; }
+        if (frag && cfg->mark == 3 && (len > 3 || (op == 254 && len == 2))) {
+            // Follow each pool access chain separately. Size queries, fetches,
+            // explicit LOD and unresolved transfers must keep the full image.
+            uint32_t src = len > 3 && ID(w[i+3]) ? w[i+3] : 0, ac = x1[src];
+            if ((fl[src] & F_NU) && ID(ac) && (fl[ac] & F_ACI)) {
+                if ((op >= 87 && op <= 98) || (op >= 100 && op <= 107) ||
+                    (op >= 305 && op <= 320)) {
+                    int filtered = (op == 87 && (len == 5 || (len == 6 && !w[i+5]) ||
+                                   (len == 7 && w[i+5] == 1))) ||
+                                   (op == 88 && len == 8 && w[i+5] == 4); // Grad
+                    fl[ac] |= filtered ? F_FILTERED : F_EXACT;
+                }
+            }
+            if (op == 57 || op == 245 || op == 169 || op == 254) {
+                for (uint32_t q = op == 254 ? 1 : 3; q < len; q++) {
+                    uint32_t arg = w[i+q];
+                    if (!ID(arg) || !(fl[arg] & F_NU)) continue;
+                    uint32_t ref = (fl[arg] & F_ACI) ? arg : x1[arg];
+                    if (ID(ref) && (fl[ref] & F_ACI)) fl[ref] |= F_EXACT;
+                }
+            }
+        }
         i += len;
+    }
+    if (frag && cfg->mark == 3 && !discard && !self_write) {
+        for (uint32_t r = 1; r < bound; ++r) {
+            if ((fl[r] & (F_ACI | F_FILTERED | F_EXACT)) != (F_ACI | F_FILTERED)) continue;
+            uint32_t view = spv_pool_code(a1[a1[a2[a1[x2[r]]]]]);
+            if (view == 1 || view == 5) codes |= 1u << (view == 1 ? SPV_POOL_MIP_2D : SPV_POOL_MIP_ARRAY);
+        }
     }
     int mark = cfg->mark && naci && (vtxp ? cfg->mark_vtx : 1);
     int add_early = frag && mark && !early && !discard && !self_write && !no_early;
     // the new ids
-    uint32_t c_n = 0, nm1u = 0, nm1i = 0, u0 = 0, bits[9] = {0}, rta = 0, sst = 0, psst = 0, seen = 0, pu = 0, cmp = 0, tbool = tb;
+    uint32_t c_n = 0, nm1u = 0, nm1i = 0, u0 = 0, bits[11] = {0}, rta = 0, sst = 0, psst = 0, seen = 0, pu = 0, cmp = 0, tbool = tb;
     if (naci) { c_n = nb++; if (need_iu) nm1u = nb++; if (need_ii) nm1i = nb++; }
-    if (mark) { u0 = nb++; for (int c = 0; c < 9; c++) if (codes >> c & 1) bits[c] = nb++; rta = nb++; sst = nb++; psst = nb++; seen = nb++; pu = nb++; if (!tbool) tbool = nb++; }
+    uint32_t device = mark && cfg->mark == 3 ? nb++ : 0;
+    if (mark) { u0 = nb++; for (int c = 0; c < 11; c++) if (codes >> c & 1) bits[c] = nb++; rta = nb++; sst = nb++; psst = nb++; seen = nb++; pu = nb++; if (!tbool) tbool = nb++; }
     if (nredir) cmp = nb++;
     size_t room = n + 64 * (size_t)nac + 16 * (size_t)nredir + 3 * (size_t)nnu + 6 * (size_t)nac + 256;
     if (cap < room) { *need = room; *info = 0; return 0; }
@@ -187,7 +221,8 @@ static size_t spv_pool(const uint32_t *w, size_t n, const struct spv_pool_cfg *c
             if (mark) {
                 if (!tb) SPV_POOL_PUT(20, tbool);
                 SPV_POOL_PUT(43, tu, u0, 0);
-                for (int c = 0; c < 9; c++) if (bits[c]) SPV_POOL_PUT(43, tu, bits[c], 1u << c);
+                if (device) SPV_POOL_PUT(43, tu, device, 1);
+                for (int c = 0; c < 11; c++) if (bits[c]) SPV_POOL_PUT(43, tu, bits[c], 1u << c);
                 SPV_POOL_PUT(29, rta, tu); SPV_POOL_PUT(30, sst, rta); SPV_POOL_PUT(32, psst, 12, sst); SPV_POOL_PUT(59, psst, seen, 12); SPV_POOL_PUT(32, pu, 12, tu);
             }
             if (nm1u) SPV_POOL_PUT(43, tu, nm1u, cfg->n - 1);
@@ -219,15 +254,32 @@ static size_t spv_pool(const uint32_t *w, size_t n, const struct spv_pool_cfg *c
             else {
                 SPV_POOL_PUT(12, it, c, glsl, 38, idx, it == tu ? nm1u : nm1i);   // UMin
                 if (mark) {
-                    uint32_t bit = bits[spv_pool_code(a1[a1[a2[a1[x2[r]]]]])], u = c, p = nb++, wv = nb++, t = nb++, or_ = nb++;
+                    uint32_t view = spv_pool_code(a1[a1[a2[a1[x2[r]]]]]);
+                    if ((fl[r] & (F_FILTERED | F_EXACT)) == F_FILTERED && (view == 1 || view == 5)) {
+                        uint32_t alt = view == 1 ? SPV_POOL_MIP_2D : SPV_POOL_MIP_ARRAY;
+                        if (bits[alt]) view = alt;
+                    }
+                    uint32_t bit = bits[view], u = c, p = nb++, wv = nb++, t = nb++, or_ = nb++;
                     if (it != tu) { u = nb++; SPV_POOL_PUT(124, tu, u, c); }
-                    SPV_POOL_PUT(65, pu, p, seen, u0, u); SPV_POOL_PUT(61, tu, wv, p); SPV_POOL_PUT(199, tu, t, wv, bit);
+                    // Concurrent shader invocations can disagree on how the ID is
+                    // read. Keep the exact bit even when a filtered mark races it.
+                    SPV_POOL_PUT(65, pu, p, seen, u0, u);
+                    if (device) SPV_POOL_PUT(227, tu, wv, p, device, u0);
+                    else SPV_POOL_PUT(61, tu, wv, p);
+                    SPV_POOL_PUT(199, tu, t, wv, bit);
                     if (!inloop) {
                         uint32_t z = nb++, mk = nb++, cont = nb++;
                         SPV_POOL_PUT(170, tbool, z, t, u0); SPV_POOL_PUT(247, cont, 0); SPV_POOL_PUT(250, z, mk, cont);
-                        SPV_POOL_PUT(248, mk); SPV_POOL_PUT(197, tu, or_, wv, bit); SPV_POOL_PUT(62, p, or_); SPV_POOL_PUT(249, cont); SPV_POOL_PUT(248, cont);
+                        SPV_POOL_PUT(248, mk);
+                        if (device) SPV_POOL_PUT(241, tu, or_, p, device, u0, bit);
+                        else { SPV_POOL_PUT(197, tu, or_, wv, bit); SPV_POOL_PUT(62, p, or_); }
+                        SPV_POOL_PUT(249, cont); SPV_POOL_PUT(248, cont);
                         curl = cont; if (ID(orig)) lab[orig] = cont;
-                    } else { SPV_POOL_PUT(197, tu, or_, wv, bit); SPV_POOL_PUT(62, p, or_); loopmarks++; }
+                    } else {
+                        if (device) SPV_POOL_PUT(241, tu, or_, p, device, u0, bit);
+                        else { SPV_POOL_PUT(197, tu, or_, wv, bit); SPV_POOL_PUT(62, p, or_); }
+                        loopmarks++;
+                    }
                 }
             }
             SPV_POOL_PUT(op, w[i + 1], r, w[i + 3], c); i += len; continue;
@@ -250,6 +302,7 @@ static size_t spv_pool(const uint32_t *w, size_t n, const struct spv_pool_cfg *c
     }
     o[3] = nb;
     *info = (naci ? SPV_POOL_IMG : 0) | (nac > naci ? SPV_POOL_SMP : 0) | (cmp ? SPV_POOL_CMP : 0) | (mark ? SPV_POOL_MARK : 0) | (add_early ? SPV_POOL_EARLY : 0) | (loopmarks ? SPV_POOL_LOOPMARK : 0);
+    if (bits[9] || bits[10]) *info |= SPV_POOL_FILTER;
     if (!naci && nac == 0) *info |= SPV_POOL_IMG;   // pool variables no instruction reads: moved all the same
 #undef ID
     (void)tmp;

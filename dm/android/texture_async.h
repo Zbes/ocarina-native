@@ -28,7 +28,7 @@ typedef struct {
     uint64_t serial, frame, lo, hi, pos, ticket;
     size_t left, read;
     int fd;
-    unsigned mid, urgent;
+    unsigned mid, urgent, registered;
 } ua_small_job;
 typedef int (*ua_advise_fn)(int, uint64_t, size_t);
 typedef struct {
@@ -61,6 +61,7 @@ typedef struct {
     _Atomic int cancelled;
     unsigned rank, boosted, streaming, packaged, disk_hit, compact;
     unsigned disk_step, file_segment, skip_store;
+    unsigned wave; // 0 ordinary, 1 spare capacity reserved, 2 second group started
     _Atomic unsigned disk_mask;
     uint8_t *data;
 } up_async_slot;
@@ -86,8 +87,10 @@ typedef struct {
     unsigned read_matched, read_before_kib;
     unsigned upload_queued, upload_done, upload_kib, upload_errors;
     unsigned early_queued, early_kib, early_errors, prep_yields;
+    unsigned wave_armed, wave_started, wave_done, wave_failed, wave_used, wave_kib;
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
+    unsigned reg_pages, reg_promoted, reg_matched, reg_before_kib, reg_late;
     unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
     unsigned page_backoff, page_limited, large_first, large_extra_kib, low_value_disk;
 } up_async_stats;
@@ -101,6 +104,9 @@ typedef struct {
     _Atomic unsigned large_reused, prefix_kib, stale_hits, boost_hits;
     _Atomic unsigned compact_reused, disk_ready;
     _Atomic unsigned slice_hits;
+    _Atomic unsigned wave_used, wave_kib;
+    uint64_t wave_frame, wave_last, wave_window;
+    size_t wave_spent; // extra raw bytes per 30 presents, including cancellation
     int started, stop, dirty, purge, trim;
     unsigned saver;
     // Fixed, session-local demand hints only. Registration can look these
@@ -119,6 +125,8 @@ typedef struct {
     uint64_t tiny_frame, tiny_counter;
     size_t tiny_spent, mid_spent;
     unsigned tiny_offers, fault_offers;
+    unsigned reg_offers;
+    size_t reg_spent;
     unsigned page_sample_done, page_sample_hits;
     up_async_slot *preparing; // used only by the reader's thread-local disk callback
     uint64_t lead_frame;
@@ -197,11 +205,19 @@ static inline size_t ua_span(const up_async *a, const nvn_texdesc *d, size_t byt
     size_t prefix = max/2;
     return layer>prefix ? (size_t)layer : prefix/(size_t)layer*(size_t)layer;
 }
+// File-only sources must first pass live replay verification before a
+// second group may be prefetched. This never substitutes for a byte check.
+static inline int ua_layout_matched(const up_async *a, const nvn_texdesc *d,
+                                    size_t bytes, uint64_t layer) {
+    uint64_t key=ua_stream_key(d,bytes,layer);
+    return atomic_load(&a->verified_layouts[key%UA_STREAM_KEYS])==key;
+}
 // Look up a file extent only. The actual amount is chosen under mu after
 // checking credit and sampled RAM. A short mapping can still supply layers.
 static inline size_t ua_file_span(const up_async *a, const nvn_texdesc *d, size_t bytes,
                                   uint64_t layer, int packaged) {
-    if (packaged && !a->saver && bytes>(16u<<20) && ua_stream_seen(a,d,bytes,layer))
+    if (!a->saver && bytes>(16u<<20) && ua_stream_seen(a,d,bytes,layer) &&
+        (packaged || ua_layout_matched(a,d,bytes,layer)))
         return scene_layer_fit(bytes,layer,d->depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT);
     size_t n=ua_span(a,d,bytes,layer);
     if (!n && !a->saver && a->stats.stream_on && d->target==4)
@@ -303,7 +319,8 @@ static inline int ua_small_array(const nvn_texdesc *d, size_t bytes) {
 static inline int ua_tiny_shape(const nvn_texdesc *d, size_t bytes) {
     return bytes>=4096 && bytes<=(1u<<20) &&
         ((d->target==1 && d->depth==1) || ua_small_array(d,bytes)) &&
-        d->width>=128 && d->width<=768 && d->height>=128 && d->height<=768 &&
+        d->width>=64 && d->width<=768 && d->height>=64 && d->height<=768 &&
+        (d->width>=128 || d->height>=128) &&
         d->levels && d->levels<=16 && d->samples>=0 && d->samples<=1 &&
         !(d->flags&0x50) && d->pkg_block_h>=0 && d->pkg_block_h<=6;
 }
@@ -346,6 +363,13 @@ static inline int ua_tiny_drop(up_async *a, uint64_t serial, uint64_t frame, int
     for (unsigned i=0;i<UA_SMALL_N;++i) {
         ua_small_job *p=&a->tiny[i];
         if (!p->serial || (serial && p->serial!=serial)) continue;
+        if (demand && p->registered && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
+            if (!p->read) ++a->stats.reg_late;
+            else {
+                ++a->stats.reg_matched;
+                a->stats.reg_before_kib+=(unsigned)(p->read>>10);
+            }
+        }
         if (demand && p->read && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
             ++a->stats.tiny_matched;
             a->stats.fault_matched+=p->urgent;
@@ -375,9 +399,9 @@ static inline void ua_page_feedback(up_async *a) {
 }
 // Queue only a range wholly inside one live file piece. No replay I/O,
 // no guest pointer, and no consumption of the large decode-slot budget.
-static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t serial,
-                                uint64_t frame, int fd, uint64_t lo, uint64_t hi,
-                                uint64_t offset, size_t bytes) {
+static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t serial,
+                                 uint64_t frame, int fd, uint64_t lo, uint64_t hi,
+                                 uint64_t offset, size_t bytes, int registered) {
     if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial ||
         fd<0 || hi>INT64_MAX || offset<lo || offset>=hi || bytes>hi-offset ||
         !ua_page_candidate(a,d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
@@ -391,11 +415,38 @@ static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t seri
         a->tiny_frame=frame;
         a->mid_spent=a->tiny_spent=a->tiny_offers=0;
         a->fault_offers=0;
+        a->reg_offers=0;
+        a->reg_spent=0;
     }
     ua_page_feedback(a);
+    // A fresh texture ID is closer to first use than an init-only offer.
+    // Spend up to 512 KiB of the existing 30-present allowance on small,
+    // registered 2D surfaces. During backoff the unused half can serve
+    // these registrations instead of more unproven initializations.
+    unsigned near=registered && !urgent && !mid && d->target==1 &&
+        bytes<=(256u<<10) && a->reg_offers<16 && a->reg_spent+bytes<=(512u<<10);
+    if (near && !a->upload.live) {
+        for (unsigned i=0;i<UA_SMALL_N;++i) {
+            ua_small_job *p=&a->tiny[i];
+            if (p->serial!=serial) continue;
+            // Promotion never restarts a pending read or changes its range.
+            if (!p->registered && !p->urgent && !p->mid && p->left &&
+                p->fd==fd && p->lo==lo && p->hi==hi && p->pos-p->read==offset &&
+                p->read+p->left==bytes && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
+                p->registered=1;
+                ++a->reg_offers;
+                a->reg_spent+=p->left;
+                ++a->stats.reg_promoted;
+                pthread_cond_signal(&a->cv);
+                pthread_mutex_unlock(&a->mu);
+                return 1;
+            }
+            goto skip;
+        }
+    }
     int limited=urgent ? a->fault_offers>=8 :
-        frame<a->stream_quiet_until || a->tiny_offers>=64 || *spent+bytes>budget ||
-        (a->stats.page_backoff && (a->tiny_offers>=32 || (*spent && *spent+bytes>budget/2)));
+        a->tiny_offers>=64 || *spent+bytes>budget || (!near && (frame<a->stream_quiet_until ||
+        (a->stats.page_backoff && (a->tiny_offers>=32 || (*spent && *spent+bytes>budget/2)))));
     if (a->upload.live || limited) {
         ++a->stats.page_limited;
         goto skip;
@@ -413,7 +464,13 @@ static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t seri
     }
     if (!pick) goto skip;
     *pick=(ua_small_job){.serial=serial,.frame=frame,.lo=lo,.hi=hi,.pos=offset,
-                         .ticket=++a->tiny_counter,.left=bytes,.fd=fd,.mid=mid,.urgent=urgent};
+                         .ticket=++a->tiny_counter,.left=bytes,.fd=fd,.mid=mid,.urgent=urgent,
+                         .registered=near};
+    if (near) {
+        ++a->reg_offers;
+        a->reg_spent+=bytes;
+        ++a->stats.reg_pages;
+    }
     ++a->stats.tiny_queued;
     a->stats.small_arrays+=d->target==4;
     a->stats.mid_queued+=mid;
@@ -432,21 +489,27 @@ skip:
     pthread_mutex_unlock(&a->mu);
     return 0;
 }
+static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t serial,
+                                uint64_t frame, int fd, uint64_t lo, uint64_t hi,
+                                uint64_t offset, size_t bytes) {
+    return ua_offer_pages(a,d,serial,frame,fd,lo,hi,offset,bytes,0);
+}
 // Called with mu held. Reconsider decode jobs after each bounded read.
 // Allow overlapped regions and up to 4 KiB of total alignment padding per
 // call. Never read across a file piece. Charge gaps before releasing mu.
-static inline int ua_read_pages(up_async *a, int urgent_only) {
-    if (!a->tiny_counter || !ua_tiny_limit(a) || a->pressure || a->purge || a->stop) return 0;
+static inline int ua_read_pages(up_async *a, int priority_only) {
+    if (!a->tiny_counter || !ua_tiny_limit(a) || a->upload.live || a->pressure || a->purge || a->stop) return 0;
     ua_small_job *first=NULL;
     for (unsigned i=0;i<UA_SMALL_N;++i) {
         ua_small_job *p=&a->tiny[i];
-        if (!p->serial || (urgent_only && !p->urgent)) continue;
+        if (!p->serial || (priority_only && !p->urgent && !p->registered)) continue;
         if (a->last_frame>p->frame && a->last_frame-p->frame>SCENE_RECENT) {
             if (p->left) ++a->stats.tiny_cancel;
             *p=(ua_small_job){0};
         } else if (p->left) {
             if (!first) first=p;
             else if (p->urgent!=first->urgent) { if (p->urgent) first=p; }
+            else if (p->registered!=first->registered) { if (p->registered) first=p; }
             else if (p->mid!=first->mid) { if (!p->mid) first=p; }
             else if (p->frame<first->frame || (p->frame==first->frame && p->pos<first->pos)) first=p;
         }
@@ -472,12 +535,13 @@ static inline int ua_read_pages(up_async *a, int urgent_only) {
             a->stats.pad_bytes+=(unsigned)gap;
         } else if (next->pos<end) ++a->stats.overlap;
         uint64_t limit=next->pos+next->left;
-        if (limit>end) end=limit-start>UA_SMALL_READ ? start+UA_SMALL_READ : limit;
-        if (count==8 || first->urgent) break;
+        size_t piece=first->registered ? UA_READ_CHUNK : UA_SMALL_READ;
+        if (limit>end) end=limit-start>piece ? start+piece : limit;
+        if (count==8 || first->urgent || first->registered) break;
         next=NULL;
         for (unsigned i=0;i<UA_SMALL_N;++i) {
             ua_small_job *p=&a->tiny[i];
-            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->urgent || p->fd!=fd || p->mid!=first->mid ||
+            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->urgent || p->registered || p->fd!=fd || p->mid!=first->mid ||
                 p->lo!=first->lo || p->hi!=first->hi || p->pos<start || p->pos-start>=UA_SMALL_READ) continue;
             uint64_t gap=p->pos>end ? p->pos-end : 0;
             if (gap>4096-padding || *spent+gap>budget) continue;
@@ -815,8 +879,7 @@ static inline int ua_file_verified(const up_async *a,const up_async_slot *s) {
 // still hashes the new file bytes, and replay compares the live prefix.
 static inline int ua_file_layout_known(const up_async *a,const up_async_slot *s) {
     if (!ua_file_id(s)) return 0;
-    uint64_t key=ua_stream_key(&s->d,s->bytes,s->span/s->layers);
-    return atomic_load(&a->verified_layouts[key%UA_STREAM_KEYS])==key;
+    return ua_layout_matched(a,&s->d,s->bytes,s->span/s->layers);
 }
 static inline void ua_file_feedback(up_async *a,const up_async_slot *s,int matched) {
     uint64_t id=ua_file_id(s);
@@ -837,18 +900,28 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_tex_layout(&s->d, &lay);
     // Loading can end during the read. Only the fixed limit is immutable.
     size_t max=index<UA_BASE ? ua_slot_limit(a,index) : UA_EXTRA;
-    if (index==UA_BASE-1 && !a->saver && s->streaming && s->packaged && s->fd>=0)
+    if (index==UA_BASE-1 && !a->saver && s->streaming && (s->packaged || s->wave) && s->fd>=0)
         max=SCENE_WIDE_SLOT;
     if (s->span>max || lay.size!=s->bytes || !lay.bpb ||
         lay.layers!=s->d.depth || !lay.layer_size || lay.layer_size>s->span ||
         !s->layers || s->layers>lay.layers || lay.layer_size*s->layers!=s->span) return 0;
     if (s->fd<0 && (!s->data || s->capacity<s->span)) return 0;
-    if (s->capacity<s->span || (s->capacity>UA_MAX && s->span<=UA_MAX && s->fd>=0)) {
+    // An extension already has a published prefix. Neither its allocation
+    // nor the mip strides can be changed while replay may claim that prefix.
+    int extending=s->wave==2;
+    if (extending && s->capacity<s->span) return 0;
+    size_t reserve=s->wave==1 && s->span<=max/2 ? 2*s->span : s->span;
+    if (!extending && (s->capacity<reserve ||
+        (s->capacity>UA_MAX && reserve<=UA_MAX && s->fd>=0))) {
         free(s->data);
         s->capacity=0;
-        s->data=malloc(2*s->span);
+        s->data=malloc(2*reserve);
+        if (!s->data && reserve>s->span) {
+            reserve=s->span;
+            s->data=malloc(2*reserve);
+        }
         if (!s->data) return 0;
-        s->capacity=s->span;
+        s->capacity=reserve;
     }
     nvn_row_layout rows[16];
     size_t total=0;
@@ -859,17 +932,21 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         size_t stride=(size_t)r.row_bytes*r.rows;
         if (stride>(s->span-total)/s->layers) return 0;
         rows[l]=r;
-        s->stride[l]=stride;
+        if (!extending) s->stride[l]=stride;
+        else if (stride!=s->stride[l]) return 0;
         total+=stride*s->layers;
     }
-    s->total=total;
+    if (!extending) s->total=total;
+    else if (total!=s->total) return 0;
     if (s->cancelled || a->pressure) return -1;
     int disk=(s->packaged || s->file_segment) && s->fd>=0 && tdc_enabled();
-    s->disk_step=disk && s->bytes>UA_MAX ? tdc_segment_layers(lay.layer_size) : 0;
-    s->disk_mask=0;
+    if (!extending) {
+        s->disk_step=disk && s->bytes>UA_MAX ? tdc_segment_layers(lay.layer_size) : 0;
+        s->disk_mask=0;
+    }
     unsigned step=s->disk_step ? s->disk_step : s->layers;
     if ((s->layers-1u)/step>=32) return 0;
-    for (unsigned first=0;first<s->layers;first+=step) {
+    for (unsigned first=extending ? s->layers/2 : 0;first<s->layers;first+=step) {
         unsigned count=s->layers-first<step ? s->layers-first : step;
         size_t span=count*lay.layer_size, start=first*lay.layer_size;
         size_t bytes=count*(total/s->layers);
@@ -904,6 +981,38 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         }
     }
     return 1;
+}
+// Under mu on the existing reader. A later present grants at most one
+// extra group, after pending textures and urgent page requests have run.
+// Reuse segmented replay's mip-major layout. The existing first group
+// remains claimable throughout the second read, including a disk lookup.
+static inline unsigned ua_pick_wave(up_async *a) {
+    if (a->stop || a->purge || a->trim || a->pressure || a->upload.live ||
+        a->wave_frame<=a->wave_last) return UA_N;
+    size_t cap=scene_wave_budget(a->stream_mib,a->high_end,a->saver);
+    if (a->wave_frame-a->wave_window>=30) {
+        a->wave_window=a->wave_frame;
+        a->wave_spent=0;
+    }
+    if (a->wave_spent>=cap) return UA_N;
+    for (unsigned i=0;i<UA_BASE;++i) {
+        up_async_slot *s=&a->slots[i];
+        if (s->state!=UA_DONE || s->wave!=1 || s->cancelled || s->capacity<2*s->span ||
+            s->span>cap-a->wave_spent || s->frame>=a->wave_frame ||
+            a->wave_frame-s->frame>SCENE_RECENT || s->disk_hit ||
+            (s->disk_step && s->disk_step<s->layers)) continue;
+        a->wave_spent+=s->span;
+        a->wave_last=a->wave_frame;
+        ++a->stats.wave_started;
+        s->wave=2;
+        s->disk_step=s->layers;
+        atomic_store(&s->ready_layers,s->layers);
+        s->layers*=2;
+        s->span*=2;
+        s->total*=2;
+        return i;
+    }
+    return UA_N;
 }
 static void *ua_run(void *arg) {
     up_async *a = arg;
@@ -964,7 +1073,7 @@ static void *ua_run(void *arg) {
                     (best == UA_N || a->slots[i].rank > a->slots[best].rank)) best=i;
         // A measured fault can precede speculative 2D decodes. Never
         // preempt an upload, a promoted transition or a layered texture.
-        if (a->fault_offers && (best==UA_N || (!a->slots[best].boosted &&
+        if ((a->fault_offers || a->reg_offers) && (best==UA_N || (!a->slots[best].boosted &&
             a->slots[best].d.target==1 && a->slots[best].rank<40)) &&
             ua_read_pages(a,1)) continue;
         // Bound speculative page bursts when a decoder is waiting.
@@ -987,6 +1096,7 @@ static void *ua_run(void *arg) {
             }
             if (first && ua_read_chunk(a)) { ++a->stats.large_first; continue; }
         }
+        if (best==UA_N) best=ua_pick_wave(a);
         if (best < UA_N) {
             up_async_slot *s = &a->slots[best];
             s->state = UA_WORKING;
@@ -1004,6 +1114,18 @@ static void *ua_run(void *arg) {
             } else if (ok<0 || s->cancelled || a->pressure || a->purge) {
                 a->stats.cancelled++;
                 s->state=UA_FREE;
+            } else if (s->wave==2) {
+                if (ok) ++a->stats.wave_done;
+                else {
+                    // A truncated second group never costs the first one.
+                    s->layers/=2;
+                    s->span/=2;
+                    s->total/=2;
+                    s->wave=0;
+                    atomic_store(&s->ready_layers,s->layers);
+                    ++a->stats.wave_failed;
+                }
+                s->state=UA_DONE;
             } else if (!ok) {
                 a->stats.failed++;
                 s->state=UA_FREE;
@@ -1098,6 +1220,17 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
         !a->purge && !a->trim && frame>=a->base &&
         available_mib>=(a->stats.loading ? 2560u : 2816u);
     ua_loading(a,enabled);
+    if (frame>a->wave_frame) {
+        a->wave_frame=frame;
+        for (unsigned i=0;i<UA_BASE;++i) {
+            up_async_slot *s=&a->slots[i];
+            if (s->state==UA_DONE && s->wave==1 && frame>s->frame &&
+                frame-s->frame<=SCENE_RECENT) {
+                pthread_cond_signal(&a->cv);
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&a->mu);
 }
 static inline void up_async_demand(up_async *a, const nvn_texdesc *d, size_t bytes,
@@ -1212,6 +1345,7 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
         span>(1u<<20) || bytes<=UA_MAX || a->saver)) return 0;
     if (!a->ready || a->pressure || (!owned_source && fd<0) || !serial || !ua_shape(d,bytes) ||
         offset > INT64_MAX-bytes) return 0;
+    size_t mapped=span;
     size_t max=ua_file_span(a,d,bytes,layer_size,packaged);
     if (!span || span>max || span%layer_size || pthread_mutex_trylock(&a->mu)) return 0;
     int ok=0;
@@ -1264,6 +1398,9 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (!rank || (rank==1 && frame<a->next_probe)) goto out;
     // Small unproven shapes may not occupy the last full-size slot.
     int small=!wide && !useful && score<6 && span<=ua_slot_limit(a,3);
+    int pace=stream && fd>=0 && !owned_source && balance>=0 &&
+        (packaged || ua_layout_matched(a,d,bytes,layer_size)) &&
+        scene_wave_budget(a->stream_mib,a->high_end,a->saver);
     unsigned best=UA_N, victim=UA_N, guarded=0, reserved=0, recent=0;
     unsigned compact=UA_N;
     size_t compact_span=0;
@@ -1328,7 +1465,11 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
         if (i==UA_BASE-1 && (small || (a->stats.stream_on && !wide &&
              span<=ua_slot_limit(a,UA_BASE-2)))) { reserved=1; continue; }
         if (state==UA_FREE || ua_expired(s,frame)) {
-            if (fit>best_span) { best=i; best_span=fit; }
+            if (fit>best_span || (pace && fit==best_span && i==UA_BASE-1 &&
+                fit>ua_slot_limit(a,best)/2 &&
+                scene_wave_fit(bytes,fit,mapped,SCENE_WIDE_SLOT,d->depth,(unsigned)(fit/layer_size)))) {
+                best=i; best_span=fit;
+            }
         } else if (!first_layer && (s->rank<rank || (s->rank==rank && frame-s->frame>=16))) {
             // Bursts of unrelated registrations used to evict reads that
             // just finished. Give replay a chance before replacing them.
@@ -1464,6 +1605,9 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
         }
     }
     if (s->file_segment) ++a->stats.file_segments;
+    s->wave=pace && best<UA_BASE && scene_wave_fit(bytes,span,mapped,
+        best==UA_BASE-1 ? SCENE_WIDE_SLOT : ua_slot_limit(a,best),d->depth,s->layers);
+    a->stats.wave_armed+=s->wave;
     s->state=UA_PENDING;
     if (span>UA_MAX) ++a->stats.wide_slot;
     if (lane) {
@@ -1631,10 +1775,16 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                 }
             }
             taken=layers;
+            if (s->wave==2 && layers>s->disk_step) {
+                atomic_fetch_add(&a->wave_used,1);
+                atomic_fetch_add(&a->wave_kib,
+                    (unsigned)(((layers-s->disk_step)*(s->total/s->layers))>>10));
+            }
             ua_file_feedback(a,s,1);
             if (s->disk_hit) tdc_reused(copied);
-            if (s->disk_step) tdc_segments_reused(atomic_load(&s->disk_mask),s->disk_step,
-                                                  layers,s->total/s->layers);
+            if (s->disk_step && atomic_load(&s->disk_mask))
+                tdc_segments_reused(atomic_load(&s->disk_mask),s->disk_step,
+                                    layers,s->total/s->layers);
             if (ready==s->layers) atomic_fetch_add(&a->disk_ready,1);
             if (s->compact) atomic_fetch_add(&a->compact_reused,1);
             if (ready) atomic_fetch_add(&a->slice_hits,1);
@@ -1692,6 +1842,8 @@ static inline up_async_stats up_async_read(up_async *a) {
         r.stream_reused=a->stream_reused;
         r.stream_kib=a->stream_kib;
         r.slice_hits=a->slice_hits;
+        r.wave_used=a->wave_used;
+        r.wave_kib=a->wave_kib;
         pthread_mutex_unlock(&a->mu);
     }
     return r;

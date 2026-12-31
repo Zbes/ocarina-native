@@ -681,6 +681,7 @@ static void check_demand_lane(int fd) {
     assert(layer>(4u<<20) && layer<=(6u<<20));
     assert(set_headroom(&a,1,2200));
     up_async_demand(&a,&desc,bytes,layer,1);
+    assert(ua_file_span(&a,&desc,bytes,layer,0)==layer);
     a.spent=12u<<20;
     a.offers=12;
     a.used_reserve=1;
@@ -703,7 +704,8 @@ static void check_demand_lane(int fd) {
     assert(set_headroom(&a,31,2700));
     assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),9000000,1));
     size_t want=ua_file_span(&a,&desc,bytes,layer,1);
-    assert(want==2*layer && ua_file_span(&a,&desc,bytes,layer,0)==layer);
+    // A byte-checked file-only hit now permits looking up a second layer.
+    assert(want==2*layer && ua_file_span(&a,&desc,bytes,layer,0)==want);
     assert(up_async_offer_package(&a,&desc,bytes,layer,513,31,fd,prefix,1,want,1));
     assert(!a.demand_offers && !a.demand_spent && a.stats.wide_slot==1);
     assert(s->state==UA_PENDING && s->packaged && s->span==want && s->span>UA_MAX);
@@ -773,6 +775,59 @@ static void check_compact(int fd) {
     pthread_cond_destroy(&a.cv);
     pthread_mutex_destroy(&a.mu);
 }
+static void check_wave(int fd,unsigned count,unsigned group) {
+    for (unsigned pass=0;pass<3;++pass) {
+        up_async a=UP_ASYNC_INIT;
+        a.ready=1;
+        a.stats.stream_on=1;
+        size_t bytes=layout.size, layer=layout.layer_size;
+        assert(set_headroom(&a,1,2200));
+        up_async_demand(&a,&desc,bytes,layer,1);
+        assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),110000000,1));
+        size_t want=ua_file_span(&a,&desc,bytes,layer,1);
+        assert(up_async_offer_package(&a,&desc,bytes,layer,900,2,fd,prefix,1,want,1));
+        up_async_slot *s=&a.slots[UA_BASE-1];
+        assert(s->wave==1 && s->layers==count && a.stats.wave_armed==1);
+        s->state=UA_WORKING;
+        assert(ua_prepare(&a,s,UA_BASE-1)==1 && s->capacity>=2*s->span);
+        s->state=UA_DONE;
+        assert(set_headroom(&a,2,2200) && ua_pick_wave(&a)==UA_N);
+        assert(set_headroom(&a,3,2200));
+        a.pressure=1;
+        assert(ua_pick_wave(&a)==UA_N);
+        a.pressure=0;
+        assert(ua_pick_wave(&a)==UA_BASE-1);
+        assert(a.wave_spent==count*layer && a.wave_last==3);
+        assert(s->ready_layers==count && s->layers==2*count && s->disk_step==count);
+        s->state=UA_WORKING;
+        if (pass!=2) {
+            assert(ua_prepare(&a,s,UA_BASE-1)==1);
+            s->state=UA_DONE;
+        }
+        size_t dst=total/layout.layers*group;
+        memset(buffer,FILL,total+2*GUARD);
+        if (pass==1) source[2*count*layer-1]^=1;
+        unsigned got=up_async_take_prefix(&a,&desc,bytes,900,4,source,buffer+GUARD,dst,group);
+        if (!pass) {
+            assert(got==2*count && a.wave_used==1);
+            assert(a.wave_kib==((dst/group*count)>>10));
+            check_group(group,2*count);
+        } else if (pass==1) {
+            source[2*count*layer-1]^=1;
+            assert(!got && a.changed && !a.wave_used);
+            untouched();
+        } else {
+            assert(got==count && s->state==UA_BORROWED && s->cancelled && !a.wave_used);
+            check_group(group,count);
+            ua_release_owner(s);
+        }
+        assert(s->state==UA_FREE);
+        free(s->data);
+        pthread_cond_destroy(&a.cv);
+        pthread_mutex_destroy(&a.mu);
+    }
+    puts("PASS: paced array extension, dirty second group, early prefix and slot ownership");
+}
 static void check_scene_pair(int fd,unsigned count,unsigned group) {
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
@@ -820,6 +875,7 @@ static void check_large(void) {
     check_progressive(fd);
     check_compact(fd);
     check_scene_pair(fd,6,24);
+    check_wave(fd,6,24);
     for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
     // Same layout, storage-image capability. Exercise a file hit, then
     // flip the last byte of the prefix to force the normal upload path.
@@ -837,6 +893,7 @@ static void check_large(void) {
     fd=make_file(37,8192);
     assert(layout.size>(16u<<20) && layout.size<=(33u<<20));
     check_scene_pair(fd,1,4);
+    check_wave(fd,1,4);
     check_split(fd,0,4);
     check_source_reads(fd);
     release_file(fd);
@@ -980,6 +1037,73 @@ static void check_fault_pages(int fd) {
     pthread_cond_destroy(&a.cv);
     pthread_mutex_destroy(&a.mu);
     puts("PASS: observed fault pages, separate 64 KiB probes, mapping bounds and pressure");
+}
+static void check_registered_pages(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    assert(set_headroom(&a,1,2200));
+    nvn_texdesc small=desc, strip=desc, chain=desc;
+    small.width=small.height=128;
+    small.levels=1;
+    strip.width=277; strip.height=64; strip.levels=1;
+    chain.width=chain.height=512;
+    uint64_t lo=prefix, hi=lo+layout.size;
+    size_t n=16u<<10, bytes=176u<<10;
+    assert(layout.size>=16*n && ua_tiny_shape(&strip,n));
+    strip.height=63;
+    assert(!ua_tiny_shape(&strip,n));
+    strip.height=64;
+    assert(up_async_tiny(&a,&small,301,1,fd,lo,hi,lo,n));
+    assert(up_async_tiny(&a,&chain,302,1,fd,lo,hi,lo+n,bytes));
+    a.stats.page_backoff=1;
+    a.stream_quiet_until=5;
+    assert(!up_async_tiny(&a,&strip,303,1,fd,lo,hi,lo,n));
+    assert(!ua_offer_pages(&a,&chain,302,2,fd,lo,hi,lo,bytes,1)); // changed range
+    assert(ua_offer_pages(&a,&chain,302,2,fd,lo,hi,lo+n,bytes,1));
+    assert(a.stats.reg_promoted==1 && a.tiny_spent==n+bytes);
+    assert(!ua_offer_pages(&a,&strip,303,2,fd,lo,hi,hi-n+1,n,1));
+    assert(ua_offer_pages(&a,&strip,303,2,fd,lo,hi,lo,n,1));
+    assert(a.stats.reg_pages==1 && a.tiny_spent==2*n+bytes);
+    // A live array upload wins. Without it a registered chain goes
+    // ahead of older speculation, with an interruption every 64 KiB.
+    pthread_mutex_lock(&a.mu);
+    a.upload.live=1;
+    assert(!ua_read_pages(&a,1) && !ua_read_tiny(&a));
+    a.upload.live=0;
+    assert(ua_read_pages(&a,1) && a.stats.tiny_kib==64 && !a.stats.tiny_done);
+    assert(ua_tiny_drop(&a,302,3,1));
+    assert(a.stats.reg_matched==1 && a.stats.reg_before_kib==64);
+    assert(ua_read_pages(&a,1) && a.stats.tiny_kib==80 && a.stats.tiny_done==1);
+    assert(!ua_read_pages(&a,1) && ua_tiny_drop(&a,303,3,1));
+    assert(a.stats.reg_matched==2 && a.stats.reg_before_kib==80);
+    assert(ua_read_tiny(&a) && ua_tiny_drop(&a,301,3,1));
+    assert(a.stats.tiny_matched==3 && a.stats.reg_matched==2);
+    pthread_mutex_unlock(&a.mu);
+
+    // Cancelled tickets stay charged. Neither quota grants arbitrary
+    // work while ordinary probes are suppressed.
+    assert(ua_offer_pages(&a,&small,304,3,fd,lo,hi,lo,n,1));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_tiny_drop(&a,304,3,1) && a.stats.reg_late==1);
+    pthread_mutex_unlock(&a.mu);
+    for (unsigned i=0;i<13;i++) assert(ua_offer_pages(&a,&small,310+i,3,fd,lo,hi,lo,n,1));
+    assert(!ua_offer_pages(&a,&small,330,3,fd,lo,hi,lo,n,1));
+    assert(a.reg_offers==16 && a.reg_spent<=(512u<<10));
+    assert(set_headroom(&a,4,1900) && !ua_offer_pages(&a,&small,330,4,fd,lo,hi,lo,n,1));
+    assert(set_headroom(&a,31,2200));
+    a.stream_quiet_until=33;
+    assert(ua_offer_pages(&a,&chain,340,31,fd,lo,hi,lo,bytes,1));
+    assert(ua_offer_pages(&a,&chain,341,31,fd,lo,hi,lo,bytes,1));
+    assert(!ua_offer_pages(&a,&chain,342,31,fd,lo,hi,lo,bytes,1));
+    assert(a.reg_spent==2*bytes && a.tiny_spent==a.reg_spent);
+    assert(set_headroom(&a,32+SCENE_RECENT,2200));
+    pthread_mutex_lock(&a.mu);
+    assert(!ua_read_pages(&a,1));
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: 128, strip and mip registration priority, bounded page reads and cancellation");
 }
 static void check_tiny(int fd) {
     up_async a=UP_ASYNC_INIT;
@@ -1252,6 +1376,7 @@ int main(void) {
     check_priority();
     check_pages(fd);
     check_fault_pages(fd);
+    check_registered_pages(fd);
     check_tiny(fd);
     check_early_advice();
     check_active_advice();

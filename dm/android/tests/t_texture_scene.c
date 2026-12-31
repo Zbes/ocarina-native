@@ -25,6 +25,14 @@ int main(void) {
     assert(!scene_tick(&w,107,2200,200,64,0,1));
     assert(w.starts==3 && w.frames==48);
     size_t layer=657920;
+    assert(scene_wave_fit(90*layer,6*layer,12*layer,8u<<20,90,6));
+    assert(!scene_wave_fit(90*layer,6*layer,12*layer-1,8u<<20,90,6));
+    assert(!scene_wave_fit(90*layer,6*layer,12*layer,4u<<20,90,6));
+    assert(scene_wave_fit(8*4214784,4214784,2*4214784,SCENE_WIDE_SLOT,8,1));
+    assert(!scene_wave_fit(8*4214784,4214784,2*4214784,8u<<20,8,1));
+    assert(!scene_wave_budget(2047,1,0) && !scene_wave_budget(3200,1,1));
+    assert(!scene_wave_budget(3200,0,0) && scene_wave_budget(2200,1,0)==(6u<<20));
+    assert(scene_wave_budget(2816,1,0)==(12u<<20));
     assert(!scene_stream_lead(90*layer,layer,90,8u<<20,2047,0,6,6));
     assert(scene_stream_lead(90*layer,layer,90,8u<<20,0,0,6,6)==3*layer);
     assert(scene_stream_lead(90*layer,layer,90,8u<<20,2560,0,0,6)==3*layer);

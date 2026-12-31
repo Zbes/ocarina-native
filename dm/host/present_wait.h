@@ -49,7 +49,15 @@ static inline pw_chain pw_trace(const pw_history *h, uint64_t start,
 typedef struct {
     uint64_t wall, cpu, wait[4], secondary_tid, secondary_ns, lost;
     pw_chain chain;
+    uint64_t help;
 } pw_producer;
+static inline const char *pw_producer_kind(const pw_producer *p) {
+    if (!p->wall) return "unknown";
+    if (p->secondary_ns > p->wall/2) return "secondary";
+    if (p->cpu > p->wall/2) return "cpu";
+    if (p->wait[0]+p->wait[1]+p->wait[2]+p->wait[3] > p->wall/2) return "wait";
+    return "mixed";
+}
 static inline pw_producer pw_delta(pw_point a, pw_point b) {
     if (!a.owner || a.owner != b.owner || !a.cpu || b.cpu < a.cpu ||
         b.wall <= a.wall || b.long_signals < a.long_signals) return (pw_producer){0};

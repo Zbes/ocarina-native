@@ -38,6 +38,7 @@ static uint64_t g_pool_gone;   // reads of a registration whose storage is in no
 static uint64_t g_pool_syncs, g_pool_ns, g_pool_views, g_pool_newver, g_pool_stale, g_pool_waits, g_pool_shaders, g_pool_refused, g_pool_early, g_pool_loopmark;
 static uint64_t g_pool_rereg, g_pool_ahead;   // elements brought up to a registration made again at an ID read before; elements made for a registration before any read (pool_sync)
 static uint32_t *g_pstamp;   // the sync that last took each ID (pool_sync: an ID marked and registered again is taken once)
+static mip_pool_id *g_pmip;
 static uint8_t *g_pinl;   // the ID is on g_plist (read, or made ahead of a read)
 static VkDescriptorImageInfo *g_pii; static VkWriteDescriptorSet *g_pwr; static size_t g_pii_cap, g_pwr_cap;   // pool_apply's scratch
 
@@ -76,6 +77,7 @@ static int pool_init(void) {
     memset(p, 0, (size_t)bc.size); g_seen = p;
     g_pimg = calloc(n, sizeof *g_pimg); g_pimg_chg = calloc(n, sizeof *g_pimg_chg); g_pwant = calloc(n, sizeof *g_pwant); g_plist = calloc(n, sizeof *g_plist); g_pread = calloc(n, sizeof *g_pread);
     if (!g_pimg || !g_pimg_chg || !g_pwant || !g_plist || !g_pread) return 0;
+    if (mip_stream_enabled() && !(g_pmip = calloc(n, sizeof *g_pmip))) return 0;
     if (!(g_pstamp = calloc(n, sizeof *g_pstamp)) || !(g_pinl = calloc(n, 1))) return 0;
     g_pool_n = n;
     { const char *x = getenv("DM_VK_POOL_REREG"); int on = !(x && *x == '0');
@@ -96,7 +98,8 @@ static int pool_on(void) {
 static size_t spv_pool_fit(const uint32_t *code, size_t nw, const char *what, uint32_t **out) {
     *out = NULL;
     if (atomic_load(&g_pool_state) <= 0 || nw < 5) return 0;   // started by sh_get at the first shader with a pool array
-    struct spv_pool_cfg cfg = {g_pool_n, POOL_SET, POOL_B_IMG, POOL_B_SMP, POOL_B_CMP, POOL_B_SEEN, 1, g_vk_feat.vertexPipelineStoresAndAtomics};
+    struct spv_pool_cfg cfg = {g_pool_n, POOL_SET, POOL_B_IMG, POOL_B_SMP, POOL_B_CMP, POOL_B_SEEN,
+                               mip_stream_enabled() ? 3 : 1, g_vk_feat.vertexPipelineStoresAndAtomics};
     uint32_t *s = malloc((size_t)SPV_POOL_SCRATCH * code[3] * 4); if (!s) return 0;
     size_t need = 0, k = 0; int info = 0; uint32_t *o = NULL;
     k = spv_pool(code, nw, &cfg, s, NULL, 0, &need, &info);
@@ -109,6 +112,7 @@ static size_t spv_pool_fit(const uint32_t *code, size_t nw, const char *what, ui
 }
 static void pool_note_shader(vshader *s, int info) {   // sh_get, with what spv_pool did to the shader's modules
     if (info & SPV_POOL_FAIL) { g_pool_refused++; return; }
+    if (info & SPV_POOL_FILTER) ++g_mips.pool_shaders;
     if (info & (SPV_POOL_IMG | SPV_POOL_SMP)) { s->pool = 1; g_pool_shaders++; g_pool_early += (info & SPV_POOL_EARLY) != 0; g_pool_loopmark += (info & SPV_POOL_LOOPMARK) != 0; }
 }
 // view_type_of's codes for an NVN texture target: the view type a registration is made as
@@ -133,13 +137,15 @@ static int pool_trace(void) { static int v = -1; if (v < 0) { const char *e = ge
 // their view types), made now if need be; NULL: none of that type, or its storage is in no memory pool the host maps (the game finalized it: vt_create would read the freed
 // pool object; the first byte, as a sparse texture's later pages may be unmapped)
 // ahead: for a registration no draw has read yet (pool_sync), only from an image the texture already has: none is made or uploaded for it, nor kept from eviction
-static VkImageView pool_view(const treg_t *rg, uint32_t bits, int ahead) {
+static VkImageView pool_view(const treg_t *rg, uint32_t marks, int ahead) {
+    uint32_t bits = mip_pool_bits(marks);
     if (!bits) return VK_NULL_HANDLE;
     if (!rg->t.mem || !mtl_addr((uint64_t)(uintptr_t)rg->t.mem, 1, NULL, NULL)) { if (!ahead) g_pool_gone++; return VK_NULL_HANDLE; }
     vtex *v = NULL;
     if (ahead) {   // the image a read would find (vt_get): the texture's own, or another texture object's over the same storage with the same description (g_share)
         vtex *e = nvn_hm_get(&g_tex, &rg->t.serial);
         if (e && (e->store != rg->t.mem || !desc_same(&e->desc, &rg->t.d))) e = NULL;
+        if (e && e->mip_born) return VK_NULL_HANDLE; // registration alone cannot force a full upload
         if (!e && rg->t.pool && !is_packaged(&rg->t) && !sparse_tex(&rg->t) && rg->t.d.target != NVN_TEXTURE_TARGET_BUFFER) { share_key k = share_of(&rg->t); v = nvn_hm_get(&g_share, &k); }
         if (!e && !v) { if (pool_trace() && g_ptr_n++ < 200000) LOG("[ptrace] p%llu ahead miss: %ux%u fmt %#x mem %llx serial %llu", (unsigned long long)atomic_load(&g_presents) + 1,
                                                        rg->t.d.width, rg->t.d.height, rg->t.d.format, (unsigned long long)(uintptr_t)rg->t.mem, (unsigned long long)rg->t.serial);
@@ -149,7 +155,19 @@ static VkImageView pool_view(const treg_t *rg, uint32_t bits, int ahead) {
     uint32_t nat = pool_code_of(vv && vv->set_target ? vv->target : rg->t.d.target), code = (bits >> nat & 1) ? nat : (uint32_t)__builtin_ctz(bits);
     if ((bits & (bits - 1)) && !(bits >> nat & 1)) RED_ONCE(152, "a texture pool ID read as view types %#x, none its own (%u): the first is made", bits, nat);
     g_ptr_how = v ? 2 : ahead ? 1 : 3;
-    if (!v && !(v = vt_get(&rg->t))) return VK_NULL_HANDLE;   // (a shared image found ahead is used as it is: the read's vt_get takes it for this texture)
+    int preview = 0;
+    if (!ahead && mip_stream_enabled()) {
+        ++g_mips.pool_reads;
+        const nvn_texdesc *d = &rg->t.d;
+        if (marks != 512u && marks != 1024u) ++g_mips.pool_exact;
+        else if ((vv && (vv->set_dsmode || (vv->set_target && vv->target != d->target) ||
+                          (vv->set_format && vv->format != d->format))) ||
+                 !mip_pool_allowed(marks, d->target, d->depth, d->levels,
+                     vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0,
+                     vv && vv->set_layers ? vv->min_layer : 0, vv && vv->set_layers ? vv->nlayers : 0)) ++g_mips.pool_subset;
+        else { preview = 2; ++g_mips.pool_filtered; }
+    }
+    if (!v && !(v = vt_get_sample(&rg->t, 0, preview))) return VK_NULL_HANDLE;
     g_ptr_v = v;
     if (!ahead) v->pool_read = 1;   // kept from eviction: a view dropped from the pool set reads 0 until the next sync after a draw reads its ID again (gfx_vk_evict.inc)
     int ms = code >= 7; VkImageViewType vt = ms ? (code == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : (VkImageViewType)code;
@@ -158,9 +176,13 @@ static VkImageView pool_view(const treg_t *rg, uint32_t bits, int ahead) {
     if (has_swz) { uint16_t sz = vv && vv->set_swizzle ? (uint16_t)(vv->swz[0] | vv->swz[1] << 3 | vv->swz[2] << 6 | vv->swz[3] << 9) : rg->t.swz; for (int q = 0; q < 4; q++) swz[q] = (sz >> (3 * q)) & 7; }
     if (ahead) { g_vf_probe = 1; VkFormat f = view_format(v, vv); g_vf_probe = 0; if (f == VK_FORMAT_MAX_ENUM) return VK_NULL_HANDLE; }   // a view format the image lacks: left to a read
     g_view_fmt = view_format(v, vv);
-    VkImageView iv = view_get(v, vt, vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
+    // A pool read starts on mip 1 only when all layers of the tail exist.
+    // pool_sync versions the changed descriptor again on promotion.
+    VkImageView iv = view_get(v, vt, v->mip_born ? mip_view_base(1) : vv && vv->set_levels ? vv->base_level : 0,
+                              v->mip_born ? v->levels - 1 : vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
                               vv && vv->set_layers ? vv->nlayers : 0, v->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, has_swz ? swz : NULL);
     g_view_fmt = VK_FORMAT_UNDEFINED;
+    if (iv && v->mip_born && !ahead) { ++g_mips.pool_views; ++g_mips.preview_views; }
     return iv;
 }
 // views_drop: a view that goes when the current chunk completes. Elements holding it read 0 from the next version on, and no older version serves as it is (g_prm)
@@ -203,7 +225,9 @@ static void pool_sync(void) {
         g_seen[i] = 0;
         uint32_t first = !g_pwant[i]; if (!g_pinl[i]) { g_pinl[i] = 1; g_plist[g_nplist++] = i; }
         g_pstamp[i] = stamp;
-        g_pwant[i] |= m; g_pread[nread++] = i | first << 31;   // bit 31: read for the first time (DM_VK_POOL_LOG)
+        if (g_pmip) g_pmip[i].pending = m;
+        else g_pwant[i] |= m;
+        g_pread[nread++] = i | first << 31;   // bit 31: read for the first time (DM_VK_POOL_LOG)
     }
     // The IDs registered since the last sync. The game may register a texture at a new ID just before the draws that read it: Ocarina of Time hands out texture IDs in a
     // ring (33,280 IDs, about 64 a frame, the same IDs again about every 520 frames) and registers its frame's textures afresh each frame, among them two 76x76 ones the
@@ -229,6 +253,7 @@ static void pool_sync(void) {
     for (uint32_t q = 0; q < nread; q++) {
         uint32_t i = g_pread[q] & 0x3fffffffu; int ahead = (int)(g_pread[q] >> 30 & 1); int tid = base + (int)i; treg_t r; int ok, fresh = (int)(g_pread[q] >> 31);
         pthread_mutex_lock(&g_reg_mu); ok = tid > 0 && tid < g_ntreg && g_treg[tid].ok; if (ok) r = g_treg[tid]; pthread_mutex_unlock(&g_reg_mu);
+        if (g_pmip && !ahead) g_pwant[i] = mip_pool_merge(&g_pmip[i], ok ? r.t.serial : 0, g_pwant[i]);
         VkImageView iv = ok ? pool_view(&r, ahead ? pool_ahead_bits(&r) : g_pwant[i], ahead) : VK_NULL_HANDLE;
         if (ahead && iv && !g_pinl[i]) { g_pinl[i] = 1; g_plist[g_nplist++] = i; }   // (on the list: pool_drop_views finds it)
         if (ahead && iv && iv != g_pimg[i]) g_pool_ahead++;
@@ -241,6 +266,7 @@ static void pool_sync(void) {
             g_ptr_mem[i] = m;
         }
         if (iv != g_pimg[i]) {
+            if (iv && !ahead && g_ptr_v && g_ptr_v->mip_born) ++g_mips.pool_published;
             if (iv && !g_pimg[i]) g_pool_views++;
             int had = g_pimg[i] != VK_NULL_HANDLE; g_pimg[i] = iv; g_pimg_chg[i] = ++g_ppos;
             if (had) g_prm = g_ppos;   // the view replaced may be destroyed later, when no element holds it any more (pool_drop_views sees only the current ones)

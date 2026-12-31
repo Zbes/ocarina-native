@@ -2140,6 +2140,9 @@ typedef struct {
     int pkg; uint64_t stamp, seen; const void *span; uint8_t *edge[2]; uint32_t edge_n[2];
     uint64_t mip_born;  // nonzero: level zero is absent, sample via a level-one view
     uint32_t mip_bytes;
+    uint32_t mip_done, mip_part; // completed base layers, then the current upload
+    uint64_t mip_last;
+    uint8_t mip_pool;
     unsigned long long rt_last; unsigned rt_runs, rt_beats;   // the last present (+1) that drew into it as a pass's target, in how many presents in a row up to it, its beats (apipe_rule.h apr_note)
     int refs, shared, mutable_, fixed_fmt; uint64_t used;   // mutable_: views in another format of the same texel size (a texture view's format); fixed_fmt: only its format and its sRGB twin (vt_create)   // texture objects (serials) resolving to it; in the sharing table; g_fence at its last lookup
     uint64_t mem_bytes, last_present, last_w; uint8_t gpu_w, filled, pool_read, evict;   // eviction (gfx_vk_evict.inc): its memory's size, the presents of its last lookup and its last write by the GPU, written by the GPU since it was made, filled from its storage, read through the texture pool by ID, chosen
@@ -2804,6 +2807,16 @@ static void upload_stat(void) {
             (unsigned long long)g_mips.cold, (unsigned long long)g_mips.shape, (unsigned long long)g_mips.pressure,
             (unsigned long long)g_mips.size, (unsigned long long)g_mips.untracked, (unsigned long long)g_mips.unmapped,
             (unsigned long long)g_mips.busy, (unsigned long long)g_mips.failed);
+        LOG("[perf] mip_pool reads=%llu filtered=%llu exact=%llu subset=%llu cold=%llu storage=%llu ready=%llu views=%llu published=%llu promoted=%llu shaders=%llu",
+            (unsigned long long)g_mips.pool_reads, (unsigned long long)g_mips.pool_filtered,
+            (unsigned long long)g_mips.pool_exact, (unsigned long long)g_mips.pool_subset,
+            (unsigned long long)g_mips.pool_cold, (unsigned long long)g_mips.pool_storage,
+            (unsigned long long)g_mips.pool_ready, (unsigned long long)g_mips.pool_views,
+            (unsigned long long)g_mips.pool_published, (unsigned long long)g_mips.pool_promoted,
+            (unsigned long long)g_mips.pool_shaders);
+        LOG("[perf] mip_layers arrays=%llu slices=%llu copied=%llu kib=%llu",
+            (unsigned long long)g_mips.pool_array, (unsigned long long)g_mips.layer_slices,
+            (unsigned long long)g_mips.layers_copied, (unsigned long long)(g_mips.slice_bytes >> 10));
     }
     LOG("[perf] tex_stage reuse=%d current=%llu tail=%llu free=%llu new=%llu private=%llu chunk_ms=%.2f pool_ms=%.2f alloc_ms=%.2f",
         g_sp_reuse, (unsigned long long)g_sp_uploads.count[SP_CURRENT], (unsigned long long)g_sp_uploads.count[SP_TAIL],
@@ -2925,6 +2938,9 @@ static void upload_stat(void) {
             ua.upload_queued,ua.upload_done,ua.upload_kib,ua.upload_errors,
             ua.early_queued,ua.early_kib,ua.early_errors,ua.prep_yields,atomic_load(&up_hint_yields));
     if (ua.stream_on)
+        LOG("[perf] tex_wave armed=%u started=%u done=%u failed=%u used=%u extra_kib=%u",
+            ua.wave_armed,ua.wave_started,ua.wave_done,ua.wave_failed,ua.wave_used,ua.wave_kib);
+    if (ua.stream_on)
         LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u "
             "headroom=%u budget=%u busy=%u backoff=%u demand_lane=%u wide_slot=%u fault_queued=%u fault_matched=%u",
             ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred,
@@ -2935,9 +2951,11 @@ static void upload_stat(void) {
             ua.read_jobs,ua.read_done,ua.read_cancel,ua.read_errors,ua.read_kib,ua.reserved_prefix,
             ua.read_matched,ua.read_before_kib);
     if (ua.stream_on)
-        LOG("[perf] tex_small_read queued=%u completed=%u calls=%u joined=%u read_kib=%u matched=%u before_kib=%u cancelled=%u skipped=%u errors=%u",
+        LOG("[perf] tex_small_read queued=%u completed=%u calls=%u joined=%u read_kib=%u matched=%u before_kib=%u cancelled=%u skipped=%u errors=%u "
+            "reg_pages=%u reg_promoted=%u reg_matched=%u reg_before_kib=%u reg_late=%u",
             ua.tiny_queued,ua.tiny_done,ua.tiny_reads,ua.tiny_joined,ua.tiny_kib,ua.tiny_matched,
-            ua.tiny_before_kib,ua.tiny_cancel,ua.tiny_skipped,ua.tiny_errors);
+            ua.tiny_before_kib,ua.tiny_cancel,ua.tiny_skipped,ua.tiny_errors,
+            ua.reg_pages,ua.reg_promoted,ua.reg_matched,ua.reg_before_kib,ua.reg_late);
     if (ua.stream_on)
         LOG("[perf] tex_page_read mid_queued=%u mid_done=%u mid_matched=%u mid_before_kib=%u padded=%u overlap=%u pad_bytes=%u "
             "map_miss=%u retry_queued=%u retry_probes=%u retry_ready=%u retry_aged=%u",
@@ -3472,6 +3490,10 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
     nvn_row_layout mips[UP_MIP_LIMIT];
     size_t total = 0;
     mip_range range = mip_levels(mode, v->levels);
+    int slice = mode == MIP_TOP && v->layers > 1 && v->mip_part;
+    unsigned first_layer = slice ? v->mip_done : 0;
+    unsigned count = slice ? v->mip_part : v->layers;
+    if (slice && (first_layer >= v->layers || count > v->layers - first_layer)) { free(sp); return 0; }
     if (mode == MIP_ALL && !v->conv && v->layers == 1 && v->type == VK_IMAGE_TYPE_2D && !is_linear(t) &&
         t->L.size < UP_SERIAL_BYTES && v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels)
         total = up_small_mips(&t->d, mips, upload_parallel_on(), &times->strips);
@@ -3479,12 +3501,12 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
     if (!times->small_chain) for (unsigned l = range.first; l < range.end; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
         size_t pitch = v->conv ? (size_t)w * v->px : (size_t)((w + bw - 1) / bw) * bpb, rows = v->conv ? h : (h + bh - 1) / bh;
-        total += pitch * rows * z * v->layers;
+        total += pitch * rows * z * count;
     }
     // Preparation only covers the prefix of a large array. Start the page
     // requests for this actual upload before staging allocation. Nothing in
     // replay waits for them, even on an allocation or copy error.
-    if (track && t->has_layout && t->d.target==4 && v->layers>=8 && t->pool && t->mem &&
+    if (mode == MIP_ALL && track && t->has_layout && t->d.target==4 && v->layers>=8 && t->pool && t->mem &&
         t->L.size>=(16u<<20) && t->L.size<=(128u<<20) && !v->sparse && !v->conv &&
         !is_linear(t) && g_async.ready && g_async.stats.stream_on && !g_async.saver &&
         atomic_load(&g_cold_enabled) && !atomic_load(&g_sp_pressure) && !atomic_load(&g_reload_pressure)) {
@@ -3496,7 +3518,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
     }
     uint64_t stage_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     up_wide wide;
-    int grouped = total > SP_MAXREQ && v->layers >= 8
+    int grouped = mode == MIP_ALL && total > SP_MAXREQ && v->layers >= 8
         ? up_wide_stage(&wide, v, t, total, bpb, bw, bh, times) : 0;
     if (grouped < 0) { free(sp); return 0; }
     stg_sl s = grouped ? wide.slice[wide.count-1] : stg_take_traced(total, v->conv ? v->px : bpb, &times->stage);
@@ -3588,7 +3610,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
             array_batch = up_dispatch_array(&plan,src,s.p,total,&times->strips,NULL);
         }
     }
-    if (!array_batch && !prepared && v->layers >= 8 && (v->layers < 64 || v->levels == 1) &&
+    if (mode == MIP_ALL && !array_batch && !prepared && v->layers >= 8 && (v->layers < 64 || v->levels == 1) &&
         total >= SP_BLOCK && !v->conv && !v->sparse && !is_linear(t) &&
         v->type == VK_IMAGE_TYPE_2D && v->w == t->d.width && v->h == t->d.height &&
         v->levels == t->d.levels && upload_array_on() && upload_chain_on() &&
@@ -3616,9 +3638,9 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
         // Decode contiguous array/cube layers together. Conversion reuses
         // one temporary surface, so it keeps its layer-at-a-time ordering.
         int batch = array_batch;
-        if (!batch && !prepared && v->layers > 1 && !v->conv && !is_linear(t))
+        if (!slice && !batch && !prepared && v->layers > 1 && !v->conv && !is_linear(t))
             batch = up_strip_layers(&t->d, l, v->layers, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips);
-        for (unsigned y = 0; y < v->layers; y++) {
+        for (unsigned y = first_layer; y < first_layer + count; y++) {
             if (v->conv) {
                 // The first mip is the largest. Keep its buffer for all layers and smaller mips.
                 if (!tmp) {
@@ -3677,6 +3699,13 @@ upload_recorded:;
     free(tmp); free(sp);
     if (vk_debug()) LOG("[vk] upload ser=%llu mem=%p size %#llx levels %u layers %u total %zu first bytes %02x %02x %02x %02x", (unsigned long long)v->serial, t->mem, (unsigned long long)t->L.size, v->levels, v->layers, total, s.p[0], s.p[1], s.p[2], s.p[3]);
     g_up_bytes += total;
+    if (slice) {
+        v->mip_done += count;
+        ++g_mips.layer_slices;
+        g_mips.layers_copied += count;
+        g_mips.slice_bytes += total;
+        if (v->mip_done < v->layers) return 1;
+    }
     if (track && mode != MIP_TOP) { v->span = v->sparse ? NULL : nvn_dirty_span(t->mem, t->L.size); v->seen = v->stamp; }
     if (mode == MIP_PREVIEW) {
         // Registration can retire while the upload is being recorded.
@@ -3684,8 +3713,10 @@ upload_recorded:;
         if (!v->span || nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp)) return 0;
         v->mip_born = atomic_load(&g_presents) + 1;
         g_mips.previews++;
-        g_mips.deferred += v->mip_bytes;
+        g_mips.deferred += (uint64_t)v->mip_bytes * v->layers;
+        g_mips.pool_array += v->layers > 1;
     } else if (v->mip_born) {
+        if (v->mip_pool) ++g_mips.pool_promoted;
         v->mip_born = 0;
         g_mips.restored++;
     }
@@ -3880,35 +3911,38 @@ static void ev_made(vtex *v);   // gfx_vk_evict.inc
 // DM_VK_TBUF_ROWS=0 (env.txt): a buffer texture in a 2D texture slot reads 0, as before it was read as rows (gfx_vk_draw.inc tex_rows_slot; the A/B of that alone)
 static int tbuf_rows_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TBUF_ROWS"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TBUF_ROWS=0: a buffer texture in a 2D texture slot reads 0"); } return v; }
 // rows: the caller is a 2D texture slot that may read a buffer texture as rows (vt_get_s); any other lookup of a buffer texture has no image (its reads are texel buffers)
-// A cold, tracked, file-backed single-layer block texture. Full decoded
+// A cold, tracked block texture or a filtered pool array. Full decoded
 // cache hits keep their fast path. No waiting on the preparation worker.
-static uint32_t mip_candidate(vtex *v, const tex_t *t) {
+static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
     g_mips.cold++;
-    if (!t->has_layout || !t->pool || !t->mem || t->d.target != 1 || t->d.depth != 1 ||
+    if (pool) ++g_mips.pool_cold;
+    int array = pool && t->d.target == 4 && t->d.depth >= 2 && t->d.depth <= 128;
+    if ((!pool && !t->has_layout) || !t->pool || !t->mem ||
+        (!array && (t->d.target != 1 || t->d.depth != 1)) ||
         is_linear(t) || (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)) ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->d.samples > 1 ||
-        v->conv || v->layers != 1 || v->type != VK_IMAGE_TYPE_2D || v->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        v->conv || v->rbx || v->layers != t->d.depth || v->type != VK_IMAGE_TYPE_2D || v->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
         v->w != t->d.width || v->h != t->d.height || v->levels != t->d.levels) {
         g_mips.shape++; return 0;
     }
     if (atomic_load(&g_sp_pressure) || atomic_load(&g_reload_pressure)) { g_mips.pressure++; return 0; }
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     size_t bytes = mip_base_bytes(v->w, v->h, v->levels, bw, bh, bpb);
-    if (!bytes || bytes >= t->L.size) { g_mips.size++; return 0; }
+    if (!bytes || bytes * v->layers >= t->L.size || bytes * v->layers > (64u << 20)) { g_mips.size++; return 0; }
     int tracked = nvn_dirty_span(t->mem, t->L.size) != NULL;
     if (!tracked) { g_mips.untracked++; return 0; }
     up_file_hint h = {0};
     int file_backed = up_file_advice(t, &h, 0, 0);
-    if (!mip_source_ok(bytes, tracked, file_backed)) { g_mips.unmapped++; return 0; }
+    if (!pool && !mip_source_ok(bytes, tracked, file_backed)) { g_mips.unmapped++; return 0; }
     if (g_async.ready) {
         if (pthread_mutex_trylock(&g_async.mu)) { g_mips.busy++; return 0; }
         int ready = 0;
         for (unsigned i = 0; i < UA_N; ++i) {
             const up_async_slot *s = &g_async.slots[i];
-            if (s->state == UA_DONE && s->serial == t->serial) { ready = 1; break; }
+            if (s->state == UA_DONE && s->serial == t->serial && s->layers >= v->layers) { ready = 1; break; }
         }
         pthread_mutex_unlock(&g_async.mu);
-        if (ready) { g_mips.ready++; return 0; }
+        if (ready) { g_mips.ready++; if (pool) ++g_mips.pool_ready; return 0; }
         up_async_cancel(&g_async, t->serial);
     }
     if (!file_backed) g_mips.tracked_only++;
@@ -3935,14 +3969,19 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
         v->seen = now;
         if (v->mip_born) {
             // Only a simple fragment sampler can keep using the tail. A
-            // copy, image access, pool read or other shader needs level 0
+            // copy, image access, exact pool read or other shader needs level 0
             // immediately. Re-read every level on any guest modification.
+            v->mip_part = 0;
             if (clean && preview && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) {
                 uint64_t frame = atomic_load(&g_presents);
-                if (!mip_grant(&g_mips, frame, v->mip_born, t->serial, v->mip_bytes)) {
+                unsigned part = mip_slice_layers(v->mip_bytes, v->layers - v->mip_done);
+                if (v->mip_last == frame ||
+                    !mip_grant(&g_mips, frame, v->mip_born, t->serial, (size_t)part * v->mip_bytes)) {
                     if (frame >= v->mip_born) g_mips.delays++;
                     return v;
                 }
+                v->mip_part = part;
+                v->mip_last = frame;
             } else g_mips.forced++;
             int restored = vt_upload_range(v, t, 1, clean ? MIP_TOP : MIP_ALL);
             if (!restored && clean && v->span && nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp)) {
@@ -3957,7 +3996,7 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
                 return NULL;
             }
             if (!clean) g_pkg_reuploads++;
-            edges_take(v, t);
+            if (!v->mip_born) edges_take(v, t);
             return v;
         }
         if (clean) return v;
@@ -3984,7 +4023,11 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     if (!v) return NULL;
     v->used = atomic_load(&g_fence); ev_made(v);
     if (pkg) { v->pkg = 1; v->taken = took == 2; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        if (preview && !took) v->mip_bytes = mip_candidate(v, t);
+        if (preview && (!took || (preview == 2 && took == 1))) {
+            v->mip_pool = preview == 2;
+            if (v->mip_pool && took) ++g_mips.pool_storage;
+            v->mip_bytes = mip_candidate(v, t, v->mip_pool);
+        }
         int previewed = v->mip_bytes && vt_upload_range(v, t, 1, MIP_PREVIEW);
         if (v->mip_bytes && !previewed) g_mips.failed++;
         if (previewed || vt_upload(v, t, 1)) {
@@ -4580,7 +4623,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         r->desc.depth>=8 && atomic_load(&g_cold_enabled) ? up_advise_active : NULL,
         ua_key(&r->desc,r->bytes,r->layer));
     else if (!ok && remaining<=INT64_MAX && off<=INT64_MAX-remaining)
-        return up_async_tiny(&g_async,&r->desc,r->serial,frame,fd,piece,off+remaining,off,r->bytes);
+        return ua_offer_pages(&g_async,&r->desc,r->serial,frame,fd,piece,off+remaining,off,r->bytes,registered);
     if (large && ok) {
         atomic_fetch_add(&g_early.accepted,1);
         if (r->file_only) atomic_fetch_add(&g_early.file_queued,1);

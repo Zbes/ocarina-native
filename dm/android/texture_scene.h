@@ -62,6 +62,20 @@ static inline int scene_source(int large, int linear, int virt, int image, int c
 // The largest slot can grow on demand, but a single layer must always fit
 // the ordinary slot. Source and decoded bytes each use one copy of the cap.
 enum { SCENE_WIDE_SLOT=12u<<20 };
+// A paced extension is another complete set of the prepared layers.
+// Never include a partial mapping, a partial layer, or more than half
+// the backing array. The replay path can consume the first group alone.
+static inline int scene_wave_fit(size_t bytes, size_t span, size_t mapped, size_t slot,
+                                 unsigned depth, unsigned layers) {
+    return bytes>=(24u<<20) && depth>=8 && layers && layers<=depth/4 &&
+           span>=(1u<<20) && span<=(6u<<20) && span<=slot/2 && span<=mapped/2;
+}
+// The existing window still charges the first group. A bounded second
+// read is useful only for recently offered shapes with a real head start.
+static inline size_t scene_wave_budget(uint64_t available, int high, int saver) {
+    if (!high || saver || available<2048) return 0;
+    return available<2816 ? 6u<<20 : 12u<<20;
+}
 static inline size_t scene_layer_fit(size_t bytes, uint64_t layer, unsigned depth,
                                        size_t slot_bytes, size_t budget_bytes) {
     if (bytes<=(8u<<20) || bytes>(128u<<20) || depth<2 || depth>2048 ||

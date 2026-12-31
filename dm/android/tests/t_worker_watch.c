@@ -133,8 +133,71 @@ static void tick(uint64_t sender) {
     }
     dm_guest_worker_window(&s,frame,30,gpu);
 }
+static void check_producer(void) {
+    fast = 1;
+    gw_primary_set(81,7,100);
+    elapsed = gw_step_wall = UINT64_C(1000000000);
+    masks[0] = 0x3f;
+    cpu[0] = 100000;
+    gw_probing = gw_help_permit = 1;
+    pw_point p = {.wall=elapsed, .cpu=cpu[0]};
+    gw_watch_producer(p,0); // no recent signal
+    assert(!gw_pending);
+    gw_watch_producer(p,elapsed-1);
+    elapsed += 39000000; cpu[0] += 30000000;
+    dm_guest_producer_tick();
+    assert(!gw_active);
+    elapsed += 2000000; cpu[0] += 1500000;
+    dm_guest_producer_tick();
+    assert(gw_active==&gw_primary && masks[0]==0xff && gw_help_on);
+    elapsed += 25000000; cpu[0] += 21000000;
+    dm_guest_producer_tick();
+    assert(gw_active==&gw_primary);
+    elapsed += 25000000; // the main guest started waiting on another guest
+    dm_guest_producer_tick();
+    assert(!gw_active && masks[0]==0x3f && !gw_help_on);
+    assert(gw_finish_producer(p.wall,elapsed+1)==50000000);
+
+    for (unsigned i=0;i<6;++i) {
+        elapsed += UINT64_C(3000000000);
+        gw_step_wall = elapsed;
+        gw_help_permit = i!=1;
+        fast = i!=2;
+        p = (pw_point){.wall=elapsed, .cpu=cpu[0]};
+        gw_watch_producer(p,elapsed-1);
+        elapsed += 41000000;
+        cpu[0] += i==0 ? 1000000 : 32000000;
+        dm_guest_producer_tick();
+        if (i<3) { // idle relay, unsafe previous window, live switch off
+            assert(!gw_active && !gw_finish_producer(p.wall,elapsed));
+        } else {
+            assert(gw_active==&gw_primary);
+            if (i==3) {
+                elapsed += 10000000;
+                assert(gw_finish_producer(p.wall,elapsed)==10000000);
+                dm_guest_producer_tick();
+            } else if (i==4) {
+                elapsed += 440000000; cpu[0] += 390000000;
+                dm_guest_producer_tick();
+                assert(gw_finish_producer(p.wall,elapsed)==440000000);
+            } else dm_guest_workers_pause(1);
+            assert(!gw_active && masks[0]==0x3f && !gw_pending && !gw_help_on);
+        }
+    }
+    pw_producer w = {.wall=550663000,.cpu=438355000};
+    assert(!strcmp(pw_producer_kind(&w),"cpu"));
+    w.cpu=1642000; w.wait[2]=531744000;
+    assert(!strcmp(pw_producer_kind(&w),"wait"));
+    w.secondary_ns=529744000;
+    assert(!strcmp(pw_producer_kind(&w),"secondary"));
+    gw_primary_set(0,0,0);
+    dm_guest_workers_pause(0);
+    fast=0;
+    elapsed=cpu[0]=0;
+}
 int main(void) {
     gw_init(1);
+    check_producer();
     // Registration and unregistration do not use the guest ID as a tid.
     gw_register(91);
     assert(gw_list == &gw_self && gw_self.id == 91);

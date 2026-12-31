@@ -31,6 +31,32 @@ static uint64_t gw_step_frame, gw_step_wall;
 static gc_stats gw_base;
 static unsigned gw_trials, gw_reverts, gw_checks, gw_working;
 static _Atomic int gw_probing;
+// The main guest is not in gw_list. It sometimes produces the next
+// frame while the presenting guest sits in a single long address wait.
+// There are no worker windows until that frame arrives. Publish only
+// a timestamp and CPU clock sample, never another thread's TLS.
+static gw_slot gw_primary;
+static _Atomic uint64_t gw_pending, gw_pending_cpu, gw_help_tag, gw_help_at, gw_help_end;
+static _Atomic int gw_help_on;
+static int gw_help_permit;
+static uint64_t gw_probe_tag, gw_check_at, gw_check_cpu, gw_next_help;
+
+// Called under G. Only follow a presenter recently signalled by the main
+// guest. A timeout, cancellation or signal from any other source disarms it.
+static inline void gw_watch_producer(pw_point p, uint64_t last) {
+    if (!last || !p.cpu || p.wall <= last || p.wall-last > UINT64_C(2000000000) ||
+        !atomic_load_explicit(&gw_probing,memory_order_relaxed) || gw_pending) return;
+    gw_pending_cpu = p.cpu;
+    gw_pending = p.wall;
+}
+static inline uint64_t gw_finish_producer(uint64_t start, uint64_t at) {
+    if (!start || gw_pending != start) return 0;
+    gw_pending = 0;
+    if (gw_help_tag != start) return 0;
+    uint64_t begin = gw_help_at, end = gw_help_end;
+    if (end && end < at) at = end;
+    return at > begin ? at-begin : 0;
+}
 typedef struct {
     unsigned invalid, heat, gpu, quiet, cooling, off;
     unsigned late, cpu, coverage, overlap, stall, selected, regress, bursts;
@@ -125,8 +151,20 @@ static int gw_restore(void) {
         gw_refused = 1;
         return 0;
     }
+    if (gw_active == &gw_primary) {
+        gw_help_end = gc_time_ns(CLOCK_MONOTONIC);
+        gw_help_on = 0;
+    }
     gw_active = NULL;
     return 1;
+}
+static void gw_primary_set(uint64_t id, int32_t tid, clockid_t clk) {
+    pthread_mutex_lock(&gw_lock);
+    if (gw_active == &gw_primary) { gw_restore(); gw_active = NULL; }
+    gw_primary = (gw_slot){.id=id, .tid=tid, .clock=clk};
+    gw_pending = 0;
+    gw_help_on = gw_help_permit = 0;
+    pthread_mutex_unlock(&gw_lock);
 }
 static void gw_unregister(void) {
     if (!gw_self.id) return;
@@ -147,6 +185,8 @@ void dm_guest_workers_pause(int on) {
     gw_base = (gc_stats){0};
     gw_checks = gw_working = gw_trials = gw_reverts = 0;
     gw_reason = (gw_reasons){0};
+    gw_pending = 0;
+    gw_help_permit = 0;
     atomic_store_explicit(&gw_probing, 0, memory_order_relaxed);
     gw_choice = (gw_policy){0};
     gw_restore();
@@ -167,6 +207,48 @@ static void gw_apply(gw_slot *w) {
         gw_refused = 1;
         gw_restore();
     }
+}
+
+// Called by the existing Android foreground loop. Never wake a thread
+// for this test, and never take the scheduler lock or wait on gw_lock.
+// Reuse a recent cool, GPU-safe window and the single extra-core slot.
+void dm_guest_producer_tick(void) {
+    uint64_t tag = gw_pending;
+    int on = gw_help_on;
+    if (!tag && !on) return;
+    uint64_t now = gc_time_ns(CLOCK_MONOTONIC);
+    if (!on && (now <= tag || now-tag < 40000000 || now-tag > 100000000)) return;
+    if (pthread_mutex_trylock(&gw_lock)) return;
+    int safe = tag && tag == gw_pending && gw_primary.id && gw_help_permit &&
+        !gw_paused && !gw_refused && !gw_choice.cooldown && dm_worker_cores_on() &&
+        gw_step_wall && now >= gw_step_wall && now-gw_step_wall <= UINT64_C(2400000000);
+    if (gw_active == &gw_primary) {
+        // Stop helping when the producer starts waiting on a dependency.
+        if (!safe || tag != gw_help_tag || now-tag >= 480000000) gw_restore();
+        else if (now >= gw_check_at + 24000000) {
+            uint64_t cpu = gc_time_ns(gw_primary.clock);
+            if (cpu <= gw_check_cpu || cpu-gw_check_cpu < (now-gw_check_at)/2) gw_restore();
+            gw_check_at = now;
+            gw_check_cpu = cpu;
+        }
+    } else if (safe && !on && !gw_active && tag != gw_probe_tag && now >= gw_next_help) {
+        gw_probe_tag = tag;
+        uint64_t from = gw_pending_cpu, cpu = gc_time_ns(gw_primary.clock);
+        uint64_t span = now-tag;
+        if (cpu > from && cpu-from >= span*2/3 && cpu-from <= span+100000 && tag == gw_pending) {
+            gw_apply(&gw_primary);
+            if (gw_active == &gw_primary) {
+                gw_help_on = 1;
+                gw_next_help = now + UINT64_C(2000000000);
+                gw_check_at = gw_help_at = gc_time_ns(CLOCK_MONOTONIC);
+                gw_check_cpu = cpu;
+                gw_help_end = 0;
+                gw_help_tag = tag;
+                if (tag != gw_pending || gw_refused) gw_restore();
+            }
+        }
+    }
+    pthread_mutex_unlock(&gw_lock);
 }
 
 // The presenter grows a single sender table in insertion order for 150
@@ -327,6 +409,7 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
     if (!cooling && gw_choice.cooldown) ++gw_reason.regress;
     gw_choice.bridged = bridge && chosen;
     gw_apply(chosen ? selected : NULL);
+    gw_help_permit = permit && valid && s->n >= GW_STEP-1;
     atomic_store_explicit(&gw_probing, observe && !gw_refused && !gw_choice.cooldown, memory_order_relaxed);
     uint64_t active = gw_active ? gw_active->id : 0;
     if (previous && active != previous) ++gw_reverts;

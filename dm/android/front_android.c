@@ -2285,8 +2285,14 @@ static void driver_proven(void) {
     if (!t0) t0 = mono_ns();
     if (atomic_load(&g_frames) >= 120 || mono_ns() - t0 >= 30000000000ull) { done = 1; vk_driver_ok(); }
 }
+extern void dm_guest_workers_pause(int) __attribute__((weak));
+extern void dm_guest_producer_tick(void) __attribute__((weak));
 static void on_cmd(struct android_app *app, int32_t cmd) {
     int state = atomic_load(&g_state), game = state == ST_GAME;
+    // The looper can sleep indefinitely without a surface. Release any
+    // temporary affinity even when focus loss does not suspend the game.
+    if ((cmd == APP_CMD_TERM_WINDOW || cmd == APP_CMD_PAUSE) && dm_guest_workers_pause)
+        dm_guest_workers_pause(-1);
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
             status_next = 0;
@@ -2395,7 +2401,12 @@ void android_main(struct android_app *app) {
             if (app->destroyRequested) { dm_autotdp_end(); vk_window_down(); (*app->activity->vm)->DetachCurrentThread(app->activity->vm); _exit(0); }
             if (g_sc) break;
         }
+        int rendering = game && g_sc && !g_submit_broken;
+        if (rendering && !atomic_load(&g_bg) && dm_guest_producer_tick)
+            dm_guest_producer_tick();
         if (!g_submit_broken && !frame_draw()) status_draw();
+        if (rendering && (!g_sc || g_submit_broken) && dm_guest_workers_pause)
+            dm_guest_workers_pause(-1);
         driver_proven(); vk_start_tick();
     }
 }
