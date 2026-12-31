@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8.4 Texture staging verification
+
+- Enable progressive loading, restart the game and repeat the same route with the same resolution and driver. Pair `tex_mip_cache` hits with `mip_pool published` and restores. A staging hit alone does not prove that a preview appeared on screen.
+- Compare `tex_mip_pages` reads and `tex_burst` retries with frame times during scene changes. Queued registrations expire. Direct demand can still fall back to a synchronous decode.
+- Use `mip_level_gate` and `tex_single` to separate single-level images from chains and check how often early full-resolution decode is possible. Test both RAM profiles and keep the same shader cache when comparing startup time.
+- Run the texture async, segment, scene and mip stream tests before packaging. Device measurements are required for display quality, storage latency and frame pacing.
+
 ### 1.8.3 Streaming and pipeline verification
 
 - With progressive loading enabled, check `mip_pool_gate` for rejection reasons. An ID marked as filtered is only an access classification. `mip_stream previews` counts recorded tails. `mip_pool published` counts descriptor changes, and `mip_stream restored` includes forced restores. Multiple IDs may refer to one image.

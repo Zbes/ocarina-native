@@ -57,6 +57,34 @@ static inline int scene_source(int large, int linear, int virt, int image, int c
     return SCENE_ORDINARY;
 }
 
+// A one-level surface cannot be sampled from a smaller mip. Instead
+// prepare its actual tiled bytes on the file worker. The small class
+// uses the same low-priority probe interval as other unproven layouts.
+// This is only a scheduling hint. The decoder recomputes the exact
+// layout and replay still compares every byte of the source prefix.
+static inline unsigned scene_single_rank(size_t bytes, unsigned w, unsigned h,
+        unsigned depth, int bw, int bh, int bpb) {
+    if (bytes<(32u<<10) || bytes>(128u<<20) || !depth || depth>2048 ||
+        bytes%depth || !w || w>8192 || !h || h>8192) return 0;
+    int block=bw>=4 && bw<=12 && bh>=4 && bh<=12 && (bpb==8 || bpb==16);
+    int plain=bw==1 && bh==1 && (bpb==1 || bpb==2 || bpb==4 || bpb==8 || bpb==16);
+    if (!block && !plain) return 0;
+    size_t per=(size_t)((w+bw-1)/bw)*((h+bh-1)/bh)*bpb;
+    if (per>bytes/depth) return 0;
+    if (bytes>=(1536u<<10)) return 6;
+    // Tiny or highly padded data should stay in the page-only queue.
+    if (w<64 || h<64 || per*depth<(16u<<10)) return 0;
+    return bytes>=(512u<<10) ? 3 : bytes>=(256u<<10) ? 2 : 1;
+}
+// First-use arrays with just a few layers used to miss both the full
+// staging slots and the >=8 layer path. Try a single layer, subject to
+// the existing first-layer headroom, cooldown and source bounds.
+static inline size_t scene_single_prefix(size_t bytes, uint64_t layer, unsigned depth) {
+    if (depth<2 || depth>=8 || !layer || layer>(6u<<20) || bytes<=(8u<<20) ||
+        bytes>(128u<<20) || layer*depth!=bytes) return 0;
+    return (size_t)layer;
+}
+
 // A previously demanded array may stream complete layers into an existing
 // slot. The caller limits slot_bytes by the live backing extent as well.
 // The largest slot can grow on demand, but a single layer must always fit

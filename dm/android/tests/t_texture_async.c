@@ -1057,7 +1057,59 @@ static void check_fault_pages(int fd) {
     pthread_mutex_destroy(&a.mu);
     puts("PASS: observed fault pages, separate 64 KiB probes, mapping bounds and pressure");
 }
+static void check_progressive_pages(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    a.page_mips=1;
+    assert(set_headroom(&a,1,4096));
+    uint64_t lo=prefix, hi=lo+layout.size;
+    nvn_row_layout r;
+    assert(!nvn_prepare_rows(&desc,1,0,&r));
+    assert(!ua_offer_pages(&a,&desc,501,1,fd,lo,hi-1,lo,layout.size,1));
+    assert(ua_offer_pages(&a,&desc,501,1,fd,lo,hi,lo,layout.size,1));
+    assert(a.stats.page_mip_probes==1 && a.tiny[0].pos==lo+r.base);
+    assert(a.tiny[0].left==UA_READ_CHUNK/2 && a.reg_spent==UA_READ_CHUNK);
+    assert(a.tiny_spent==a.reg_spent);
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_pages(&a,1) && a.tiny[0].pos==lo);
+    assert(a.tiny[0].read==UA_READ_CHUNK/2 && !a.stats.tiny_done);
+    a.upload.live=1;
+    assert(!ua_read_pages(&a,1));
+    a.upload.live=0;
+    assert(ua_read_pages(&a,1) && !ua_read_pages(&a,1));
+    assert(a.stats.tiny_kib==64 && a.stats.tiny_done==1);
+    assert(ua_tiny_drop(&a,501,1,1) && a.stats.page_mip_matched==1);
+    pthread_mutex_unlock(&a.mu);
+
+    // Low-yield init-only chains back off, but registrations still promote
+    // an untouched ticket. A demand before the first read cancels both halves.
+    a.stats.page_backoff=1;
+    assert(up_async_tiny(&a,&desc,502,2,fd,lo,hi,lo,layout.size));
+    assert(!up_async_tiny(&a,&desc,503,2,fd,lo,hi,lo,layout.size));
+    assert(a.stats.page_trimmed==1);
+    uint64_t ticket=a.tiny[0].ticket;
+    assert(ua_offer_pages(&a,&desc,502,2,fd,lo,hi,lo,layout.size,1));
+    assert(a.tiny[0].ticket!=ticket && a.tiny[0].pos==lo+r.base);
+    pthread_mutex_lock(&a.mu);
+    assert(ua_tiny_drop(&a,502,2,1) && a.stats.page_mip_late==1 && !ua_read_pages(&a,1));
+    pthread_mutex_unlock(&a.mu);
+
+    // Known faults bypass backoff. Demand after the preview stops the
+    // head read, still counting the useful first part of the probe.
+    ua_fault_note(&a,&desc,layout.size);
+    assert(up_async_tiny(&a,&desc,504,3,fd,lo,hi,lo,layout.size));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_pages(&a,1) && ua_tiny_drop(&a,504,3,1));
+    assert(!ua_read_pages(&a,1) && a.stats.tiny_kib==96 && a.stats.page_mip_matched==2);
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: preview-first page reads, promotion, backoff and demand interruption");
+}
+
 static void check_registered_pages(int fd) {
+    check_progressive_pages(fd);
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
     a.stats.stream_on=1;
@@ -1415,6 +1467,136 @@ static void check_active_advice(void) {
     assert(!unsetenv("DM_VK_SCENE_PREP"));
     puts("PASS: active-array hints, exact bounds, replacement, pressure, cancellation and worker wakeup");
 }
+// First registration, no demand history. Check the complete surface for
+// both compressed blocks and plain pixels, including a tagged 2D layout.
+static void check_single_surface(int format, int tag) {
+    nvn_texdesc original=desc;
+    desc=(nvn_texdesc){.target=1,.format=format,.width=512,.height=512,.depth=1,
+                       .levels=1,.pkg_block_h=tag};
+    int fd=make_file(47,16384);
+    assert(layout.size>=32768 && layout.size<(1536u<<10) && ua_cold_rank(&desc,layout.size));
+    nvn_texdesc bad=desc;
+    bad.flags=0x20;
+    assert(!ua_single_rank(&bad,layout.size));
+    bad.flags=0; bad.pkg_block_h=23;
+    assert(!ua_shape(&bad,layout.size));
+    up_async a=UP_ASYNC_INIT;
+    assert(up_async_start(&a,NULL,0));
+    WAIT_FOR(up_async_read(&a).ready);
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(registered(&a,fd,701,90));
+    WAIT_FOR(up_async_read(&a).prepared>=1);
+    if (ua_single_rank(&desc,layout.size)==1) {
+        assert(a.next_probe==96);
+        assert(!registered(&a,fd,705,91));
+    }
+    WAIT_FOR(take(&a,&desc,701,91,total));
+    assert(!memcmp(buffer,reference,total+2*GUARD));
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(registered(&a,fd,702,130));
+    WAIT_FOR(up_async_read(&a).prepared>=2);
+    source[layout.size-1]^=1;
+    WAIT_FOR((assert(!take(&a,&desc,702,131,total)),up_async_read(&a).changed!=0));
+    untouched();
+    up_async_stop(&a);
+    release_file(fd);
+    desc=original;
+}
+static void check_single_array(void) {
+    nvn_texdesc d={.target=4,.format=6,.width=1024,.height=1536,.depth=4,
+                   .levels=1,.pkg_block_h=1};
+    up_async a=UP_ASYNC_INIT;
+    a.stats.stream_on=1;
+    assert(!ua_span(&a,&d,12u<<20,3u<<20));
+    assert(ua_file_span(&a,&d,12u<<20,3u<<20,1)==(3u<<20));
+    a.saver=1;
+    assert(!ua_file_span(&a,&d,12u<<20,3u<<20,1));
+    // A file piece that stops after the first layer is sufficient.
+    // The untouched suffix still belongs to ordinary replay.
+    up_async worker=UP_ASYNC_INIT;
+    nvn_texdesc original=desc;
+    desc=d;
+    int fd=make_file(49,16384);
+    size_t layer=layout.layer_size;
+    assert(layer==(3u<<20) && layout.size==4*layer);
+    assert(!setenv("DM_VK_SCENE_PREP","1",1) && up_async_start(&worker,NULL,0));
+    WAIT_FOR(up_async_read(&worker).stream_on);
+    WAIT_FOR(set_headroom(&worker,1,2047));
+    assert(!ua_offer_checked(&worker,&desc,layout.size,layer,703,1,fd,prefix,1,
+                             layer,NULL,1,layer));
+    WAIT_FOR(set_headroom(&worker,2,2400));
+    assert(!ua_offer_checked(&worker,&desc,layout.size,layer,703,2,fd,prefix,1,
+                             layer,NULL,1,layer-1));
+    WAIT_FOR(ua_offer_checked(&worker,&desc,layout.size,layer,703,2,fd,prefix,1,
+                              layer,NULL,1,layer));
+    WAIT_FOR(up_async_read(&worker).large_prepared==1);
+    assert(!ua_offer_checked(&worker,&desc,layout.size,layer,704,3,fd,prefix,1,
+                             layer,NULL,1,layer));
+    memset(buffer,FILL,total+2*GUARD);
+    WAIT_FOR(up_async_take_prefix(&worker,&desc,layout.size,703,3,source,buffer+GUARD,total,4)==1);
+    check_group(4,1);
+    up_async_stop(&worker);
+    assert(!unsetenv("DM_VK_SCENE_PREP"));
+    release_file(fd);
+    desc=original;
+    puts("PASS: single-level first-use BC, ASTC and plain pixels, byte validation and first-layer limits");
+}
+// Force an exhausted queue without relying on host timings. The pending
+// entries must contain file coordinates only. Decode them with the real
+// reader, then compare the upload with the scalar reference and guards.
+static void check_burst_refill(void) {
+    nvn_texdesc original=desc;
+    desc=(nvn_texdesc){.target=1,.format=6,.width=512,.height=512,.depth=1,
+                       .levels=1,.pkg_block_h=1};
+    int fd=make_file(971,4096);
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1; a.stats.stream_on=1;
+    up_async_window(&a,90,4096,1,1);
+    assert(a.stats.loading && layout.layer_size==layout.size && layout.size<=(1u<<20));
+    for (unsigned i=0;i<UA_N;i++) a.slots[i].state=UA_WORKING;
+    for (unsigned serial=1;serial<=5;++serial)
+        assert(!ua_offer_checked(&a,&desc,layout.size,layout.layer_size,serial,90,
+                                 fd,prefix,1,layout.size,NULL,1,layout.size));
+    assert(a.stats.refill_saved==5 && !a.spent);
+    memset(buffer,FILL,total+2*GUARD);
+    assert(!take(&a,&desc,5,90,total) && a.stats.refill_demand==1);
+    untouched();
+    assert(up_async_cancel(&a,4));
+    ua_burst_pump(&a,90);
+    assert(!a.offers);
+    for (unsigned i=0;i<UA_N;i++) a.slots[i].state=UA_FREE;
+    a.upload.live=1;
+    ua_burst_pump(&a,91);
+    assert(!a.offers);
+    a.upload.live=0;
+    ua_burst_pump(&a,91);
+    ua_burst_pump(&a,91);
+    assert(a.offers==2 && a.stats.refill_queued==2 && a.spent==2*layout.size);
+    assert(a.slots[UA_BASE-1].state==UA_FREE);
+    for (unsigned i=0;i<UA_N;i++) {
+        up_async_slot *s=&a.slots[i];
+        if (s->state!=UA_PENDING) continue;
+        assert(s->refill && (s->serial==1 || s->serial==2));
+        s->state=UA_WORKING;
+        assert(ua_prepare(&a,s,i)==1);
+        s->state=UA_DONE;
+    }
+    assert(take(&a,&desc,1,92,total) && !memcmp(reference,buffer,total+2*GUARD));
+    source[0]^=1;
+    memset(buffer,FILL,total+2*GUARD);
+    assert(!take(&a,&desc,2,92,total));
+    untouched();
+    assert(a.refill_hits==1 && a.changed==1);
+    ua_burst_pump(&a,97);
+    assert(a.stats.refill_expired==1 && !a.pending_mask);
+    ua_burst_save(&a,&desc,layout.size,11,98,fd,prefix,8);
+    up_async_pressure(&a,1);
+    assert(!a.pending_mask);
+    for (unsigned i=0;i<UA_N;i++) free(a.slots[i].data);
+    release_file(fd);
+    desc=original;
+    puts("PASS: paced registration refill, foreground priority, dirty fallback, expiry and pressure");
+}
 int main(void) {
     replay=pthread_self();
     assert(!unsetenv("DM_VK_SCENE_PREP"));
@@ -1423,6 +1605,11 @@ int main(void) {
     assert(snprintf(cache,sizeof cache,"%s/cache",dir)>0 && !mkdir(cache,0700));
     uint64_t id=up_history_id("synthetic","test");
     nvn_gob_switch2=1;
+    check_burst_refill();
+    check_single_surface(0x4b,2);
+    check_single_surface(0x7b,18);
+    check_single_surface(6,18);
+    check_single_array();
     int fd=make_file(9,16384);
     check_durable(dir,fd);
     check_priority();

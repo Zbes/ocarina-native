@@ -24,6 +24,7 @@ static int file_only;
 static up_async_slot *read_piece(int fd,unsigned count,unsigned mask) {
     up_async_slot *s=a.slots+index_large;
     assert(s->state==UA_FREE);
+    s->credit=s->mip_borrow=s->demanded=0;
     s->state=UA_WORKING;
     s->serial=77;
     s->frame=12;
@@ -64,6 +65,167 @@ static void take_piece(unsigned group,unsigned expected) {
     }
     assert(offset==packed);
     for (size_t i=packed*group;i<packed*(layers+1)+16;++i) assert(result[i]==0x99);
+}
+// Verify all bytes, including the holes left for the ordinary decoder.
+static void take_mips(unsigned first,unsigned count,int tail,unsigned expected) {
+    up_async_slot *s=a.slots+index_large;
+    size_t bytes=count*(tail ? packed-s->stride[0] : s->stride[0]);
+    memset(result,0x99,packed*(layers+1)+16);
+    unsigned got=up_async_take_mips(&a,&d,layout.size,77,13,source,result,bytes,
+                                      first,count,tail ? 1 : 0,tail ? d.levels : 1);
+    assert(got==expected);
+    size_t in=0,out=0;
+    for (unsigned l=0;l<d.levels;++l) {
+        size_t stride=s->stride[l];
+        if ((l!=0)==tail) {
+            assert(!memcmp(result+out,reference+in+first*stride,stride*got));
+            for (size_t i=stride*got;i<stride*count;++i) assert(result[out+i]==0x99);
+            out+=stride*count;
+        }
+        in+=stride*layers;
+    }
+    assert(out==bytes);
+    for (size_t i=bytes;i<packed*(layers+1)+16;++i) assert(result[i]==0x99);
+}
+static void progressive(int fd) {
+    up_async_slot *s=read_piece(fd,layers,7);
+    size_t top=s->stride[0];
+    uint64_t before=tdc.stats.segment_delivered_bytes;
+    unsigned reuse=a.stream_reused;
+    // Nothing may touch the staging region on invalid bounds, lock
+    // contention, different layout or a recycled/future identity.
+    memset(result,0x99,top);
+    nvn_texdesc other=d;
+    other.flags^=1;
+    assert(!up_async_take_mips(&a,&other,layout.size,77,13,source,result,top,0,1,0,1));
+    assert(!up_async_take_mips(&a,&d,layout.size,77,11,source,result,top,0,1,0,1));
+    assert(!up_async_take_mips(&a,&d,layout.size,78,13,source,result,top,0,1,0,1));
+    assert(!up_async_take_mips(&a,&d,layout.size,77,13,source,result,top-1,0,1,0,1));
+    assert(!up_async_take_mips(&a,&d,layout.size,77,13,source,result,top,1,~0u,0,1));
+    assert(!up_async_take_mips(&a,&d,layout.size,77,13,source,result,top,0,1,0,d.levels));
+    assert(!pthread_mutex_lock(&a.mu));
+    assert(!up_async_take_mips(&a,&d,layout.size,77,13,source,result,top,0,1,0,1));
+    assert(!pthread_mutex_unlock(&a.mu));
+    for (size_t i=0;i<top;++i) assert(result[i]==0x99);
+    // Top-level changes are irrelevant to preview. A later TOP request
+    // revalidates its own source. The second slice crosses a disk segment.
+    source[0]^=1;
+    take_mips(0,layers+1,1,layers);
+    assert(s->state==UA_DONE);
+    source[0]^=1;
+    take_mips(0,step-1,0,step-1);
+    assert(s->state==UA_DONE);
+    take_mips(step-1,layers-step+2,0,layers-step+1);
+    assert(s->state==UA_FREE && a.stream_reused==reuse+1);
+    assert(tdc.stats.segment_delivered_bytes==before+packed*layers);
+    up_async_stats st=up_async_read(&a);
+    assert(st.mip_tail_hits==1 && st.mip_top_hits==2 && st.mip_disk_kib==st.mip_kib && st.mip_kib);
+
+    // Dirty data in the last layer rejects even earlier layers before
+    // the first write. A successful preview cannot authorize a later TOP.
+    read_piece(fd,layers,7);
+    size_t last=(layers-1)*layout.layer_size;
+    source[last+layout.layer_size-1]^=1;
+    take_mips(step,layers-step,1,0);
+    source[last+layout.layer_size-1]^=1;
+    assert(s->state==UA_FREE);
+    read_piece(fd,layers,7);
+    take_mips(0,layers,1,layers);
+    source[last]^=1;
+    take_mips(step,layers-step,0,0);
+    source[last]^=1;
+    assert(s->state==UA_FREE && a.mip_changed==2);
+
+    // Replay sees only the published prefix. Simulate a worker still
+    // decoding when preview returns and its later publication under mu.
+    read_piece(fd,layers,7);
+    s->state=UA_WORKING;
+    s->ready_layers=0;
+    take_mips(0,layers,1,0);
+    assert(!s->cancelled && s->state==UA_WORKING && a.stats.mip_late==1);
+    s->ready_layers=step;
+    take_mips(0,layers,1,step);
+    assert(s->state==UA_WORKING && !s->cancelled);
+    s->ready_layers=layers;
+    s->state=UA_DONE;
+    take_mips(0,layers,0,layers);
+    assert(s->state==UA_FREE);
+
+    // Release and late demand are not evidence of an unused shape.
+    unsigned unused=a.stats.unused;
+    read_piece(fd,layers,7);
+    assert(up_async_cancel(&a,77) && s->state==UA_FREE && a.stats.stream_released==1);
+    s->state=UA_PENDING;
+    s->yield_key=ua_stream_key(&d,layout.size,layout.layer_size);
+    take_piece(layers,0);
+    assert(s->state==UA_FREE && a.stats.stream_late==2 && a.stats.unused==unused);
+    assert(!up_yield_score(&a.yield_table,s->yield_key));
+    s->state=UA_BORROWED;
+    s->mip_borrow=1;
+    assert(up_async_cancel(&a,77) && s->cancelled && s->state==UA_BORROWED);
+    ua_return_mips(&a,s,0,1);
+    assert(s->state==UA_FREE);
+    s->state=UA_BORROWED;
+    s->cancelled=0;
+    a.pressure=1;
+    ua_return_mips(&a,s,0,1);
+    assert(s->state==UA_FREE);
+    a.pressure=0;
+    // If the worker finishes during a borrow only a fully published
+    // prefix may be restored. A failed last segment is discarded.
+    for (unsigned complete=0;complete<=1;++complete) {
+        s->state=UA_BORROWED;
+        s->owners=2;
+        s->mip_borrow=1;
+        s->cancelled=0;
+        s->ready_layers=complete ? layers : step;
+        ua_release_owner(s);
+        ua_return_mips(&a,s,1,1);
+        assert(!s->owners && s->state==(complete ? UA_DONE : UA_FREE));
+        s->state=UA_FREE;
+    }
+}
+static void ordinary(int fd) {
+    nvn_texdesc one=d;
+    one.target=1;
+    one.depth=1;
+    nvn_texlayout lay;
+    nvn_tex_layout(&one,&lay);
+    assert(ua_shape(&one,lay.size) && lay.size<=layers*layout.layer_size);
+    size_t end=0,top=0;
+    for (unsigned l=0;l<one.levels;++l) {
+        nvn_row_layout row;
+        assert(!nvn_prepare_rows(&one,l,0,&row));
+        size_t size=(size_t)row.row_bytes*row.rows;
+        assert(end+size<=lay.size);
+        assert(!nvn_deswizzle(&one,l,0,source,reference+end,row.row_bytes));
+        end+=size;
+        if (!l) top=size;
+    }
+    assert(end>top && end<=packed*(layers+1));
+    up_async_slot *s=&a.slots[index_large];
+    for (unsigned hit=0;hit<2;++hit) {
+        assert(s->state==UA_FREE);
+        s->state=UA_WORKING;
+        s->d=one;
+        s->serial=91;
+        s->frame=30;
+        s->fd=fd;
+        s->bytes=s->span=lay.size;
+        s->layers=s->packaged=1;
+        s->streaming=s->file_segment=s->disk_hit=s->cancelled=0;
+        s->credit=s->mip_borrow=s->demanded=s->ready_layers=0;
+        assert(ua_prepare(&a,s,index_large)==1 && s->disk_hit==hit && !s->disk_step);
+        s->state=UA_DONE;
+        memset(result,0x99,end);
+        uint64_t before=tdc.stats.delivered_bytes;
+        assert(up_async_take_mips(&a,&one,lay.size,91,30,source,result+top,end-top,0,1,1,one.levels)==1);
+        assert(s->state==UA_DONE);
+        assert(up_async_take_mips(&a,&one,lay.size,91,31,source,result,top,0,1,0,1)==1);
+        assert(s->state==UA_FREE && !memcmp(result,reference,end));
+        assert(tdc.stats.delivered_bytes==before+hit*end);
+        if (!hit) { tdc_close(); tdc_open(dir); }
+    }
 }
 int main(void) {
     nvn_gob_switch2=1;
@@ -113,6 +275,7 @@ int main(void) {
     read_piece(fd,2*step,3);
     take_piece(step+1,step+1);
     assert(tdc.stats.segment_delivered_bytes==packed*(layers+step+1));
+    progressive(fd);
     // A changed live source must reject all layers before any write.
     read_piece(fd,layers,7);
     source[span-1]^=1;
@@ -155,7 +318,8 @@ int main(void) {
     assert(pwrite(fd,&changed,1,span-1)==1);
     read_piece(fd,layers,3);
     take_piece(layers,0);
-    assert(a.changed==3);
+    assert(a.changed==5);
+    ordinary(fd);
     tdc_close();
     assert(!close(fd));
     char path[128];
@@ -169,6 +333,6 @@ int main(void) {
     snprintf(path,sizeof path,"%s/cache",dir);
     assert(!rmdir(path) && !rmdir(dir));
     free(s->data); free(result); free(reference); free(source);
-    puts("PASS: segmented >8 MiB array restart, mip ordering, short groups, corrupt piece and live mismatch");
+    puts("PASS: segmented array restart, progressive slicing, late demand, dirty source and cancellation");
     return 0;
 }

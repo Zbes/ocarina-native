@@ -139,6 +139,8 @@ typedef struct {
     uint64_t pool_views, pool_published, pool_promoted, pool_storage, pool_array;
     uint64_t pool_target, pool_depth, pool_type, pool_base, pool_levels, pool_layer;
     uint64_t pool_format, pool_stencil, pool_reused, pool_deferred, pool_resident;
+    uint64_t pool_level_zero, pool_level_one, pool_view_one;
+    uint64_t pool_view_default, pool_view_explicit, pool_view_all;
     uint64_t layer_slices, layers_copied, slice_bytes;
     uint64_t ps, unsafe, mixed, slots, sampler, view, eligible;
     uint64_t cold, shape, pressure, size, untracked, unmapped, busy, failed;
@@ -181,6 +183,17 @@ enum mip_pool_gate {
 static inline unsigned mip_tail_count(unsigned levels, unsigned count) {
     if (!count || count > levels) count = levels;
     return count > 1 ? count - 1 : 0;
+}
+// Count only rejected pool reads. First identify the underlying image,
+// then the registration. An omitted range and an explicit one-level
+// view are different even if the source itself has only one level.
+static inline void mip_pool_single(mip_ledger *m, unsigned levels, int set, unsigned count) {
+    if (!levels) ++m->pool_level_zero;
+    else if (levels == 1) ++m->pool_level_one;
+    else ++m->pool_view_one;
+    if (!set) ++m->pool_view_default;
+    else if (count == 1) ++m->pool_view_explicit;
+    else ++m->pool_view_all;
 }
 static inline enum mip_pool_gate mip_pool_check(uint32_t marks, unsigned target,
         unsigned depth, unsigned levels, unsigned view_target, unsigned base,

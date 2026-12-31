@@ -4,6 +4,24 @@
 #include "../texture_scene.h"
 
 int main(void) {
+    // One actual mip, packed or ordinary colour. Never manufacture a
+    // smaller mip by reading beyond the padded layer or backing piece.
+    assert(scene_single_rank(32u<<10,256,256,1,4,4,8)==1);
+    assert(scene_single_rank(256u<<10,512,512,1,4,4,16)==2);
+    assert(scene_single_rank(512u<<10,512,512,1,1,1,2)==3);
+    assert(scene_single_rank(2u<<20,1024,512,1,1,1,4)==6);
+    assert(scene_single_rank(1u<<20,512,512,4,4,4,16)==3);
+    assert(!scene_single_rank(32u<<10,512,256,1,4,4,8));
+    assert(!scene_single_rank(32u<<10,32,32,1,1,1,2));
+    assert(!scene_single_rank(32u<<10,256,256,1,0,4,8));
+    assert(!scene_single_rank(32u<<10,256,256,0,4,4,8));
+    assert(scene_single_prefix(12u<<20,3u<<20,4)==(3u<<20));
+    assert(!scene_single_prefix(12u<<20,3u<<20,3));
+    assert(!scene_single_prefix(8u<<20,2u<<20,4));
+    assert(!scene_single_prefix(14u<<20,7u<<20,2));
+    assert(!scene_single_prefix(24u<<20,3u<<20,8));
+    assert(!scene_single_prefix(12u<<20,UINT64_MAX,4));
+    puts("PASS: single-level block and colour preparation, layer size and admission bounds");
     for (unsigned mask=0;mask<32;++mask) {
         int result=scene_source(mask&1,mask&2,mask&4,mask&8,mask&16);
         if (mask&2) assert(result==SCENE_SKIP);

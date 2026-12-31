@@ -2643,6 +2643,8 @@ static struct {
     _Atomic unsigned partial, snapshot, retried, accepted, demand, eligible;
     _Atomic unsigned image, virtual_pool, linear, file_only, file_queued, file_hits;
     _Atomic unsigned page_miss, page_queued, page_probe, page_ready, page_aged;
+    _Atomic unsigned flat_offers, flat_queued, flat_taken;
+    _Atomic uint64_t flat_bytes;
 } g_early;
 // join_ms (helper completion) and record_ms (copy and barrier API calls)
 // are included in copy_record_ms. Neither measures GPU execution time.
@@ -2833,6 +2835,10 @@ static void upload_stat(void) {
             (unsigned long long)g_mips.pool_format, (unsigned long long)g_mips.pool_stencil,
             (unsigned long long)g_mips.pool_reused, (unsigned long long)g_mips.pool_deferred,
             (unsigned long long)g_mips.pool_resident);
+        LOG("[perf] mip_level_gate raw_zero=%llu raw_one=%llu view_one=%llu implicit=%llu explicit_one=%llu all=%llu",
+            (unsigned long long)g_mips.pool_level_zero, (unsigned long long)g_mips.pool_level_one,
+            (unsigned long long)g_mips.pool_view_one, (unsigned long long)g_mips.pool_view_default,
+            (unsigned long long)g_mips.pool_view_explicit, (unsigned long long)g_mips.pool_view_all);
         LOG("[perf] mip_layers arrays=%llu slices=%llu copied=%llu kib=%llu",
             (unsigned long long)g_mips.pool_array, (unsigned long long)g_mips.layer_slices,
             (unsigned long long)g_mips.layers_copied, (unsigned long long)(g_mips.slice_bytes >> 10));
@@ -2967,6 +2973,18 @@ static void upload_stat(void) {
             ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred,
             ua.stream_headroom,ua.stream_budget,ua.stream_busy,ua.stream_backoff,ua.demand_lane,ua.wide_slot,
             ua.fault_queued,ua.fault_matched);
+    if (ua.ready) {
+        LOG("[perf] tex_mip_cache tail_hits=%u top_hits=%u kib=%u disk_kib=%u changed=%u late=%u",
+            ua.mip_tail_hits,ua.mip_top_hits,ua.mip_kib,ua.mip_disk_kib,ua.mip_changed,ua.mip_late);
+        LOG("[perf] tex_burst saved=%u queued=%u hits=%u expired=%u demand_first=%u cooldown=%u duplicate=%u late=%u released=%u",
+            ua.refill_saved,ua.refill_queued,ua.refill_hits,ua.refill_expired,ua.refill_demand,
+            ua.stream_cooldown,ua.stream_duplicate,ua.stream_late,ua.stream_released);
+        LOG("[perf] tex_single offers=%u queued=%u taken=%u kib=%llu",
+            atomic_load(&g_early.flat_offers),atomic_load(&g_early.flat_queued),
+            atomic_load(&g_early.flat_taken),(unsigned long long)(atomic_load(&g_early.flat_bytes)>>10));
+        LOG("[perf] tex_mip_pages probes=%u matched=%u late=%u trimmed=%u",
+            ua.page_mip_probes,ua.page_mip_matched,ua.page_mip_late,ua.page_trimmed);
+    }
     if (ua.stream_on)
         LOG("[perf] tex_source jobs=%u completed=%u cancelled=%u errors=%u read_kib=%u reserve_queued=%u matched=%u before_kib=%u",
             ua.read_jobs,ua.read_done,ua.read_cancel,ua.read_errors,ua.read_kib,ua.reserved_prefix,
@@ -3077,6 +3095,7 @@ static void up_async_boot(void) {
         if (v && !strcmp(v,"0")) return;
     }
     up_async_set_saver(&g_async,ram_level());
+    g_async.page_mips=mip_stream_enabled();
     if (!up_async_start(&g_async,dm_android_int_dir(),up_history_id("ocarina-native",dm_build_commit())))
         LOG("[vk] texture preparation unavailable, continuing with normal uploads");
 #endif
@@ -3566,19 +3585,21 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
     times->sampled = probe && !getrusage(RUSAGE_THREAD, &times->before_copy);
     if (!detail && times->sampled) g_watch_stats.probes++;
     times->copy_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    int candidate = mode == MIP_ALL && track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
+    int candidate = track && t->has_layout && !v->conv && !v->sparse && !is_linear(t) &&
         v->type == VK_IMAGE_TYPE_2D && v->layers == t->d.depth &&
         v->w == t->d.width && v->h == t->d.height && v->levels == t->d.levels;
     int file_only=0;
     if (t->d.target==1 && g_async.ready) up_retry_forget(t->serial);
-    if (track && t->d.target==4 && t->L.size>UA_MAX) {
+    if (mode != MIP_TOP && track && t->d.target==4 && t->L.size>UA_MAX) {
         file_only=(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) ||
                   (t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL));
         atomic_fetch_add(&g_early.demand,1);
         if (candidate) atomic_fetch_add(&g_early.eligible,1);
         up_retry_forget(t->serial);
     }
-    if (candidate && t->L.size>=32768)
+    // PREVIEW is first use too. Restoring TOP (possibly over several
+    // frames) must not teach a succession of synthetic self-transitions.
+    if (candidate && mode != MIP_TOP && t->L.size>=32768)
         up_async_demand(&g_async,&t->d,t->L.size,t->L.layer_size,atomic_load(&g_presents));
     // Separate live source validation and staging copy from deswizzle work.
     // Only the replay thread consumes a prepared result. No I/O here.
@@ -3590,6 +3611,10 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
             up_layer_group *first = &wide.group[0];
             wide.plan.prepared_layers = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
                 atomic_load(&g_presents),src,first->dst,first->bytes,first->count);
+            if (wide.plan.prepared_layers && v->levels==1) {
+                atomic_fetch_add(&g_early.flat_taken,1);
+                atomic_fetch_add(&g_early.flat_bytes,(total/v->layers)*wide.plan.prepared_layers);
+            }
             if (measure_cache) {
                 times->cache_check_ns=clock_gettime_nsec_np(CLOCK_MONOTONIC)-check_start;
                 times->cached_layers=wide.plan.prepared_layers;
@@ -3608,7 +3633,9 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
     // synchronization below are common to the fast and fallback paths.
     unsigned prepared = 0;
     if (candidate) {
-        if (v->layers > 1) prepared = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
+        if (mode != MIP_ALL) prepared = up_async_take_mips(&g_async, &t->d, t->L.size, t->serial,
+            atomic_load(&g_presents), src, s.p, total, first_layer, count, range.first, range.end);
+        else if (v->layers > 1) prepared = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
             atomic_load(&g_presents),src,s.p,total,v->layers);
         else prepared = up_async_take(&g_async,&t->d,t->L.size,t->serial,atomic_load(&g_presents),src,s.p,total);
         if (measure_cache) {
@@ -3618,7 +3645,11 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
         }
     }
     if (file_only && prepared) atomic_fetch_add(&g_early.file_hits,1);
-    int array_batch = prepared && prepared == v->layers;
+    if (prepared && v->levels==1) {
+        atomic_fetch_add(&g_early.flat_taken,1);
+        atomic_fetch_add(&g_early.flat_bytes,(total/count)*prepared);
+    }
+    int array_batch = prepared && prepared == count;
     if (mode == MIP_ALL && !array_batch && total>UP_CHAIN_MAX && v->layers<64 && !v->conv && !v->sparse &&
         !is_linear(t) && v->type==VK_IMAGE_TYPE_2D && v->w==t->d.width && v->h==t->d.height &&
         v->levels==t->d.levels && upload_parallel_on() && upload_array_on() && upload_chain_on() &&
@@ -3628,7 +3659,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
         if (grid) array_batch=up_dispatch_grid(&t->d,v->layers,t->L.size,src,s.p,total,prepared,&times->strips);
         if (array_batch<0) { free(sp); return 0; }
     }
-    if (prepared && !array_batch && upload_array_on() && upload_chain_on()) {
+    if (mode == MIP_ALL && prepared && !array_batch && upload_array_on() && upload_chain_on()) {
         up_array_plan plan;
         if (up_plan_array(&t->d,v->layers,t->L.size,total,1,1,&times->strips,&plan) ||
             up_plan_stream_suffix(&t->d,v->layers,t->L.size,total,prepared,
@@ -3695,7 +3726,7 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
                     for (size_t r = 0; r < rows; r++) { size_t at = r * srow, k = at < left ? (left - at < pitch ? left - at : pitch) : 0;
                         memcpy(s.p + off + r * pitch, src + at, k); memset(s.p + off + r * pitch + k, 0, pitch - k); }
                 } else up_copy_rows(s.p + off, src, rows, pitch, srow);
-            } else if (batch < 0 || (!batch && y >= prepared && (mip
+            } else if (batch < 0 || (!batch && y - first_layer >= prepared && (mip
                        ? nvn_deswizzle_rows(mip, src, s.p + off, pitch, 0, mip->rows)
                        : up_strip_decode(&t->d, l, y, src, s.p + off, pitch, out, upload_parallel_on(), &times->strips)))) {
                 RED_ONCE(21, "deswizzle failed format %#x target %d", t->d.format, t->d.target);
@@ -3973,7 +4004,8 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
         }
         pthread_mutex_unlock(&g_async.mu);
         if (ready) { g_mips.ready++; if (pool) ++g_mips.pool_ready; return 0; }
-        up_async_cancel(&g_async, t->serial);
+        // A prefix or in-flight job can supply this tail or a later
+        // base slice. Validate it under dirty tracking at consumption.
     }
     if (!file_backed) g_mips.tracked_only++;
     return (uint32_t)bytes;
@@ -4657,8 +4689,10 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     }
     // A late map can be a replacement. Page retries never populate a
     // decoded slot or look at any bytes of the texture's guest address.
+    if (!r->page_only && r->desc.levels==1) atomic_fetch_add(&g_early.flat_offers,1);
     int ok=!r->page_only && ua_offer_checked(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
                                fd,off,registered,span,NULL,!r->file_only,remaining);
+    if (ok && r->desc.levels==1) atomic_fetch_add(&g_early.flat_queued,1);
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
     if (large) ua_array_lead(&g_async,r->serial,frame,fd,off,r->bytes,remaining,
@@ -5712,6 +5746,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         draws0=g_draws; uploads0=uploads; bytes0=g_up_bytes;
         up_async_window(&g_async,frame,g_mp_avail,scene_high_end(ram_level(),ram_total_bytes()),loading);
         up_retry_tick(frame,g_mp_level!=0);
+        if (loading && !g_mp_level) ua_burst_pump(&g_async,frame);
     }
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     ia_tick(&g_image_ahead,atomic_load(&g_presents),g_mp_avail,g_mp_level!=0);

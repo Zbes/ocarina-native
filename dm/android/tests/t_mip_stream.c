@@ -187,6 +187,23 @@ static void test_pool(void) {
     assert(stats.pool_subset == 8 && stats.pool_target == 1 && stats.pool_depth == 1 &&
            stats.pool_type == 1 && stats.pool_base == 1 && stats.pool_levels == 1 &&
            stats.pool_layer == 1 && stats.pool_format == 1 && stats.pool_stencil == 1);
+    // A real one-level texture receives no invented tail. Restricting a
+    // larger image to level zero must not silently widen that view either.
+    mip_ledger single = {0};
+    static const unsigned cases[][3] = {
+        {0,0,0}, {1,0,0}, {1,1,0}, {1,1,1}, {1,1,UINT32_MAX}, {8,1,1}
+    };
+    for (size_t i=0; i<sizeof cases/sizeof cases[0]; ++i) {
+        const unsigned *c=cases[i];
+        enum mip_pool_gate gate=mip_pool_check(512,1,1,c[0],1,0,c[2],0,0,1,0);
+        assert(gate==MP_LEVELS && !mip_pool_count(&single,gate));
+        mip_pool_single(&single,c[0],c[1],c[2]);
+    }
+    assert(single.pool_levels==6 && single.pool_level_zero==1 &&
+           single.pool_level_one==4 && single.pool_view_one==1);
+    assert(single.pool_view_default==2 && single.pool_view_explicit==2 && single.pool_view_all==2);
+    assert(mip_pool_allowed(512,1,1,8,0,0,0,0));
+    assert(mip_pool_allowed(512,1,1,8,0,UINT32_MAX,0,0));
     assert(mip_slice_layers(0,4) == 0 && mip_slice_layers(262144,0) == 0);
     assert(mip_slice_layers(262144,90) == 8 && mip_slice_layers(262144,3) == 3);
     assert(mip_slice_layers(3u<<20,7) == 1);

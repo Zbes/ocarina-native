@@ -3,7 +3,7 @@
 // objects on that worker. A pool can be torn down while a read is in flight:
 // pread from the process-wide backing fd can yield stale bytes or holes.
 // Consequently serial/shape only locate a candidate. After dirty protection
-// all storage backing the prepared layers must match before any of their
+// all storage backing the requested levels must match before any of their
 // bytes reach staging. Remaining layers of a large array are decoded as usual.
 #pragma once
 #include <pthread.h>
@@ -28,7 +28,8 @@ typedef struct {
     uint64_t serial, frame, lo, hi, pos, ticket;
     size_t left, read;
     int fd;
-    unsigned mid, urgent, registered;
+    unsigned mid, urgent, registered, mip;
+    uint64_t head_pos; // second half of a split page probe, not a guest address
 } ua_small_job;
 typedef int (*ua_advise_fn)(int, uint64_t, size_t);
 typedef struct {
@@ -53,17 +54,18 @@ typedef struct {
     _Atomic unsigned ready_layers, owners;
     nvn_texdesc d;
     uint64_t serial, frame, offset, key, yield_key;
-    unsigned credit; // replay publishes only with BORROWED -> FREE
+    unsigned credit; // replay publishes on releasing its borrow
     size_t bytes, total, span, capacity;
     unsigned layers;
     size_t stride[16];
     int fd;
     _Atomic int cancelled;
     unsigned rank, boosted, streaming, packaged, disk_hit, compact;
-    unsigned disk_step, file_segment, skip_store;
+    unsigned disk_step, file_segment, skip_store, refill;
     unsigned wave; // 0 ordinary, 1 spare capacity reserved, 2 second group started
     _Atomic unsigned disk_mask;
     uint8_t *data;
+    unsigned mip_borrow, demanded; // protected by mu
 } up_async_slot;
 
 typedef struct {
@@ -80,6 +82,7 @@ typedef struct {
     unsigned stream_on, stream_demand, stream_queued, stream_reused;
     unsigned stream_kib, stream_fallback, stream_deferred;
     unsigned stream_headroom, stream_budget, stream_busy, stream_backoff;
+    unsigned refill_saved, refill_queued, refill_hits, refill_expired, refill_demand;
     unsigned first_layers, file_segments, read_only_offers;
     unsigned relocated_segments, low_room, layer_limit, small_arrays;
     unsigned demand_lane, wide_slot, extra_kib, fault_queued, fault_matched;
@@ -89,13 +92,27 @@ typedef struct {
     unsigned early_queued, early_kib, early_errors, prep_yields;
     unsigned wave_armed, wave_started, wave_done, wave_failed, wave_used, wave_kib;
     unsigned wave_cold, wave_short, wave_slot, wave_policy;
+    unsigned mip_tail_hits, mip_top_hits, mip_kib, mip_disk_kib, mip_changed, mip_late;
+    unsigned stream_cooldown, stream_duplicate, stream_late, stream_released;
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
     unsigned reg_pages, reg_promoted, reg_matched, reg_before_kib, reg_late;
     unsigned reg_heads, reg_joined, reg_deferred;
+    unsigned page_mip_probes, page_mip_matched, page_mip_late, page_trimmed;
     unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
     unsigned page_backoff, page_limited, large_first, large_extra_kib, low_value_disk;
 } up_async_stats;
+
+// Only immutable layout and checked file coordinates survive registration.
+// Never retain guest memory, an fd owned by the caller or a decoded buffer.
+enum { UA_REFILL_N=32, UA_REFILL_AGE=6, UA_REFILL_RETRY=2 };
+typedef struct {
+    nvn_texdesc d;
+    uint64_t serial, frame, offset;
+    size_t bytes;
+    int fd;
+    unsigned rank;
+} ua_refill_job;
 
 typedef struct {
     pthread_mutex_t mu;
@@ -106,7 +123,12 @@ typedef struct {
     _Atomic unsigned large_reused, prefix_kib, stale_hits, boost_hits;
     _Atomic unsigned compact_reused, disk_ready;
     _Atomic unsigned slice_hits;
+    _Atomic unsigned refill_hits;
+    ua_refill_job backlog[UA_REFILL_N];
+    uint64_t refill_tick;
+    uint32_t pending_mask;
     _Atomic unsigned wave_used, wave_kib;
+    _Atomic unsigned mip_tail_hits, mip_top_hits, mip_kib, mip_disk_kib, mip_changed;
     uint64_t wave_frame, wave_last, wave_window;
     size_t wave_spent; // extra raw bytes per 30 presents, including cancellation
     int started, stop, dirty, purge, trim;
@@ -130,6 +152,8 @@ typedef struct {
     unsigned reg_offers;
     size_t reg_spent;
     unsigned page_sample_done, page_sample_hits;
+    unsigned page_mips;
+    uint64_t next_page_trial;
     up_async_slot *preparing; // used only by the reader's thread-local disk callback
     uint64_t lead_frame;
     size_t lead_spent, early_extra;
@@ -150,6 +174,32 @@ typedef struct {
     up_async_slot slots[UA_N];
 } up_async;
 #define UP_ASYNC_INIT { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER }
+
+// All metadata accesses are under mu. Serial collisions may lose a hint,
+// never a transfer. Keep the demand and final-release paths constant time.
+static inline int ua_burst_forget(up_async *a, uint64_t serial) {
+    unsigned i=(unsigned)(serial % UA_REFILL_N);
+    uint32_t bit=UINT32_C(1)<<i;
+    if (!(a->pending_mask & bit) || a->backlog[i].serial!=serial) return 0;
+    a->pending_mask &= ~bit;
+    return 1;
+}
+static inline void ua_burst_save(up_async *a, const nvn_texdesc *d, size_t bytes,
+                                 uint64_t serial, uint64_t frame, int fd, uint64_t offset,
+                                 unsigned rank) {
+    unsigned i=(unsigned)(serial % UA_REFILL_N);
+    uint32_t bit=UINT32_C(1)<<i;
+    ua_refill_job *j=&a->backlog[i];
+    if (a->pending_mask & bit) {
+        if (j->serial==serial || (frame>=j->frame && frame-j->frame<=UA_REFILL_AGE &&
+                                  rank<=j->rank)) return;
+        ++a->stats.refill_expired;
+    }
+    *j=(ua_refill_job){.d=*d,.serial=serial,.frame=frame,.offset=offset,
+                       .bytes=bytes,.fd=fd,.rank=rank};
+    a->pending_mask|=bit;
+    ++a->stats.refill_saved;
+}
 
 static inline void up_async_set_saver(up_async *a, int saver) {
     if (!a->started) a->saver = saver==2 ? 2u : saver==1 ? 1u : 0u;
@@ -176,10 +226,19 @@ static inline int ua_shape(const nvn_texdesc *d, size_t bytes) {
         d->samples >= 0 && d->samples <= 1 && !(d->flags & 0x50) &&
         d->width && d->width <= 8192 && d->height && d->height <= 8192 &&
         d->levels && d->levels <= 16 && d->pkg_block_h >= 0 &&
-        // Only the low nibble selects tile height for a 2D array. Retain
+        // Only the low nibble selects tile height for 2D storage. Retain
         // the full original descriptor in comparisons and layout validation.
-        (d->pkg_block_h <= 6 || (d->target==4 && d->pkg_block_h<=256 &&
+        (d->pkg_block_h <= 6 || ((d->target==4 || d->levels==1) && d->pkg_block_h<=256 &&
                                  ((d->pkg_block_h-1)&15)<=5));
+}
+static inline unsigned ua_single_rank(const nvn_texdesc *d, size_t bytes) {
+    if (d->levels!=1 || !ua_shape(d,bytes) || (d->flags&0x20)) return 0;
+    int bw=0, bh=0, bpb=nvn_fmt_bpb(d->format,&bw,&bh);
+    return scene_single_rank(bytes,d->width,d->height,d->depth,bw,bh,bpb);
+}
+static inline size_t ua_single_prefix(const nvn_texdesc *d, size_t bytes, uint64_t layer) {
+    return d->target==4 && ua_single_rank(d,bytes) ?
+        scene_single_prefix(bytes,layer,d->depth) : 0;
 }
 static inline uint64_t ua_stream_key(const nvn_texdesc *d, size_t bytes, uint64_t layer) {
     uint64_t key=up_history_key(d->width,d->height,d->depth,d->format,d->target,d->levels,bytes,layer);
@@ -222,8 +281,12 @@ static inline size_t ua_file_span(const up_async *a, const nvn_texdesc *d, size_
         (packaged || ua_layout_matched(a,d,bytes,layer)))
         return scene_layer_fit(bytes,layer,d->depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT);
     size_t n=ua_span(a,d,bytes,layer);
-    if (!n && !a->saver && a->stats.stream_on && d->target==4)
-        return scene_first_layer(bytes,layer,d->depth);
+    if (!n && !a->saver && a->stats.stream_on && d->target==4) {
+        // Keep this file-only so ua_offer_checked still requires the
+        // first-layer RAM headroom and cooldown before reading anything.
+        size_t first=ua_single_prefix(d,bytes,layer);
+        return first ? first : scene_first_layer(bytes,layer,d->depth);
+    }
     return n;
 }
 static inline uint64_t ua_key(const nvn_texdesc *d, size_t bytes, uint64_t layer_size) {
@@ -365,6 +428,10 @@ static inline int ua_tiny_drop(up_async *a, uint64_t serial, uint64_t frame, int
     for (unsigned i=0;i<UA_SMALL_N;++i) {
         ua_small_job *p=&a->tiny[i];
         if (!p->serial || (serial && p->serial!=serial)) continue;
+        if (demand && p->mip && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
+            if (p->read) ++a->stats.page_mip_matched;
+            else ++a->stats.page_mip_late;
+        }
         if (demand && p->registered && frame>=p->frame && frame-p->frame<=SCENE_RECENT) {
             if (!p->read) ++a->stats.reg_late;
             else {
@@ -399,6 +466,25 @@ static inline void ua_page_feedback(up_async *a) {
     a->page_sample_done=a->stats.tiny_done;
     a->page_sample_hits=a->stats.tiny_matched;
 }
+// Mip 1 is the first range uploaded for a preview. For large registered
+// chains or known stalls, divide the existing head allowance between it
+// and mip 0. Use the actual tiled layout rather than an estimated fraction.
+// Trigger only before any bytes of this job have been consumed.
+static inline void ua_probe_mips(up_async *a, ua_small_job *p, const nvn_texdesc *d, size_t bytes) {
+    if (!a->page_mips || (!p->urgent && !p->registered) || p->read ||
+        p->left!=UA_READ_CHUNK || bytes<=(256u<<10) || bytes>(4u<<20) ||
+        d->target!=1 || d->depth!=1 || d->levels<4 || d->levels>12 ||
+        d->width<384 || d->height<384 || d->width>2048 || d->height>2048) return;
+    nvn_row_layout r;
+    const size_t part=UA_READ_CHUNK/2;
+    if (nvn_prepare_rows(d,1,0,&r) || r.slices!=1 || r.base<part || r.base>bytes-part ||
+        !r.row_bytes || !r.rows || r.rows>(bytes-r.base)/r.row_bytes) return;
+    p->head_pos=p->pos;
+    p->pos+=r.base;
+    p->left=part;
+    p->mip=1;
+    ++a->stats.page_mip_probes;
+}
 // Queue only a range wholly inside one live file piece. No replay I/O,
 // no guest pointer, and no consumption of the large decode-slot budget.
 static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t serial,
@@ -408,6 +494,27 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
         fd<0 || hi>INT64_MAX || offset<lo || offset>=hi || bytes>hi-offset ||
         !ua_page_candidate(a,d,bytes) || pthread_mutex_trylock(&a->mu)) return 0;
     unsigned urgent=ua_fault_seen(a,d,bytes);
+    if (a->stop || a->purge || a->pressure || frame<a->tiny_frame ||
+        (a->last_frame>frame && a->last_frame-frame>SCENE_RECENT)) goto skip;
+    // Reset before choosing the first registration of a new budget window.
+    if (frame-a->tiny_frame>=30) {
+        a->tiny_frame=frame;
+        a->mid_spent=a->tiny_spent=a->tiny_offers=0;
+        a->fault_offers=a->reg_offers=0;
+        a->reg_spent=0;
+    }
+    ua_page_feedback(a);
+    // During low reuse, allow an unproven init-only chain once per recent
+    // window. Preserve full reads for observed demand, predecessors and
+    // measured stalls. A subsequent registration can always request a head.
+    int trial=0;
+    if (a->stats.page_backoff && !registered && !urgent && d->target==1 &&
+        d->levels>=2 && bytes>UA_READ_CHUNK) {
+        uint64_t key=ua_key(d,bytes,bytes);
+        trial=!up_order_confident(&a->order,key,frame) &&
+              up_history_score(&a->history,key)<2 && up_yield_score(&a->yield_table,key)<=0;
+        if (trial && frame<a->next_page_trial) { ++a->stats.page_trimmed; goto skip; }
+    }
     // On a fresh registration, fault in just the leading 64 KiB of a
     // larger mip chain. A full medium read may be too large or gated at
     // 2 GiB headroom. This shares the small registration allowance.
@@ -418,16 +525,7 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
     unsigned mid=!urgent && !head && !ua_tiny_shape(d,bytes);
     size_t budget=mid ? ua_mid_limit(a) : ua_tiny_limit(a);
     size_t *spent=mid ? &a->mid_spent : &a->tiny_spent;
-    if (!budget || a->stop || a->purge || a->pressure || frame<a->tiny_frame ||
-        (a->last_frame>frame && a->last_frame-frame>SCENE_RECENT)) goto skip;
-    if (frame-a->tiny_frame>=30) {
-        a->tiny_frame=frame;
-        a->mid_spent=a->tiny_spent=a->tiny_offers=0;
-        a->fault_offers=0;
-        a->reg_offers=0;
-        a->reg_spent=0;
-    }
-    ua_page_feedback(a);
+    if (!budget) goto skip;
     // A fresh texture ID is closer to first use than an init-only offer.
     // Spend up to 512 KiB of the existing 30-present allowance on small,
     // registered 2D surfaces. During backoff the unused half can serve
@@ -447,6 +545,11 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
                 if (head) { p->left=bytes; ++a->stats.reg_heads; }
                 ++a->reg_offers;
                 a->reg_spent+=p->left;
+                if (head) {
+                    ua_probe_mips(a,p,d,original);
+                    // A pread issued at the old offset may still be in flight.
+                    if (p->mip) p->ticket=++a->tiny_counter;
+                }
                 ++a->stats.reg_promoted;
                 a->stats.reg_deferred+=!!a->upload.live;
                 pthread_cond_signal(&a->cv);
@@ -480,6 +583,8 @@ static inline int ua_offer_pages(up_async *a, const nvn_texdesc *d, uint64_t ser
     *pick=(ua_small_job){.serial=serial,.frame=frame,.lo=lo,.hi=hi,.pos=offset,
                          .ticket=++a->tiny_counter,.left=bytes,.fd=fd,.mid=mid,.urgent=urgent,
                          .registered=near};
+    ua_probe_mips(a,pick,d,original);
+    if (trial) a->next_page_trial=frame+SCENE_RECENT;
     if (near) {
         ++a->reg_offers;
         a->reg_spent+=bytes;
@@ -526,6 +631,9 @@ static inline int ua_read_pages(up_async *a, int priority_only) {
             if (!first) first=p;
             else if (p->urgent!=first->urgent) { if (p->urgent) first=p; }
             else if (p->registered!=first->registered) { if (p->registered) first=p; }
+            else if ((p->mip && !p->read)!=(first->mip && !first->read)) {
+                if (p->mip && !p->read) first=p;
+            }
             else if (p->mid!=first->mid) { if (!p->mid) first=p; }
             else if (p->frame<first->frame || (p->frame==first->frame && p->pos<first->pos)) first=p;
         }
@@ -553,11 +661,11 @@ static inline int ua_read_pages(up_async *a, int priority_only) {
         uint64_t limit=next->pos+next->left;
         size_t piece=first->registered ? UA_READ_CHUNK : UA_SMALL_READ;
         if (limit>end) end=limit-start>piece ? start+piece : limit;
-        if (count==8 || first->urgent || (first->registered && end-start==piece)) break;
+        if (count==8 || first->urgent || first->mip || (first->registered && end-start==piece)) break;
         next=NULL;
         for (unsigned i=0;i<UA_SMALL_N;++i) {
             ua_small_job *p=&a->tiny[i];
-            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->urgent || p->registered!=first->registered ||
+            if ((selected&(UINT32_C(1)<<i)) || !p->left || p->urgent || p->mip || p->registered!=first->registered ||
                 p->fd!=fd || p->mid!=first->mid || p->lo!=first->lo || p->hi!=first->hi ||
                 p->pos<start || p->pos-start>=piece) continue;
             // Only merge adjacent, complete registered surfaces. Preserve
@@ -592,6 +700,10 @@ static inline int ua_read_pages(up_async *a, int priority_only) {
         p->pos+=n;
         p->read+=n;
         p->left-=n;
+        if (!p->left && p->mip && p->read==UA_READ_CHUNK/2) {
+            p->pos=p->head_pos;
+            p->left=UA_READ_CHUNK/2;
+        }
         if (!p->left) {
             ++a->stats.tiny_done;
             a->stats.mid_done+=p->mid;
@@ -1068,7 +1180,10 @@ static void *ua_run(void *arg) {
             // trigger a full pass. Extra slots stay disabled until done.
             for (unsigned i=first; i<UA_N; ++i) {
                 up_async_slot *s = &a->slots[i];
-                if (s->state == UA_BORROWED) continue;
+                if (s->state == UA_BORROWED) {
+                    if (s->mip_borrow) s->cancelled=1;
+                    continue;
+                }
                 uint8_t *p = s->data;
                 s->data = NULL;
                 s->capacity = 0;
@@ -1132,6 +1247,9 @@ static void *ua_run(void *arg) {
             a->stats.allocated_kib=0;
             for (unsigned i=0;i<UA_N;++i) a->stats.allocated_kib+=(unsigned)(2*a->slots[i].capacity>>10);
             if (s->state==UA_BORROWED) {
+                // A preview may return this slot to the queue for TOP.
+                // Publish the last file-only group only after success.
+                if (s->mip_borrow && ok>0) atomic_store(&s->ready_layers,s->layers);
                 ua_release_owner(s);
                 continue;
             } else if (ok<0 || s->cancelled || a->pressure || a->purge) {
@@ -1210,6 +1328,7 @@ static inline void up_async_stop(up_async *a) {
 // Called under mu. A slot borrowed by replay is never freed until
 // replay publishes UA_FREE. Retry reclamation from the next present.
 static inline void ua_loading(up_async *a, unsigned enabled) {
+    if (!enabled) a->pending_mask=0;
     if (a->stats.loading!=enabled) {
         a->stats.loading=enabled;
         a->stats.limit_kib=0;
@@ -1320,7 +1439,7 @@ static inline void up_async_observe(up_async *a, const nvn_texdesc *d, size_t by
 // Seed the first run from the families that faulted on scene transitions.
 // No scene names, fixed file offsets or precomputed texture data.
 static inline unsigned ua_cold_rank(const nvn_texdesc *d, size_t bytes) {
-    if (d->levels==1 && bytes>=1536*1024) return 6;
+    if (d->levels==1) return ua_single_rank(d,bytes);
     if (d->levels<7) return 0;
     if (d->target==4 && bytes>=512*1024) return 5;
     if (d->format==0x7b && d->width>=768 && d->levels>=10) return 5;
@@ -1328,16 +1447,18 @@ static inline unsigned ua_cold_rank(const nvn_texdesc *d, size_t bytes) {
     if (bytes>=1024*1024) return 4;
     return bytes>=128*1024 ? 1 : 0;
 }
-// The consumer never reacquires mu to report a successful transfer.
+// The consumer need not reacquire mu to report a successful transfer.
 // A FREE slot cannot become BORROWED again while the producer holds mu.
 static inline void ua_credit(up_async *a, up_async_slot *s) {
     if (s->state==UA_FREE && s->credit) {
-        up_yield_record(&a->yield_table,s->yield_key,s->credit==1,a->last_frame);
+        up_yield_record(&a->yield_table,s->yield_key,1,a->last_frame);
         s->credit=0;
     }
 }
 static inline void ua_unused(up_async *a, up_async_slot *s) {
-    if (s->state==UA_DONE && !a->pressure && !a->purge) {
+    // A late preview can finish before eviction. It was demanded, even
+    // if replay never had a second opportunity to consume this prefix.
+    if (s->state==UA_DONE && !s->demanded && !s->credit && !a->pressure && !a->purge) {
         up_yield_record(&a->yield_table,s->yield_key,0,a->last_frame);
         ++a->stats.unused;
     }
@@ -1346,20 +1467,27 @@ static inline void ua_unused(up_async *a, up_async_slot *s) {
 // read and allocation. Borrowed staging data cannot be invalidated here.
 static inline int up_async_cancel(up_async *a, uint64_t serial) {
     if (!serial || !a->ready || pthread_mutex_trylock(&a->mu)) return 0;
+    int dropped=ua_burst_forget(a,serial);
     ua_drop_lead(a,serial);
-    int found=ua_tiny_drop(a,serial,0,0);
+    int found=dropped | ua_tiny_drop(a,serial,0,0);
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
-        if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
-        if (state==UA_WORKING) s->cancelled=1;
-        else { ua_unused(a,s); s->state=UA_FREE; a->stats.cancelled++; }
+        if (state==UA_FREE || (state==UA_BORROWED && !s->mip_borrow) || s->serial!=serial) continue;
+        if (s->streaming && !s->cancelled) ++a->stats.stream_released;
+        if (state==UA_WORKING || state==UA_BORROWED) s->cancelled=1;
+        else {
+            if (!s->streaming) ua_unused(a,s);
+            s->state=UA_FREE;
+            a->stats.cancelled++;
+        }
         found=1;
         break;
     }
     pthread_mutex_unlock(&a->mu);
     return found;
 }
+enum { UA_REFILL_OFFER=2 };
 static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t bytes,
                                     uint64_t layer_size, uint64_t serial, uint64_t frame,
                                     int fd, uint64_t offset, int registered, size_t span,
@@ -1376,6 +1504,16 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (!span || span>max || span%layer_size || pthread_mutex_trylock(&a->mu)) return 0;
     int ok=0;
     if (frame<a->base || a->purge || a->pressure) goto out;
+    int refill=registered==UA_REFILL_OFFER;
+    if (refill) {
+        // Recheck after dropping mu in the scheduler. A foreground
+        // upload, unregister or memory event may have won the race.
+        const ua_refill_job *hint=&a->backlog[serial % UA_REFILL_N];
+        if (!a->stats.loading || a->stop || a->trim || a->upload.live ||
+            hint->serial!=serial || hint->offset!=offset || hint->fd!=fd ||
+            hint->bytes!=bytes || frame<=hint->frame || frame-hint->frame>UA_REFILL_AGE ||
+            !ua_same(&hint->d,d) || !ua_burst_forget(a,serial)) goto out;
+    }
     if (a->last_frame<frame) a->last_frame=frame;
     for (unsigned i=0;i<UA_N;++i) ua_credit(a,&a->slots[i]);
     uint64_t key=ua_key(d,bytes,layer_size);
@@ -1412,7 +1550,9 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (stream) rank+=32;
     if (useful) rank+=40;
     if (boosted) rank+=12;
-    if (registered && rank) rank+=8;
+    // A registration burst of tiny, unproven single levels must not
+    // bypass the six-frame probe spacing. Real demand still promotes.
+    if (registered && rank && !(d->levels==1 && rank==1)) rank+=8;
     if (frame-a->base>=30) {
         a->base=frame;
         a->spent=0;
@@ -1475,7 +1615,7 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
         }
         if (state!=UA_FREE && state!=UA_BORROWED && s->key==key &&
             frame>=s->frame && frame-s->frame<16) ++recent;
-        if (state==UA_WORKING || state==UA_BORROWED) continue;
+        if (state==UA_WORKING || state==UA_BORROWED || (refill && state!=UA_FREE)) continue;
         size_t limit=ua_slot_limit(a,i);
         if (stream && packaged && span>UA_MAX && i==UA_BASE-1) limit=SCENE_WIDE_SLOT;
         // A first encounter normally needs a 4 MiB slot. When both are
@@ -1526,9 +1666,14 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     // prefixes have a separate high priority even on their first encounter.
     // Leave the foreground upload bandwidth for two presents. Existing
     // work can still be promoted, and demand-proven jobs remain eligible.
+    int cooldown=stream && up_yield_defer(&a->yield_table,yield_key,frame);
     if ((!wide && !useful && !boosted && frame<a->stream_quiet_until) ||
-        (stream && (up_yield_defer(&a->yield_table,yield_key,frame) || (!useful && recent>=2)))) {
-        if (stream) ++a->stats.stream_backoff;
+        cooldown || (stream && !useful && recent>=2)) {
+        if (stream) {
+            ++a->stats.stream_backoff;
+            if (cooldown) ++a->stats.stream_cooldown;
+            else ++a->stats.stream_duplicate;
+        }
         ++a->stats.stream_deferred;
         goto full;
     }
@@ -1573,6 +1718,13 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (best==UA_N) {
         if (reserved) ++a->stats.reserved;
         a->stats.slots_busy++;
+        // Decode a bounded set of registered textures as slots become
+        // available across presents. Share the original ticket/byte
+        // limits and keep the final large slot reserved for arrays.
+        if (!wide && registered==1 && packaged && fd>=0 && !owned_source &&
+            a->stats.loading && a->stats.stream_on && !a->saver && a->high_end &&
+            d->target==1 && bytes<=(2u<<20) && (useful || boosted || score>=2 || d->levels==1))
+            ua_burst_save(a,d,bytes,serial,frame,fd,offset,rank);
         goto full;
     }
     up_async_slot *s=&a->slots[best];
@@ -1594,6 +1746,15 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     // slot search. Drain this slot before overwriting its old shape key.
     ua_credit(a,s);
     ua_unused(a,s);
+    ua_burst_forget(a,serial);
+    s->refill=refill;
+    if (refill) ++a->stats.refill_queued;
+    if (s->credit) {
+        // A useful preview may still be resident when replaced.
+        up_yield_record(&a->yield_table,s->yield_key,1,a->last_frame);
+        s->credit=0;
+    }
+    s->demanded=s->mip_borrow=0;
     if (ua_page_candidate(a,d,bytes)) ua_tiny_drop(a,serial,0,0);
     if (!wide || stream || a->stats.stream_on) up_yield_probe(&a->yield_table,yield_key,frame);
     s->streaming=stream;
@@ -1671,6 +1832,61 @@ out:
     pthread_mutex_unlock(&a->mu);
     return ok;
 }
+// Poll once per present after active requests. No file I/O here. Select
+// jobs in rank order, fitting only existing free slots. Misses at demand
+// always fall through to the normal replay path.
+static inline void ua_burst_pump(up_async *a, uint64_t frame) {
+    if (!a->ready || a->pressure || pthread_mutex_trylock(&a->mu)) return;
+    if (!a->pending_mask || !a->stats.loading || a->refill_tick>=frame ||
+        a->upload.live || a->trim || a->purge || a->stop) {
+        pthread_mutex_unlock(&a->mu);
+        return;
+    }
+    a->refill_tick=frame;
+    ua_refill_job jobs[UA_REFILL_RETRY];
+    unsigned n=0;
+    uint32_t pending=a->pending_mask;
+    size_t room=2u<<20;
+    size_t free_bytes[UA_N]={0};
+    for (unsigned i=0; i<UA_N; ++i)
+        if (i!=UA_BASE-1 && a->slots[i].state==UA_FREE)
+            free_bytes[i]=ua_slot_limit(a,i);
+    while (pending && n<UA_REFILL_RETRY) {
+        size_t fit=0;
+        for (unsigned i=0; i<UA_N; ++i)
+            if (free_bytes[i]>fit) fit=free_bytes[i];
+        unsigned best=UA_REFILL_N;
+        for (unsigned i=0; i<UA_REFILL_N; ++i) {
+            uint32_t bit=UINT32_C(1)<<i;
+            if (!(pending & bit)) continue;
+            const ua_refill_job *j=&a->backlog[i];
+            if (frame<j->frame || frame-j->frame>UA_REFILL_AGE) {
+                ++a->stats.refill_expired;
+                a->pending_mask&=~bit;
+                pending&=~bit;
+                continue;
+            }
+            if (frame==j->frame || j->bytes>room || j->bytes>fit) continue;
+            if (best==UA_REFILL_N || j->rank>a->backlog[best].rank ||
+                (j->rank==a->backlog[best].rank && j->frame<a->backlog[best].frame)) best=i;
+        }
+        if (best==UA_REFILL_N) break;
+        // The decoder chooses the first free fit. Do not plan two
+        // requests for the same slot or discard the second hint.
+        for (unsigned i=0;i<UA_N;++i)
+            if (free_bytes[i]>=a->backlog[best].bytes) { free_bytes[i]=0; break; }
+        jobs[n++]=a->backlog[best];
+        room-=a->backlog[best].bytes;
+        pending&=~(UINT32_C(1)<<best);
+    }
+    pthread_mutex_unlock(&a->mu);
+    for (unsigned i=0;i<n;++i) {
+        const ua_refill_job *j=&jobs[i];
+        ua_offer_checked(a,&j->d,j->bytes,j->bytes,j->serial,frame,j->fd,j->offset,
+                         UA_REFILL_OFFER,j->bytes,NULL,1,j->bytes);
+    }
+}
+
 // A valid mapping can arrive while the only suitable slot is owned by
 // replay or the reader. Reuse the map retry ring for this short interval.
 // Never enqueue duplicate jobs or extend an unsuccessful yield trial.
@@ -1722,20 +1938,7 @@ static inline int up_async_offer(up_async *a, const nvn_texdesc *d, size_t bytes
     return up_async_offer_ex(a,d,bytes,layer_size,serial,frame,fd,offset,0);
 }
 
-// The first destination group is packed mip-major. For each mip the
-// remaining layers stay untouched for the ordinary replay stripe workers.
-// Verify *every* bound and source byte before the first destination write.
-static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
-                               uint64_t frame, const void *src, void *dst, size_t total,
-                               unsigned group_layers, int partial) {
-    if (!a->ready || a->pressure || !src || !dst || !serial ||
-        (!ua_shape(d,bytes) && !ua_page_candidate(a,d,bytes)) || !group_layers || group_layers>d->depth ||
-        pthread_mutex_trylock(&a->mu)) return 0;
-    if (ua_page_candidate(a,d,bytes)) ua_tiny_drop(a,serial,frame,1);
-    if (bytes<32768) {
-        pthread_mutex_unlock(&a->mu);
-        return 0;
-    }
+static inline void ua_take_lead(up_async *a, uint64_t serial, uint64_t frame, size_t bytes) {
     if (bytes>UA_MAX) {
         // Count only bytes already read when replay asks for that serial.
         // This measures a head start, not cache residency or time saved.
@@ -1748,6 +1951,44 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
         }
         ua_drop_lead(a,serial);
     }
+}
+
+// Count one successful preparation per ticket, including a preview
+// followed by multiple TOP slices or a full upload after invalidation.
+// Byte counters reflect only the data actually delivered at each take.
+static inline void ua_transfer(up_async *a, up_async_slot *s, uint64_t frame, size_t copied) {
+    if (!s->credit) {
+        if (s->refill) atomic_fetch_add(&a->refill_hits,1);
+        if (s->compact) atomic_fetch_add(&a->compact_reused,1);
+        if (s->boosted) atomic_fetch_add(&a->boost_hits,1);
+        if (s->streaming) atomic_fetch_add(&a->stream_reused,1);
+        if (s->span<s->bytes) atomic_fetch_add(&a->large_reused,1);
+        if (ua_expired(s,frame)) atomic_fetch_add(&a->stale_hits,1);
+        atomic_fetch_add(&a->reused,1);
+        s->credit=1;
+    }
+    unsigned kib=(unsigned)(copied>>10);
+    atomic_fetch_add(&a->reused_kib,kib);
+    if (s->streaming) atomic_fetch_add(&a->stream_kib,kib);
+    if (s->span<s->bytes) atomic_fetch_add(&a->prefix_kib,kib);
+}
+
+// The first destination group is packed mip-major. For each mip the
+// remaining layers stay untouched for the ordinary replay stripe workers.
+// Verify *every* bound and source byte before the first destination write.
+static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
+                               uint64_t frame, const void *src, void *dst, size_t total,
+                               unsigned group_layers, int partial) {
+    if (!a->ready || a->pressure || !src || !dst || !serial ||
+        (!ua_shape(d,bytes) && !ua_page_candidate(a,d,bytes)) || !group_layers || group_layers>d->depth ||
+        pthread_mutex_trylock(&a->mu)) return 0;
+    if (ua_burst_forget(a,serial)) ++a->stats.refill_demand;
+    if (ua_page_candidate(a,d,bytes)) ua_tiny_drop(a,serial,frame,1);
+    if (bytes<32768) {
+        pthread_mutex_unlock(&a->mu);
+        return 0;
+    }
+    ua_take_lead(a,serial,frame,bytes);
     for (unsigned i=0; i<UA_N; ++i) {
         up_async_slot *s=&a->slots[i];
         int state=s->state;
@@ -1758,8 +1999,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             atomic_load(&s->ready_layers) : 0;
         if (!partial && ready!=s->layers) ready=0;
         if (state==UA_PENDING || (state==UA_WORKING && !ready)) {
-            if (s->streaming && !s->cancelled)
-                up_yield_record(&a->yield_table,s->yield_key,0,frame);
+            if (s->streaming && !s->cancelled && !s->demanded) ++a->stats.stream_late;
             if (state==UA_PENDING) { s->state=UA_FREE; a->stats.cancelled++; }
             else s->cancelled=1;
             a->stats.late++;
@@ -1781,6 +2021,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             // A complete disk result has no more decoding to cancel.
             if (ready<s->layers) s->cancelled=1;
         }
+        s->mip_borrow=0;
         s->state=UA_BORROWED;
         pthread_mutex_unlock(&a->mu);
         unsigned taken=0;
@@ -1822,31 +2063,152 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                 tdc_segments_reused(atomic_load(&s->disk_mask),s->disk_step,
                                     layers,s->total/s->layers);
             if (ready==s->layers) atomic_fetch_add(&a->disk_ready,1);
-            if (s->compact) atomic_fetch_add(&a->compact_reused,1);
             if (ready) atomic_fetch_add(&a->slice_hits,1);
-            s->credit=1;
-            if (s->streaming) {
-                atomic_fetch_add(&a->stream_reused,1);
-                atomic_fetch_add(&a->stream_kib,(unsigned)(copied>>10));
-            }
-            if (s->boosted) atomic_fetch_add(&a->boost_hits,1);
-            atomic_fetch_add(&a->reused,1);
-            atomic_fetch_add(&a->reused_kib,(unsigned)(copied>>10));
-            if (s->span<bytes) {
-                atomic_fetch_add(&a->large_reused,1);
-                atomic_fetch_add(&a->prefix_kib,(unsigned)(copied>>10));
-            }
-            // TTL chooses replacement victims, never overrides a successful
-            // serial + geometry + current byte-for-byte validation.
-            if (ua_expired(s,frame)) atomic_fetch_add(&a->stale_hits,1);
+            ua_transfer(a,s,frame,copied);
         } else {
             ua_file_feedback(a,s,0);
-            if (s->streaming) s->credit=2; // producer debits a dirty miss after release
             atomic_fetch_add(&a->changed,1);
         }
         if (ready) ua_release_owner(s);
         else atomic_store(&s->state,UA_FREE);
         return taken;
+    }
+    pthread_mutex_unlock(&a->mu);
+    return 0;
+}
+// A preview, or one TOP slice, can leave additional prepared pixels useful
+// for subsequent presents. Restore the existing slot only under mu. If the
+// decoder is still running it resumes sole ownership. If it exited while
+// borrowed, only a complete publication can become DONE. On contention,
+// release, pressure or trim use the ordinary last-owner discard instead.
+static inline void ua_return_mips(up_async *a, up_async_slot *s, int working, int keep) {
+    if (keep && !pthread_mutex_trylock(&a->mu)) {
+        int running=working && atomic_load(&s->owners)==2;
+        if (!a->stop && !a->purge && !a->pressure && !s->cancelled &&
+            (s<a->slots+UA_BASE || a->stats.loading) &&
+            (!working || running || atomic_load(&s->ready_layers)==s->layers)) {
+            if (working) atomic_store(&s->owners,0);
+            s->mip_borrow=0;
+            s->state=running ? UA_WORKING : UA_DONE;
+            pthread_mutex_unlock(&a->mu);
+            return;
+        }
+        pthread_mutex_unlock(&a->mu);
+    }
+    if (working) {
+        s->cancelled=1;
+        ua_release_owner(s);
+    } else atomic_store(&s->state,UA_FREE);
+}
+
+// The packed slot contains independent mip-major segments. The staging
+// image is mip-major across the requested layer interval, even when only
+// a prefix of that interval was prepared. Leave all missing layers alone.
+static inline size_t ua_copy_mips(const up_async_slot *s, uint8_t *dst, unsigned first,
+                                  unsigned used, unsigned count, unsigned lo, unsigned hi,
+                                  size_t stride) {
+    const unsigned step=s->disk_step ? s->disk_step : s->layers;
+    unsigned mask=atomic_load(&s->disk_mask);
+    size_t disk=0;
+    for (unsigned y=first;y<first+used;) {
+        unsigned piece=y/step, base=piece*step;
+        unsigned length=s->layers-base<step ? s->layers-base : step;
+        unsigned n=base+length-y;
+        if (n>first+used-y) n=first+used-y;
+        const uint8_t *from=s->data+s->capacity+base*(s->total/s->layers);
+        size_t off=0;
+        for (unsigned l=0;l<hi;++l) {
+            if (l>=lo) {
+                memcpy(dst+off+(y-first)*s->stride[l],from+(y-base)*s->stride[l],n*s->stride[l]);
+                off+=count*s->stride[l];
+            }
+            from+=length*s->stride[l];
+        }
+        // Count only bytes actually delivered by this transfer.
+        if (s->disk_step && (mask&(1u<<piece))) {
+            tdc_segments_reused(1u,n,n,stride);
+            disk+=n*stride;
+        }
+        y+=n;
+    }
+    if (s->disk_hit) {
+        disk=used*stride;
+        tdc_reused(disk);
+    }
+    return disk;
+}
+
+// src starts at guest layer zero. Return a count relative to first_layer.
+// Never wait for a file read, or touch level zero just to validate a tail.
+static inline unsigned up_async_take_mips(up_async *a, const nvn_texdesc *d, size_t bytes,
+        uint64_t serial, uint64_t frame, const void *src, void *dst, size_t total,
+        unsigned first_layer, unsigned count, unsigned first_level, unsigned end_level) {
+    if (!a->ready || a->pressure || !src || !dst || !serial || !d || !ua_shape(d,bytes) ||
+        d->levels<2 || !count || first_layer>=d->depth || count>d->depth-first_layer ||
+        !((first_level==1 && end_level==d->levels) || (!first_level && end_level==1)) ||
+        pthread_mutex_trylock(&a->mu)) return 0;
+    if (ua_burst_forget(a,serial)) ++a->stats.refill_demand;
+    if (ua_page_candidate(a,d,bytes)) ua_tiny_drop(a,serial,frame,1);
+    ua_take_lead(a,serial,frame,bytes);
+    for (unsigned i=0;i<UA_N;++i) {
+        up_async_slot *s=&a->slots[i];
+        int state=s->state, working=state==UA_WORKING;
+        if (state==UA_FREE || state==UA_BORROWED || s->serial!=serial) continue;
+        if (s->cancelled || frame<s->frame || s->bytes!=bytes || !ua_same(d,&s->d) ||
+            a->pressure || a->purge || !s->layers || s->layers>d->depth) break;
+        unsigned ready=working ? atomic_load(&s->ready_layers) : state==UA_DONE ? s->layers : 0;
+        if (first_layer>=ready) {
+            // Missing this deadline need not cost a future TOP slice.
+            if (state!=UA_DONE && first_layer<s->layers) {
+                if (s->streaming && !s->demanded) ++a->stats.stream_late;
+                ++a->stats.mip_late;
+                s->demanded=1;
+            }
+            break;
+        }
+        size_t layer=bytes/d->depth;
+        if (ready>s->layers || layer*d->depth!=bytes || s->span!=s->layers*layer ||
+            !s->data || s->capacity<s->span || s->total>s->span ||
+            (s->disk_step && (s->layers-1u)/s->disk_step>=32)) break;
+        unsigned used=ready-first_layer<count ? ready-first_layer : count;
+        size_t all=0, stride=0;
+        for (unsigned l=0;l<d->levels;++l) {
+            if (!s->stride[l] || s->stride[l]>layer-all) { all=0; break; }
+            all+=s->stride[l];
+            if (l>=first_level && l<end_level) stride+=s->stride[l];
+        }
+        if (!all || all*s->layers!=s->total || !stride || stride*count!=total) break;
+        // The decoder uses the same NVN layout. A 2D layer stores level
+        // zero followed by its tail, including alignment and tile padding.
+        nvn_row_layout tail;
+        if (nvn_prepare_rows(d,1,0,&tail) || tail.base<s->stride[0] ||
+            tail.base>=layer || all-s->stride[0]>layer-tail.base) break;
+        size_t start=first_level ? (size_t)tail.base : 0;
+        size_t length=first_level ? layer-start : (size_t)tail.base;
+        s->mip_borrow=s->demanded=1;
+        if (working) atomic_store(&s->owners,2);
+        s->state=UA_BORROWED;
+        pthread_mutex_unlock(&a->mu);
+        // Validate the entire claimed interval before any staging write.
+        for (unsigned y=first_layer;y<first_layer+used;++y) {
+            size_t off=layer*y+start;
+            if (memcmp((const uint8_t *)src+off,s->data+off,length)) {
+                ua_file_feedback(a,s,0);
+                atomic_fetch_add(&a->mip_changed,1);
+                atomic_fetch_add(&a->changed,1);
+                ua_return_mips(a,s,working,0);
+                return 0;
+            }
+        }
+        size_t copy=stride*used;
+        size_t disk=ua_copy_mips(s,dst,first_layer,used,count,first_level,end_level,stride);
+        if (first_level) atomic_fetch_add(&a->mip_tail_hits,1);
+        else atomic_fetch_add(&a->mip_top_hits,1);
+        atomic_fetch_add(&a->mip_kib,(unsigned)(copy>>10));
+        atomic_fetch_add(&a->mip_disk_kib,(unsigned)(disk>>10));
+        ua_transfer(a,s,frame,copy);
+        ua_return_mips(a,s,working,first_level || first_layer+used<s->layers);
+        return used;
     }
     pthread_mutex_unlock(&a->mu);
     return 0;
@@ -1866,6 +2228,7 @@ static inline up_async_stats up_async_read(up_async *a) {
         r=a->stats;
         r.limit_kib+=r.extra_kib;
         r.reused=a->reused;
+        r.refill_hits=a->refill_hits;
         r.reused_kib=a->reused_kib;
         r.changed=a->changed;
         r.large_reused=a->large_reused;
@@ -1880,6 +2243,11 @@ static inline up_async_stats up_async_read(up_async *a) {
         r.slice_hits=a->slice_hits;
         r.wave_used=a->wave_used;
         r.wave_kib=a->wave_kib;
+        r.mip_tail_hits=a->mip_tail_hits;
+        r.mip_top_hits=a->mip_top_hits;
+        r.mip_kib=a->mip_kib;
+        r.mip_disk_kib=a->mip_disk_kib;
+        r.mip_changed=a->mip_changed;
         pthread_mutex_unlock(&a->mu);
     }
     return r;

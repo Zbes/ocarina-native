@@ -22,6 +22,11 @@ public final class RunLogTest {
         String prefix = "[  34.567] [dm] ";
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
+                "[perf] tex_mip_cache tail_hits=31 top_hits=41 kib=7128 disk_kib=384 changed=2 late=7",
+                "[perf] tex_burst saved=64 queued=10 hits=8 expired=26 demand_first=18 cooldown=3 duplicate=0 late=1 released=8",
+                "[perf] tex_single offers=44 queued=12 taken=10 kib=2560",
+                "[perf] tex_mip_pages probes=52 matched=36 late=6 trimmed=212",
+                "[perf] mip_level_gate raw_zero=0 raw_one=311 view_one=17 implicit=100 explicit_one=200 all=28",
                 "[perf] caller_window frame=300 samples=299 missed=1 calls=1794 wall_ms=33.302 thread_cpu_ms=19.3 api_wall_ms=6.1 api_cpu_ms=2.1 outside_wall_ms=27.202 outside_cpu_ms=17.2 submit_ms=4.1 acquire_ms=1.2 sync_finish_ms=0.8 lock_ms=0.4 copy_ms=0.9 copy_cpu_ms=0.8 outside_offcpu_ms=10.002 api_offcpu_ms=4.0",
                 "[perf] replay_window frame=300 samples=299 missed=1 interval_ms=33.330 cmd_cpu_ms=21.800 cmd_offcpu_ms=0.800 present_cpu_ms=0.350 present_offcpu_ms=0.310 pace_ms=6.000 pace_cpu_ms=0.020 empty_ms=3.210 blocked_ms=0.010 queue_age_ms=17.000 queue_peak_ms=23.010 mapped_ms=0.003 gpu_event_ms=0.002 receipt_ms=0.004 mixed_ms=0.001 poll_timeouts=1",
                 "[perf] event_handoff frame=300 signal_turns_saved=1800 api_park_ms=2.010 gpu_park_ms=0.020 ordered_park_ms=3.310 scan_park_ms=0.001 wake_count=175 wake_us=37.4",

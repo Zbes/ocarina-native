@@ -201,7 +201,13 @@ static VkImageView pool_view(const treg_t *rg, uint32_t marks, int ahead, int re
     if ((bits & (bits - 1)) && !(bits >> nat & 1)) RED_ONCE(152, "a texture pool ID read as view types %#x, none its own (%u): the first is made", bits, nat);
     g_ptr_how = v ? 2 : ahead ? 1 : 3;
     int preview = 0;
-    if (!ahead && !registration && g_pmip && mip_pool_count(&g_mips, pool_gate(rg, marks))) preview = 2;
+    if (!ahead && !registration && g_pmip) {
+        enum mip_pool_gate gate = pool_gate(rg, marks);
+        if (gate == MP_LEVELS)
+            mip_pool_single(&g_mips, rg->t.d.levels, vv && vv->set_levels,
+                            vv && vv->set_levels ? vv->nlevels : 0);
+        if (mip_pool_count(&g_mips, gate)) preview = 2;
+    }
     uint64_t cold = g_mips.pool_cold;
     if (!v && !(v = vt_get_sample(&rg->t, 0, preview))) return VK_NULL_HANDLE;
     if (preview && g_mips.pool_cold == cold && !v->mip_born) ++g_mips.pool_resident;
