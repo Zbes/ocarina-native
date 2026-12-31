@@ -2790,11 +2790,21 @@ static int64_t up_cpu_us(const struct rusage *r) {
 static struct { uint64_t count, view, setup, copy, record, peak, regions, calls, small_chains; up_strip_stats strips; } g_up_window;
 static void upload_stat(void) {
     if (!g_up_window.count) return;
-    if (mip_stream_enabled())
-        LOG("[perf] mip_stream previews=%llu deferred_kib=%llu restored=%llu forced=%llu delays=%llu ready=%llu",
+    if (mip_stream_enabled()) {
+        LOG("[perf] mip_stream previews=%llu deferred_kib=%llu restored=%llu forced=%llu delays=%llu ready=%llu preview_views=%llu tracked_only=%llu",
             (unsigned long long)g_mips.previews, (unsigned long long)(g_mips.deferred >> 10),
             (unsigned long long)g_mips.restored, (unsigned long long)g_mips.forced,
-            (unsigned long long)g_mips.delays, (unsigned long long)g_mips.ready);
+            (unsigned long long)g_mips.delays, (unsigned long long)g_mips.ready,
+            (unsigned long long)g_mips.preview_views, (unsigned long long)g_mips.tracked_only);
+        LOG("[perf] mip_bind ps=%llu unsafe=%llu mixed=%llu slots=%llu sampler=%llu view=%llu eligible=%llu",
+            (unsigned long long)g_mips.ps, (unsigned long long)g_mips.unsafe, (unsigned long long)g_mips.mixed,
+            (unsigned long long)g_mips.slots, (unsigned long long)g_mips.sampler,
+            (unsigned long long)g_mips.view, (unsigned long long)g_mips.eligible);
+        LOG("[perf] mip_gate cold=%llu shape=%llu pressure=%llu size=%llu untracked=%llu unmapped=%llu busy=%llu failed=%llu",
+            (unsigned long long)g_mips.cold, (unsigned long long)g_mips.shape, (unsigned long long)g_mips.pressure,
+            (unsigned long long)g_mips.size, (unsigned long long)g_mips.untracked, (unsigned long long)g_mips.unmapped,
+            (unsigned long long)g_mips.busy, (unsigned long long)g_mips.failed);
+    }
     LOG("[perf] tex_stage reuse=%d current=%llu tail=%llu free=%llu new=%llu private=%llu chunk_ms=%.2f pool_ms=%.2f alloc_ms=%.2f",
         g_sp_reuse, (unsigned long long)g_sp_uploads.count[SP_CURRENT], (unsigned long long)g_sp_uploads.count[SP_TAIL],
         (unsigned long long)g_sp_uploads.count[SP_FREE], (unsigned long long)g_sp_uploads.count[SP_NEW],
@@ -2900,9 +2910,11 @@ static void upload_stat(void) {
                 samples,DISK_STAT(sim4)*100.0/samples,DISK_STAT(sim8)*100.0/samples,
                 DISK_STAT(sim16)*100.0/samples);
         LOG("[perf] tex_priority interrupted=%llu low_value_disk=%u page_backoff=%u page_limited=%u "
-            "large_first=%u extra_hint_kib=%u first_layers=%u file_segments=%u read_only_offers=%u",
+            "large_first=%u extra_hint_kib=%u first_layers=%u file_segments=%u read_only_offers=%u "
+            "relocated_segments=%u low_room=%u layer_limit=%u small_arrays=%u",
             DISK_STAT(interrupted),ua.low_value_disk,ua.page_backoff,ua.page_limited,
-            ua.large_first,ua.large_extra_kib,ua.first_layers,ua.file_segments,ua.read_only_offers);
+            ua.large_first,ua.large_extra_kib,ua.first_layers,ua.file_segments,ua.read_only_offers,
+            ua.relocated_segments,ua.low_room,ua.layer_limit,ua.small_arrays);
 #undef DISK_STAT
         LOG("[perf] tex_order loaded=%u saved=%u promoted=%u errors=%u limited=%u slices=%u slice_hits=%u",
             ua.order_loaded,ua.order_saved,ua.order_promoted,ua.order_errors,ua.limited,ua.slices,ua.slice_hits);
@@ -3641,6 +3653,12 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
                 up_regions_flush(&copies, c, s.b, v->img); free(tmp); free(sp); return 0;
             }
             if (v->rbx) rb16_rows(s.p + off, out, 1, out, v->rbx);   // the guest's order into the image's (rb16.h)
+            // TOP is a single region. A guest write during staging or
+            // deswizzle must not pair a new base with the previous tail.
+            // No command references this staging range yet.
+            if (mode == MIP_TOP && nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp)) {
+                free(tmp); free(sp); return 0;
+            }
             VkBufferImageCopy r = {.bufferOffset = s.off + off, .imageSubresource = {v->aspect, l, y, 1}, .imageExtent = {w, h, z}};
             uint64_t start = copies.used + 1 == copies.limit ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
             up_regions_add(&copies, c, s.b, v->img, &r);
@@ -3661,6 +3679,9 @@ upload_recorded:;
     g_up_bytes += total;
     if (track && mode != MIP_TOP) { v->span = v->sparse ? NULL : nvn_dirty_span(t->mem, t->L.size); v->seen = v->stamp; }
     if (mode == MIP_PREVIEW) {
+        // Registration can retire while the upload is being recorded.
+        // A tail without a valid tracking span must be replaced immediately.
+        if (!v->span || nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp)) return 0;
         v->mip_born = atomic_load(&g_presents) + 1;
         g_mips.previews++;
         g_mips.deferred += v->mip_bytes;
@@ -3862,19 +3883,25 @@ static int tbuf_rows_on(void) { static int v = -1; if (v < 0) { const char *e = 
 // A cold, tracked, file-backed single-layer block texture. Full decoded
 // cache hits keep their fast path. No waiting on the preparation worker.
 static uint32_t mip_candidate(vtex *v, const tex_t *t) {
+    g_mips.cold++;
     if (!t->has_layout || !t->pool || !t->mem || t->d.target != 1 || t->d.depth != 1 ||
         is_linear(t) || (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)) ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->d.samples > 1 ||
         v->conv || v->layers != 1 || v->type != VK_IMAGE_TYPE_2D || v->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-        v->w != t->d.width || v->h != t->d.height || v->levels != t->d.levels ||
-        atomic_load(&g_sp_pressure) || atomic_load(&g_reload_pressure)) return 0;
+        v->w != t->d.width || v->h != t->d.height || v->levels != t->d.levels) {
+        g_mips.shape++; return 0;
+    }
+    if (atomic_load(&g_sp_pressure) || atomic_load(&g_reload_pressure)) { g_mips.pressure++; return 0; }
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     size_t bytes = mip_base_bytes(v->w, v->h, v->levels, bw, bh, bpb);
-    if (!bytes || bytes >= t->L.size || !nvn_dirty_span(t->mem, t->L.size)) return 0;
+    if (!bytes || bytes >= t->L.size) { g_mips.size++; return 0; }
+    int tracked = nvn_dirty_span(t->mem, t->L.size) != NULL;
+    if (!tracked) { g_mips.untracked++; return 0; }
     up_file_hint h = {0};
-    if (!up_file_advice(t, &h, 0, 0)) return 0;
+    int file_backed = up_file_advice(t, &h, 0, 0);
+    if (!mip_source_ok(bytes, tracked, file_backed)) { g_mips.unmapped++; return 0; }
     if (g_async.ready) {
-        if (pthread_mutex_trylock(&g_async.mu)) return 0;
+        if (pthread_mutex_trylock(&g_async.mu)) { g_mips.busy++; return 0; }
         int ready = 0;
         for (unsigned i = 0; i < UA_N; ++i) {
             const up_async_slot *s = &g_async.slots[i];
@@ -3884,6 +3911,7 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t) {
         if (ready) { g_mips.ready++; return 0; }
         up_async_cancel(&g_async, t->serial);
     }
+    if (!file_backed) g_mips.tracked_only++;
     return (uint32_t)bytes;
 }
 static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
@@ -3916,9 +3944,15 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
                     return v;
                 }
             } else g_mips.forced++;
-            if (!vt_upload_range(v, t, 1, clean ? MIP_TOP : MIP_ALL)) {
+            int restored = vt_upload_range(v, t, 1, clean ? MIP_TOP : MIP_ALL);
+            if (!restored && clean && v->span && nvn_dirty_since_span(v->span, t->mem, t->L.size, v->stamp)) {
+                clean = 0;
+                restored = vt_upload_range(v, t, 1, MIP_ALL);
+            }
+            if (!restored) {
                 // A failed full retry may already have changed the stamp.
                 // Force a full retry on the next lookup, never expose gaps.
+                g_mips.failed++;
                 v->span = NULL;
                 return NULL;
             }
@@ -3951,7 +3985,9 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     v->used = atomic_load(&g_fence); ev_made(v);
     if (pkg) { v->pkg = 1; v->taken = took == 2; uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (preview && !took) v->mip_bytes = mip_candidate(v, t);
-        if ((v->mip_bytes && vt_upload_range(v, t, 1, MIP_PREVIEW)) || vt_upload(v, t, 1)) {
+        int previewed = v->mip_bytes && vt_upload_range(v, t, 1, MIP_PREVIEW);
+        if (v->mip_bytes && !previewed) g_mips.failed++;
+        if (previewed || vt_upload(v, t, 1)) {
             g_pkg_uploads++;
             if (!v->sparse && !v->mip_born) edges_take(v, t);
         } else if (v->mip_bytes) { vt_destroy(v); return NULL; }
@@ -4622,12 +4658,18 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
     int image=!!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);
     int linear=is_linear(t);
     int source=scene_source(large,linear,virt,image,!!(t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE));
+    // Some small mip arrays also have a writable storage view. Only
+    // warm the backing file for those. No snapshot, decode or storage
+    // of potentially GPU-written bytes. Sparse pools remain excluded.
+    int small_pages=source==SCENE_SKIP && !linear && !virt && image &&
+        g_async.stats.stream_on && !g_async.saver && ua_small_array(&t->d,t->L.size) &&
+        ua_page_candidate(&g_async,&t->d,t->L.size);
     if (large) {
         if (linear) atomic_fetch_add(&g_early.linear,1);
         if (virt) atomic_fetch_add(&g_early.virtual_pool,1);
         if (image) atomic_fetch_add(&g_early.image,1);
     }
-    if (source==SCENE_SKIP) {
+    if (source==SCENE_SKIP && !small_pages) {
         if (large) atomic_fetch_add(&g_early.flags,1);
         return 0;
     }
@@ -4651,11 +4693,12 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
         return 0;
     }
     tex_retry r={.desc=t->d,.serial=t->serial,.addr=(uintptr_t)t->mem,.frame=frame,
-                 .layer=t->L.layer_size,.bytes=t->L.size,.want=span,.file_only=source==SCENE_FILE_ONLY};
+                 .layer=t->L.layer_size,.bytes=t->L.size,.want=span,.file_only=source==SCENE_FILE_ONLY,
+                 .page_only=small_pages};
     if (r.file_only) atomic_fetch_add(&g_early.file_only,1);
     int ok=up_try_piece(&r,frame,registration==1);
     if (ok>=0) {
-        if (large || t->d.target==1) up_retry_forget(t->serial);
+        if (large || t->d.target==1 || (ok && ua_small_array(&t->d,t->L.size))) up_retry_forget(t->serial);
         return ok>0;
     }
     if (!large) {

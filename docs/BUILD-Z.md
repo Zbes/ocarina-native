@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8.1 Texture diagnostics and controller checks
+
+With `DM_VK_MIP_STREAM=1`, check cumulative `mip_bind` (shader and sampler eligibility), `mip_gate` (cold image exclusions) and `mip_stream`. A preview upload increments `previews`. Successful lower-resolution image view lookups increment `preview_views`, which may count several bindings of one image. Neither proves that a pixel reached the display. Compare `restored`, `forced` and `failed` after revisiting a scene. Large tracked images do not need a successful file hint. An untracked upload never qualifies.
+
+Array textures and single-level images use a separate path. Check `tex_priority` including `small_arrays`, `low_room`, `layer_limit` and `relocated_segments`. For repeatable cold and warm runs, compare the same scene's `tex_slow` upload time, major faults, off-CPU time and `tex_stream_prep` reuse. File layout history permits a cache lookup only. Live bytes must still match. Keep RAM saver on for its original limits.
+
+Test native, 720p and 900p with the same HUD layout. The bitmap scales once by the ratio of swapchain width to surface width. `DM_USB_XINPUT=1` is opt-in for a single matching USB Xbox controller. The launcher requests permission only on user action. The game takes over input and output as a pair, releases both on pause and checks permission again on resume. Test both face button mappings, stick axes, Guide, menu navigation, disconnection and stopping a pulse on sleep. `usb_xinput=ready` and `rumble_request=1 route=usb_xinput` indicate transport and request status. Verify motor movement physically.
+
 ### 1.8 Presentation and streaming
 
 `DM_OPMODE` selects handheld (0) or docked (1). The launcher remembers `DM_RENDER_ROWS` separately. The profile targets 810 or 864 rows at native 3D, and the game has discrete levels. `DM_WINDOW_ROWS` caps the final 16:9 picture before the compositor (0 native, 720/900/1080/1440); preserve aspect and fall back to native on rejection. Check `display_target` against the game render and upscale sizes.

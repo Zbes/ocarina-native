@@ -5106,7 +5106,14 @@ static void stage_textures(vshader *s) {
         }
         if (nel > c->cap) { int nc = nel > 16 ? nel : 16; tc_ent *ne = realloc(c->e, (size_t)nc * sizeof *ne); if (!ne) goto each; c->e = ne; c->cap = nc; }
         uint8_t c2buf[C2_SIZE]; const uint8_t *c2p = c2_bank(nst, c2buf); int n = 0;
-        int stream = s->stage == SH_PS && !s->nim && !s->upsq && s->mod && s->mod->mip_implicit;
+        int ps = s->stage == SH_PS && mip_stream_enabled();
+        int stream = ps && !s->nim && !s->upsq && !s->pool && s->mod &&
+                     (s->mod->mip_implicit || (s->set == 1 && s->mod->mip_mixed));
+        if (ps) {
+            g_mips.ps++;
+            if (!stream) g_mips.unsafe++;
+            else if (!s->mod->mip_implicit) g_mips.mixed++;
+        }
         pthread_mutex_lock(&g_reg_mu);
         for (int pass = 0; pass < 2; pass++) for (int i = 0; i < (pass ? s->nim : s->ntx); i++) {
             const rb_tex *t = pass ? &s->im[i] : &s->tx[i]; if ((t->type & 0xff) == 2) continue;
@@ -5114,16 +5121,30 @@ static void stage_textures(vshader *s) {
             for (int e = 0; e < cnt; e++, n++) { uint32_t hw = bank_word(nst, c2p, t->cbuf_slot, (w0 + 2u * e) * 4); int tid = (int)(hw & 0xfffff); if (tid && t->cbuf_slot >= 3) tid += D.tex_base;
                 tc_ent *x = &c->e[n]; x->tid = tid; x->rows = !pass && tex_rows_slot(t); if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) x->r = g_treg[tid]; else x->r.ok = 0;
                 x->slot = -1; x->lin = 0; x->preview = 0;
-                if (!pass && cnt == 1 && i < 16 && (stream || bl_on())) {
+                // Only the bilinear emulation mask has a 16-slot limit.
+                unsigned binding = (unsigned)t->binding;
+                int allow = stream && (s->mod->mip_implicit ||
+                            (binding < 64 && (s->mod->mip_mixed & (UINT64_C(1) << binding))));
+                if (!pass && cnt == 1 && (allow || (i < 16 && bl_on()))) {
                     uint32_t w1 = ((uint32_t)t->handle >> 14) & 0x3fff, ty = (uint32_t)t->handle >> 28, sw = ty == 1 ? bank_word(nst, c2p, t->samp_slot, w1 * 4) : hw;
                     int sid = ty == 2 ? (int)w1 : (int)(sw >> 20); if (sid && (ty == 1 ? t->samp_slot : t->cbuf_slot) >= 3 && ty != 2) sid += D.samp_base;
                     const samp_par *sp = sid > 0 && sid < g_nsreg && g_sreg_ok[sid] ? &g_sreg[sid] : NULL;
-                    if (!stream || bl_on()) { x->slot = (int8_t)i; x->lin = (uint8_t)bl_samp_lin(sp); }
-                    if (stream && sp && x->r.ok && !sp->cmp_mode && sp->lod_min <= 0.f && sp->lod_max >= 1.f &&
-                        (sp->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || sp->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR) &&
-                        !(t->type & 0x600) && view_type_of(t->type) == VK_IMAGE_VIEW_TYPE_2D &&
-                        (!x->r.has_v || (!x->r.v.set_target && !x->r.v.set_format &&
-                                         !x->r.v.set_levels && !x->r.v.set_layers))) x->preview = 1;
+                    if (i < 16 && (!allow || bl_on())) { x->slot = (int8_t)i; x->lin = (uint8_t)bl_samp_lin(sp); }
+                    if (allow && x->r.ok) {
+                        const view_t *vv = x->r.has_v ? &x->r.v : NULL;
+                        const nvn_texdesc *d = &x->r.t.d;
+                        g_mips.slots++;
+                        if (!sp || sp->cmp_mode || !(sp->lod_min <= 0.f && sp->lod_max >= 1.f) ||
+                            (sp->minf != NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST && sp->minf != NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR))
+                            g_mips.sampler++;
+                        else if ((t->type & 0x600) || view_type_of(t->type) != VK_IMAGE_VIEW_TYPE_2D ||
+                                 (vv && (vv->set_dsmode || (vv->set_target && vv->target != d->target) ||
+                                   (vv->set_format && vv->format != d->format) ||
+                                   !mip_whole_view(d->levels, vv->set_levels ? vv->base_level : 0, vv->set_levels ? vv->nlevels : 0,
+                                                   vv->set_layers ? vv->min_layer : 0, vv->set_layers ? vv->nlayers : 0))))
+                            g_mips.view++;
+                        else { x->preview = 1; g_mips.eligible++; }
+                    }
                 }
                 if (x->rows && x->r.ok && x->r.t.d.target == NVN_TEXTURE_TARGET_BUFFER) s->tbrows = 1; }
         }
@@ -5542,8 +5563,9 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
                     vtex *sv = g_dsf_dsw >= 0 && v == P.dv ? dsf_tex(v, vv, vt, s->key) : v;   // its pass's depth attachment: a copy of it, or itself (gfx_vk_dsfeed.inc)
                     g_view_fmt = view_format(v, vv);
                     iv = sv != v ? view_get(sv, vt, 0, 1, 0, 1, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL)
-                                 : view_get(v, vt, v->mip_born ? 1 : vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
+                                 : view_get(v, vt, v->mip_born ? 1 : vv && vv->set_levels ? vv->base_level : 0, v->mip_born ? 0 : vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
                                             vv && vv->set_layers ? vv->nlayers : 0, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL);
+                    if (v->mip_born && sv == v && iv) g_mips.preview_views++;
                     g_view_fmt = VK_FORMAT_UNDEFINED;
                     if (s->upsq && !g_upsq_src) { g_upsq_src = v; g_upsq_src_iv = iv; } }   // a listed upscaler's input (gfx_vk_upsq.inc)
             }

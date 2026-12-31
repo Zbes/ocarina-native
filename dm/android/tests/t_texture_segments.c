@@ -137,12 +137,15 @@ int main(void) {
     read_piece(fd,step,1);
     assert(s->file_segment);
     ++s->offset;
-    assert(!ua_file_verified(&a,s));
+    assert(!ua_file_verified(&a,s) && ua_file_layout_known(&a,s));
+    ++s->d.format;
+    assert(!ua_file_layout_known(&a,s));
+    --s->d.format;
     --s->offset;
     source[0]^=1;
     take_piece(step,0);
     source[0]^=1;
-    assert(!ua_file_verified(&a,s));
+    assert(!ua_file_verified(&a,s) && !ua_file_layout_known(&a,s));
     file_only=0;
     tdc_close();
     tdc_open(dir);

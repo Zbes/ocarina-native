@@ -107,8 +107,9 @@ static inline size_t scene_first_layer(size_t bytes, uint64_t layer, unsigned de
     return scene_layer_fit(bytes,layer,depth,(size_t)layer,(size_t)layer);
 }
 static inline int scene_first_room(uint64_t mib, size_t layer, int high_end, unsigned saver) {
-    return high_end && !saver && layer && layer<=(6u<<20) &&
-           mib>=(layer>(2u<<20) ? 2560u : 2048u);
+    // Only one speculative layer in an existing slot. Below 2 GiB the
+    // worker still stops even on high-memory devices.
+    return high_end && !saver && layer && layer<=(6u<<20) && mib>=2048;
 }
 
 // Called only after an upload of this exact layout. A 4-6 MiB layer may
@@ -118,9 +119,22 @@ static inline size_t scene_demand_lead(size_t bytes, uint64_t layer, unsigned de
                                       size_t slot, uint64_t mib, unsigned saver,
                                       int balance, unsigned cost, int high_end, int packaged) {
     size_t lead=scene_stream_lead(bytes,layer,depth,slot,mib,saver,balance,cost);
-    if (!high_end || saver || mib<2048 || bytes<=(16u<<20) || layer>(6u<<20)) return lead;
-    if (packaged && mib>=2560 && balance>=2 && (cost>=4 || balance>=4))
+    if (!high_end || saver || mib<2048 || layer>(6u<<20)) return lead;
+    if (packaged && bytes>(16u<<20) && mib>=2560 && balance>=2 && (cost>=4 || balance>=4))
         return scene_layer_fit(bytes,layer,depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT);
+    // Preserve the cold 4 MiB prefix on expensive, tightly packed arrays
+    // after first use. Otherwise a 90-layer chain shrinks from six to
+    // three layers and can no longer reuse its original disk segment.
+    // A failed trial reverts to the smaller lead. Never shorten a lead
+    // already justified by sustained transfers and more free memory.
+    if (depth>=64 && bytes>=(32u<<20) && layer<=(1u<<20) &&
+        cost>=6 && balance>=0 && lead<(4u<<20))
+        return scene_layer_fit(bytes,layer,depth,slot,4u<<20);
+    // Small arrays (e.g. four 3 MiB layers) previously could never fit
+    // the default 2 MiB trial. Admit one *whole* layer on actual demand.
+    // Do not open the wider packaged slot to these short arrays.
+    if (depth<8 || bytes<=(16u<<20))
+        return lead ? lead : scene_layer_fit(bytes,layer,depth,slot,(size_t)layer);
     if (!lead && depth>=8 && ((depth<=32 && bytes<=(48u<<20)) ||
         (mib>=2560 && bytes<=(128u<<20))))
         return scene_layer_fit(bytes,layer,depth,slot,(size_t)layer);
@@ -156,8 +170,8 @@ static inline size_t scene_mid_budget(uint64_t available, int high_end, unsigned
 // whole layer. Charge the entire requested range, even if replay arrives
 // before the reader finishes. Never widen a short or fragmented mapping.
 static inline size_t scene_read_budget(uint64_t available, int high_end, unsigned saver) {
-    if (!high_end || saver || available<2304) return 0;
-    return (size_t)(available>=4096 ? 32 : available>=2816 ? 16 : 8)<<20;
+    if (!high_end || saver || available<2048) return 0;
+    return (size_t)(available>=4096 ? 32 : available>=2816 ? 16 : available>=2304 ? 8 : 4)<<20;
 }
 static inline size_t scene_read_range(size_t bytes, size_t already, uint64_t remaining,
                                       size_t budget, size_t spent) {

@@ -80,6 +80,7 @@ typedef struct {
     unsigned stream_kib, stream_fallback, stream_deferred;
     unsigned stream_headroom, stream_budget, stream_busy, stream_backoff;
     unsigned first_layers, file_segments, read_only_offers;
+    unsigned relocated_segments, low_room, layer_limit, small_arrays;
     unsigned demand_lane, wide_slot, extra_kib, fault_queued, fault_matched;
     unsigned read_jobs, read_done, read_errors, read_cancel, read_kib, reserved_prefix;
     unsigned read_matched, read_before_kib;
@@ -106,6 +107,7 @@ typedef struct {
     // up before it has a file piece, without grabbing the worker lock.
     _Atomic uint64_t stream_keys[UA_STREAM_KEYS];
     _Atomic uint64_t verified_files[UA_STREAM_KEYS];
+    _Atomic uint64_t verified_layouts[UA_STREAM_KEYS];
     uint64_t next_first_layer; // under mu
     _Atomic uint64_t fault_keys[64];
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
@@ -146,8 +148,12 @@ static inline size_t ua_slot_limit(const up_async *a, unsigned i) {
     // Raw + mip-major copies combined. Normal/saver tiers 31/16/8 MiB.
     // Only the large-device loading window adds two 6+6 MiB slots.
     if (i>=UA_BASE) return a->stats.loading ? UA_EXTRA : 0;
+    // A padded 1775x1175 16-bit layer needs 4116 KiB, so previously
+    // two nearby surfaces contended for the single 8 MiB slot. Move
+    // 32 KiB from one small slot; keep the 31 MiB total and both saver
+    // tiers unchanged. This limit is stable across memory polls.
     static const unsigned kib[3][UA_BASE]={
-        {768,768,1024,1024,4096,8192},
+        {736,768,1024,1024,4128,8192},
         {512,512,512,512,2048,4096},
         {256,256,256,256,1024,2048}
     };
@@ -290,8 +296,13 @@ static inline int ua_expired(const up_async_slot *s, uint64_t frame) {
 // File offsets belong to the process-lifetime texture backing file and
 // are never recycled. A staging slot is unnecessary to warm its cache.
 // The worker discards these bytes, including stale reads and holes.
+static inline int ua_small_array(const nvn_texdesc *d, size_t bytes) {
+    return d->target==4 && d->depth>=2 && d->depth<=8 && d->levels>=2 &&
+           bytes<=(1u<<20) && ua_shape(d,bytes);
+}
 static inline int ua_tiny_shape(const nvn_texdesc *d, size_t bytes) {
-    return bytes>=4096 && bytes<=(1u<<20) && d->target==1 && d->depth==1 &&
+    return bytes>=4096 && bytes<=(1u<<20) &&
+        ((d->target==1 && d->depth==1) || ua_small_array(d,bytes)) &&
         d->width>=128 && d->width<=768 && d->height>=128 && d->height<=768 &&
         d->levels && d->levels<=16 && d->samples>=0 && d->samples<=1 &&
         !(d->flags&0x50) && d->pkg_block_h>=0 && d->pkg_block_h<=6;
@@ -310,7 +321,7 @@ static inline int ua_page_shape(const nvn_texdesc *d, size_t bytes) {
 // A major fault may have hit either mapping. It earns a bounded trial of
 // just the first source pages, never a decode slot or a persistent entry.
 static inline uint64_t ua_fault_key(const nvn_texdesc *d, size_t bytes) {
-    if (!bytes || bytes>(4u<<20) || d->target!=1 || d->depth!=1 ||
+    if (!bytes || bytes>(4u<<20) || ((d->target!=1 || d->depth!=1) && !ua_small_array(d,bytes)) ||
         !d->width || d->width>2048 || !d->height || d->height>2048 ||
         !d->levels || d->levels>16 || d->samples<0 || d->samples>1 ||
         (d->flags&0x50) || d->pkg_block_h<0 || d->pkg_block_h>6) return 0;
@@ -404,6 +415,7 @@ static inline int up_async_tiny(up_async *a, const nvn_texdesc *d, uint64_t seri
     *pick=(ua_small_job){.serial=serial,.frame=frame,.lo=lo,.hi=hi,.pos=offset,
                          .ticket=++a->tiny_counter,.left=bytes,.fd=fd,.mid=mid,.urgent=urgent};
     ++a->stats.tiny_queued;
+    a->stats.small_arrays+=d->target==4;
     a->stats.mid_queued+=mid;
     if (urgent) {
         ++a->fault_offers;
@@ -530,7 +542,7 @@ static inline uint64_t up_async_upload(up_async *a, int fd, uint64_t offset,
         !issue || bytes<UA_UPLOAD_PIECE || bytes>(128u<<20) ||
         offset>INT64_MAX-bytes || pthread_mutex_trylock(&a->mu)) return 0;
     uint64_t ticket=0;
-    // 32/64/128 MiB only for the array being consumed. Keep the speculative
+    // 16/32/64/128 MiB only for the array being consumed. Keep the speculative
     // reader's free-memory thresholds and stop at the end of this upload.
     size_t cap=ua_lead_limit(a)*4;
     if (cap && !a->stop && !a->purge && !a->pressure) {
@@ -614,11 +626,13 @@ static inline int ua_array_lead(up_async *a, uint64_t serial, uint64_t frame, in
         pick->early_offset=pick->offset+pad;
         pick->early_left=(n-pad)&~(size_t)(UA_UPLOAD_PIECE-1);
         // Previously expensive arrays often exceed the entire read budget.
-        // Extend only nonblocking file hints for a previously slow layout,
+        // Give cold arrays half the extension and previously slow arrays
+        // the full allowance. Extend only nonblocking file hints,
         // never the actual pread or decoded buffer. The full backing range
         // was checked by scene_read_range. Cancel remaining hints at demand.
-        if (shape && bytes>=(24u<<20) && up_history_score(&a->history,shape)>=6) {
+        if (shape && bytes>=(24u<<20)) {
             size_t limit=budget<(16u<<20) ? budget : (16u<<20);
+            if (up_history_score(&a->history,shape)<6) limit/=2;
             size_t room=limit>a->early_extra ? limit-a->early_extra : 0;
             size_t left=bytes-skip-pad-pick->early_left;
             size_t extra=(left<room ? left : room)&~(size_t)(UA_UPLOAD_PIECE-1);
@@ -795,6 +809,28 @@ static inline uint64_t ua_file_id(const up_async_slot *s) {
 static inline int ua_file_verified(const up_async *a,const up_async_slot *s) {
     uint64_t id=ua_file_id(s);
     return id && atomic_load(&a->verified_files[id%UA_STREAM_KEYS])==id;
+}
+// A backing offset can change between registrations. A successful live
+// transfer earns this layout a trial at its *new* location. The cache key
+// still hashes the new file bytes, and replay compares the live prefix.
+static inline int ua_file_layout_known(const up_async *a,const up_async_slot *s) {
+    if (!ua_file_id(s)) return 0;
+    uint64_t key=ua_stream_key(&s->d,s->bytes,s->span/s->layers);
+    return atomic_load(&a->verified_layouts[key%UA_STREAM_KEYS])==key;
+}
+static inline void ua_file_feedback(up_async *a,const up_async_slot *s,int matched) {
+    uint64_t id=ua_file_id(s);
+    if (!id) return;
+    uint64_t key=ua_stream_key(&s->d,s->bytes,s->span/s->layers);
+    _Atomic uint64_t *file=&a->verified_files[id%UA_STREAM_KEYS];
+    _Atomic uint64_t *layout=&a->verified_layouts[key%UA_STREAM_KEYS];
+    if (matched) {
+        atomic_store(file,id);
+        atomic_store(layout,key);
+    } else {
+        (void)atomic_compare_exchange_strong(file,&id,0);
+        (void)atomic_compare_exchange_strong(layout,&key,0);
+    }
 }
 static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
@@ -1197,7 +1233,13 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (stream) {
         max=scene_demand_lead(bytes,layer_size,d->depth,ua_slot_limit(a,UA_BASE-1),
                               a->stream_mib,a->saver,balance,score,a->high_end,packaged);
-        if (!max) { ++a->stats.stream_headroom; ++a->stats.stream_deferred; goto full; }
+        if (!max) {
+            ++a->stats.stream_headroom;
+            if (a->stream_mib && a->stream_mib<2048) ++a->stats.low_room;
+            else ++a->stats.layer_limit;
+            ++a->stats.stream_deferred;
+            goto full;
+        }
         if (span>max) span=max;
     }
     unsigned boosted=up_order_predict(&a->order,key,frame);
@@ -1413,8 +1455,14 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (a->stats.loading) ++a->stats.burst_queued;
     s->span=span; s->layers=(unsigned)(span/layer_size);
     s->offset=offset; s->fd=fd; s->cancelled=0;
-    s->file_segment=a->stats.stream_on && a->high_end && !a->saver && !owned_source &&
-        !packaged && wide && ua_file_verified(a,s);
+    s->file_segment=0;
+    if (a->stats.stream_on && a->high_end && !a->saver && !owned_source && !packaged && wide) {
+        s->file_segment=ua_file_verified(a,s);
+        if (!s->file_segment && a->stream_mib>=2048 && ua_file_layout_known(a,s)) {
+            ++a->stats.relocated_segments;
+            s->file_segment=1;
+        }
+    }
     if (s->file_segment) ++a->stats.file_segments;
     s->state=UA_PENDING;
     if (span>UA_MAX) ++a->stats.wide_slot;
@@ -1583,8 +1631,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
                 }
             }
             taken=layers;
-            uint64_t id=ua_file_id(s);
-            if (id) atomic_store(&a->verified_files[id%UA_STREAM_KEYS],id);
+            ua_file_feedback(a,s,1);
             if (s->disk_hit) tdc_reused(copied);
             if (s->disk_step) tdc_segments_reused(atomic_load(&s->disk_mask),s->disk_step,
                                                   layers,s->total/s->layers);
@@ -1607,8 +1654,7 @@ static inline unsigned ua_take(up_async *a, const nvn_texdesc *d, size_t bytes, 
             // serial + geometry + current byte-for-byte validation.
             if (ua_expired(s,frame)) atomic_fetch_add(&a->stale_hits,1);
         } else {
-            uint64_t id=ua_file_id(s);
-            if (id) (void)atomic_compare_exchange_strong(&a->verified_files[id%UA_STREAM_KEYS],&id,0);
+            ua_file_feedback(a,s,0);
             if (s->streaming) s->credit=2; // producer debits a dirty miss after release
             atomic_fetch_add(&a->changed,1);
         }

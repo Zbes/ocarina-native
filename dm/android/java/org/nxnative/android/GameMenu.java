@@ -123,8 +123,30 @@ final class GameMenu {
         Gamepad.nativeLog("gamepad: menu open (" + (key ? "a key" : "a touch") + ")");
     }
     void close() { if (win != null) win.dismiss(); }   // closed() follows, from the dismiss listener (Back and a tap beside the sheet dismiss it too)
+    private ListPopupWindow wiredDrop;
+    void wiredKey(int key) {
+        if (!open || win == null) return;
+        boolean drop = wiredDrop != null && wiredDrop.isShowing();
+        if (key == KeyEvent.KEYCODE_BACK) {
+            if (drop) wiredDrop.dismiss(); else close();
+            return;
+        }
+        View target = drop ? wiredDrop.getListView() : win.getContentView();
+        if (target == null) return;
+        boolean handled = target.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+        target.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+        // ViewRoot normally moves focus after dispatch. USB reports come
+        // directly to this view, without an InputChannel or ViewRoot.
+        if (!handled && !drop && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            View item = target.findFocus();
+            View next = item == null ? first : item.focusSearch(
+                    key == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN);
+            if (next != null) next.requestFocusFromTouch();
+        }
+    }
     void closed() {
         if (!open) return;
+        if (wiredDrop != null) { wiredDrop.dismiss(); wiredDrop = null; }
         open = false; win = null; first = null; info = null; fpsRow = null; npuStatus = null; h.removeCallbacks(tick);
         try { Gamepad.nativeSide(false); } catch (UnsatisfiedLinkError e) {}
         Gamepad.nativeLog("gamepad: menu closed");
@@ -542,6 +564,8 @@ final class GameMenu {
     // with no selection laid out yet, the list selects its first entry: AbsListView.onFocusChanged)
     void drop(View anchor, final String[] names, final int at, final Pick take) {
         final ListPopupWindow lp = new ListPopupWindow(ui);
+        wiredDrop = lp;
+        lp.setOnDismissListener(() -> { if (wiredDrop == lp) wiredDrop = null; });
         lp.setAdapter(new ArrayAdapter<String>(ui, 0, names) {
             @Override public View getView(int i, View cv, ViewGroup parent) {
                 boolean in = i == at;

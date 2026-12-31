@@ -8,6 +8,25 @@ public final class HudStatsTest {
     private static void require(boolean ok) { if (!ok) throw new AssertionError(); }
 
     public static void main(String[] args) {
+        HudScale scale = new HudScale();
+        require(!scale.update(0) && scale.pixels(95) == 95);
+        // Y700: 3040 x 1904 surface, 900p game picture, 1600 x 1002 swapchain.
+        require(scale.update((3040L << 32) | 1600));
+        require(scale.pixels(3040) == 1600 && scale.pixels(1904) == 1002);
+        require(scale.pixels(95) == 50 && scale.pixels(1) == 1);
+        require(scale.layoutWidth(3200) == 3040 && scale.layoutWidth(2000) == 2000);
+        require(!scale.update((3040L << 32) | 1600));
+        for (int swap : new int[]{1280, 1600, 1920, 2560}) {
+            require(scale.update((3040L << 32) | swap));
+            for (int n = 1; n <= 3040; n++) {
+                int px = scale.pixels(n);
+                require(px >= 1 && px <= swap && Math.abs(px - n * swap / 3040.0) <= 0.6);
+            }
+        }
+        require(scale.update((3040L << 32) | 3040) && scale.pixels(95) == 95);
+        require(!scale.update((1920L << 32) | 2560) && scale.pixels(1920) == 1920);
+        require(!scale.update((3040L << 32)) && scale.pixels(115) == 115);
+        System.out.println("PASS: HUD display proportions across Android window caps, resume and fallback");
         require(FrameStats.rate(2, 17, 500) == 30f);
         require(FrameStats.rate(4, 34, 500) == 60f);
         require(FrameStats.rate(5, 5, 500) == 0f);

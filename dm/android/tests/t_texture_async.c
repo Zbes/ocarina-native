@@ -584,7 +584,7 @@ static void check_source_reads(int fd) {
     assert(!setenv("DM_VK_SCENE_PREP","1",1));
     assert(up_async_start(&a,NULL,0));
     WAIT_FOR(up_async_read(&a).stream_on);
-    WAIT_FOR(set_headroom(&a,1,2303));
+    WAIT_FOR(set_headroom(&a,1,2047));
     assert(!up_async_lead(&a,101,1,fd,prefix,bytes,bytes));
     WAIT_FOR(set_headroom(&a,2,2304));
     assert(!up_async_lead(&a,101,2,fd,prefix,bytes,bytes-1));
@@ -714,12 +714,18 @@ static void check_demand_lane(int fd) {
     assert(up_async_take_prefix(&a,&desc,bytes,513,32,source,buffer+GUARD,total,layout.layers)==2);
     check_group(layout.layers,2);
     assert(set_headroom(&a,61,2200));
-    assert(registered(&a,fd,514,61));
+    // A new file offset can spend layout credit from the earlier validated
+    // file transfer, but it cannot claim the old offset's exact identity.
+    assert(up_async_offer_package(&a,&desc,bytes,layer,516,61,fd,prefix+1,1,layer,0));
+    assert(!ua_file_verified(&a,s) && s->file_segment && a.stats.relocated_segments==1);
+    s->state=UA_FREE;
+    assert(set_headroom(&a,91,2200));
+    assert(registered(&a,fd,514,91));
     s->state=UA_WORKING;
     assert(ua_prepare(&a,s,UA_BASE-1)==1 && s->capacity==layer);
     s->state=UA_DONE;
     up_async_pressure(&a,1);
-    assert(!registered(&a,fd,515,62));
+    assert(!registered(&a,fd,515,92));
     free(s->data);
     pthread_cond_destroy(&a.cv);
     pthread_mutex_destroy(&a.mu);
@@ -767,6 +773,44 @@ static void check_compact(int fd) {
     pthread_cond_destroy(&a.cv);
     pthread_mutex_destroy(&a.mu);
 }
+static void check_scene_pair(int fd,unsigned count,unsigned group) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    assert(set_headroom(&a,1,2200) && !a.stats.loading);
+    size_t layer=layout.layer_size, cap=0;
+    for (unsigned i=0;i<UA_BASE;++i) cap+=2*ua_slot_limit(&a,i);
+    assert(cap==(31u<<20));
+    if (count==1) assert(layer>(4u<<20) && layer<=ua_slot_limit(&a,4));
+    else assert(count*layer<=(4u<<20) && (count+1)*layer>(4u<<20));
+    assert(ua_span(&a,&desc,layout.size,layer)==count*layer);
+    up_async_demand(&a,&desc,layout.size,layer,1);
+    assert(up_history_observe(&a.history,ua_key(&desc,layout.size,layer),110000000,1));
+    assert(registered(&a,fd,821,2) && registered(&a,fd,822,2));
+    assert(a.spent==2*count*layer && !a.stats.replaced);
+    for (unsigned i=4;i<6;++i) {
+        up_async_slot *s=a.slots+i;
+        assert(s->state==UA_PENDING && s->streaming && s->layers==count);
+        assert(s->span==count*layer && s->span<=ua_slot_limit(&a,i));
+        s->state=UA_WORKING;
+        assert(ua_prepare(&a,s,i)==1 && s->capacity==s->span);
+        s->state=UA_DONE;
+    }
+    size_t dst=total/layout.layers*group;
+    memset(buffer,FILL,total+2*GUARD);
+    assert(up_async_take_prefix(&a,&desc,layout.size,821,3,source,buffer+GUARD,dst,group)==count);
+    check_group(group,count);
+    memset(buffer,FILL,total+2*GUARD);
+    source[count*layer-1]^=1;
+    assert(!up_async_take_prefix(&a,&desc,layout.size,822,3,source,buffer+GUARD,dst,group));
+    source[count*layer-1]^=1;
+    untouched();
+    assert(a.changed==1 && !ua_file_layout_known(&a,a.slots+5));
+    free(a.slots[4].data);
+    free(a.slots[5].data);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+}
 static void check_large(void) {
     // 90-layer ASTC mip chain and 8-layer, odd-sized two-byte surface.
     desc=(nvn_texdesc){.target=4,.format=0x80,.width=1365,.height=1365,.depth=90,
@@ -775,6 +819,7 @@ static void check_large(void) {
     assert(layout.size>48u*1024*1024 && layout.layer_size<=(1u<<20));
     check_progressive(fd);
     check_compact(fd);
+    check_scene_pair(fd,6,24);
     for (unsigned mode=0;mode<3;++mode) check_split(fd,mode,24);
     // Same layout, storage-image capability. Exercise a file hit, then
     // flip the last byte of the prefix to force the normal upload path.
@@ -791,6 +836,7 @@ static void check_large(void) {
                        .pkg_block_h=1};
     fd=make_file(37,8192);
     assert(layout.size>(16u<<20) && layout.size<=(33u<<20));
+    check_scene_pair(fd,1,4);
     check_split(fd,0,4);
     check_source_reads(fd);
     release_file(fd);
@@ -917,9 +963,15 @@ static void check_fault_pages(int fd) {
     assert(!up_async_tiny(&a,&d,209,31,fd,lo,hi,lo,n));
     assert(set_headroom(&a,32,2200));
     d.width=d.height=512;
+    d.target=4;
+    d.depth=4;
+    d.levels=10;
     n=2*UA_READ_CHUNK;
+    assert(ua_tiny_shape(&d,704u<<10) && !ua_tiny_shape(&d,(1u<<20)+1));
+    assert(!ua_fault_seen(&a,&d,n));
     ua_fault_note(&a,&d,n);
     assert(up_async_tiny(&a,&d,210,32,fd,lo,hi,lo,n));
+    assert(a.stats.small_arrays==1 && ua_fault_seen(&a,&d,n));
     pthread_mutex_lock(&a.mu);
     assert(ua_read_tiny(&a) && !ua_read_tiny(&a));
     assert(ua_tiny_drop(&a,210,33,1) && a.stats.fault_matched==2);
@@ -1046,7 +1098,7 @@ static void check_early_advice(void) {
     assert(ua_large_file_only(&d,bytes,bytes/8));
     assert(!ua_large_file_only(&d,bytes,bytes/8+1));
     assert(!ua_large_file_only(&d,bytes,0));
-    assert(set_headroom(&a,1,2303));
+    assert(set_headroom(&a,1,2047));
     assert(!up_async_lead_hint(&a,1,1,45,1,bytes,bytes,early_advice));
     assert(set_headroom(&a,2,2304));
     assert(!up_async_lead_hint(&a,1,2,45,1,bytes,bytes-1,early_advice));
@@ -1072,6 +1124,12 @@ static void check_early_advice(void) {
     pthread_mutex_lock(&a.mu);
     assert(!ua_advise_lead(&a));
     pthread_mutex_unlock(&a.mu);
+    assert(ua_array_lead(&a,5,63,45,0,bytes,bytes,early_advice,1234));
+    assert(a.lead_spent==(2u<<20) && a.stats.large_extra_kib==2048);
+    assert(ua_array_lead(&a,6,63,46,0,bytes,bytes,early_advice,1234));
+    assert(a.lead_spent==(4u<<20) && a.stats.large_extra_kib==2048);
+    assert(!ua_array_lead(&a,7,63,46,0,bytes,bytes,early_advice,1234));
+    assert(set_headroom(&a,64,2047) && !ua_advise_lead(&a));
     pthread_cond_destroy(&a.cv);
     pthread_mutex_destroy(&a.mu);
     puts("PASS: early advice stays in budget, alternates arrays and stops on demand or pressure");
@@ -1130,8 +1188,12 @@ static void check_active_advice(void) {
     up_async *a=&active;
     a->ready=1;
     a->stats.stream_on=1;
-    assert(set_headroom(a,1,2303));
+    assert(set_headroom(a,1,2047));
     assert(!up_async_upload(a,88,16384,bytes,fake_advice));
+    assert(set_headroom(a,1,2200));
+    uint64_t reduced=up_async_upload(a,88,16384,bytes,fake_advice);
+    assert(reduced && a->upload.left==(16u<<20));
+    up_async_upload_end(a,reduced);
     assert(set_headroom(a,2,2304));
     assert(!up_async_upload(a,88,INT64_MAX-bytes+1,bytes,fake_advice));
     assert(!up_async_upload(a,88,0,UA_UPLOAD_PIECE-1,fake_advice));

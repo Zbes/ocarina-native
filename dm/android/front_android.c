@@ -330,6 +330,9 @@ static VkInstance g_inst; static VkPhysicalDevice g_pd; static VkDevice g_dev; s
 #include "window_extent.h"
 static VkSurfaceKHR g_surf; static VkSwapchainKHR g_sc; static VkImage g_img[8]; static uint32_t g_nimg; static VkFormat g_fmt; static VkExtent2D g_ext2;
 static VkExtent2D g_window_extent;
+// The HUD bitmap is built on the UI thread. Publish a consistent pair only
+// after the actual swapchain (including a native-size fallback) is ready.
+static _Atomic uint64_t g_hud_widths;
 static int g_sc_srgb, g_sc_has_srgb;   // the swapchain made in R8G8B8A8_SRGB; the surface lists it (sc_encoding)
 static VkCommandPool g_cpool; static VkCommandBuffer g_cb; static VkBuffer g_stg; static VkDeviceMemory g_stgm; static void *g_stgp; static VkDeviceSize g_stg_sz;
 // The submit fence protects the acquire semaphore. The compositor may
@@ -486,6 +489,7 @@ static int vk_window_up(ANativeWindow *w) {
     VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
     VKC(vkAllocateMemory(g_dev, &ma, NULL, &g_stgm)); VKC(vkBindBufferMemory(g_dev, g_stg, g_stgm, 0)); VKC(vkMapMemory(g_dev, g_stgm, 0, g_stg_sz, 0, &g_stgp));
     LOG("window %ux%u, swapchain %u images, format %d", g_ext2.width, g_ext2.height, g_nimg, g_fmt);
+    atomic_store(&g_hud_widths, ((uint64_t)g_window_extent.width << 32) | g_ext2.width);
     return 1;
 }
 static void vk_front_down(void) {   // everything vk_init and vk_window_up made, so the device can be made again (vk_window_first)
@@ -1037,6 +1041,10 @@ static VkBuffer g_hud_buf; static VkDeviceMemory g_hud_mem; static void *g_hud_m
 static _Atomic float g_ft[HUD_FT]; static _Atomic uint32_t g_ft_n; static uint64_t g_ft_last;   // the shown frames' intervals (ms), the newest at g_ft_n - 1 (frame_draw, the main thread)
 static int hud_bgra(void) { return g_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_fmt == VK_FORMAT_B8G8R8A8_SRGB; }
 static int hud_srgb(void) { return g_fmt == VK_FORMAT_R8G8B8A8_SRGB || g_fmt == VK_FORMAT_B8G8R8A8_SRGB; }
+static jlong JNICALL n_hud_widths(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    return (jlong)atomic_load(&g_hud_widths);
+}
 static jboolean JNICALL n_hud_set(JNIEnv *e, jclass c, jobject buf, jint w, jint h, jint stride) {
     (void)c; const uint8_t *px = buf ? (*e)->GetDirectBufferAddress(e, buf) : NULL;
     if (!px || w <= 0 || h <= 0 || stride < w * 4 || w > 4096 || h > 4096) w = h = 0;
@@ -1938,6 +1946,11 @@ static uint64_t g_pad_btn, g_hat; static int32_t g_axis[4];   // g_hat: the butt
 // analog triggers past half. A key event's pad state includes them (droidplay-core#527): it used to send the keys alone, so on a controller whose D-pad is a hat
 // (the AYN Thor's) the repeats Android sends for a held A or B told the game the D-pad was let go, and a held hat sends nothing to say otherwise
 static pthread_mutex_t g_in_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_touch_btn, g_shake_btn, g_pad_now; static int32_t g_touch_ax[4];
+// The Android queue owns g_axis and the held-key mask. Only its published
+// snapshot is shared with the UI thread, which may take over a wired pad.
+static int32_t g_pad_ax[4];
+static int g_usb_pad;
+static _Atomic int g_drop_android_pad;
 static int tilted(int32_t x, int32_t y) { return (int64_t)x * x + (int64_t)y * y > (int64_t)4000 * 4000; }
 // g_bg: the app in the background (on_cmd). g_swallow: the buttons held when the in-game menu closed stay from the game until they are let go
 static uint64_t g_swallow;
@@ -1948,8 +1961,8 @@ static uint64_t g_swallow;
 static void publish(void) {
     pthread_mutex_lock(&g_in_mu);
     int32_t lx = g_touch_ax[0], ly = g_touch_ax[1], rx = g_touch_ax[2], ry = g_touch_ax[3];
-    if (tilted(g_axis[0], g_axis[1])) { lx = g_axis[0]; ly = g_axis[1]; }
-    if (tilted(g_axis[2], g_axis[3])) { rx = g_axis[2]; ry = g_axis[3]; }
+    if (tilted(g_pad_ax[0], g_pad_ax[1])) { lx = g_pad_ax[0]; ly = g_pad_ax[1]; }
+    if (tilted(g_pad_ax[2], g_pad_ax[3])) { rx = g_pad_ax[2]; ry = g_pad_ax[3]; }
     uint64_t b = g_touch_btn | g_pad_now | g_shake_btn; g_swallow &= b;
     if (atomic_load(&g_side)) dm_input_set(0, 0, 0, 0, 0); else dm_input_set(b & ~g_swallow, lx, ly, rx, ry);
     pthread_mutex_unlock(&g_in_mu);
@@ -2056,7 +2069,31 @@ static void JNICALL n_upscaler_info(JNIEnv *e, jclass c, jintArray out) {   // t
     (void)c; void vk_upscaler_info(uint32_t v[4]); uint32_t v[4]; vk_upscaler_info(v);
     jint j[4] = {(jint)v[0], (jint)v[1], (jint)v[2], (jint)v[3]}; if ((*e)->GetArrayLength(e, out) >= 4) (*e)->SetIntArrayRegion(e, out, 0, 4, j);
 }
-static void pad_now(uint64_t b) { pthread_mutex_lock(&g_in_mu); g_pad_now = b; pthread_mutex_unlock(&g_in_mu); publish(); }
+static void pad_now(uint64_t b) {
+    pthread_mutex_lock(&g_in_mu);
+    if (!g_usb_pad && !atomic_load(&g_drop_android_pad)) {
+        g_pad_now = b;
+        memcpy(g_pad_ax, g_axis, sizeof g_pad_ax);
+    }
+    pthread_mutex_unlock(&g_in_mu);
+    publish();
+}
+static void JNICALL n_usbpad(JNIEnv *e, jclass c, jboolean active, jlong b, jint lx, jint ly, jint rx, jint ry) {
+    (void)e; (void)c;
+    int prep = atomic_load(&g_state) == ST_PREP;
+    pthread_mutex_lock(&g_in_mu);
+    uint64_t prev = g_usb_pad ? g_pad_now : 0;
+    if (!!active != g_usb_pad) atomic_store(&g_drop_android_pad, 1);
+    g_usb_pad = !!active;
+    g_pad_now = active ? (uint64_t)b : 0;
+    if (active) {
+        g_pad_ax[0] = lx; g_pad_ax[1] = ly; g_pad_ax[2] = rx; g_pad_ax[3] = ry;
+    } else memset(g_pad_ax, 0, sizeof g_pad_ax);
+    if (prep) g_swallow |= g_pad_now;
+    pthread_mutex_unlock(&g_in_mu);
+    if (active && prep && (prev & ~(uint64_t)b & (DM_BTN_A | DM_BTN_PLUS))) prep_now("a wired button");
+    publish();
+}
 static void JNICALL n_touchpad(JNIEnv *e, jclass c, jlong b, jint lx, jint ly, jint rx, jint ry) {
     (void)e; (void)c; pthread_mutex_lock(&g_in_mu); g_touch_btn = (uint64_t)b; g_touch_ax[0] = lx; g_touch_ax[1] = ly; g_touch_ax[2] = rx; g_touch_ax[3] = ry; pthread_mutex_unlock(&g_in_mu); publish();
     if (atomic_load(&g_state) != ST_GAME) LOG("input (no game): buttons %#llx, left stick %d %d, right stick %d %d", (unsigned long long)b, lx, ly, rx, ry);   // the controls' check without a game
@@ -2085,10 +2122,12 @@ static void gamepad_start(void) {
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); c = NULL; }
     if (!c) { LOG("[RED] no Java side in the app (classes.dex): no touch controls, no text input"); return; }
     static const JNINativeMethod nm[] = {{"nativeTouchPad", "(JIIII)V", (void *)n_touchpad}, {"nativeGameTouch", "([I[F[FI)V", (void *)n_gametouch},
+        {"nativeUsbPad", "(ZJIIII)V", (void *)n_usbpad},
         {"nativeShake", "(Z)V", (void *)n_shake}, {"nativeOpMode", "()I", (void *)n_opmode}, {"nativeDefaultLayout", "()I", (void *)n_layout}, {"nativeLog", "(Ljava/lang/String;)V", (void *)n_log}, {"nativeEnv", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_env}, {"nativeFrames", "()J", (void *)n_frames},
         {"nativePresented", "()J", (void *)n_presented}, {"nativeSubmissions", "()J", (void *)n_submissions},
         {"nativeFrameGeneration", "(I)I", (void *)n_frame_generation},
         {"nativePreparing", "()Z", (void *)n_preparing},
+        {"nativeHudWidths", "()J", (void *)n_hud_widths},
         {"nativeHudSet", "(Ljava/nio/ByteBuffer;III)Z", (void *)n_hud_set}, {"nativeFrameTimes", "([F)I", (void *)n_frame_times},
         {"nativeGpuMs", "()F", (void *)n_gpu_ms}, {"nativeNpu", "([F)I", (void *)n_npu}, {"nativePrewarm", "()J", (void *)n_prewarm},
         {"nativeSide", "(Z)V", (void *)n_side}, {"nativeUpscaler", "(I)I", (void *)n_upscaler}, {"nativeUpscalerInfo", "([I)V", (void *)n_upscaler_info},
@@ -2130,7 +2169,7 @@ static void log_app_version(void) {
 }
 static void gamepad_reset(void) {   // the app went away: nothing stays held
     if (g_gp) { JNIEnv *e = g_env; (*e)->CallStaticVoidMethod(e, g_gp, (*e)->GetStaticMethodID(e, g_gp, "reset_", "()V")); if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e); }
-    g_pad_btn = 0; memset(g_axis, 0, sizeof g_axis); pad_now(0);
+    g_pad_btn = g_hat = 0; memset(g_axis, 0, sizeof g_axis); pad_now(0);
 }
 // DM_PAD_ABXY: how a controller's A, B, X and Y keys become the Switch's. position (the default): by where the button sits, as Android names them after an Xbox pad
 // (A bottom, B right, X left, Y top), so the Switch's A is the right-hand button. label: A to A and so on, for a controller whose firmware already gives those keys
@@ -2173,6 +2212,10 @@ static void menu_key(int k) {
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
 }
 static int32_t on_input(struct android_app *app, AInputEvent *ev) {
+    if (atomic_exchange(&g_drop_android_pad, 0)) {
+        g_pad_btn = g_hat = 0;
+        memset(g_axis, 0, sizeof g_axis);
+    }
     if (atomic_load(&g_state) == ST_PREP) return prep_input(app, ev);
     if (atomic_load(&g_state) != ST_GAME) return 0;
     int src = AInputEvent_getSource(ev);

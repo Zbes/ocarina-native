@@ -37,6 +37,7 @@ import android.view.WindowInsets;
 import android.widget.PopupWindow;
 
 public final class Gamepad extends View {
+    static native void nativeUsbPad(boolean active, long buttons, int lx, int ly, int rx, int ry);
     static native void nativeTouchPad(long buttons, int lx, int ly, int rx, int ry);   // the controls' state (front_android.c merges it with a physical controller's)
     static native void nativeGameTouch(int[] ids, float[] xs, float[] ys, int n);      // the game's touch screen: dm_touch_set
     static native void nativeShake(boolean on);
@@ -53,6 +54,13 @@ public final class Gamepad extends View {
         if (noOutputCount) return -1;
         try { return nativePresented(); }
         catch (UnsatisfiedLinkError olderHost) { noOutputCount = true; return -1; }
+    }
+    private static native long nativeHudWidths();
+    private static boolean noHudWidths;
+    static long hudWidths() {
+        if (noHudWidths) return 0;
+        try { return nativeHudWidths(); }
+        catch (UnsatisfiedLinkError olderHost) { noHudWidths = true; return 0; }
     }
     static native boolean nativeHudSet(java.nio.ByteBuffer px, int w, int h, int stride);   // the performance overlay's block for the present (front_android.c hud_copy; null: none)
     static native int nativeFrameTimes(float[] out);   // the newest shown frames' intervals in ms, oldest first: how many
@@ -514,6 +522,7 @@ public final class Gamepad extends View {
 
     // ---- Physical controllers: the controls hide while one is connected ----
     static boolean anyPad() {
+        if (WiredPad.connected()) return true;
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice d = InputDevice.getDevice(id);
             // a game controller gets a controller number (the phone's own keys and sensors that call themselves joysticks do not)
@@ -569,7 +578,7 @@ public final class Gamepad extends View {
         h.post(new Runnable() { public void run() {
             final View decor = a.getWindow().getDecorView();
             if (decor.getWindowToken() == null) { h.postDelayed(this, 100); return; }   // the activity's window is not attached yet
-            if (view != null) view.watchDisplay(false);
+            if (view != null) { WiredPad.stop(); view.watchDisplay(false); }
             ctx = a.getApplicationContext(); view = new Gamepad(a);
             view.setPadSize(nativeEnv("DM_PAD_SCALE"), nativeEnv("DM_PAD_INSET"), nativeEnv("DM_PAD_RAISE"));   // the launcher's choices (launcher.txt) or env.txt
             popup = new PopupWindow(view, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, false);
@@ -584,7 +593,7 @@ public final class Gamepad extends View {
             }, h);
             view.padsChanged();
             view.checkPreparation.run();
-            if (inForeground) { view.watchDisplay(true); shakeStart(a); }
+            if (inForeground) { view.watchDisplay(true); shakeStart(a); WiredPad.start(view); }
             nativeLog("gamepad: touch controls shown (" + (view.tap ? "Tap" : view.full ? "3D" : "2D") + (view.scaleSet != 1 || view.insetSet != 0 || view.raiseSet != 0 ?
                 String.format(java.util.Locale.ROOT, ", size %.0f%%, inset %.0f%%, height %.0f%%", view.scaleSet * 100, view.insetSet * 100, view.raiseSet * 100) : "") + ")");
             view.hudSet(a, hudMode(nativeEnv("DM_HUD"), nativeEnv("DM_SHOW_FPS")));   // the performance overlay (Hud.java); off, the preparing row alone while the start-up list runs
@@ -602,10 +611,25 @@ public final class Gamepad extends View {
     public static void rumble(float level) {
         android.os.Vibrator previous = playingMotor;
         playingMotor = null;
+        boolean wired = WiredPad.rumble(level);
         if (level <= 0) {
-            if (previous != null) previous.cancel();
+            if (previous != null) try { previous.cancel(); } catch (RuntimeException ignored) {}
             return;
         }
+        String route = "usb_xinput";
+        if (wired) {
+            if (previous != null) try { previous.cancel(); } catch (RuntimeException ignored) {}
+        } else {
+            route = androidRumble(previous, level);
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!route.equals(reportedRoute) && (reportedRoute == null || now - reportedAt >= 5000)) {
+            reportedRoute = route;
+            reportedAt = now;
+            nativeLog("[perf] rumble_request=1 route=" + route);
+        }
+    }
+    private static String androidRumble(android.os.Vibrator previous, float level) {
         String route;
         try {
             ControllerRumble pad = ControllerRumble.find();
@@ -626,12 +650,7 @@ public final class Gamepad extends View {
         } catch (RuntimeException denied) {
             route = "error";
         }
-        long now = android.os.SystemClock.elapsedRealtime();
-        if (!route.equals(reportedRoute) && (reportedRoute == null || now - reportedAt >= 5000)) {
-            reportedRoute = route;
-            reportedAt = now;
-            nativeLog("[perf] rumble_request=1 route=" + route);
-        }
+        return route;
     }
 
     // GameKeepAlive intentionally keeps the process alive behind the launcher.
@@ -649,11 +668,13 @@ public final class Gamepad extends View {
         pad.fpsH.removeCallbacks(pad.checkPreparation);
         if (enabled && pad.preparing) pad.checkPreparation.run();
         if (enabled) {
+            WiredPad.start(pad);
             shakeStart(a);
             if (pad.hud != null) pad.hud.resetWindow();
             if (pad.prep != null) pad.prep.resetWindow();
             if (pad.hud != null || pad.prep != null) pad.fpsH.post(pad.fpsRun);
         } else {
+            WiredPad.stop();
             if (pad.menu != null && pad.menu.isOpen()) pad.menu.close();
             if (shakeListener != null) {
                 shakeManager.unregisterListener(shakeListener);

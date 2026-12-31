@@ -63,6 +63,8 @@ final class Hud {
     private long frames0 = -1, output0 = -1, at0;
     private float fps = Float.NaN;
     private Bitmap bm; private Canvas canvas; private ByteBuffer px;
+    private final HudScale scale = new HudScale();
+    private int bitmapWidth, bitmapHeight, savedCanvas;
     private String lastKey;
     private final String driver;
 
@@ -158,6 +160,8 @@ final class Hud {
 
     /** Twice a second (Gamepad's counter tick): the readings, the table, and the block handed to the present when it changed; false: the preparing row alone is done */
     boolean tick() {
+        // The target can change on resume even when the readings have not.
+        if (scale.update(Gamepad.hudWidths())) lastKey = null;
         if (kind == PREP) {
             Row r = prepRow();
             if (r == null) { if (Gamepad.nativePrewarm() == -1) { off(); return false; } return true; }   // not started yet: wait
@@ -239,7 +243,7 @@ final class Hud {
     private boolean strip(List<Row> rows, Row... extra) {
         int width = act.getWindow().getDecorView().getWidth();
         if (width <= 0) width = act.getResources().getDisplayMetrics().widthPixels;
-        int limit = Math.max(1, Math.min(width, 4096));
+        int limit = Math.max(1, Math.min(scale.layoutWidth(width), 4096));
         float pad = 8 * dp, gap = 15 * dp;
         float used = 2 * pad - gap;
         for (Row r : rows) used += gap + cellWidth(r);
@@ -296,7 +300,7 @@ final class Hud {
             x += cell + gap;
         }
         canvas.restoreToCount(save);
-        upload(w, h);
+        upload();
         return true;
     }
 
@@ -332,22 +336,31 @@ final class Hud {
             canvas.drawText(r.value, w - pad - vp.measureText(r.value), base, vp);
             y += rh;
         }
-        upload(w, hh);
+        upload();
     }
 
     private void begin(int w, int hh) {
-        if (bm == null || bm.getWidth() < w || bm.getHeight() < hh) {
-            bm = Bitmap.createBitmap(w + 16, hh + 16, Bitmap.Config.ARGB_8888); canvas = new Canvas(bm); px = ByteBuffer.allocateDirect(bm.getByteCount());
+        // Draw directly at presentation resolution. The Vulkan blend and
+        // copy paths both address one bitmap pixel per swapchain pixel.
+        bitmapWidth = scale.pixels(w);
+        bitmapHeight = scale.pixels(hh);
+        if (bm == null || bm.getWidth() < bitmapWidth || bm.getHeight() < bitmapHeight) {
+            bm = Bitmap.createBitmap(bitmapWidth + 16, bitmapHeight + 16, Bitmap.Config.ARGB_8888);
+            canvas = new Canvas(bm);
+            px = ByteBuffer.allocateDirect(bm.getByteCount());
         }
         bm.eraseColor(Color.TRANSPARENT);
+        savedCanvas = canvas.save();
+        canvas.scale(bitmapWidth / (float)w, bitmapHeight / (float)hh);
         fill.setColor(bg()); canvas.drawRoundRect(new RectF(0, 0, w, hh), 6 * dp, 6 * dp, fill);
         // with the background see-through, a soft dark halo keeps the words readable over a bright sky; none on the solid block (it would not show)
         for (Paint p : new Paint[] {text, label, big}) if (transparency() > 0) p.setShadowLayer(1.5f * dp, 0, 0, 0xFF000000); else p.clearShadowLayer();
     }
 
-    private void upload(int w, int hh) {
+    private void upload() {
+        canvas.restoreToCount(savedCanvas);
         px.rewind(); bm.copyPixelsToBuffer(px);   // premultiplied RGBA, as the present blends it over the picture (front_android.c hud_draw)
-        Gamepad.nativeHudSet(px, w, hh, bm.getRowBytes());
+        Gamepad.nativeHudSet(px, bitmapWidth, bitmapHeight, bm.getRowBytes());
     }
 
     /** Off: the present draws no block (an empty one) */

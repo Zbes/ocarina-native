@@ -3,6 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 enum mip_mode { MIP_ALL, MIP_PREVIEW, MIP_TOP };
 typedef struct { unsigned first, end; } mip_range;
@@ -10,9 +11,12 @@ static inline mip_range mip_levels(enum mip_mode mode, unsigned levels) {
     return (mip_range){mode == MIP_PREVIEW ? 1u : 0u, mode == MIP_TOP ? 1u : levels};
 }
 
-// Only implicit fragment sampling has the intended LOD semantics with a
-// narrower image view. Refuse queries, integer fetch, explicit LOD, compare,
-// offsets, sparse accesses and storage images even on a different binding.
+// An explicit ImageOperands None is equivalent to no operands. Bias preserves
+// the interpretation of implicit LOD. Offsets, gradients and clamps do not.
+static inline int mip_implicit_sample(const uint32_t *op, unsigned wc) {
+    return wc == 5 || (wc == 6 && op[5] == 0) || (wc == 7 && op[5] == 1u);
+}
+// Cheap path for a shader whose every access is an implicit sample.
 static inline int mip_shader_implicit(const uint32_t *code, size_t n) {
     if (!code || n < 5 || code[0] != 0x07230203u) return 0;
     int found = 0;
@@ -20,7 +24,7 @@ static inline int mip_shader_implicit(const uint32_t *code, size_t n) {
         unsigned op = code[i] & 65535u, wc = code[i] >> 16;
         if (!wc || wc > n - i) return 0;
         if (op == 87) {
-            if (wc != 5 && !(wc == 7 && code[i+5] == 1u)) return 0;
+            if (!mip_implicit_sample(code + i, wc)) return 0;
             found = 1;
         } else if ((op >= 88 && op <= 99) || (op >= 101 && op <= 107) ||
                    (op >= 305 && op <= 320) || op == 60 || op == 252 ||
@@ -30,16 +34,72 @@ static inline int mip_shader_implicit(const uint32_t *code, size_t n) {
     return found;
 }
 
+// Mixed fragment modules may query one texture and only sample another.
+// Trace simple direct loads of set 1 at module creation only. One unresolved
+// image use (including an array, phi or function parameter), storage access,
+// discard or sparse opcode disqualifies the entire mixed module. A query or
+// explicit read disqualifies that binding, even via a second load of it.
+static inline uint64_t mip_mixed_bindings(const uint32_t *code, size_t n) {
+    if (!code || n < 5 || code[0] != 0x07230203u || !code[3] || code[3] > 65536u) return 0;
+    uint32_t bound = code[3];
+    uint8_t *ids = NULL;
+    uint64_t implicit = 0, blocked = 0;
+    for (size_t i = 5; i < n;) {
+        const uint32_t *w = code + i;
+        unsigned op = w[0] & 65535u, wc = w[0] >> 16;
+        if (!wc || wc > n - i) goto reject;
+        if (op == 15) { // OpEntryPoint Fragment
+            if (wc < 4 || w[1] != 4 || ids) goto reject;
+            if (!(ids = calloc(bound, 1))) return 0;
+        } else if (op == 71 && wc == 4 && ids) { // OpDecorate
+            if (!w[1] || w[1] >= bound) goto reject;
+            if (w[2] == 34 && w[3] == 1) ids[w[1]] |= 128u;
+            if (w[2] == 33 && w[3] < 64) ids[w[1]] |= (uint8_t)(1u + w[3]);
+        } else if (op == 61 || op == 83 || op == 86 || op == 100) {
+            // OpLoad, OpCopyObject, OpSampledImage and OpImage
+            if (!ids || wc < 4 || w[2] >= bound || w[3] >= bound) goto reject;
+            ids[w[2]] = ids[w[3]];
+        } else if ((op >= 87 && op <= 97) || (op >= 101 && op <= 107)) {
+            if (!ids || wc < 4 || w[3] >= bound || ids[w[3]] <= 128u || ids[w[3]] > 192u) goto reject;
+            uint64_t bit = UINT64_C(1) << (ids[w[3]] - 129u);
+            if (op == 87 && mip_implicit_sample(w, wc)) implicit |= bit;
+            else blocked |= bit;
+        } else if (op == 60 || op == 98 || op == 99 || op == 252 ||
+                   (op >= 305 && op <= 320) || op == 4416 || op == 5380) goto reject;
+        i += wc;
+    }
+    free(ids);
+    return implicit & ~blocked;
+reject:
+    free(ids);
+    return 0;
+}
+
+// Explicit identity views are common. Never widen a subset to the full chain.
+static inline int mip_whole_view(unsigned levels, unsigned base, unsigned count,
+                                 unsigned first_layer, unsigned layers) {
+    return !base && (!count || count == levels) && !first_layer && layers <= 1;
+}
+
 static inline size_t mip_base_bytes(unsigned w, unsigned h, unsigned levels,
                                     int bw, int bh, int bpb) {
     if (w < 384 || h < 384 || w > 2048 || h > 2048 || levels < 4 || levels > 12 ||
         bw < 2 || bh < 2 || bw > 16 || bh > 16 || (bpb != 8 && bpb != 16)) return 0;
     size_t n = (size_t)((w + bw - 1) / bw) * ((h + bh - 1) / bh) * bpb;
-    return n >= (128u << 10) && n <= (4u << 20) ? n : 0;
+    return n >= (64u << 10) && n <= (4u << 20) ? n : 0;
+}
+
+// An advisory file lookup may miss a guest-owned, tracked upload, or
+// contend with registration. Only split smaller images for mapped files.
+static inline int mip_source_ok(size_t bytes, int tracked, int file_backed) {
+    return tracked && bytes && (file_backed || bytes >= (512u << 10));
 }
 
 typedef struct {
     uint64_t frame, previews, deferred, restored, forced, delays, ready;
+    uint64_t ps, unsafe, mixed, slots, sampler, view, eligible;
+    uint64_t cold, shape, pressure, size, untracked, unmapped, busy, failed;
+    uint64_t preview_views, tracked_only;
     uint64_t reserved, next;
     size_t bytes;
     unsigned jobs;

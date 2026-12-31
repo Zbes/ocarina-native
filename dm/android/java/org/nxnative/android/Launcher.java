@@ -238,6 +238,7 @@ public class Launcher extends Activity {
         updates.foreground();
     }
     @Override protected void onPause() {
+        stopUsbTest();
         if (textureScan != null) { textureScan.interrupt(); textureScan = null; }
         updates.stopProbe();
         super.onPause();
@@ -753,6 +754,10 @@ public class Launcher extends Activity {
             "By label for a controller that already gives its buttons Nintendo's letters (a Retroid in its Retro layout); by position for an Xbox-style controller.");
         s.values = new String[] {"position", "label"}; s.labels = new String[] {t("By position", "위치 기준"), t("By label", "문자 기준")}; s.def = "position"; settings.add(s);   // front_android.c face_button
         s = new Setting("DM_RUMBLE", "toggle", "Controls", t("Game rumble", "게임패드 진동"), null); s.def = "1"; settings.add(s);
+        s = new Setting("DM_USB_XINPUT", "toggle", "Controls", t("USB Xbox rumble (experimental)", "USB Xbox 진동 (실험)"),
+                t("For a wired controller such as Kishi in Xbox mode. Allow USB access, then test rumble. The game handles both input and vibration. Turn off for HID or Bluetooth.",
+                  "키시 등 유선 Xbox 모드용입니다. USB 접근을 허용한 뒤 진동 테스트를 눌러 주세요. 게임이 버튼과 진동을 함께 처리합니다. HID나 블루투스에서는 꺼 주세요."));
+        s.def = "0"; settings.add(s);
         s = new Setting("DM_RUMBLE_GAIN", "range", "Controls", t("Rumble strength", "진동 강도"), null); s.lo = 0; s.hi = 3; s.step = 0.1f; s.def = "1.0"; settings.add(s);
         // the touch controls' size and how far in from the sides they sit (Gamepad.java padScale, insetPx, raisePx): not offered while the app is for handhelds with
         // controls of their own (TOUCH_ROWS)
@@ -998,7 +1003,7 @@ public class Launcher extends Activity {
                 long now = android.os.SystemClock.elapsedRealtime();
                 if (now < next) return;
                 next = now + 500;
-                status.setText(testController());
+                status.setText(testController(status));
             }
         });
         row.addView(button);
@@ -1006,12 +1011,62 @@ public class Launcher extends Activity {
         return row;
     }
 
-    private String testController() {
+    private UsbXbox usbTest;
+    private void stopUsbTest() {
+        UsbXbox session = usbTest;
+        usbTest = null;
+        if (session != null) { session.play(0); session.close(); }
+    }
+
+    private String requestUsb() {
+        switch (UsbXbox.request(this)) {
+            case UsbXbox.READY: return null;
+            case UsbXbox.ASKED: return t("Allow USB access, then tap Test rumble again.", "USB 접근을 허용한 뒤 진동 테스트를 눌러 주세요.");
+            case UsbXbox.NONE: return t("Connect one controller in USB Xbox mode.", "유선 Xbox 모드 패드 한 대를 연결하세요.");
+            default: return t("USB access unavailable. Reconnect the pad.", "USB를 사용할 수 없어요. 패드를 다시 연결하세요.");
+        }
+    }
+
+    private String testUsb(final TextView status, final float level) {
+        if (launchQueued || runningGame() != null || usbTest != null)
+            return t("Wait for the game or test to finish.", "게임이나 진동 테스트가 끝난 뒤 다시 시도하세요.");
+        String message = requestUsb();
+        if (message != null) return message;
+        final String failed = t("USB test failed. Check the controller mode.", "USB 진동 테스트에 실패했어요. 패드 모드를 확인하세요.");
+        final Handler handler = new Handler(getMainLooper());
+        class TestListener implements UsbXbox.Listener {
+            UsbXbox mine;
+            public void onInput(int[] state) {}
+            public void onGuide() {}
+            public void onReady(String label) {
+                if (usbTest != mine) return;
+                if (!mine.play(level)) { stopUsbTest(); status.setText(failed); return; }
+                status.setText(label + t(" · Check the controller for a pulse.", " · 패드가 울렸는지 확인하세요."));
+                handler.postDelayed(() -> { if (usbTest == mine) stopUsbTest(); }, 300);
+            }
+            public void onClosed(String reason) {
+                if (usbTest == mine) { usbTest = null; status.setText(failed); }
+            }
+        }
+        TestListener listener = new TestListener();
+        UsbXbox session = UsbXbox.start(this, listener);
+        if (session == null) return failed;
+        listener.mine = session;
+        usbTest = session;
+        handler.postDelayed(() -> {
+            if (usbTest == session) { stopUsbTest(); status.setText(failed); }
+        }, 3500);
+        return t("Checking USB…", "USB 연결 확인 중…");
+    }
+
+    private String testController(TextView status) {
         float level = ControllerRumble.testLevel(
                 envFile.getOrDefault("DM_RUMBLE", chosen.get("DM_RUMBLE")),
                 envFile.getOrDefault("DM_RUMBLE_GAIN", chosen.get("DM_RUMBLE_GAIN")));
         if (level < 0) return t("Turn on game rumble first.", "게임패드 진동을 먼저 켜세요.");
         if (level == 0) return t("Increase rumble strength above zero.", "진동 강도를 0보다 높여 주세요.");
+        if ("1".equals(envFile.getOrDefault("DM_USB_XINPUT", chosen.get("DM_USB_XINPUT"))))
+            return testUsb(status, level);
         try {
             ControllerRumble pad = ControllerRumble.find();
             if (pad == null) return t("Connect a controller and try again.", "게임패드를 연결한 뒤 다시 시도하세요.");
@@ -1219,6 +1274,13 @@ public class Launcher extends Activity {
         }
         edit.apply();
         if ("DM_OPMODE".equals(s.key)) showSettings(game);
+        if ("DM_USB_XINPUT".equals(s.key)) {
+            stopUsbTest();
+            if ("1".equals(v)) {
+                String message = requestUsb();
+                if (message != null) toast(message);
+            }
+        }
         if (action == UpscaleChoice.Action.USE_GAME) toast(UpscaleChoice.enabled());
         if (action == UpscaleChoice.Action.DISABLE_NPU) toast(UpscaleChoice.disabled());
         return true;
@@ -1233,6 +1295,7 @@ public class Launcher extends Activity {
     void play() { play(false); }
     // desktop: the desktop app's Play started it (it said the first start takes a while before it did), so a first start gets a toast here, not a dialog to tap
     void play(final boolean desktop) {
+        stopUsbTest();
         final Game g = game;
         if (launchQueued) return;
         if (clearingTextures) { toast(t("Wait for the cache to clear.", "캐시 삭제가 끝날 때까지 기다려 주세요.")); return; }
