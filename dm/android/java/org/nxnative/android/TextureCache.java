@@ -19,6 +19,7 @@ import java.util.Locale;
 /** Only the native texture store inside getFilesDir(). Never follow a link into other app data. */
 final class TextureCache {
     static final String KEY = "DM_VK_TEXTURE_CACHE_GB";
+    static final String DEFAULT_GB = "4";
     private static final String DIR = "textures-v1";
 
     static String format(long bytes) {

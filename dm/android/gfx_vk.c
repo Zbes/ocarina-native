@@ -2808,14 +2808,16 @@ static void upload_stat(void) {
             (unsigned long long)g_mips.restored, (unsigned long long)g_mips.forced,
             (unsigned long long)g_mips.delays, (unsigned long long)g_mips.ready,
             (unsigned long long)g_mips.preview_views, (unsigned long long)g_mips.tracked_only);
-        LOG("[perf] mip_traffic crowded=%llu held=%llu grace=%llu direct=%llu pool=%llu other=%llu storage=%llu cpu_block=%llu tail=%llu active=%llu rechecked=%llu exact_restore=%llu rewritten=%llu",
+        LOG("[perf] mip_traffic crowded=%llu held=%llu grace=%llu direct=%llu pool=%llu other=%llu storage=%llu cpu_block=%llu tail=%llu active=%llu rechecked=%llu exact_restore=%llu rewritten=%llu bursts=%llu budget_blocks=%llu limited_grants=%llu catchup_grants=%llu",
             (unsigned long long)g_mip_traffic.crowded, (unsigned long long)g_mip_traffic.held,
             (unsigned long long)g_mip_traffic.grace, (unsigned long long)g_mip_first.direct,
             (unsigned long long)g_mip_first.pool, (unsigned long long)g_mip_first.other,
             (unsigned long long)g_mip_first.storage, (unsigned long long)g_mip_first.cooked,
             (unsigned long long)g_mip_first.tail, (unsigned long long)g_mip_first.active,
             (unsigned long long)g_mip_first.rechecked, (unsigned long long)g_mip_first.forced,
-            (unsigned long long)g_mip_first.rewritten);
+            (unsigned long long)g_mip_first.rewritten, (unsigned long long)g_mip_traffic.bursts,
+            (unsigned long long)g_mip_traffic.blocked, (unsigned long long)g_mip_traffic.throttled,
+            (unsigned long long)g_mip_traffic.drained);
         LOG("[perf] mip_bind ps=%llu unsafe=%llu mixed=%llu slots=%llu sampler=%llu view=%llu eligible=%llu",
             (unsigned long long)g_mips.ps, (unsigned long long)g_mips.unsafe, (unsigned long long)g_mips.mixed,
             (unsigned long long)g_mips.slots, (unsigned long long)g_mips.sampler,
@@ -2981,8 +2983,10 @@ static void upload_stat(void) {
             ua.loaded,ua.history_imported,ua.history_upgraded,ua.history_count,ua.saved,ua.store_errors);
         LOG("[perf] tex_priority_array queued=%u hits=%u kib=%u short_map=%u",
             ua.priority_queued,ua.priority_hits,ua.priority_kib,ua.priority_short);
-        LOG("[perf] tex_pair reserved=%u promoted=%u deferred=%u full=%u partial=%u failed=%u",
-            ua.pair_reserved,ua.pair_promoted,ua.pair_deferred,ua.pair_full,ua.pair_partial,ua.pair_failed);
+        LOG("[perf] tex_pair reserved=%u promoted=%u deferred=%u full=%u partial=%u failed=%u"
+            " ready4=%u ready8=%u used4=%u used8=%u repeat=%u displaced=%u trimmed=%u ahead_kib=%u advice_error=%u",
+            ua.pair_reserved,ua.pair_promoted,ua.pair_deferred,ua.pair_full,ua.pair_partial,ua.pair_failed,
+            ua.deep4,ua.deep8,ua.used4,ua.used8,ua.repeat,ua.displaced,ua.aged_out,ua.ahead_kib,ua.advice_error);
         LOG("[perf] tex_demand preview_queued=%u preview_blocked=%u retry_wait=%u reclaimed=%u",
             ua.preview_queued,ua.preview_blocked,ua.refill_wait,ua.reclaimed);
         LOG("[perf] tex_hot_pages queued=%u matched=%u late=%u before_kib=%u",
@@ -3623,8 +3627,20 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
     if (grouped) {
         if (candidate) {
             up_layer_group *first = &wide.group[0];
-            wide.plan.prepared_layers = up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
-                atomic_load(&g_presents),src,first->dst,first->bytes,first->count);
+            if (v->levels==1 && wide.count>1 && wide.count<=UA_GROUPS) {
+                // up_group_array already validated ordered, whole Vulkan layers.
+                ua_flat_groups flat={.count=wide.count};
+                for (unsigned k=0;k<wide.count;++k) {
+                    flat.piece[k].dst=wide.group[k].dst;
+                    flat.piece[k].bytes=wide.group[k].bytes;
+                }
+                wide.plan.prepared_layers=ua_take_into(&g_async,&t->d,t->L.size,t->serial,
+                    atomic_load(&g_presents),src,first->dst,total,v->layers,1,&flat);
+                wide.plan.prepared_groups=wide.plan.prepared_layers>first->count;
+            } else {
+                wide.plan.prepared_layers=up_async_take_prefix(&g_async,&t->d,t->L.size,t->serial,
+                    atomic_load(&g_presents),src,first->dst,first->bytes,first->count);
+            }
             if (wide.plan.prepared_layers && v->levels==1) {
                 atomic_fetch_add(&g_early.flat_taken,1);
                 atomic_fetch_add(&g_early.flat_bytes,(total/v->layers)*wide.plan.prepared_layers);
@@ -4058,11 +4074,11 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
             v->mip_part = 0;
             if (clean && preview && !(v->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
                 uint64_t frame = atomic_load(&g_presents);
-                unsigned part = mip_slice_layers(v->mip_bytes, v->layers - v->mip_done);
                 if (v->mip_last == frame) return v;
                 v->mip_last = frame;
-                if (mip_hold(&g_mip_traffic, frame, v->mip_born) ||
-                    !mip_grant(&g_mips, frame, v->mip_born, t->serial, (size_t)part * v->mip_bytes)) {
+                unsigned part = mip_plan_restore(&g_mip_traffic, &g_mips, frame, v->mip_born,
+                                                 t->serial, v->mip_bytes, v->layers - v->mip_done);
+                if (!part) {
                     if (frame >= v->mip_born) g_mips.delays++;
                     return v;
                 }

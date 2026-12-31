@@ -43,6 +43,11 @@ static _Atomic int gw_help_on;
 static int gw_help_permit;
 static uint64_t gw_probe_tag, gw_check_at, gw_check_cpu, gw_next_help;
 static _Atomic uint64_t gw_sampled_wait;
+// A long wait may have no known sender until it finishes. Publish only
+// the guest ID and elapsed interval of a temporary affinity trial to G.
+static _Atomic uint64_t gw_trial_tag, gw_trial_id, gw_trial_at, gw_trial_end;
+static _Atomic int gw_trial_on;
+static uint64_t gw_trial_parent, gw_trial_checked;
 
 // Observe the main guest's existing wait publication. A racing change
 // simply drops the sample. No scheduler lock on the Android event loop.
@@ -58,7 +63,7 @@ static inline uint64_t gw_main_address(void) {
 // guest. Take one baseline per live worker only once a wait has already
 // missed a frame. The guest that signals reads its own baseline under G.
 // Slot lifetime and the single writer are protected by gw_lock. No
-// partial interval contributes to affinity evidence or frame pacing.
+// partial interval contributes to the steady-state policy or frame pacing.
 static void gw_sample_tail(uint64_t start) {
     if (gw_paused || gw_sampled_wait == start || gw_main_address() != start) return;
     gw_sampled_wait = start;
@@ -154,6 +159,14 @@ static inline pw_chain gw_probe_signal(uint64_t addr, uint64_t start, uint64_t a
             trace.tail_cpu_plus_one = cpu-base+1;
         }
     }
+    if (trace.span >= 40000000 && gw_trial_tag == start) {
+        uint64_t from = gw_trial_at, end = gw_trial_end, trial = gw_trial_id;
+        if (end && end < at) at = end;
+        if (gw_trial_tag == start && from > start && at > from) {
+            trace.trial_tid = trial;
+            trace.trial_ns = at-from;
+        }
+    }
     if (!probing) return trace;
     gw_address *a = gw_address_for(addr);
     if (a[0].addr != addr) {
@@ -196,12 +209,16 @@ static int gw_restore(void) {
     if (gw_active == &gw_primary) {
         gw_help_end = gc_time_ns(CLOCK_MONOTONIC);
         gw_help_on = 0;
+    } else if (gw_trial_on) {
+        gw_trial_end = gc_time_ns(CLOCK_MONOTONIC);
+        gw_trial_on = 0;
     }
     gw_active = NULL;
     return 1;
 }
 static void gw_primary_set(uint64_t id, int32_t tid, clockid_t clk) {
     pthread_mutex_lock(&gw_lock);
+    if (gw_trial_on) gw_restore();
     if (gw_active == &gw_primary) { gw_restore(); gw_active = NULL; }
     gw_primary = (gw_slot){.id=id, .tid=tid, .clock=clk};
     gw_pending = 0;
@@ -211,7 +228,11 @@ static void gw_primary_set(uint64_t id, int32_t tid, clockid_t clk) {
 static void gw_unregister(void) {
     if (!gw_self.id) return;
     pthread_mutex_lock(&gw_lock);
-    if (gw_active == &gw_self) { gw_restore(); gw_active = NULL; }
+    if (gw_active == &gw_self) {
+        gw_restore();
+        gw_trial_on = 0;
+        gw_active = NULL;
+    }
     if (gw_self.id == gw_choice.last) gw_choice = (gw_policy){0};
     for (gw_slot **p = &gw_list; *p; p = &(*p)->next) {
         if (*p == &gw_self) { *p = gw_self.next; break; }
@@ -254,18 +275,57 @@ static void gw_apply(gw_slot *w) {
     }
 }
 
+// The presenter and main guest must both still be waiting. No worker
+// can be identified with certainty before the signal. Take at most one
+// additional sweep after 24 ms of measured work. Reject ambiguous or
+// stale samples instead of preferring the last sender by ID.
+static void gw_try_secondary(uint64_t wait, uint64_t parent, uint64_t now) {
+    if (wait != gw_sampled_wait || now < wait+64000000 || now > wait+140000000 ||
+        wait == gw_trial_checked || now < gw_next_help || gw_active) return;
+    gw_slot *best = NULL;
+    uint64_t best_cpu = 0;
+    for (gw_slot *w = gw_list; w; w = w->next) {
+        if (w->tail_tag != wait) continue;
+        uint64_t from = w->tail_wall, base = w->tail_cpu;
+        if (now < from+24000000) return;
+        uint64_t cpu = gc_time_ns(w->clock);
+        if (!cpu || cpu < base || cpu-base > now-from+1000000) continue;
+        uint64_t work = cpu-base, span = now-from;
+        if (work < span/2) continue;
+        if (best || work < span*4/5) { best = NULL; break; }
+        best = w;
+        best_cpu = cpu;
+    }
+    gw_trial_checked = wait;
+    if (!best || parent != gw_pending || gw_main_address() != wait) return;
+    gw_apply(best);
+    if (gw_active != best) return;
+    gw_trial_tag = 0;
+    gw_check_at = gw_trial_at = gc_time_ns(CLOCK_MONOTONIC);
+    gw_check_cpu = best_cpu;
+    gw_trial_parent = parent;
+    gw_trial_id = best->id;
+    gw_trial_end = 0;
+    gw_trial_on = 1;
+    gw_trial_tag = wait;
+    gw_next_help = now + UINT64_C(2000000000);
+    if (parent != gw_pending || gw_main_address() != wait || gw_refused) gw_restore();
+}
+
 // Called by the existing Android foreground loop. Never wake a thread
 // for this test, and never take the scheduler lock or wait on gw_lock.
 // Reuse a recent cool, GPU-safe window and the single extra-core slot.
 void dm_guest_producer_tick(void) {
     uint64_t tag = gw_pending;
-    int on = gw_help_on;
+    int on = gw_help_on || gw_trial_on;
     uint64_t wait = gw_main_address();
     int sample = wait && wait != gw_sampled_wait;
     if (!tag && !on && !sample) return;
     uint64_t now = gc_time_ns(CLOCK_MONOTONIC);
     sample = sample && now > wait && now-wait >= 40000000;
-    int check = on || (tag && now > tag && now-tag >= 40000000 && now-tag <= 100000000);
+    int secondary = tag && wait && wait != gw_trial_checked && now >= wait+64000000 &&
+        now <= wait+140000000;
+    int check = on || secondary || (tag && now > tag && now-tag >= 40000000 && now-tag <= 100000000);
     if (!sample && !check) return;
     if (pthread_mutex_trylock(&gw_lock)) return;
     if (sample) gw_sample_tail(wait);
@@ -273,15 +333,22 @@ void dm_guest_producer_tick(void) {
     int safe = tag && tag == gw_pending && gw_primary.id && gw_help_permit &&
         !gw_paused && !gw_refused && !gw_choice.cooldown && dm_worker_cores_on() &&
         gw_step_wall && now >= gw_step_wall && now-gw_step_wall <= UINT64_C(2400000000);
-    if (gw_active == &gw_primary) {
-        // Stop helping when the producer starts waiting on a dependency.
-        if (!safe || tag != gw_help_tag || now-tag >= 480000000) gw_restore();
+    if (gw_active == &gw_primary || gw_trial_on) {
+        // Both trials use the single existing allowance. Revoke as soon
+        // as the wait ends, the worker blocks or a safety gate changes.
+        int live = gw_trial_on ?
+            tag == gw_trial_parent && wait && gw_trial_tag == wait &&
+                now-wait < 480000000 && gw_main_address() == wait :
+            tag == gw_help_tag && now-tag < 480000000 && !gw_main_address();
+        if (!safe || !live) gw_restore();
         else if (now >= gw_check_at + 24000000) {
-            uint64_t cpu = gc_time_ns(gw_primary.clock);
+            uint64_t cpu = gc_time_ns(gw_active->clock);
             if (cpu <= gw_check_cpu || cpu-gw_check_cpu < (now-gw_check_at)/2) gw_restore();
             gw_check_at = now;
             gw_check_cpu = cpu;
         }
+    } else if (safe && secondary) {
+        gw_try_secondary(wait,tag,now);
     } else if (safe && !on && !gw_active && tag != gw_probe_tag && now >= gw_next_help &&
                !gw_main_address()) {
         gw_probe_tag = tag;
@@ -460,6 +527,9 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
                               cap, s->n, s->slow, thermal, heat, gpu_ms);
     if (!cooling && gw_choice.cooldown) ++gw_reason.regress;
     gw_choice.bridged = bridge && chosen;
+    // A resumed presenter closes a transient trial even if the regular
+    // policy independently selected the same worker.
+    if (gw_trial_on) gw_restore();
     gw_apply(chosen ? selected : NULL);
     gw_help_permit = permit && valid && s->n >= GW_STEP-1;
     atomic_store_explicit(&gw_probing, observe && !gw_refused && !gw_choice.cooldown, memory_order_relaxed);

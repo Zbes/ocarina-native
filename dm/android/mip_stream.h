@@ -98,14 +98,22 @@ static inline int mip_source_ok(size_t bytes, int tracked, int storage) {
 
 // A top-level promotion is optional. Charge the work already performed
 // by *all* texture uploads, including mandatory and non-streamed ones.
-// A burst can spill into one more present. Exact accesses bypass this gate.
+// A burst can spill into one more present. A scene-sized peak also
+// ramps the optional budget back up over the follow-up presents.
+// Exact accesses bypass this gate.
 typedef struct {
     uint64_t frame, bytes, ns, crowded, held, grace;
-    unsigned count, spill;
+    uint64_t bursts, blocked, throttled, drained;
+    unsigned count, spill, recovery;
 } mip_traffic;
+static inline int mip_burst(const mip_traffic *q) {
+    return q->bytes >= (64u << 20) || q->ns >= 16000000 || q->count >= 128;
+}
 static inline void mip_turn(mip_traffic *q, uint64_t frame) {
     if (q->frame == frame) return;
-    q->spill = frame == q->frame + 1 &&
+    uint64_t elapsed = frame > q->frame ? frame - q->frame : UINT64_MAX;
+    q->recovery = elapsed < q->recovery ? q->recovery - (unsigned)elapsed : 0;
+    q->spill = elapsed == 1 &&
         (q->bytes >= (16u << 20) || q->ns >= 8000000 || q->count >= 96);
     q->frame = frame;
     q->bytes = q->ns = 0;
@@ -121,6 +129,10 @@ static inline void mip_charge(mip_traffic *q, uint64_t frame, uint64_t bytes, ui
     q->ns += ns;
     ++q->count;
     if (!was && mip_crowded(q)) ++q->crowded;
+    if (q->recovery != 4 && mip_burst(q)) {
+        ++q->bursts;
+        q->recovery = 4;
+    }
 }
 static inline int mip_hold(mip_traffic *q, uint64_t frame, uint64_t born) {
     mip_turn(q, frame);
@@ -147,7 +159,7 @@ typedef struct {
     uint64_t preview_views, tracked_only;
     uint64_t reserved, next;
     size_t bytes;
-    unsigned jobs;
+    unsigned jobs, backlog, last_backlog;
 } mip_ledger;
 
 // The GPU can mark several uses for an ID. Legacy marks 0..8 and
@@ -250,23 +262,71 @@ static inline unsigned mip_slice_layers(size_t bytes, unsigned remaining) {
 }
 static inline unsigned mip_view_base(int preview) { return preview ? 1u : 0u; }
 
-// Up to four 512-square BC7 images or one larger image in a present.
 // Reserve the next present for the first repeatedly blocked image. Store
 // only a serial, expire it after one present if the image vanished.
-static inline int mip_grant(mip_ledger *q, uint64_t now, uint64_t born, uint64_t serial, size_t bytes) {
-    if (now < born) return 0; // born is the first eligible present
+static inline void mip_ledger_turn(mip_ledger *q, uint64_t now) {
     if (now != q->frame) {
         q->reserved = now == q->frame + 1 ? q->next : 0;
+        q->last_backlog = now == q->frame + 1 ? q->backlog : 0;
+        q->backlog = 0;
         q->next = 0; q->frame = now; q->bytes = 0; q->jobs = 0;
     }
+}
+static inline int mip_grant_limit(mip_ledger *q, uint64_t now, uint64_t born, uint64_t serial,
+                                  size_t bytes, unsigned jobs, size_t budget) {
+    if (now < born) return 0; // born is the first eligible present
+    mip_ledger_turn(q, now);
     if (now == born && bytes >= (2u << 20)) return 0;
     if ((q->reserved && q->reserved != serial) ||
-        (q->jobs && (q->jobs >= 4 || q->bytes + bytes > (1u << 20)))) {
+        (q->jobs && (q->jobs >= jobs || q->bytes + bytes > budget))) {
         if (now > born && !q->next) q->next = serial;
+        ++q->backlog;
         return 0;
     }
     q->reserved = 0;
     q->bytes += bytes;
     q->jobs++;
     return 1;
+}
+static inline int mip_grant(mip_ledger *q, uint64_t now, uint64_t born, uint64_t serial, size_t bytes) {
+    return mip_grant_limit(q, now, born, serial, bytes, 4, 1u << 20);
+}
+
+// Once per clean, filtered image per present. Never queue the image or
+// point into guest memory. If its only remaining use is exact, the caller
+// must restore it synchronously, irrespective of this optional budget.
+static inline unsigned mip_plan_restore(mip_traffic *traffic, mip_ledger *q, uint64_t now,
+        uint64_t born, uint64_t serial, size_t layer, unsigned remaining) {
+    if (!layer || !remaining || mip_hold(traffic, now, born)) return 0;
+    mip_ledger_turn(q, now);
+    // A large scene upload can make even a previously aged preview
+    // expensive. Extend grace by at most three frames under heavy load.
+    if (mip_burst(traffic) && now - born < 6) {
+        ++traffic->blocked;
+        return 0;
+    }
+    unsigned count = mip_slice_layers(layer, remaining);
+    // A large queue of visible previews needs room to recover. Keep
+    // the byte and upload-count cutoffs even when allowing the extra ms.
+    int backlog = q->last_backlog >= 8;
+    int busy = mip_crowded(traffic) || traffic->spill ||
+               traffic->ns >= (backlog ? 2000000u : 1000000u);
+    if (busy || traffic->recovery) {
+        // Full layers only. A single layer larger than the slice budget
+        // still makes progress and the tail stays bound until completion.
+        unsigned limit = (1u << 20) / layer;
+        if (count > limit) count = limit ? limit : 1;
+        if (!mip_grant_limit(q, now, born, serial, count * layer, busy ? 1 : 2, 512u << 10)) {
+            ++traffic->blocked;
+            return 0;
+        }
+        ++traffic->throttled;
+    } else if (q->jobs >= 4 && backlog && now - born >= 3 &&
+               traffic->ns < 500000 && traffic->count < 8 && count * layer <= (192u << 10)) {
+        // Catch up with small, older requests on cheap frames without
+        // raising the one MiB aggregate allowance or bypassing a reservation.
+        if (!mip_grant_limit(q, now, born, serial, count * layer, 6, 1u << 20)) return 0;
+        ++traffic->drained;
+    } else if (!mip_grant(q, now, born, serial, count * layer)) return 0;
+    return count;
 }

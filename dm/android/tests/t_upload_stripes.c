@@ -389,6 +389,19 @@ static void compare_array(nvn_texdesc d, int exclusive) {
             plan.prepared_layers = prefix;
             assert(up_dispatch_array(&plan, src, NULL, n, &stats, NULL) == 1);
             assert(!memcmp(ref, got, n+64));
+            if (plan.levels==1 && parts>1) {
+                // Explicitly prepared complete layers can cross a slice.
+                for (unsigned done=4;done<=t.layers;done*=2) {
+                    memset(got,0xcd,n+64);
+                    memcpy(got+31,ref+31,done*per);
+                    memset(src,0xff,done*t.layer_size);
+                    plan.prepared_layers=done;
+                    plan.prepared_groups=1;
+                    assert(up_dispatch_array(&plan,src,NULL,n,&stats,NULL)==1);
+                    assert(!memcmp(ref,got,n+64));
+                }
+                plan.prepared_groups=0;
+            }
             plan.prepared_layers = 0;
         }
         puts("PASS: validated prefix layers survive striped and grouped upload");

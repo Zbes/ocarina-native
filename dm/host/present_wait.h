@@ -23,6 +23,8 @@ typedef struct {
     // A sample taken after a wait began cannot stand in for a full CPU delta.
     uint64_t tail_ns, tail_cpu_plus_one;
     unsigned kind;
+    // Compare this temporary trial with the actual signalling guest.
+    uint64_t trial_tid, trial_ns;
 } pw_chain;
 static inline void pw_remember(pw_history *h, unsigned kind, uint64_t start,
                                uint64_t end, uint64_t sender) {

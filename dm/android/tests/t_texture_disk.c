@@ -69,7 +69,8 @@ int main(void) {
     assert(!tdc_segment_layers(0) && !tdc_segment_layers(TDC_MAX+1));
     assert(tdc_segment_layers(TDC_MAX)==1 && tdc_segment_layers(5*TDC_MIB)==1);
     assert(tdc_segment_layers(512u<<10)==8);
-    assert(tdc_gb(NULL)==8 && tdc_gb("8")==8 && tdc_gb("1")==8 && tdc_gb("32")==8);
+    assert(tdc_gb(NULL)==4 && tdc_gb("")==4 && tdc_gb("1")==4 && tdc_gb("bad")==4);
+    assert(tdc_gb("8")==8 && tdc_gb("32")==8);
     assert(!tdc_gb("0") && tdc_gb("2")==4 && tdc_gb("4")==4 && tdc_gb("16")==8);
     uint32_t x=14831;
     for (unsigned i=0;i<N;i++) {
@@ -108,9 +109,11 @@ int main(void) {
     tdc_close();
     assert(!tdc.stats.errors && tdc.stats.stored==2 && tdc.stats.packed==1);
     assert(tdc.stats.used==N+len+2*sizeof(tdc_header));
+    // A switch from the old limit to 4 GB keeps valid cached entries.
+    setenv("DM_VK_TEXTURE_CACHE_GB","4",1);
     competing_writer(dir);
     tdc_open(dir);
-    assert(tdc_enabled());
+    assert(tdc_enabled() && tdc.stats.limit+65536==4096*TDC_MIB);
     memset(dst,0,N);
     assert(tdc_get(1,src,N,dst,N) && !memcmp(dst,plain,N));
     tdc_reused(N);

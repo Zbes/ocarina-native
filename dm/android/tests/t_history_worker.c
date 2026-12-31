@@ -105,6 +105,89 @@ static void check_pair(size_t bytes, size_t layer, int fd, uint8_t *source,
     puts("PASS: saturated pair slot, short mapping, pending and ready promotion, early take, mutation and cancellation");
 }
 
+// One costly array arrives at frame 450. Simulate unrelated work and
+// two later uploads of that original reference, including a split staging
+// buffer. Keep deterministic boundaries in addition to the live reader.
+static void check_deep(size_t bytes,size_t layer,int fd,uint8_t *source,
+                       uint8_t *expected,uint8_t *out,size_t total,size_t stride) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1; a.stats.stream_on=1;
+    up_async_window(&a,450,5040,1,0);
+    uint64_t key=ua_key(&desc,bytes,layer);
+    for (int i=0;i<2;++i) assert(up_history_observe(&a.history,key,146000000,0));
+    ua_pair_trace tr;
+    assert(ua_offer_traced(&a,&desc,bytes,layer,11,450,fd,OFFSET,0,layer,NULL,0,bytes,&tr));
+    up_async_slot *s=&a.slots[UA_PAIR];
+    assert(s->layers==2 && s->goal==8 && tr.mapped==8);
+    ua_begin_decode(s);
+    assert(ua_prepare(&a,s,UA_PAIR)==1);
+    s->state=UA_DONE;
+    assert(ua_pick_deep(&a)==UA_N);
+    up_async_window(&a,451,5020,1,0);
+    a.upload.live=1;
+    assert(ua_pick_deep(&a)==UA_N);
+    a.upload.live=0;
+    for (unsigned next=4;next<=8;next*=2) {
+        if (next==8) up_async_window(&a,481,4980,1,0);
+        assert(ua_pick_deep(&a)==UA_PAIR);
+        assert(s->layers==next && s->ready_layers==next/2);
+        ua_begin_decode(s);
+        assert(ua_prepare(&a,s,UA_PAIR)==1);
+        s->state=UA_DONE;
+        assert(ua_pick_deep(&a)==UA_N);
+    }
+    for (unsigned i=2;i<8;++i)
+        assert(!nvn_deswizzle(&desc,0,i,source,expected+GUARD+i*stride,desc.width*2));
+    // A partial final layer must not be speculated even on a fast device.
+    up_async_window(&a,3022,2575,1,0);
+    assert(ua_offer_traced(&a,&desc,bytes,layer,12,3022,fd,OFFSET,1,layer,NULL,0,bytes-1,&tr));
+    assert(a.slots[UA_PAIR+1].goal==4 && s->serial==11 && s->state==UA_DONE);
+    assert(up_async_cancel(&a,12));
+    up_async_window(&a,3858,2426,1,0);
+    assert(!a.trim && s->state==UA_DONE);
+    ua_flat_groups flat={.count=3,.piece={{out+GUARD,3*stride},
+        {out+GUARD+3*stride,3*stride},{out+GUARD+6*stride,2*stride}}};
+    memset(out,FILL,total+2*GUARD);
+    --flat.piece[2].bytes;
+    assert(!ua_take_into(&a,&desc,bytes,11,3858,source,out+GUARD,total,8,1,&flat));
+    ++flat.piece[2].bytes;
+    assert(ua_take_into(&a,&desc,bytes,11,3858,source,out+GUARD,total,8,1,&flat)==8);
+    assert(!memcmp(out,expected,total+2*GUARD) && s->state==UA_DONE);
+    memset(out,FILL,total+2*GUARD);
+    assert(up_async_take_prefix(&a,&desc,bytes,11,6322,source,out+GUARD,total,8)==8);
+    assert(!memcmp(out,expected,total+2*GUARD));
+    assert(a.used8==2 && a.repeat==1 && a.priority_hits==1);
+    // No destination writes when only the final verified byte differs.
+    source[bytes-1]^=1;
+    memset(out,FILL,total+2*GUARD);
+    assert(!ua_take_into(&a,&desc,bytes,11,6323,source,out+GUARD,total,8,1,&flat));
+    source[bytes-1]^=1;
+    assert(s->state==UA_FREE && a.changed==1);
+    for (size_t i=0;i<total+2*GUARD;++i) assert(out[i]==FILL);
+    up_async_window(&a,6380,2600,1,0);
+    assert(ua_offer_traced(&a,&desc,bytes,layer,13,6380,fd,OFFSET,1,layer,NULL,0,bytes,&tr));
+    assert(s->goal==4);
+    ua_begin_decode(s);
+    assert(ua_prepare(&a,s,UA_PAIR)==1);
+    s->state=UA_DONE;
+    up_async_window(&a,6381,2600,1,0);
+    assert(ua_pick_deep(&a)==UA_PAIR);
+    ua_begin_decode(s);
+    assert(ua_prepare(&a,s,UA_PAIR)==1);
+    s->state=UA_DONE;
+    assert(ua_take_into(&a,&desc,bytes,13,6384,source,out+GUARD,total,8,1,&flat)==4);
+    assert(a.used4==1 && !memcmp(out,expected,GUARD+4*stride));
+    for (size_t i=GUARD+4*stride;i<total+2*GUARD;++i) assert(out[i]==FILL);
+    assert(up_async_cancel(&a,13) && s->state==UA_FREE);
+    up_async_window(&a,6390,1800,1,0);
+    assert(a.trim && ua_trim_start(&a)==UA_PAIR);
+    for (unsigned j=0;j<UA_N;++j) free(a.slots[j].data);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    memset(expected+GUARD+2*stride,FILL,total-2*stride);
+    puts("PASS: retained costly array across two loads, 2/4/8 layers, split staging, repeat, last-byte rejection");
+}
+
 int main(void) {
     nvn_gob_switch2 = 1;
     nvn_texlayout layout;
@@ -149,6 +232,7 @@ int main(void) {
     assert(!setenv("DM_VK_SCENE_PREP", "1", 1));
     assert(!unsetenv("DM_VK_TEXTURE_CACHE_GB"));
     check_pair(bytes,layer,fd,source,expected,out,total);
+    check_deep(bytes,layer,fd,source,expected,out,total,stride);
     assert(up_async_start(&worker, dir, up_history_profile()));
     up_async_stats st;
     WAIT_FOR((st = up_async_read(&worker)).ready);
@@ -181,6 +265,27 @@ int main(void) {
             for (size_t i = 0; i < total + 2 * GUARD; ++i) assert(out[i] == FILL);
         }
     }
+    // Exercise the same progression with the real background worker,
+    // including file-only mode, scheduling signals and memory pressure.
+    source[2 * layer - 1]^=1;
+    for (unsigned i=2;i<8;++i)
+        assert(!nvn_deswizzle(&desc,0,i,source,expected+GUARD+i*stride,rows.row_bytes));
+    pthread_mutex_lock(&worker.mu);
+    assert(up_history_observe(&worker.history,key,146000000,0));
+    pthread_mutex_unlock(&worker.mu);
+    WAIT_FOR((up_async_window(&worker,450,5040,1,0),
+              pthread_mutex_lock(&worker.mu), st=worker.stats,
+              pthread_mutex_unlock(&worker.mu), !st.loading));
+    WAIT_FOR(ua_offer_checked(&worker,&desc,bytes,layer,103,450,fd,OFFSET,
+                              1,layer,NULL,0,bytes));
+    WAIT_FOR(up_async_read(&worker).pair_reserved==3 && up_async_read(&worker).prepared==3);
+    WAIT_FOR((up_async_window(&worker,451,5040,1,0),up_async_read(&worker).deep4==1));
+    WAIT_FOR((up_async_window(&worker,481,5040,1,0),up_async_read(&worker).deep8==1));
+    memset(out,FILL,total+2*GUARD);
+    unsigned all;
+    WAIT_FOR((all=up_async_take_prefix(&worker,&desc,bytes,103,3858,source,out+GUARD,total,8))!=0);
+    assert(all==8 && !memcmp(out,expected,total+2*GUARD));
+    puts("PASS: file-backed reader advanced across presents to four and eight verified layers");
     up_async_pressure(&worker, 1);
     assert(!ua_offer_checked(&worker, &desc, bytes, layer, 102, 180, fd, OFFSET,
                              1, layer, NULL, 1, bytes));

@@ -19,7 +19,7 @@ static unsigned logs;
 static char latest[1024];
 static uint64_t fake_ns(clockid_t id) {
     if (id == CLOCK_MONOTONIC) return elapsed;
-    assert(id == 100 || id == 101);
+    assert(id == 100 || id == 101 || id == 102);
     return cpu[id - 100];
 }
 #define LOG(...) do { char line[1024]; int n = snprintf(line,sizeof line,__VA_ARGS__); \
@@ -167,6 +167,67 @@ static void check_tail(void) {
     cpu[0]=first;
     elapsed=0;
 }
+// Match an address wait handed from the presenter to the main guest and
+// then to a previously unknown, CPU-bound worker. The main guest is idle.
+static void check_secondary(void) {
+    const uint64_t addr=8192;
+    gw_primary_set(81,9,102);
+    gc_open(&g_guest_clock,102);
+    cpu[0]=cpu[1]=cpu[2]=100000;
+    for (int i=0;i<12;++i) {
+        uint64_t start=UINT64_C(100000000000)+i*UINT64_C(3000000000);
+        elapsed=gw_step_wall=start;
+        fast=i!=3;
+        gw_probing=1;
+        gw_help_permit=i!=2;
+        pw_point p={.wall=start-1000000,.cpu=cpu[2]};
+        gw_watch_producer(p,p.wall-1000000);
+        assert(gw_pending==p.wall);
+        gc_enter(&g_guest_clock,PW_ADDRESS,start);
+        elapsed=start+42000000;
+        dm_guest_producer_tick();
+        assert(!gw_trial_on && gw_self.tail_tag==start && !gw_active);
+        elapsed+=25000000;
+        cpu[0]+=i==0 ? 18000000 : 24000000;
+        if (i==1) cpu[1]+=13000000; // no unambiguous secondary
+        if (i==4) gw_next_help=elapsed+20000000;
+        if (i==5) gw_choice.cooldown=1;
+        if (i==6) gw_step_wall-=UINT64_C(2500000000);
+        dm_guest_producer_tick();
+        if (i<7) {
+            assert(!gw_active && !gw_trial_on);
+        } else {
+            assert(gw_active==&gw_self && gw_trial_on && masks[0]==0xfe);
+            assert(!gw_help_on && masks[1]==0x3f);
+            elapsed+=25000000;
+            if (i!=8) cpu[0]+=24000000;
+            if (i==9) fast=0;
+            if (i==10) elapsed=start+480000000;
+            if (i==11) dm_guest_workers_pause(1);
+            dm_guest_producer_tick();
+            assert(!!gw_trial_on==(i==7));
+            if (i==7 || i==8) {
+                elapsed+=110000000;
+                cpu[0]+=100000000;
+                dm_guest_producer_tick();
+                assert(!!gw_trial_on==(i==7)); // a blocked trial cannot restart
+                pw_chain c=gw_probe_signal(addr,start,elapsed,41);
+                assert(c.trial_tid==41 && c.trial_ns==(i==7 ? 135000000 : 25000000));
+                assert(c.tail_ns==160000000);
+            }
+        }
+        gc_signal_from(&g_guest_clock,elapsed,41);
+        assert(!gw_finish_producer(p.wall,elapsed));
+        dm_guest_producer_tick();
+        assert(!gw_active && !gw_trial_on && masks[0]==0x3e);
+        gc_leave(&g_guest_clock,elapsed+1);
+        dm_guest_workers_pause(0);
+    }
+    gc_close(&g_guest_clock);
+    gw_primary_set(0,0,0);
+    fast=0;
+    elapsed=cpu[0]=cpu[1]=cpu[2]=0;
+}
 static void tick(uint64_t sender) {
     elapsed += UINT64_C(1000000000);
     cpu[0] += first_cpu/5;
@@ -282,6 +343,7 @@ int main(void) {
     masks[0]=0x3e; masks[1]=0x3f;
     check_signal();
     check_tail();
+    check_secondary();
     tick(41); tick(41); tick(41); tick(41); tick(41);
     assert(!gw_active && !gw_choice.last && !probes && masks[0]==0x3e && logs==1);
     assert(strstr(latest,"skip_off=5 "));

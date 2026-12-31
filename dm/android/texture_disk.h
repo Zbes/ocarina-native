@@ -72,8 +72,8 @@ static inline int tdc_poll(int *stop) {
 }
 static inline unsigned tdc_gb(const char *v) {
     if (v && !strcmp(v,"0")) return 0;
-    if (v && (!strcmp(v,"2") || !strcmp(v,"4"))) return 4;
-    return 8;
+    if (v && (!strcmp(v,"8") || !strcmp(v,"16") || !strcmp(v,"32"))) return 8;
+    return 4;
 }
 static inline uint64_t tdc_now(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);

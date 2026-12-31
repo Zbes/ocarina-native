@@ -32,7 +32,7 @@ typedef struct {
 typedef struct {
     nvn_row_layout rows[UP_MIP_LIMIT];
     size_t offset[UP_MIP_LIMIT], stride[UP_MIP_LIMIT];
-    uint32_t levels, layers, prepared_layers;
+    uint32_t levels, layers, prepared_layers, prepared_groups;
     size_t src_stride;
     const up_layer_group *group;
     int tail_first;
@@ -827,7 +827,8 @@ static int up_dispatch_array(const up_array_plan *plan, const void *src, void *d
                              up_strip_stats *stats, up_chain_budget *share) {
     uint32_t layers = plan->layers;
     if (plan->prepared_layers && (layers < 2 || plan->prepared_layers > layers ||
-        (plan->group && plan->prepared_layers > plan->group[0].count))) return -1;
+        (plan->group && plan->prepared_layers > plan->group[0].count &&
+         !(plan->levels==1 && plan->prepared_groups)))) return -1;
     if (layers && plan->prepared_layers == layers) return 1;
     up_stripes job = {.src=src, .dst=dst, .src_stride=(size_t)plan->src_stride, .array=plan};
     if (layers == 1) {

@@ -559,7 +559,10 @@ public class Launcher extends Activity {
     static String nearest(Setting s, String v) {
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
-        if (s.key.equals(TextureCache.KEY)) return "2".equals(v) ? "4" : s.def;
+        if (s.key.equals(TextureCache.KEY)) {
+            if ("16".equals(v) || "32".equals(v)) return "8";
+            return "2".equals(v) ? "4" : s.def;
+        }
         if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER")) return s.def;
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
         String best = null; float bd = Float.MAX_VALUE;
@@ -779,11 +782,11 @@ public class Launcher extends Activity {
 
     static Setting textureCacheSetting() {
         Setting s = new Setting(TextureCache.KEY, "choice", "Game", t("Texture cache limit", "텍스처 캐시 한도"),
-            t("Keeps compressed textures on this device for reuse across launches. The limit applies next start. Turning it off keeps existing files.",
-              "압축한 텍스처를 기기에 저장해 다음 실행 때 다시 사용합니다. 한도는 다음 실행부터 적용되고, 꺼도 기존 파일은 남습니다."));
+            t("Reuses textures across launches. The default 4 GB limit applies on the next start. Turning it off keeps existing files.",
+              "저장한 텍스처를 다시 사용합니다. 기본 한도는 4GB이며, 변경한 한도는 다음 실행부터 적용됩니다. 꺼도 기존 파일은 남습니다."));
         s.values = new String[] {"0", "4", "8"};
         s.labels = new String[] {t("Off", "끄기"), "4 GB", "8 GB"};
-        s.def = "8";
+        s.def = TextureCache.DEFAULT_GB;
         return s;
     }
 

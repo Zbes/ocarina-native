@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8.7 Long-lived arrays and scene changes
+
+- Verify launcher 1.8.7, package 1.80.7, code 60, an update from code 59 and the 4 GB default. Keep explicit cache choices.
+- Test the two reserved slots with an intervening request. Reproduce a long lead, a split destination, partial mappings, an altered last byte, cancellation and memory pressure. Run the real file worker and the scalar comparison on the host and AArch64.
+- Only with progressive loading enabled, the two slots can each reserve up to 40 MiB of source and 40 MiB of output address space on high-memory devices. The worker grows its prepared prefix in stages, touches pages on demand and trims slots under pressure. Check tex_pair ready4/ready8 and used4/used8 separately. A repeat is another delivery of an already used entry. These counters accumulate per process.
+- Compare matching scene transitions on hardware. Check tex_slow cached_layers, mip_traffic bursts and secondary_trial_tid against the actual worker ID. First-use uploads and exact image reads can still block. Device performance is unverified.
+
 ### 1.8.6 Paired layers and guest wait diagnostics
 
 - Launcher 1.8.6, Android 1.80.6, code 59. Check a signed upgrade over 1.80.5 and a clean install. Keep the existing cache and sign with the same certificate.

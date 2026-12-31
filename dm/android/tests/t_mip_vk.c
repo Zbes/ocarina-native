@@ -184,7 +184,7 @@ int main(int argc,char **argv) {
     mip_traffic traffic={0};
     do {
         ++frame;
-        CHECK(frame<=4+subset);
+        CHECK(frame<=5+subset);
         VK(vkResetCommandBuffer(cmd,0));
         VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK(vkBeginCommandBuffer(cmd,&begin));
@@ -192,15 +192,18 @@ int main(int argc,char **argv) {
         if (frame==1) {
             upload(cmd,buf,image,mapped,MIP_PREVIEW,0,LAYERS);
             if (subset) mip_charge(&traffic,frame,431u<<20,315510000);
-            CHECK(!mip_grant(&ledger,frame,frame,77,2*bytes));
-        } else if (mip_hold(&traffic,frame,2)) {
-            CHECK(subset && frame==2 && !copied);
+            CHECK(!mip_plan_restore(&traffic,&ledger,frame,2,77,bytes,LAYERS));
         } else {
-            unsigned count=mip_slice_layers(bytes,LAYERS-copied);
-            CHECK(count==(frame==4+subset ? 1u : 2u));
-            CHECK(mip_grant(&ledger,frame,1,77,count*bytes));
-            upload(cmd,buf,image,mapped,MIP_TOP,copied,count);
-            copied+=count;
+            unsigned count=mip_plan_restore(&traffic,&ledger,frame,2,77,bytes,LAYERS-copied);
+            if (frame==2) {
+                CHECK(!count && !copied);
+            } else {
+                unsigned expected=(subset && frame<=4) || frame==5+subset ? 1u : 2u;
+                CHECK(count==expected);
+                upload(cmd,buf,image,mapped,MIP_TOP,copied,count);
+                mip_charge(&traffic,frame,count*bytes,200000);
+                copied+=count;
+            }
         }
         unsigned preview=copied<LAYERS,levels=visible-preview;
         VkDescriptorImageInfo src={sampler,view[preview],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -230,7 +233,8 @@ int main(int argc,char **argv) {
                     CHECK(*out++==value(first+layer,mip+preview,right));
         printf("Frame %u: %u top layers uploaded, sampled all %u visible levels\n",frame,copied,levels);
     } while (copied<LAYERS);
-    CHECK(frame==4+subset && traffic.held==subset);
+    CHECK(frame==5+subset && traffic.held==subset);
+    CHECK(traffic.bursts==subset && traffic.throttled==2*subset);
     if (subset) puts("PASS: reused ID, burst hold and restricted layer/mip range on Vulkan");
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyPipeline(dev,pipeline,NULL);
