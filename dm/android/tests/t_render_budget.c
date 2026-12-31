@@ -3,6 +3,13 @@
 #include "../render_budget.h"
 int main(void) {
     rb_gaps s = {0};
+    assert(rb_completion(1,1,0,0)==RB_FENCE);
+    assert(rb_completion(0,1,0,0)==RB_INVALID);
+    assert(rb_completion(1,0,0,0)==RB_INVALID);
+    assert(rb_completion(1,0,1,0)==RB_INVALID);
+    assert(rb_completion(1,0,1,1)==RB_TIMED);
+    assert(rb_completion(0,0,1,1)==RB_INVALID);
+    assert(rb_completion(1,1,1,1)==RB_INVALID);
     for (unsigned i=1;i<=8;++i) {
         s.samples=32; s.gap_ns=170000;
         assert(rb_gap_close(&s,i)==(i<3 ? 0u : i));
