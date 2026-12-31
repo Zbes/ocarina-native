@@ -3,7 +3,52 @@
 #include <string.h>
 #include "../texture_scene.h"
 
+static void check_priority_arrays(void) {
+    const size_t layer=4116u<<10, bytes=8*layer;
+    assert(2*layer>(8u<<20) && 2*layer<SCENE_WIDE_SLOT);
+    assert(scene_priority_shape(bytes,layer,8,1));
+    assert(scene_priority_shape(48u<<20,6u<<20,8,1));
+    assert(scene_priority_shape(24u<<20,3u<<20,8,1));
+    assert(!scene_priority_shape(bytes-1,layer,8,1));
+    assert(!scene_priority_shape(bytes,layer,7,1));
+    assert(!scene_priority_shape(7*layer,layer,7,1));
+    assert(!scene_priority_shape(bytes,layer,8,2));
+    assert(!scene_priority_shape(bytes,layer,8,0));
+    assert(!scene_priority_shape(24u<<20,2u<<20,12,1));
+    assert(!scene_priority_shape(8*((6u<<20)+1),(6u<<20)+1,8,1));
+    assert(!scene_priority_shape(33*layer,layer,33,1));
+    assert(!scene_priority_shape(bytes,UINT64_MAX,8,1));
+    assert(!scene_priority_shape(bytes,0,8,1));
+    assert(!scene_priority_shape(bytes,layer,UINT32_MAX,1));
+    for (unsigned mib=2048;mib<=3072;mib+=64) {
+        size_t target=scene_priority_prefix(bytes,layer,8,1,mib,1,0,0,6,1);
+        assert(target==2*layer);
+        assert(scene_file_span(target-1,target,bytes,layer)==layer);
+        assert(!scene_file_span(layer-1,target,bytes,layer));
+        assert(scene_file_span(target,target,bytes,layer)==target);
+        assert(scene_layer_fit(bytes,layer,8,8u<<20,target)==layer);
+        assert(scene_layer_fit(bytes,layer,8,SCENE_WIDE_SLOT,target-1)==layer);
+        assert(scene_layer_fit(bytes,layer,8,SCENE_WIDE_SLOT,target)==target);
+    }
+    assert(scene_priority_prefix(48u<<20,6u<<20,8,1,2100,1,0,2,4,1)==SCENE_WIDE_SLOT);
+    // The history loader ages 6 to 5 before the first new demand.
+    assert(scene_priority_prefix(bytes,layer,8,1,2200,1,0,0,5,1)==2*layer);
+    assert(!scene_priority_prefix(bytes,layer,8,1,2200,1,0,0,4,1));
+    assert(scene_priority_prefix(bytes,layer,8,1,2200,1,0,1,4,1)==2*layer);
+    assert(!scene_priority_prefix(bytes,layer,8,1,2200,1,0,6,3,1));
+    assert(!scene_priority_prefix(bytes,layer,8,1,3000,1,0,-1,12,1));
+    assert(!scene_priority_prefix(bytes,layer,8,1,3000,1,0,6,12,0));
+    assert(!scene_priority_prefix(bytes,layer,8,1,2047,1,0,6,12,1));
+    assert(!scene_priority_prefix(bytes,layer,8,1,0,1,0,6,12,1));
+    assert(!scene_priority_prefix(bytes,layer,8,1,4096,0,0,6,12,1));
+    assert(!scene_priority_prefix(bytes,layer,8,1,4096,1,1,6,12,1));
+    assert(!scene_priority_prefix(bytes,layer,8,1,4096,1,2,6,12,1));
+    assert(!scene_priority_prefix(bytes,layer,8,2,4096,1,0,6,12,1));
+    puts("PASS: costly single-level array priority, whole padded layers, low RAM and stale feedback");
+}
+
 int main(void) {
+    check_priority_arrays();
     // One actual mip, packed or ordinary colour. Never manufacture a
     // smaller mip by reading beyond the padded layer or backing piece.
     assert(scene_single_rank(32u<<10,256,256,1,4,4,8)==1);

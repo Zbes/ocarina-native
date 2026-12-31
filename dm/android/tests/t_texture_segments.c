@@ -227,6 +227,118 @@ static void ordinary(int fd) {
         if (!hit) { tdc_close(); tdc_open(dir); }
     }
 }
+// A normal 2D preview can be missed at registration. Exercise the real
+// demand path, file coordinates and byte comparison on the later TOP.
+// Step the reader explicitly so the assertions do not depend on timings.
+static int offer_top(up_async *q, const nvn_texdesc *tex, size_t bytes,
+                     int fd, uint64_t serial, uint64_t frame) {
+    return ua_offer_checked(q,tex,bytes,bytes,serial,frame,fd,64,
+                            UA_PREVIEW_OFFER,bytes,NULL,1,bytes);
+}
+static void preview_demand(int fd) {
+    const nvn_texdesc tex={.target=1,.format=0x7b,.width=512,.height=512,
+                           .depth=1,.levels=10,.pkg_block_h=1};
+    nvn_texlayout lay;
+    nvn_tex_layout(&tex,&lay);
+    size_t bytes=lay.size;
+    assert(bytes>=(128u<<10) && bytes<=(1u<<20) && lay.layer_size==bytes);
+    assert(bytes+64<layers*layout.layer_size);
+    uint8_t *live=source+64;
+    size_t top=0,total=0;
+    for (unsigned l=0;l<tex.levels;++l) {
+        nvn_row_layout r;
+        assert(!nvn_prepare_rows(&tex,l,0,&r));
+        size_t size=(size_t)r.row_bytes*r.rows;
+        assert(total+size<=bytes);
+        assert(!nvn_deswizzle(&tex,l,0,live,reference+total,r.row_bytes));
+        total+=size;
+        if (!l) top=size;
+    }
+    assert(top && top<total);
+    up_async q=UP_ASYNC_INIT;
+    q.ready=q.stats.stream_on=q.page_mips=1;
+    up_async_window(&q,60,4096,1,0);
+    up_async_demand(&q,&tex,bytes,bytes,60);
+    memset(result,0x99,total+16);
+    assert(!up_async_take_mips(&q,&tex,bytes,91,60,live,result+top,
+                               total-top,0,1,1,tex.levels));
+    for (size_t i=0;i<total+16;++i) assert(result[i]==0x99);
+    q.pressure=1;
+    assert(!offer_top(&q,&tex,bytes,fd,91,60));
+    q.pressure=0;
+    q.saver=1;
+    assert(!offer_top(&q,&tex,bytes,fd,91,60));
+    q.saver=0;
+    q.page_mips=0;
+    assert(!offer_top(&q,&tex,bytes,fd,91,60));
+    q.page_mips=1;
+    up_async_window(&q,60,2047,1,0);
+    assert(!offer_top(&q,&tex,bytes,fd,91,60));
+    up_async_window(&q,60,2048,1,0);
+    assert(!ua_offer_checked(&q,&tex,bytes,bytes,91,60,fd,64,
+                             UA_PREVIEW_OFFER,bytes,NULL,1,bytes-1));
+    assert(offer_top(&q,&tex,bytes,fd,91,60));
+    // mip_candidate queues the decode before preview reaches replay.
+    // A still-pending ticket must survive the miss until TOP arrives.
+    assert(!up_async_take_mips(&q,&tex,bytes,91,60,live,result+top,
+                               total-top,0,1,1,tex.levels));
+    assert(q.stats.mip_late==1);
+    for (size_t i=0;i<total+16;++i) assert(result[i]==0x99);
+    assert(!offer_top(&q,&tex,bytes,fd,91,60));
+    assert(offer_top(&q,&tex,bytes,fd,92,60));
+    assert(!offer_top(&q,&tex,bytes,fd,93,60));
+    assert(q.stats.preview_queued==2 && q.offers==2 && q.spent==2*bytes);
+    for (unsigned i=0;i<UA_N;++i) {
+        up_async_slot *s=q.slots+i;
+        if (s->state!=UA_PENDING) continue;
+        assert(i<UA_BASE-2 && s->offset==64 && s->preview && s->demanded);
+        assert(!s->packaged && !s->file_segment && s->rank>=40);
+        s->state=UA_WORKING;
+        assert(ua_prepare(&q,s,i)==1);
+        s->state=UA_DONE;
+    }
+    // The earlier preview occupied the suffix. A valid TOP must fill
+    // just its own interval, with the exact scalar output.
+    memcpy(result+top,reference+top,total-top);
+    assert(up_async_take_mips(&q,&tex,bytes,91,61,live,result,top,0,1,0,1)==1);
+    assert(!memcmp(result,reference,total));
+    for (size_t i=total;i<total+16;++i) assert(result[i]==0x99);
+    memset(result,0x99,total+16);
+    live[0]^=1;
+    assert(!up_async_take_mips(&q,&tex,bytes,92,61,live,result,top,0,1,0,1));
+    live[0]^=1;
+    for (size_t i=0;i<total+16;++i) assert(result[i]==0x99);
+    up_async_stats st=up_async_read(&q);
+    assert(st.mip_top_hits==1 && !st.mip_tail_hits && st.mip_changed==1);
+    assert(offer_top(&q,&tex,bytes,fd,93,62));
+    assert(offer_top(&q,&tex,bytes,fd,94,62));
+    assert(up_async_cancel(&q,93) && up_async_cancel(&q,94));
+    assert(!offer_top(&q,&tex,bytes,fd,95,63));
+    assert(offer_top(&q,&tex,bytes,fd,95,91));
+    assert(up_async_cancel(&q,95));
+    // Do not evict a pending TOP, its credit or a younger unused job.
+    // A cold, expired 2D result can yield the slot without touching
+    // the reserved array lanes.
+    for (unsigned i=0;i<UA_BASE-2;++i) {
+        up_async_slot *s=&q.slots[i];
+        s->state=UA_DONE;
+        s->frame=91;
+        s->serial=200+i;
+        s->d=tex;
+        s->credit=s->demanded=s->boosted=s->preview=0;
+    }
+    q.slots[0].demanded=q.slots[0].preview=1;
+    q.slots[1].credit=1;
+    q.slots[2].boosted=1;
+    assert(!offer_top(&q,&tex,bytes,fd,96,91+UA_REFILL_AGE));
+    assert(offer_top(&q,&tex,bytes,fd,96,92+UA_REFILL_AGE));
+    assert(q.stats.reclaimed==1 && q.slots[3].serial==96);
+    assert(q.slots[UA_BASE-1].state==UA_FREE && q.slots[UA_BASE-2].state==UA_FREE);
+    assert(up_async_cancel(&q,96));
+    for (unsigned i=0;i<UA_N;++i) free(q.slots[i].data);
+    assert(!pthread_cond_destroy(&q.cv) && !pthread_mutex_destroy(&q.mu));
+    puts("PASS: cold preview, bounded TOP read, scalar equality and dirty fallback");
+}
 int main(void) {
     nvn_gob_switch2=1;
     nvn_tex_layout(&d,&layout);
@@ -320,6 +432,7 @@ int main(void) {
     take_piece(layers,0);
     assert(a.changed==5);
     ordinary(fd);
+    preview_demand(fd);
     tdc_close();
     assert(!close(fd));
     char path[128];

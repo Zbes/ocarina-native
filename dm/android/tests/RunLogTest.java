@@ -22,6 +22,10 @@ public final class RunLogTest {
         String prefix = "[  34.567] [dm] ";
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         for (String diagnostic : new String[] {
+                "[perf] tex_history loaded=77 imported=1 upgraded=1 shapes=82 saves=14 errors=0",
+                "[perf] tex_priority_array queued=24 hits=12 kib=94208 short_map=2",
+                "[perf] tex_demand preview_queued=43 preview_blocked=5 retry_wait=2 reclaimed=6",
+                "[perf] tex_hot_pages queued=16 matched=6 late=1 before_kib=384",
                 "[perf] tex_mip_cache tail_hits=31 top_hits=41 kib=7128 disk_kib=384 changed=2 late=7",
                 "[perf] tex_burst saved=64 queued=10 hits=8 expired=26 demand_first=18 cooldown=3 duplicate=0 late=1 released=8",
                 "[perf] tex_single offers=44 queued=12 taken=10 kib=2560",

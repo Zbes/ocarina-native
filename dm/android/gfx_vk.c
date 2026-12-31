@@ -2701,7 +2701,10 @@ static _Atomic unsigned g_medium_used, g_medium_expired, g_medium_skip;
 static _Atomic int g_pages_enabled;
 static _Atomic uint64_t g_page_next;
 static _Atomic unsigned g_page_tail, g_page_single, g_fine_sent, g_fine_attempts, g_fine_kib;
-static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units);
+static int up_file_advice_at(const tex_t *t, up_file_hint *h, int wide, unsigned units, uint64_t *exact);
+static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units) {
+    return up_file_advice_at(t,h,wide,units,NULL);
+}
 
 static int up_pages_for(const tex_t *t, uint64_t frame, uint64_t until) {
     int pages = atomic_load_explicit(&g_pages_enabled, memory_order_relaxed);
@@ -2974,6 +2977,14 @@ static void upload_stat(void) {
             ua.stream_headroom,ua.stream_budget,ua.stream_busy,ua.stream_backoff,ua.demand_lane,ua.wide_slot,
             ua.fault_queued,ua.fault_matched);
     if (ua.ready) {
+        LOG("[perf] tex_history loaded=%u imported=%u upgraded=%u shapes=%u saves=%u errors=%u",
+            ua.loaded,ua.history_imported,ua.history_upgraded,ua.history_count,ua.saved,ua.store_errors);
+        LOG("[perf] tex_priority_array queued=%u hits=%u kib=%u short_map=%u",
+            ua.priority_queued,ua.priority_hits,ua.priority_kib,ua.priority_short);
+        LOG("[perf] tex_demand preview_queued=%u preview_blocked=%u retry_wait=%u reclaimed=%u",
+            ua.preview_queued,ua.preview_blocked,ua.refill_wait,ua.reclaimed);
+        LOG("[perf] tex_hot_pages queued=%u matched=%u late=%u before_kib=%u",
+            ua.hot_queued,ua.hot_matched,ua.hot_late,ua.hot_kib);
         LOG("[perf] tex_mip_cache tail_hits=%u top_hits=%u kib=%u disk_kib=%u changed=%u late=%u",
             ua.mip_tail_hits,ua.mip_top_hits,ua.mip_kib,ua.mip_disk_kib,ua.mip_changed,ua.mip_late);
         LOG("[perf] tex_burst saved=%u queued=%u hits=%u expired=%u demand_first=%u cooldown=%u duplicate=%u late=%u released=%u",
@@ -3096,7 +3107,7 @@ static void up_async_boot(void) {
     }
     up_async_set_saver(&g_async,ram_level());
     g_async.page_mips=mip_stream_enabled();
-    if (!up_async_start(&g_async,dm_android_int_dir(),up_history_id("ocarina-native",dm_build_commit())))
+    if (!up_async_start(&g_async,dm_android_int_dir(),up_history_profile()))
         LOG("[vk] texture preparation unavailable, continuing with normal uploads");
 #endif
 }
@@ -3993,7 +4004,8 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
         return 0;
     }
     up_file_hint h = {0};
-    int file_backed = up_file_advice(t, &h, 0, 0);
+    uint64_t exact=UINT64_MAX;
+    int file_backed = up_file_advice_at(t, &h, 0, 0, &exact);
     if (!file_backed) ++g_mips.unmapped;
     if (g_async.ready) {
         if (pthread_mutex_trylock(&g_async.mu)) { g_mips.busy++; return 0; }
@@ -4004,6 +4016,13 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
         }
         pthread_mutex_unlock(&g_async.mu);
         if (ready) { g_mips.ready++; if (pool) ++g_mips.pool_ready; return 0; }
+        // This sampler actually needs the preview. Schedule its later TOP
+        // from the same full, exact mapping. The aligned advice offset can
+        // include bytes before the texture and must never be used here.
+        if (exact!=UINT64_MAX && t->d.target==1 && !v->sparse &&
+            t->L.size>=(128u<<10) && t->L.size<=(1u<<20) && t->L.layer_size==t->L.size)
+            (void)ua_offer_checked(&g_async,&t->d,t->L.size,t->L.layer_size,t->serial,
+                atomic_load(&g_presents),h.fd,exact,UA_PREVIEW_OFFER,t->L.size,NULL,1,t->L.size);
         // A prefix or in-flight job can supply this tail or a later
         // base slice. Validate it under dirty tracking at consumption.
     }
@@ -4856,7 +4875,7 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
     return 0;
 }
 
-static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned units) {
+static int up_file_advice_at(const tex_t *t, up_file_hint *h, int wide, unsigned units, uint64_t *exact) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || pthread_mutex_trylock(&g_fb_mu)) return 0;
     if (g_fb_fd >= 0 && g_fb) {
@@ -4869,6 +4888,12 @@ static int up_file_advice(const tex_t *t, up_file_hint *h, int wide, unsigned un
                 uint64_t start = g_fb[i].off + ((uintptr_t)t->mem - g_fb[i].lo);
                 h->bytes = units ? up_lead_pages(t->L.size, start, h->offset, (size_t)page, h->bytes, units)
                                 : up_lead_bytes(t->L.size, t->L.layer_size, start, h->offset, (size_t)page, h->bytes);
+            }
+            if (exact && (uintptr_t)t->mem>=g_fb[i].lo && (uintptr_t)t->mem<g_fb[i].hi &&
+                t->L.size<=g_fb[i].hi-(uintptr_t)t->mem) {
+                uint64_t delta=(uintptr_t)t->mem-g_fb[i].lo;
+                if (delta<=INT64_MAX && g_fb[i].off<=INT64_MAX-delta)
+                    *exact=g_fb[i].off+delta;
             }
             h->fd = g_fb_fd;
             h->issue = up_file_issue;
@@ -5746,7 +5771,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         draws0=g_draws; uploads0=uploads; bytes0=g_up_bytes;
         up_async_window(&g_async,frame,g_mp_avail,scene_high_end(ram_level(),ram_total_bytes()),loading);
         up_retry_tick(frame,g_mp_level!=0);
-        if (loading && !g_mp_level) ua_burst_pump(&g_async,frame);
+        if (!g_mp_level) ua_burst_pump(&g_async,frame);
     }
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     ia_tick(&g_image_ahead,atomic_load(&g_presents),g_mp_avail,g_mp_level!=0);

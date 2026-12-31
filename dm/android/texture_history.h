@@ -119,6 +119,12 @@ static inline uint64_t up_history_id(const char *title, const char *build) {
     for (; *build; ++build) h = up_history_mix(h, (unsigned char)*build);
     return h ? h : 1;
 }
+// A rebuild does not change the meaning of a descriptor's cost. Bump this
+// domain when the shape key, scoring policy or supported game profile changes.
+// The on-disk format itself is checked separately by up_history_decode.
+static inline uint64_t up_history_profile(void) {
+    return up_history_id("ocarina-native", "texture-shape-v1");
+}
 static inline unsigned up_history_bucket(uint64_t key) {
     return (unsigned)(key % UP_HISTORY_BUCKETS) * UP_HISTORY_WAYS;
 }
@@ -157,7 +163,7 @@ static inline int up_history_observe(up_shape_history *h, uint64_t key, uint64_t
     return 1;
 }
 
-// Fixed-size, native-endian cache. Version/byte-order marker, build identity,
+// Fixed-size, native-endian cache. Version/byte-order marker, profile identity,
 // occupied count, shape/score pairs and a check word. Reject the whole cache
 // on malformed metadata. Never deserialize offsets, sizes or allocations.
 #define UP_HISTORY_V1 UINT64_C(0x5550484953540001)
@@ -198,25 +204,29 @@ static inline int up_history_path(char *path, const char *root, const char *suff
     int n = snprintf(path, UP_HISTORY_PATH, "%s/cache/texture-history.v1%s", root, suffix);
     return n > 0 && n < UP_HISTORY_PATH;
 }
-static inline int up_history_load(up_shape_history *h, const char *internal_dir, uint64_t id) {
-    *h = (up_shape_history){0};
+static inline int up_history_read_words(uint64_t *w, const char *internal_dir) {
     char path[UP_HISTORY_PATH];
-    if (!id || !up_history_path(path, internal_dir, "")) return 0;
+    if (!up_history_path(path, internal_dir, "")) return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 0;
     struct stat st;
-    uint64_t w[UP_HISTORY_WORDS];
+    const size_t bytes = UP_HISTORY_WORDS * sizeof *w;
     size_t n = 0;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)sizeof w) {
-        while (n < sizeof w) {
-            ssize_t got = read(fd, (unsigned char *)w+n, sizeof w-n);
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)bytes) {
+        while (n < bytes) {
+            ssize_t got = read(fd, (unsigned char *)w+n, bytes-n);
             if (got < 0 && errno == EINTR) continue;
             if (got <= 0) break;
             n += (size_t)got;
         }
     }
     close(fd);
-    return n == sizeof w && up_history_decode(h, w, id);
+    return n == bytes;
+}
+static inline int up_history_load(up_shape_history *h, const char *internal_dir, uint64_t id) {
+    *h = (up_shape_history){0};
+    uint64_t w[UP_HISTORY_WORDS];
+    return id && up_history_read_words(w, internal_dir) && up_history_decode(h, w, id);
 }
 static inline int up_history_save(const up_shape_history *h, const char *internal_dir, uint64_t id) {
     char path[UP_HISTORY_PATH], tmp[UP_HISTORY_PATH];
@@ -240,4 +250,24 @@ static inline int up_history_save(const up_shape_history *h, const char *interna
     if (!close(fd) && n == sizeof w && !rename(tmp, path)) return 1;
     unlink(tmp);
     return 0;
+}
+
+enum {
+    UP_HISTORY_NONE, UP_HISTORY_CURRENT, UP_HISTORY_IMPORTED, UP_HISTORY_IMPORT_UNSAVED
+};
+// Only the startup worker calls this, before it publishes its table. The old
+// identity was the entire shipped host stamp, including the version suffix.
+// These files contain only shape priorities. The texture and order caches
+// have their own identities and validation.
+static inline int up_history_restore(up_shape_history *h, const char *internal_dir, uint64_t id) {
+    *h = (up_shape_history){0};
+    uint64_t w[UP_HISTORY_WORDS];
+    if (!id || !up_history_read_words(w, internal_dir)) return UP_HISTORY_NONE;
+    if (w[1] == id)
+        return up_history_decode(h, w, id) ? UP_HISTORY_CURRENT : UP_HISTORY_NONE;
+    const uint64_t prior = up_history_id("ocarina-native", "5765ca2d75ab (v1.80.4)");
+    if (id != up_history_profile() || !up_history_decode(h, w, prior)) return UP_HISTORY_NONE;
+    // Replace the single file atomically even if no new uploads are observed.
+    // A failed write leaves the old file available for the next launch.
+    return up_history_save(h, internal_dir, id) ? UP_HISTORY_IMPORTED : UP_HISTORY_IMPORT_UNSAVED;
 }

@@ -1541,6 +1541,32 @@ static void check_single_array(void) {
     desc=original;
     puts("PASS: single-level first-use BC, ASTC and plain pixels, byte validation and first-layer limits");
 }
+static void check_hot_registration(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=a.stats.stream_on=1;
+    up_async_window(&a,60,2200,1,0);
+    nvn_texdesc d={.target=1,.format=0x7b,.width=256,.height=256,.depth=1,.levels=8,.pkg_block_h=1};
+    size_t n=128u<<10;
+    assert(layout.size>=n);
+    up_async_observe(&a,&d,n,n,74000000,1);
+    assert(a.stats.learned==1);
+    a.upload.live=1;
+    assert(!ua_offer_pages(&a,&d,20,60,fd,prefix,prefix+n-1,prefix,n,1));
+    assert(ua_offer_pages(&a,&d,20,60,fd,prefix,prefix+n,prefix,n,1));
+    assert(a.stats.hot_queued==1 && a.fault_offers==1 && a.tiny[0].left==UA_READ_CHUNK);
+    pthread_mutex_lock(&a.mu);
+    assert(!ua_read_pages(&a,1));
+    a.upload.live=0;
+    assert(ua_read_pages(&a,1));
+    assert(ua_tiny_drop(&a,20,61,1));
+    assert(a.stats.hot_matched==1 && a.stats.hot_kib==64);
+    pthread_mutex_unlock(&a.mu);
+    assert(ua_offer_pages(&a,&d,21,62,fd,prefix,prefix+n,prefix,n,1));
+    assert(ua_tiny_drop(&a,21,62,1) && a.stats.hot_late==1);
+    up_async_window(&a,63,2047,1,0);
+    assert(!ua_offer_pages(&a,&d,22,63,fd,prefix,prefix+n,prefix,n,1));
+    puts("PASS: learned small reads, bounded I/O, demand interruption and low RAM");
+}
 // Force an exhausted queue without relying on host timings. The pending
 // entries must contain file coordinates only. Decode them with the real
 // reader, then compare the upload with the scalar reference and guards.
@@ -1549,6 +1575,7 @@ static void check_burst_refill(void) {
     desc=(nvn_texdesc){.target=1,.format=6,.width=512,.height=512,.depth=1,
                        .levels=1,.pkg_block_h=1};
     int fd=make_file(971,4096);
+    check_hot_registration(fd);
     up_async a=UP_ASYNC_INIT;
     a.ready=1; a.stats.stream_on=1;
     up_async_window(&a,90,4096,1,1);
@@ -1589,6 +1616,26 @@ static void check_burst_refill(void) {
     assert(a.refill_hits==1 && a.changed==1);
     ua_burst_pump(&a,97);
     assert(a.stats.refill_expired==1 && !a.pending_mask);
+    // A temporary budget refusal must not consume an otherwise valid hint.
+    ua_burst_save(&a,&desc,layout.size,12,118,fd,prefix,8);
+    a.offers=20;
+    ua_burst_pump(&a,119);
+    assert(a.pending_mask && a.stats.refill_wait);
+    up_async_window(&a,120,2200,1,0);
+    // No extra slots. Make the normal slots busy except for a stale result.
+    a.trim=0;
+    for (unsigned i=0;i<UA_BASE;++i) {
+        a.slots[i].state=UA_DONE;
+        a.slots[i].d=desc;
+        a.slots[i].frame=100;
+        a.slots[i].serial=50+i;
+        a.slots[i].demanded=i!=2;
+        a.slots[i].credit=a.slots[i].boosted=0;
+    }
+    ua_burst_pump(&a,120);
+    assert(!a.pending_mask && a.stats.reclaimed==1 && a.slots[2].serial==12);
+    assert(a.slots[2].state==UA_PENDING && a.slots[UA_BASE-1].serial==50+UA_BASE-1);
+    assert(up_async_cancel(&a,12));
     ua_burst_save(&a,&desc,layout.size,11,98,fd,prefix,8);
     up_async_pressure(&a,1);
     assert(!a.pending_mask);

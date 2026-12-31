@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.8.5 Texture history and prioritized reads
+
+- Keep the application ID and the certificate unchanged. The launcher displays 1.8.5, the APK uses 1.80.5 and version code 58. Verify an upgrade over 1.80.4.
+- Run `bash dm/android/tests/run_upload_stripes.sh` with host sanitizers and AArch64 emulation. The tests exercise migration from the shipped host stamp, invalid history rejection, and a real file-backed worker with two layers, live source mutations and memory pressure.
+- The history is shape metadata only. Bump its profile if the key layout or meaning of a score changes. Do not reuse arbitrary build identities. `tex_history` reports loaded entries after aging, migration and the current shape count. Saves count file writes.
+- Check `tex_priority_array` hits and KiB. A partial hit can supply a single layer. `tex_demand` reports preview submissions, retries and reclaimed slots. Check `tex_mip_cache top_hits` for actual restoration and `tex_hot_pages` for bytes read before demand. A submitted request does not guarantee reuse.
+- Repeat the same transition with the same driver and resolution. Compare game frame intervals and upload times. Check both RAM saver profiles and normal mode. Device testing is required for performance claims.
+
 ### 1.8.4 Texture staging verification
 
 - Enable progressive loading, restart the game and repeat the same route with the same resolution and driver. Pair `tex_mip_cache` hits with `mip_pool published` and restores. A staging hit alone does not prove that a preview appeared on screen.

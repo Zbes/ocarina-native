@@ -21,3 +21,13 @@ cc -std=gnu11 -O2 -pthread -fno-omit-frame-pointer -no-pie -fsanitize=address,un
 "$tmp/segments"
 aarch64-linux-gnu-gcc -std=gnu11 -O2 -static -fsigned-char -march=armv8.2-a+lse -pthread $seg_src -lm -o "$tmp/segments-arm"
 qemu-aarch64 "$tmp/segments-arm"
+for test in history_upgrade history_worker; do
+    sources=("dm/android/tests/t_$test.c")
+    if [[ $test == history_worker ]]; then
+        sources+=(dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c)
+    fi
+    cc -std=gnu11 -O2 -pthread -fno-omit-frame-pointer -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all "${sources[@]}" -lm -o "$tmp/$test"
+    "$tmp/$test"
+    aarch64-linux-gnu-gcc -std=gnu11 -O2 -static -fsigned-char -march=armv8.2-a+lse -pthread "${sources[@]}" -lm -o "$tmp/$test-arm"
+    qemu-aarch64 "$tmp/$test-arm"
+done

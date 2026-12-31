@@ -124,6 +124,29 @@ static inline size_t scene_stream_span(size_t bytes, uint64_t layer, unsigned de
     return scene_layer_fit(bytes,layer,depth,slot>(8u<<20) ? 8u<<20 : slot,budget);
 }
 
+// A large surface without a mip tail has to supply full layers on first
+// use. Two padded layers can exceed the normal 8 MiB slot by a few pages.
+// Bound a learned prefix to one quarter of the array and the existing
+// wide slot. Reject invalid layouts before doing any multiplication.
+static inline int scene_priority_shape(size_t bytes, uint64_t layer, unsigned depth,
+                                       unsigned levels) {
+    return levels==1 && depth>=8 && bytes>=(24u<<20) &&
+           layer>(2u<<20) && layer<=SCENE_WIDE_SLOT/2 &&
+           scene_layer_fit(bytes,layer,depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT)>=2*layer;
+}
+// A costly observation scores six, decaying to five on the next run.
+// A cheaper observation must also have delivered useful data this run.
+// These scores grant scheduling priority only. The caller still limits
+// the live file extent, tickets, bytes and slots and rechecks the source.
+static inline size_t scene_priority_prefix(size_t bytes, uint64_t layer, unsigned depth,
+        unsigned levels, uint64_t avail_mib, int high_end, unsigned saver,
+        int balance, unsigned cost, int trusted_source) {
+    if (!high_end || saver || avail_mib<2048 || !trusted_source || balance<0 ||
+        (cost<5 && (cost<4 || balance==0)) ||
+        !scene_priority_shape(bytes,layer,depth,levels)) return 0;
+    return (size_t)(2*layer);
+}
+
 // A real demand qualifies a layout for a small trial, not a full slot.
 // Two validated hits earn the usual 4 MiB lead. Spend more only on costly
 // copies with headroom. Keep one large indivisible layer possible there.
