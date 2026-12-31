@@ -54,7 +54,7 @@ typedef struct {
     _Atomic unsigned ready_layers, owners;
     nvn_texdesc d;
     uint64_t serial, frame, offset, key, yield_key;
-    unsigned credit; // replay publishes on releasing its borrow
+    unsigned credit; // published on release: 0 neutral, 1 delivered, 2 dirty
     size_t bytes, total, span, capacity;
     unsigned layers;
     size_t stride[16];
@@ -1016,7 +1016,10 @@ static inline int ua_file_layout_known(const up_async *a,const up_async_slot *s)
     if (!ua_file_id(s)) return 0;
     return ua_layout_matched(a,&s->d,s->bytes,s->span/s->layers);
 }
-static inline void ua_file_feedback(up_async *a,const up_async_slot *s,int matched) {
+static inline void ua_file_feedback(up_async *a,up_async_slot *s,int matched) {
+    // A byte mismatch makes a long lead wasteful. Late or cancelled work
+    // stays neutral, and a delivered preview keeps its one positive credit.
+    if (!matched && s->streaming && !s->credit) s->credit=2;
     uint64_t id=ua_file_id(s);
     if (!id) return;
     uint64_t key=ua_stream_key(&s->d,s->bytes,s->span/s->layers);
@@ -1451,7 +1454,7 @@ static inline unsigned ua_cold_rank(const nvn_texdesc *d, size_t bytes) {
 // A FREE slot cannot become BORROWED again while the producer holds mu.
 static inline void ua_credit(up_async *a, up_async_slot *s) {
     if (s->state==UA_FREE && s->credit) {
-        up_yield_record(&a->yield_table,s->yield_key,1,a->last_frame);
+        up_yield_record(&a->yield_table,s->yield_key,s->credit==1,a->last_frame);
         s->credit=0;
     }
 }
@@ -1751,7 +1754,7 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     if (refill) ++a->stats.refill_queued;
     if (s->credit) {
         // A useful preview may still be resident when replaced.
-        up_yield_record(&a->yield_table,s->yield_key,1,a->last_frame);
+        up_yield_record(&a->yield_table,s->yield_key,s->credit==1,a->last_frame);
         s->credit=0;
     }
     s->demanded=s->mip_borrow=0;
