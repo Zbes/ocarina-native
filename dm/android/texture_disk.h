@@ -35,6 +35,7 @@ typedef struct {
     _Atomic uint64_t limit, used, requests, hits, delivered, delivered_bytes;
     _Atomic uint64_t stored, raw_bytes, file_bytes, packed, evicted, skipped, corrupt, errors;
     _Atomic uint64_t read_us, hit_us, write_us, lookup_bytes, hit_bytes, interrupted;
+    _Atomic uint64_t segment_requests, segment_hits, segment_delivered, segment_delivered_bytes;
     _Atomic uint64_t sim4, sim8, sim16, simulated;
 } tdc_stats;
 typedef struct { tdc_key key; uint8_t *data; } tdc_write;
@@ -390,7 +391,7 @@ static inline void tdc_trace(tdc_key k) {
 }
 static _Thread_local tdc_key tdc_miss;
 static _Thread_local const void *tdc_source;
-static inline int tdc_get(uint64_t shape,const void *src,size_t span,void *out,size_t bytes) {
+static inline int tdc_lookup(uint64_t shape,const void *src,size_t span,void *out,size_t bytes,int segment) {
     tdc_source=NULL;
     if (!tdc_enabled() || !src || !out || !shape || bytes<TDC_MIN || bytes>TDC_MAX ||
         !span || span>TDC_MAX) return 0;
@@ -429,12 +430,45 @@ static inline int tdc_get(uint64_t shape,const void *src,size_t span,void *out,s
     if (stop) return 0;
     tdc_trace(key);
     ++tdc.stats.requests;
+    if (segment) ++tdc.stats.segment_requests;
     atomic_fetch_add(&tdc.stats.lookup_bytes,bytes);
     if (ok) {
         ++tdc.stats.hits; atomic_fetch_add(&tdc.stats.hit_bytes,bytes);
+        if (segment) ++tdc.stats.segment_hits;
         atomic_fetch_add(&tdc.stats.hit_us,dt);
     } else { tdc_source=src; tdc_miss=key; }
     return ok;
+}
+static inline int tdc_get(uint64_t shape,const void *src,size_t span,void *out,size_t bytes) {
+    return tdc_lookup(shape,src,span,out,bytes,0);
+}
+
+// A segment contains complete layer chains. Its boundaries depend only
+// on the physical layer size, not on the current frame's admission budget.
+// A 12 MiB window needs at most six pieces even at the worst rounding.
+// The key also carries the actual count, so a short tail cannot stand in
+// for a complete piece. Each piece uses the existing atomic .tdc format.
+static inline unsigned tdc_segment_layers(size_t layer) {
+    if (!layer || layer>TDC_MAX) return 0;
+    return layer>4*TDC_MIB ? 1u : (unsigned)(4*TDC_MIB/layer);
+}
+static inline void tdc_segments_reused(unsigned mask,unsigned step,unsigned layers,size_t stride) {
+    if (!step) return;
+    // Called once per live byte-checked transfer. Partial consumption
+    // counts only the disk-backed layers actually copied to staging.
+    unsigned blocks=0, used=0;
+    while (layers && mask) {
+        unsigned n=step<layers ? step : layers;
+        if (mask&1u) { ++blocks; used+=n; }
+        mask>>=1;
+        layers-=n;
+    }
+    if (blocks) {
+        atomic_fetch_add(&tdc.stats.segment_delivered,blocks);
+        atomic_fetch_add(&tdc.stats.segment_delivered_bytes,used*stride);
+        atomic_fetch_add(&tdc.stats.delivered,blocks);
+        atomic_fetch_add(&tdc.stats.delivered_bytes,used*stride);
+    }
 }
 // Called only on the same worker immediately after decoding a missed source.
 // Copy into bounded, owned memory: renderer slots may be cancelled or reused.

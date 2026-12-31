@@ -3,6 +3,7 @@
 // mutex. A presentation never waits for a worker to start or retire.
 #include "game_clock.h"
 #include "worker_policy.h"
+#include "present_wait.h"
 
 extern int dm_worker_cores_on(void);
 extern uint64_t dm_worker_extra_cpus(void);
@@ -19,6 +20,8 @@ typedef struct gw_slot {
     _Atomic uint64_t evidence;
 } gw_slot;
 static __thread gw_slot gw_self;
+static __thread pw_history gw_blocks;
+static __thread uint64_t gw_native_begin;
 static pthread_mutex_t gw_lock = PTHREAD_MUTEX_INITIALIZER;
 static gw_slot *gw_list, *gw_active;
 static uint64_t gw_extra, gw_frame, gw_wall;
@@ -30,7 +33,7 @@ static unsigned gw_trials, gw_reverts, gw_checks, gw_working;
 static _Atomic int gw_probing;
 typedef struct {
     unsigned invalid, heat, gpu, quiet, cooling, off;
-    unsigned late, cpu, coverage, overlap, stall, selected, regress;
+    unsigned late, cpu, coverage, overlap, stall, selected, regress, bursts;
     uint64_t work_us, last;
 } gw_reasons;
 static gw_reasons gw_reason;
@@ -39,8 +42,9 @@ static gw_reasons gw_reason;
 // a check and its CPU evidence to different decisions. At most 1200
 // non-overlapping waits >2 ms fit in a valid 2.4 s step.
 static inline uint64_t gw_evidence(unsigned checked, unsigned active, unsigned us) {
-    return checked | ((uint64_t)active << 16) | ((uint64_t)us << 32);
+    return checked | ((uint64_t)active << 12) | ((uint64_t)us << 36);
 }
+static inline uint64_t gw_burst_bit(void) { return UINT64_C(1)<<24; }
 
 // Only the main guest's address waits enter these two functions, with
 // the existing scheduler lock held. Keep no thread pointers. A task that
@@ -66,17 +70,21 @@ static inline void gw_probe_wait(uint64_t addr, uint64_t start) {
     for (unsigned i = 0; i < 2 && gw_wait.p[i].id; ++i)
         gw_wait.p[i].cpu = gc_time_ns(gw_wait.p[i].clock);
 }
-static inline void gw_probe_signal(uint64_t addr, uint64_t start, uint64_t at, uint64_t id) {
-    if (!atomic_load_explicit(&gw_probing, memory_order_relaxed) ||
-        !id || id != gw_self.id || !gc_excess(start, at)) return;
+static inline pw_chain gw_probe_signal(uint64_t addr, uint64_t start, uint64_t at, uint64_t id) {
+    if (!id || id != gw_self.id || !gc_excess(start, at)) return (pw_chain){0};
+    pw_chain trace = pw_trace(&gw_blocks,start,at,0);
+    if (!atomic_load_explicit(&gw_probing, memory_order_relaxed)) return trace;
     gw_probe p = gw_wait.p[gw_wait.p[0].id == id ? 0 : 1];
     if (gw_wait.start == start && gw_wait.addr == addr && p.id == id &&
         p.clock == gw_self.clock && p.cpu) {
         uint64_t cpu = gc_time_ns(p.clock);
-        if (cpu && cpu >= p.cpu) {
-            unsigned active = gw_overlap(at-start, p.cpu, cpu);
+        if (cpu && cpu >= p.cpu && cpu-p.cpu <= at-start+100000) {
+            trace.cpu_plus_one = cpu-p.cpu+1;
+            unsigned active = trace.blocked <= (at-start)/2 && gw_overlap(at-start, p.cpu, cpu);
             unsigned us = active ? (unsigned)((cpu-p.cpu)/1000) : 0;
-            atomic_fetch_add_explicit(&gw_self.evidence, gw_evidence(1,active,us), memory_order_relaxed);
+            uint64_t evidence = gw_evidence(1,active,us);
+            if (active && gw_strong(at-start,cpu-p.cpu,trace.blocked)) evidence |= gw_burst_bit();
+            atomic_fetch_add_explicit(&gw_self.evidence, evidence, memory_order_relaxed);
         }
     }
     gw_address *a = gw_address_for(addr);
@@ -87,6 +95,7 @@ static inline void gw_probe_signal(uint64_t addr, uint64_t start, uint64_t at, u
     }
     if (a->recent[0].id != id) a->recent[1] = a->recent[0];
     gw_latest = a->recent[0] = (gw_probe){.id=id, .clock=gw_self.clock};
+    return trace;
 }
 
 static void gw_init(int clock_enabled) {
@@ -101,6 +110,8 @@ static void gw_register(uint64_t id) {
     clockid_t clk;
     if (pthread_getcpuclockid(pthread_self(), &clk) || clk == CLOCK_THREAD_CPUTIME_ID) return;
     pthread_mutex_lock(&gw_lock);
+    gw_blocks = (pw_history){0};
+    gw_native_begin = 0;
     gw_self = (gw_slot){.id = id, .tid = gettid(), .clock = clk, .next = gw_list};
     gw_list = &gw_self;
     pthread_mutex_unlock(&gw_lock);
@@ -223,8 +234,9 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
         uint64_t ns = valid ? gw_delta(w->step_cpu, cpu, span, dt) : 0;
         w->step_cpu = cpu;
         uint64_t evidence = atomic_exchange_explicit(&w->evidence, 0, memory_order_relaxed);
-        unsigned checks = evidence & 65535, active = (evidence >> 16) & 65535;
-        uint64_t us = evidence >> 32;
+        unsigned checks = evidence & 4095, active = (evidence >> 12) & 4095;
+        unsigned strong = (evidence >> 24) & 4095;
+        uint64_t us = evidence >> 36;
         gw_reason.work_us += us;
         gw_checks += checks;
         gw_working += active;
@@ -251,13 +263,15 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
                 if (passed < 2) passed = 2;
                 if (!gw_covered(v->n,checks)) break;
                 if (passed < 3) passed = 3;
-                if (!gw_supported(v->n,checks,active,us)) break;
+                int bursts = !gw_supported(v->n,checks,active,us);
+                if (bursts && !gw_bursts(v->n,checks,active,us,strong)) break;
                 if (passed < 4) passed = 4;
                 if (gw_stalled(s->slow_frames[j], s->slow_excess[j])) {
                     ++stalled;
                     break;
                 }
                 gw_cost score = gw_rank(cost, s->slow, s->slow_excess[j]);
+                if (bursts) ++gw_reason.bursts;
                 if (w->id == gw_choice.last) {
                     incumbent = cost;
                     prior = w;
@@ -340,7 +354,7 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
         "probe_n=%u probe_active=%u active_steps=%u restores=%u probe_cpu_ms=%.3f "
         "skip_off=%u skip_heat=%u skip_gpu=%u skip_cool=%u skip_gap=%u skip_quiet=%u "
         "skip_late=%u skip_cpu=%u skip_cover=%u skip_work=%u skip_stall=%u "
-        "eligible_steps=%u last_eligible=%llu regressions=%u",
+        "eligible_steps=%u last_eligible=%llu regressions=%u cpu_bursts=%u",
         (unsigned long long)frame, cap, count, (unsigned long long)frames,
         (unsigned long long)busy.id, busy.cpu_ns*ms, (unsigned long long)first.id, first.cpu_ns*ms,
         (unsigned long long)other.id, other.cpu_ns*ms, other.wake_ns*ms,
@@ -351,5 +365,5 @@ void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, dou
         bridge && chosen, selected_late ? excess * 1e-6 / selected_late : 0.0,
         stalled, pairs, reference, (unsigned)GW_STEP, checks, working, trials, reverts,
         r.work_us*1e-3, r.off, r.heat, r.gpu, r.cooling, r.invalid, r.quiet, r.late, r.cpu,
-        r.coverage, r.overlap, r.stall, r.selected, (unsigned long long)r.last, r.regress);
+        r.coverage, r.overlap, r.stall, r.selected, (unsigned long long)r.last, r.regress, r.bursts);
 }

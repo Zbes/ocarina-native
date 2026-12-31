@@ -274,6 +274,40 @@ static int gm_ahb_fd(AHardwareBuffer *b) {
 // is copied. The tail never delays the frozen pool waiting for the worker.
 // DM_VK_RAW_GMEM_PREP=0 uses synchronous placement throughout.
 #include "merge_prep.h"
+#include "pool_budget.h"
+// Serialized by g_gm_pl. A released AHB is retained only after the old
+// GPU work has drained, the address has been replaced and Vulkan released
+// its import. A new owner always recopies the full, current guest range.
+static pool_reserve g_gm_reserve;
+static _Atomic int g_gm_held;
+static uint64_t gm_reserve_limit(void) {
+    static int enabled=-1;
+    if (enabled<0) {
+        const char *e=getenv("DM_VK_POOL_REUSE");
+        enabled=!(e && *e=='0') && !vk_safe();
+    }
+    return pool_reserve_cap(atomic_load(&g_sp_avail),atomic_load(&g_reload_pressure),
+        enabled && g_gm_mode==2 && scene_high_end(ram_level(),ram_total_bytes()));
+}
+static void gm_reserve_trim(uint64_t now) {
+    if (!g_gm_reserve.buffer) return;
+    AHardwareBuffer *b=pool_reserve_trim(&g_gm_reserve,gm_reserve_limit(),now);
+    if (b) {
+        atomic_store(&g_gm_held,0);
+        AHardwareBuffer_release(b);
+    }
+}
+static AHardwareBuffer *gm_reserve_get(size_t n) {
+    if (!g_gm_reserve.buffer) return NULL;
+    gm_reserve_trim(gm_now());
+    AHardwareBuffer *b=pool_reserve_take(&g_gm_reserve,n);
+    if (g_gm_reserve.buffer && g_gm_cap &&
+        (g_gm_bytes>=g_gm_cap || n>=g_gm_cap-g_gm_bytes ||
+         g_gm_reserve.bytes>g_gm_cap-g_gm_bytes-n))
+        AHardwareBuffer_release(pool_reserve_trim(&g_gm_reserve,0,0));
+    if (!g_gm_reserve.buffer) atomic_store(&g_gm_held,0);
+    return b;
+}
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
@@ -329,11 +363,11 @@ static void *gm_prep_thread(void *arg) {
         }
         pthread_mutex_unlock(&g_prep_mu);
         if (st == GM_CANCEL) { gm_prep_release(); continue; }
-        uint64_t t0 = gm_now(); size_t n = g_prep.key.n; int ok = 0; g_prep.ahb = NULL; g_prep.fd = -1; g_prep.p = NULL;
+        uint64_t t0 = gm_now(); size_t n = g_prep.key.n; int ok = 0; g_prep.fd = -1; g_prep.p = NULL;
         g_prep.warm = 0; g_prep.retries = 0;
         AHardwareBuffer_Desc d = {.width = (uint32_t)n, .height = 1, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_BLOB,
                                   .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER};
-        if (!AHardwareBuffer_allocate(&d, &g_prep.ahb) && g_prep.ahb && atomic_load(&g_prep_st) == GM_BUILDING &&
+        if ((g_prep.ahb || !AHardwareBuffer_allocate(&d, &g_prep.ahb)) && g_prep.ahb && atomic_load(&g_prep_st) == GM_BUILDING &&
             (g_prep.fd = gm_ahb_fd(g_prep.ahb)) >= 0 && lseek(g_prep.fd, 0, SEEK_END) >= (off_t)n) {
             void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, g_prep.fd, 0);
             if (p != MAP_FAILED) {
@@ -379,6 +413,7 @@ static int gm_prep_start(gm_prep_key k) {
     }
     pthread_mutex_lock(&g_prep_mu);
     g_prep.key = k; g_prep.asked = gm_now();
+    g_prep.ahb = gm_reserve_get(k.n);
     atomic_store(&g_prep_st, GM_BUILDING);
     pthread_cond_signal(&g_prep_cv);
     pthread_mutex_unlock(&g_prep_mu);
@@ -428,7 +463,16 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s, gm_prep_key piece, i
         t0 = gm_now();
     } else {
         if (piece.owner) gm_prep_discard(piece.owner, piece.lo, piece.total);
-        if (AHardwareBuffer_allocate(&d, &s->ahb) || !s->ahb) { t_gn.what = 6; s->ahb = NULL; return 0; }
+        s->ahb=gm_reserve_get(n);
+        if (!s->ahb && (AHardwareBuffer_allocate(&d, &s->ahb) || !s->ahb)) {
+            // Release any differently sized reserve before the demand retry.
+            AHardwareBuffer *old=pool_reserve_trim(&g_gm_reserve,0,0);
+            atomic_store(&g_gm_held,0);
+            if (old) AHardwareBuffer_release(old);
+            if (!old || AHardwareBuffer_allocate(&d, &s->ahb) || !s->ahb) {
+                t_gn.what = 6; s->ahb = NULL; return 0;
+            }
+        }
         fd = gm_ahb_fd(s->ahb); t0 = gm_now();
         if (fd >= 0 && lseek(fd, 0, SEEK_END) < (off_t)n) { close(fd); fd = -1; }   // the handle's first descriptor is the dma-buf on the Adreno's gralloc; one shorter than the buffer would fault the copy below
         if (fd < 0) { t_gn.what = 7; AHardwareBuffer_release(s->ahb); s->ahb = NULL; return 0; }
@@ -584,7 +628,17 @@ enum { GM_GONE = 256 }; static struct { uint64_t lo, hi, gpu, ns; } g_gm_gone[GM
 // The mapping has already been replaced. AHardwareBuffer mappings are
 // ours, so releasing these handles never unmaps the new guest pages.
 static void gm_seg_retire(const gm_seg *s) {
-    if (s->ahb) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); AHardwareBuffer_release(s->ahb); }
+    if (s->ahb) {
+        vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL);
+        uint64_t now=gm_now(), n=s->hi-s->lo;
+        gm_reserve_trim(now);
+        uint64_t cap=gm_reserve_limit();
+        if (g_gm_cap && (g_gm_bytes>=g_gm_cap || n>g_gm_cap-g_gm_bytes)) cap=0;
+        if (g_gm_reserve.buffer && g_gm_reserve.bytes<n && n<=cap)
+            AHardwareBuffer_release(pool_reserve_trim(&g_gm_reserve,0,now));
+        if (!pool_reserve_store(&g_gm_reserve,s->ahb,n,cap,now)) AHardwareBuffer_release(s->ahb);
+        atomic_store(&g_gm_held,g_gm_reserve.buffer!=NULL);
+    }
     gm_np_free(s->slot); free(s->rd);
     { unsigned k = atomic_fetch_add(&g_gm_ngone, 1) % GM_GONE; g_gm_gone[k].lo = s->lo; g_gm_gone[k].hi = s->hi; g_gm_gone[k].gpu = s->gpu; g_gm_gone[k].ns = gm_now(); }
     g_gm_given++;

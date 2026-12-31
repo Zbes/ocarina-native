@@ -68,6 +68,7 @@ typedef struct thr {
     int track_address; // Only while the main thread blocks, protected by G.
     int track_present;
     uint64_t present_signal, present_sender; // Protected by G until block returns.
+    uint64_t worker_sender; // Guest ID only. A return without a signal has no sender.
     pw_point producer_start;
     pw_producer producer_work;
 #endif
@@ -225,6 +226,13 @@ void dm_thread_native_wait(int entering) {
     if (!t) return;
     pthread_mutex_lock(&G);
 #if defined(__ANDROID__)
+    if (gw_self.id) {
+        if (entering && !t->native_wait) gw_native_begin = gc_time_ns(CLOCK_MONOTONIC);
+        if (!entering && t->native_wait == 1 && gw_native_begin) {
+            pw_remember(&gw_blocks,PW_NATIVE,gw_native_begin,gc_time_ns(CLOCK_MONOTONIC),0);
+            gw_native_begin = 0;
+        }
+    }
     if (entering && !t->native_wait && pw_active(t_present_wait))
         t_present_wait->native_start = gc_time_ns(CLOCK_MONOTONIC);
     if (!entering && t->native_wait == 1 && t_present_wait && t_present_wait->native_start)
@@ -360,6 +368,9 @@ static void wake_defer(thr_t *t) {   // holding G (released while it waits)
 }
 #if defined(__ANDROID__)
 static gc_source g_guest_clock;
+// Parallel to the main thread's signal ring, protected by G. Store a
+// copy before the signalling worker can resume, sleep again or exit.
+static pw_chain gw_chains[GC_HISTORY];
 static __thread int g_clock_owner;
 int dm_guest_main_point(gc_point *out) { return gc_read(&g_guest_clock, out); }
 // G serializes scheduler wait updates. Snapshot only the four totals at
@@ -386,8 +397,10 @@ static void pw_main_signal(thr_t *t, uint64_t at) {
     if (n>GC_HISTORY) { p.lost=n-GC_HISTORY; n=GC_HISTORY; }
     for (uint64_t i=0; i<n; ++i) {
         unsigned k=(b.long_signals-1-i)%GC_HISTORY;
+        uint64_t prev=p.secondary_ns;
         pw_secondary(&p,a.wall,b.wall,g_guest_clock.recent[k].tid,
                      g_guest_clock.recent[k].start,g_guest_clock.recent[k].excess);
+        if (p.secondary_ns>prev) p.chain=gw_chains[k];
     }
     t->producer_work=p;
 }
@@ -395,12 +408,15 @@ static void pw_main_signal(thr_t *t, uint64_t at) {
 static int g_address_pick;
 static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
 #if defined(__ANDROID__)
+    t->worker_sender = !res && sender ? sender->id : 0;
     if (t->track_present || (t->track_address && t->wkind == 3)) {
         uint64_t at = gc_time_ns(CLOCK_MONOTONIC);
         uint64_t tid = sender ? sender->id : 0;
         if (t->track_address && t->wkind == 3) {
-            if (!res) gw_probe_signal(t->waddr, g_guest_clock.start, at, tid);
+            uint64_t serial = g_guest_clock.long_signals;
+            pw_chain trace = res ? (pw_chain){0} : gw_probe_signal(t->waddr, g_guest_clock.start, at, tid);
             gc_signal_from(&g_guest_clock, at, tid);
+            if (g_guest_clock.long_signals != serial) gw_chains[serial%GC_HISTORY]=trace;
         }
         if (t->track_present) { t->present_signal = at; t->present_sender = tid; }
         if (t->track_present && t->wkind == 3 && sender && g_clock_owner && !res)
@@ -448,9 +464,10 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
 
 static int64_t block(thr_t *t, int kind, int64_t ns) {
 #if defined(__ANDROID__)
-    if (ns != 0 && (g_clock_owner || pw_active(t_present_wait))) {
+    if (ns != 0 && (g_clock_owner || pw_active(t_present_wait) || gw_self.id)) {
         t->track_address = g_clock_owner && kind == 3;
         t->track_present = pw_active(t_present_wait);
+        t->worker_sender = 0;
         if (t->track_present) t->present_signal = t->present_sender = 0;
         uint64_t start = gc_time_ns(CLOCK_MONOTONIC);
         if (t->track_present && kind == PW_ADDRESS && !g_clock_owner) {
@@ -461,6 +478,7 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
         if (t->track_address) gw_probe_wait(t->waddr, start);
         int64_t result = block_inner(t, kind, ns);
         uint64_t end = gc_time_ns(CLOCK_MONOTONIC);
+        if (gw_self.id) pw_remember(&gw_blocks,(unsigned)kind,start,end,t->worker_sender);
         if (g_clock_owner) gc_finish(&g_guest_clock, end, result == R_TIMEOUT);
         if (t->track_present) {
             uint64_t previous=t_present_wait->peak;
@@ -1372,11 +1390,15 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (ns > 0 || ns == -2) { thr_t *me = pthread_getspecific(g_keythr); if (me && me->nhand) { pthread_mutex_lock(&G); hand_leave(me); pthread_mutex_unlock(&G); } if (me) gave_core(me, 1); }
         if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) {
 #if defined(__ANDROID__)
-            uint64_t start = pw_active(t_present_wait) ? gc_time_ns(CLOCK_MONOTONIC) : 0;
+            uint64_t start = (gw_self.id || pw_active(t_present_wait)) ? gc_time_ns(CLOCK_MONOTONIC) : 0;
 #endif
             dm_guest_sleep_ns(ns);
 #if defined(__ANDROID__)
-            if (start) pw_record(t_present_wait, PW_SLEEP, start, gc_time_ns(CLOCK_MONOTONIC), 0, 0, PW_RETURN);
+            if (start) {
+                uint64_t end = gc_time_ns(CLOCK_MONOTONIC);
+                if (gw_self.id) pw_remember(&gw_blocks,PW_SLEEP,start,end,0);
+                pw_record(t_present_wait,PW_SLEEP,start,end,0,0,PW_RETURN);
+            }
 #endif
         }
         // Yield (0 / -1 / -2), and sleeps shorter than 20 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),

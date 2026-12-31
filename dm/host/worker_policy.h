@@ -45,6 +45,19 @@ static inline int gw_supported(uint64_t wakes, unsigned checked, unsigned active
     return active >= 2 && active*8 >= checked && cpu_us >= 2000;
 }
 
+// A job worker can service many cheap relays between expensive CPU jobs.
+// A low active/checked fraction alone need not hide multiple CPU-dominant
+// signals. Reject slow storage, scheduler, sleep and partial-clock samples.
+static inline int gw_strong(uint64_t wall, uint64_t cpu, uint64_t blocked) {
+    return wall>2000000 && wall<=33333334 && cpu<=wall+100000 &&
+        cpu>=1500000 && cpu>=wall/3 && blocked<=wall/4;
+}
+static inline int gw_bursts(uint64_t wakes, unsigned checked, unsigned active,
+                            uint64_t cpu_us, unsigned strong) {
+    return gw_covered(wakes,checked) && checked<=wakes && active<=checked &&
+        strong<=active && strong>=3 && cpu_us>=6000;
+}
+
 static inline int gw_eligible(gw_cost c, unsigned frames) {
     // Count CPU time separately from the excess wait charged to a sender.
     // A recurrent 2-4 ms worker can delay the main thread even when no

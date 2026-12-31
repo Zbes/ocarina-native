@@ -2831,6 +2831,10 @@ static void upload_stat(void) {
         (unsigned long long)g_up_window.strips.chain_backoff,
         (unsigned long long)g_up_window.strips.chain_split,
         (unsigned long long)g_up_window.strips.chain_relief);
+    LOG("[perf] tex_grid jobs=%llu tickets=%llu kib=%llu helper_kib=%llu join_ms=%.3f",
+        (unsigned long long)g_up_window.strips.grid_jobs,(unsigned long long)g_up_window.strips.grid_tickets,
+        (unsigned long long)(g_up_window.strips.grid_bytes>>10),(unsigned long long)(g_up_window.strips.grid_help>>10),
+        g_up_window.strips.grid_wait_ns*1e-6);
     LOG("[perf] tex_stream parked=%u no_major=%u buffered=%u drained=%u expired=%u "
         "surface_attempts=%u surface_sent=%u surface_busy=%u",
         g_stream_stalls, g_stream_no_fault, atomic_exchange(&up_hint_buffered, 0),
@@ -2862,10 +2866,13 @@ static void upload_stat(void) {
         unsigned long long hits=DISK_STAT(hits), queries=DISK_STAT(requests);
         unsigned long long samples=DISK_STAT(simulated);
         LOG("[perf] tex_disk enabled=%d requests=%llu hits=%llu hit_pct=%.2f delivered=%llu "
-            "delivered_kib=%llu lookup_kib=%llu hit_kib=%llu read_us=%llu hit_us=%llu",
+            "delivered_kib=%llu lookup_kib=%llu hit_kib=%llu read_us=%llu hit_us=%llu "
+            "segment_requests=%llu segment_hits=%llu segment_delivered=%llu segment_delivered_kib=%llu",
             tdc_enabled(),queries,hits,queries ? (double)hits*100.0/queries : 0.0,
             DISK_STAT(delivered),DISK_STAT(delivered_bytes)/1024,DISK_STAT(lookup_bytes)/1024,
-            DISK_STAT(hit_bytes)/1024,DISK_STAT(read_us),DISK_STAT(hit_us));
+            DISK_STAT(hit_bytes)/1024,DISK_STAT(read_us),DISK_STAT(hit_us),
+            DISK_STAT(segment_requests),DISK_STAT(segment_hits),
+            DISK_STAT(segment_delivered),DISK_STAT(segment_delivered_bytes)/1024);
         LOG("[perf] tex_disk_store limit_mib=%llu used_bytes=%llu writes=%llu packed=%llu raw_bytes=%llu "
             "file_bytes=%llu write_us=%llu evicted=%llu skipped=%llu corrupt=%llu errors=%llu",
             (DISK_STAT(limit)+65536)/TDC_MIB,DISK_STAT(used),DISK_STAT(stored),DISK_STAT(packed),
@@ -2889,8 +2896,11 @@ static void upload_stat(void) {
             ua.upload_queued,ua.upload_done,ua.upload_kib,ua.upload_errors,
             ua.early_queued,ua.early_kib,ua.early_errors,ua.prep_yields,atomic_load(&up_hint_yields));
     if (ua.stream_on)
-        LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u",
-            ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred);
+        LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u "
+            "headroom=%u budget=%u busy=%u backoff=%u demand_lane=%u wide_slot=%u fault_queued=%u fault_matched=%u",
+            ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred,
+            ua.stream_headroom,ua.stream_budget,ua.stream_busy,ua.stream_backoff,ua.demand_lane,ua.wide_slot,
+            ua.fault_queued,ua.fault_matched);
     if (ua.stream_on)
         LOG("[perf] tex_source jobs=%u completed=%u cancelled=%u errors=%u read_kib=%u reserve_queued=%u matched=%u before_kib=%u",
             ua.read_jobs,ua.read_done,ua.read_cancel,ua.read_errors,ua.read_kib,ua.reserved_prefix,
@@ -3059,6 +3069,11 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
         g_up_window.strips.chain_backoff += times.strips.chain_backoff;
         g_up_window.strips.chain_split += times.strips.chain_split;
         g_up_window.strips.chain_relief += times.strips.chain_relief;
+        g_up_window.strips.grid_jobs += times.strips.grid_jobs;
+        g_up_window.strips.grid_tickets += times.strips.grid_tickets;
+        g_up_window.strips.grid_bytes += times.strips.grid_bytes;
+        g_up_window.strips.grid_help += times.strips.grid_help;
+        g_up_window.strips.grid_wait_ns += times.strips.grid_wait_ns;
         g_up_window.strips.bulk_arrays += times.strips.bulk_arrays;
         g_up_window.strips.bulk_tickets += times.strips.bulk_tickets;
         g_up_window.strips.bulk_join_ns += times.strips.bulk_join_ns;
@@ -3083,6 +3098,8 @@ static int vt_upload(vtex *v, const tex_t *t, int track) {
             if (times.sampled && !getrusage(RUSAGE_THREAD, &after)) {
                 major = after.ru_majflt - before->ru_majflt;
                 async_major = major;
+                if (major>0 && dt>=20000000 && t->has_layout && !v->conv && !v->sparse)
+                    ua_fault_note(&g_async,&t->d,t->L.size);
                 uint64_t now = atomic_load_explicit(&g_presents, memory_order_relaxed);
                 int fault = early ? major > 0 : up_watch_slow(&g_hint_budget, detail ? NULL : &g_watch_stats, now, major);
                 if (fault) {
@@ -3516,6 +3533,15 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times) {
     }
     if (file_only && prepared) atomic_fetch_add(&g_early.file_hits,1);
     int array_batch = prepared && prepared == v->layers;
+    if (!array_batch && total>UP_CHAIN_MAX && v->layers<64 && !v->conv && !v->sparse &&
+        !is_linear(t) && v->type==VK_IMAGE_TYPE_2D && v->w==t->d.width && v->h==t->d.height &&
+        v->levels==t->d.levels && upload_parallel_on() && upload_array_on() && upload_chain_on() &&
+        !atomic_load_explicit(&g_sp_pressure,memory_order_relaxed)) {
+        static _Thread_local int grid=-1;
+        if (grid<0) { const char *e=getenv("DM_VK_UPLOAD_GRID"); grid=!(e && *e=='0'); }
+        if (grid) array_batch=up_dispatch_grid(&t->d,v->layers,t->L.size,src,s.p,total,prepared,&times->strips);
+        if (array_batch<0) { free(sp); return 0; }
+    }
     if (prepared && !array_batch && upload_array_on() && upload_chain_on()) {
         up_array_plan plan;
         if (up_plan_array(&t->d,v->layers,t->L.size,total,1,1,&times->strips,&plan) ||
@@ -3886,6 +3912,10 @@ void vt_drop_pool(const void *pool) {
 // file-backed layouts registered without packaged data. The worker must
 // find an exact prior descriptor. Guest reads remain gated separately.
 static void tex_init_source(const tex_t *t, int packaged) {
+    if (t && t->has_layout && t->L.size<UP_FINE_MIN && ua_fault_seen(&g_async,&t->d,t->L.size)) {
+        up_queue_texture(t,atomic_load_explicit(&g_presents,memory_order_relaxed),0);
+        return;
+    }
     if (atomic_load(&g_image_ahead.active) && t && t->has_layout && t->pool && t->mem &&
         !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->L.size>=32768 &&
         (packaged || t->L.size>UA_MAX) && (t->d.target==1 || t->d.target==4) &&
@@ -4381,7 +4411,7 @@ static unsigned g_page_probe_cursor;
 static pthread_mutex_t g_retry_mu=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_retry_any;
 
-// Returns -1 on a temporary mapping miss. Only numeric positions in a
+// Returns -1 on a temporary mapping or demand-slot miss. Only positions in a
 // current live file piece are used. No address escapes to the reader.
 static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     int large=r->want<r->bytes;
@@ -4429,6 +4459,8 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
         if (r->file_only) atomic_fetch_add(&g_early.file_queued,1);
         if (span<r->want) atomic_fetch_add(&g_early.partial,1);
     }
+    if (large && registered && !ok && !r->page_only &&
+        ua_demand_retry(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame)) return -1;
     return ok;
 }
 
@@ -4509,11 +4541,11 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
         return 0;
     }
     if (!ua_shape(&t->d,t->L.size) && !(g_async.stats.stream_on && !g_async.saver &&
-          ua_tiny_shape(&t->d,t->L.size))) {
+          ua_page_candidate(&g_async,&t->d,t->L.size))) {
         if (large) atomic_fetch_add(&g_early.shape,1);
         return 0;
     }
-    size_t span=ua_span(&g_async,&t->d,t->L.size,t->L.layer_size);
+    size_t span=ua_file_span(&g_async,&t->d,t->L.size,t->L.layer_size,source!=SCENE_FILE_ONLY);
     if (!span) {
         if (large) atomic_fetch_add(&g_early.span,1);
         // A whole layer may not fit a decode slot. In that case retain
@@ -4536,7 +4568,7 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
         return ok>0;
     }
     if (!large) {
-        if (!g_async.stats.stream_on || !ua_page_shape(&r.desc,r.bytes) ||
+        if (!g_async.stats.stream_on || !ua_page_candidate(&g_async,&r.desc,r.bytes) ||
             !scene_high_end(ram_level(),ram_total_bytes()) || atomic_load(&g_sp_avail)<2048) return 0;
         r.page_only=1;
         atomic_fetch_add(&g_early.page_miss,1);

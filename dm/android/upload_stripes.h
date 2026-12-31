@@ -56,6 +56,11 @@ static inline int up_chain_feedback(up_chain_budget *b, uint64_t second_bytes, u
     return 1;
 }
 
+// A contiguous upload may contain mip chains wider than the small-chain
+// path. Publish one immutable schedule per upload and join only once.
+typedef struct {
+    uint32_t step[UP_MIP_LIMIT], end[UP_MIP_LIMIT], tail;
+} up_mip_grid;
 typedef struct {
     nvn_row_layout layout;
     const void *src;
@@ -65,6 +70,7 @@ typedef struct {
     uint32_t step, count, per_layer, lanes;
     up_bc bc;
     const up_array_plan *array;
+    const up_mip_grid *grid;
     _Atomic uint32_t next;
     uint64_t helper_bytes, burst_bytes;
     int helper_error;
@@ -78,6 +84,7 @@ typedef struct {
     uint64_t burst_plans, tail_first, burst_join_ns;
     uint64_t bulk_arrays, bulk_tickets, bulk_join_ns, spread_arrays, spread_bytes;
     uint64_t chain_offers, chain_second, chain_backoff, chain_split, chain_relief;
+    uint64_t grid_jobs, grid_bytes, grid_help, grid_wait_ns, grid_tickets;
 } up_strip_stats;
 
 // A streamed group often repeats the same shape across textures. A serial
@@ -479,7 +486,33 @@ static int up_array_take(up_stripes *j, uint64_t *copied) {
 
 // The mutex publishes the descriptor and synchronizes completion. Tickets only
 // allocate disjoint ranges. A late helper never owns a reserved half of the mip.
+static int up_grid_take(up_stripes *j, uint64_t *copied) {
+    const up_array_plan *p=j->array;
+    const up_mip_grid *g=j->grid;
+    for (;;) {
+        uint32_t ticket=atomic_fetch_add_explicit(&j->next,1,memory_order_relaxed);
+        if (ticket>=j->count) return 0;
+        ticket=up_layer_ticket(ticket,j->per_layer,p->layers,p->prepared_layers,j->lanes);
+        uint32_t y=ticket/j->per_layer, k=ticket%j->per_layer;
+        const uint8_t *src=(const uint8_t *)j->src + y*p->src_stride;
+        unsigned l=0;
+        while (l<g->tail && k>=g->end[l]) ++l;
+        uint32_t start=l ? g->end[l-1] : 0;
+        // Keep the tiny mip tail together. Every destination row is owned
+        // by exactly one ticket, including a short final stripe.
+        unsigned limit=l==g->tail ? p->levels : l+1;
+        for (;l<limit;++l) {
+            const nvn_row_layout *r=p->rows+l;
+            uint32_t lo=l<g->tail ? (k-start)*g->step[l] : 0, hi=r->rows;
+            if (l<g->tail && hi-lo>g->step[l]) hi=lo+g->step[l];
+            uint8_t *dst=(uint8_t *)j->dst+p->offset[l]+y*p->stride[l];
+            if (nvn_deswizzle_rows(r,src,dst,r->row_bytes,lo,hi)) return -1;
+            if (copied) *copied+=(uint64_t)(hi-lo)*r->row_bytes;
+        }
+    }
+}
 static int up_strip_take(up_stripes *j, uint64_t *copied) {
+    if (j->grid) return up_grid_take(j,copied);
     if (j->array) return j->array->layers == 1 ? up_single_take(j, copied) : up_array_take(j, copied);
     uint32_t rows = j->layout.rows;
     for (;;) {
@@ -554,8 +587,8 @@ static int up_strip_offer(up_stripes *j) {
             up_strip_pending = j;
             pthread_cond_signal(&up_strip_work);
         }
-        if (j->array && (j->array->layers > 1 || j->share_chain || j->relief)) {
-            if (!up_burst_started && j->array->layers > 1) {
+        if (j->array && (j->array->layers > 1 || j->share_chain || j->relief || j->grid)) {
+            if (!up_burst_started && (j->array->layers > 1 || j->grid)) {
                 pthread_t thread;
                 if (pthread_create(&thread, NULL, up_strip_thread, &up_burst_started)) up_burst_started = -1;
                 else { pthread_detach(thread); up_burst_started = 1; }
@@ -747,6 +780,46 @@ static inline int up_plan_contiguous(const nvn_texdesc *d, uint32_t layers, size
     if (!up_array_layout(d, layers, storage, total, 8u << 20, stats, &p) ||
         p.rows[0].row_bytes < 64) return 0;
     *out = p;
+    return 1;
+}
+
+// Combine independent levels of a 2D image or a small array. The
+// previous path scheduled each large mip with a separate wait and ran
+// remaining mips serially. Do not cross an upload, conversion or barrier.
+static int up_dispatch_grid(const nvn_texdesc *d, unsigned layers, size_t storage,
+                            const void *src, void *dst, size_t total, unsigned prepared,
+                            up_strip_stats *stats) {
+    if (!nvn_gob_switch2 || !layers || layers>=64 || prepared>=layers ||
+        !d->levels || d->levels>UP_MIP_LIMIT || !d->width || !d->height ||
+        d->width>8192 || d->height>8192 || d->samples>1 || (d->flags&0x50) ||
+        d->target!=(layers==1 ? 1 : 4) || (layers>1 && d->depth!=layers) ||
+        total<=(768u<<10) || total>(64u<<20) || total>storage ||
+        (d->levels==1 && layers>1) || !src || !dst) return 0;
+    up_array_plan p;
+    if (!up_array_layout(d,layers,storage,total,64u<<20,stats,&p)) return 0;
+    size_t left=total/layers;
+    if (left*(layers-prepared)<(768u<<10)) return 0;
+    up_mip_grid g={.tail=p.levels};
+    uint32_t per=0;
+    for (unsigned l=0;l<p.levels;++l) {
+        if (left<=(96u<<10)) { g.tail=l; ++per; break; }
+        g.step[l]=up_bulk_step(&p.rows[l],1);
+        per+=1+(p.rows[l].rows-1)/g.step[l];
+        g.end[l]=per;
+        left-=p.stride[l];
+    }
+    if (!per || per>(UINT32_MAX-3u)/layers || per*(layers-prepared)<4) return 0;
+    p.prepared_layers=prepared;
+    up_stripes job={.src=src,.dst=dst,.src_stride=p.src_stride,.array=&p,.grid=&g,
+                    .per_layer=per,.count=layers*per,.lanes=3};
+    size_t work=total/layers*(layers-prepared);
+    uint64_t before=stats->wait_ns;
+    if (up_strip_dispatch(&job,work,stats)) return -1;
+    ++stats->grid_jobs;
+    stats->grid_bytes+=work;
+    stats->grid_tickets+=per*(layers-prepared);
+    stats->grid_help+=job.helper_bytes;
+    stats->grid_wait_ns+=stats->wait_ns-before;
     return 1;
 }
 

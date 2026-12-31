@@ -30,7 +30,20 @@ static void check_producer(void) {
     assert(p.wall==300000000 && p.cpu==2000000 && p.wait[1]==400 && p.wait[2]==280000000);
     pw_secondary(&p,a.wall,b.wall,71,2000000,10000000);
     assert(p.secondary_tid==71 && p.secondary_ns==4000000);
+    pw_history history={0};
+    pw_remember(&history,PW_ADDRESS,1000000,546000000,146);
+    for (unsigned i=0;i<16;++i)
+        pw_remember(&history,PW_NATIVE,546000000+i*1000000,547000000+i*1000000,0);
+    pw_chain c=pw_trace(&history,4000000,552000000,0);
+    assert(c.span==548000000 && !c.cpu_plus_one && c.dependency==146);
+    assert(c.blocked==542000000 && c.kind==PW_ADDRESS);
+    c=pw_trace(&history,552000000,558000000,1);
+    assert(c.kind==PW_NATIVE && c.blocked==1000000 && !c.dependency);
+    assert(!pw_trace(&history,563000000,564000000,1).blocked);
+    assert(!pw_trace(&history,563000000,562000000,1).span);
+    p.chain=c;
     pw_secondary(&p,a.wall,b.wall,72,200000000,198000000);
+    assert(!p.chain.span);
     assert(p.secondary_tid==72 && p.secondary_ns==108000000);
     pw_secondary(&p,a.wall,b.wall,73,UINT64_MAX,400000000);
     assert(p.secondary_tid==72);

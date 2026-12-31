@@ -1,8 +1,8 @@
-# Ocarina Android · 1.6.2
+# Ocarina Android · 1.7
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.6.2/ocarina-native-z-1.6.2.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.6.2) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.7/ocarina-native-z-1.7.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.7) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-**기존 0.1~1.6.1에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.6.2에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -12,7 +12,7 @@
 
 **Y700 4세대 권장 시작 설정**은 퀄컴 시스템 드라이버, 720p, 그림자 낮음, Snapdragon GSR, 30 FPS 제한입니다. 먼저 프레임 생성을 끈 상태로 확인하세요. 120Hz에서는 실험 기능인 2배 프레임 생성과 원본 30 FPS 우선 모드를 함께 시도할 수 있습니다.
 
-1.6.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.6.2의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.6.2까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.7의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -21,6 +21,16 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.7 변경 사항
+
+새 지역에 들어갈 때 텍스처 준비와 메모리 할당이 한 프레임에 몰리는 현상을 줄이는 데 초점을 맞췄습니다. 해상도, 그림자, 업스케일러 설정은 그대로 유지합니다.
+
+- 대형 텍스처는 가용 메모리에 맞춰 일부 레이어부터 준비합니다. 저장장치에서 읽느라 오래 걸린 작은 텍스처와 같은 형태가 다시 나타나면 첫 부분을 먼저 읽습니다.
+- 8MiB를 넘는 배열 텍스처도 레이어 단위로 나눠 저장할 수 있습니다. 원본과 일치하는 구간만 재사용합니다. 디스크 캐시는 끄기, 4GB, 8GB(기본) 중 선택합니다.
+- 여유 메모리가 충분한 고사양 기기에서는 GPU가 사용을 끝낸 버퍼 하나를 같은 크기의 요청에 재사용합니다. 메모리가 부족해지면 반환합니다.
+- 큰 텍스처의 여러 해상도 단계를 한 번에 나눠 처리해 단계마다 작업 완료를 기다리는 횟수를 줄였습니다.
+- 게임 스레드가 다른 작업자를 오래 기다릴 때 해당 작업자의 CPU 시간과 다음 대기 대상을 기록합니다. CPU 부하가 반복해서 확인된 작업자에 한해 코어 배치를 조절합니다.
 
 ## 1.6.2 변경 사항
 
@@ -524,9 +534,11 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.6.2](https://github.com/Zbes/ocarina-native/releases/download/1.6.2/ocarina-native-z-1.6.2.apk). Install over versions 0.1 through 1.6.1 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.7](https://github.com/Zbes/ocarina-native/releases/download/1.7/ocarina-native-z-1.7.apk). Install over versions 0.1 through 1.6.2 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-Builds through 1.6.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.6.2 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+Builds through 1.6.2 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Version 1.7 still needs on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+
+Version **1.7** prepares large arrays in layers, prioritizes slow source reads and reuses validated disk segments. On eligible devices one retired buffer may be recycled for a matching allocation. Mip levels share one parallel upload batch. Worker diagnostics track nested waits and CPU time. Resolution, scaling and the Off / 4 GB / 8 GB cache options are unchanged.
 
 Version **1.6.2** stages two more image sizes when memory allows, groups inline resource bindings and adapts worker placement and draw batching to measured load. Large textures can reuse ready layers while the cache writer is still copying. Choose Off, 4 GB or 8 GB (default). Existing 2 GB limits move to 4 GB, 16 and 32 GB to 8 GB. Off stays off.
 

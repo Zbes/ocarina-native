@@ -66,6 +66,9 @@ static void competing_writer(const char *dir) {
     close(fd);
 }
 int main(void) {
+    assert(!tdc_segment_layers(0) && !tdc_segment_layers(TDC_MAX+1));
+    assert(tdc_segment_layers(TDC_MAX)==1 && tdc_segment_layers(5*TDC_MIB)==1);
+    assert(tdc_segment_layers(512u<<10)==8);
     assert(tdc_gb(NULL)==8 && tdc_gb("8")==8 && tdc_gb("1")==8 && tdc_gb("32")==8);
     assert(!tdc_gb("0") && tdc_gb("2")==4 && tdc_gb("4")==4 && tdc_gb("16")==8);
     uint32_t x=14831;
@@ -157,6 +160,12 @@ int main(void) {
     snprintf(path,sizeof path,"%s/cache",dir);
     assert(!rmdir(path) && !rmdir(dir));
     check_lru();
+    // Hits in the first and last segment. The second group and unused
+    // tail of the third must not increase staging delivery counts.
+    uint64_t before=tdc.stats.delivered_bytes;
+    tdc_segments_reused(5,4,9,1024);
+    assert(tdc.stats.segment_delivered==2 && tdc.stats.segment_delivered_bytes==5120);
+    assert(tdc.stats.delivered_bytes==before+5120);
     puts("PASS: texture cache restart, exact raw and packed bytes, contention, invalidation, corruption and eviction");
     puts("PASS: foreground upload preemption, cancelled write isolation, 1.6 keys and indexed LRU");
     return 0;

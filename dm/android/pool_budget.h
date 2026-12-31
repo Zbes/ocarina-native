@@ -11,10 +11,14 @@ enum { GM_POOL_BUDGET_VISITS = 96, GM_POOL_BUDGET_PROBES = 64, GM_POOL_BUDGET_MI
 typedef struct {
     unsigned cursor, left;
     uint64_t next;
+    unsigned run_index, resume, first;
+    uintptr_t owner, lo, hi;
+    uint64_t generation;
 } pool_budget_cycle;
 
 static inline void pool_budget_restart(pool_budget_cycle *s, unsigned count, uint64_t now) {
     s->left = count;
+    s->resume = 0;
     s->next = now + UINT64_C(24000000);
 }
 static inline int pool_budget_due(const pool_budget_cycle *s, uint64_t now, uint64_t last, uint64_t available_mib,
@@ -32,6 +36,52 @@ static inline unsigned pool_budget_next(pool_budget_cycle *s, unsigned count) {
 }
 static inline int pool_budget_candidate(uint64_t bytes, uint64_t max_piece) {
     return bytes >= GM_POOL_BUDGET_MIN && bytes <= GM_POOL_BUDGET_MAX && bytes <= max_piece;
+}
+// Carry just the scan position between bounded probes. Never retain L,
+// a pointer to its state, or the result of a placement decision.
+static inline void pool_probe_pause(pool_budget_cycle *s, unsigned i, uintptr_t owner,
+        uintptr_t lo, uintptr_t hi, uint64_t gen, unsigned k, unsigned first) {
+    s->run_index=i; s->owner=owner; s->lo=lo; s->hi=hi; s->generation=gen;
+    s->resume=k; s->first=first;
+    s->cursor=i; ++s->left;
+}
+static inline unsigned pool_probe_resume(pool_budget_cycle *s, unsigned i, uintptr_t owner,
+        uintptr_t lo, uintptr_t hi, uint64_t gen, unsigned *first) {
+    unsigned k=s->resume;
+    s->resume=0;
+    if (!k || i!=s->run_index || owner!=s->owner || lo!=s->lo ||
+        hi!=s->hi || gen!=s->generation) return 0;
+    *first=s->first;
+    return k;
+}
+// Keep at most one released BLOB for an exact-size placement. There are
+// no Vulkan objects, descriptors, guest mappings or layout decisions in it.
+typedef struct {
+    void *buffer;
+    uint64_t bytes, since, reused_bytes;
+    unsigned stores, takes, trims, resumed;
+} pool_reserve;
+static inline uint64_t pool_reserve_cap(uint64_t avail, int pressure, int eligible) {
+    if (!eligible || pressure || avail<2048) return 0;
+    return (uint64_t)(avail>=2304 ? 256 : 64)<<20;
+}
+static inline int pool_reserve_store(pool_reserve *s, void *buf, uint64_t bytes,
+                                     uint64_t cap, uint64_t now) {
+    if (!buf || s->buffer || bytes<(8u<<20) || bytes>cap) return 0;
+    s->buffer=buf; s->bytes=bytes; s->since=now; ++s->stores;
+    return 1;
+}
+static inline void *pool_reserve_trim(pool_reserve *s,uint64_t cap,uint64_t now) {
+    if (!s->buffer || (s->bytes<=cap && now>=s->since &&
+                       now-s->since<UINT64_C(12000000000))) return NULL;
+    void *buf=s->buffer; s->buffer=NULL; s->bytes=0; ++s->trims;
+    return buf;
+}
+static inline void *pool_reserve_take(pool_reserve *s,uint64_t bytes) {
+    if (!s->buffer || s->bytes!=bytes) return NULL;
+    void *buf=s->buffer; s->buffer=NULL; s->bytes=0;
+    ++s->takes; s->reused_bytes+=bytes;
+    return buf;
 }
 // Only cross-piece optimization has an existing copy fallback. A pool
 // with a pending raw binding or pointer is never delayed by this budget.

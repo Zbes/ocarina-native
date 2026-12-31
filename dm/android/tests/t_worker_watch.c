@@ -61,12 +61,12 @@ static void check_signal(void) {
     gw_probe_wait(address,12000000);
     cpu[0] += 2000000;
     gw_probe_signal(address,12000000,17000000,41);
-    assert(gw_self.evidence == gw_evidence(2,1,2000));
+    assert(gw_self.evidence == gw_evidence(2,1,2000)+gw_burst_bit());
     gw_probe_wait(address,18000000);
     gw_probe_signal(address,18000000,19000000,41); // below 2 ms
     gw_probe_signal(address,18000000,23000000,42); // foreign signal
     gw_probe_signal(address,24000000,29000000,41); // no matching start
-    assert(gw_self.evidence == gw_evidence(2,1,2000));
+    assert(gw_self.evidence == gw_evidence(2,1,2000)+gw_burst_bit());
     // Two addresses share the same bucket. The second borrows a known
     // clock; the first keeps its own history across the collision.
     const uint64_t next = address + 64;
@@ -74,16 +74,33 @@ static void check_signal(void) {
     gw_probe_wait(next,30000000);
     cpu[0] += 1000000;
     gw_probe_signal(next,30000000,40000000,41);
-    assert(gw_self.evidence == gw_evidence(3,2,3000));
+    assert(gw_self.evidence == gw_evidence(3,2,3000)+gw_burst_bit());
     gw_latest = (gw_probe){0};
     gw_probe_wait(address,41000000);
     cpu[0] += 1000000;
     gw_probe_signal(address,41000000,51000000,41);
-    assert(gw_self.evidence == gw_evidence(4,3,4000));
+    assert(gw_self.evidence == gw_evidence(4,3,4000)+gw_burst_bit());
     gw_probing = 0;
     gw_probe_wait(address,30000000);
     gw_probe_signal(address,30000000,35000000,41);
-    assert(gw_self.evidence == gw_evidence(4,3,4000));
+    assert(gw_self.evidence == gw_evidence(4,3,4000)+gw_burst_bit());
+    gw_probing = 1;
+    // A worker spent nearly the complete stall waiting for another guest.
+    // Even 2 ms of actual CPU time cannot justify promoting this sender.
+    gw_probe_wait(address,60000000);
+    pw_remember(&gw_blocks,PW_ADDRESS,61000000,603000000,146);
+    cpu[0] += 2000000;
+    pw_chain c=gw_probe_signal(address,60000000,608000000,41);
+    assert(c.span==548000000 && c.cpu_plus_one==2000001);
+    assert(c.kind==PW_ADDRESS && c.dependency==146 && c.blocked==542000000);
+    assert(gw_self.evidence == gw_evidence(5,3,4000)+gw_burst_bit());
+    gw_probe_wait(address,610000000);
+    pw_remember(&gw_blocks,PW_SLEEP,610000000,613000000,0);
+    cpu[0] += 2000000;
+    c=gw_probe_signal(address,610000000,615000000,41);
+    assert(c.kind==PW_SLEEP && !c.dependency && c.blocked==3000000);
+    assert(gw_self.evidence == gw_evidence(6,3,4000)+gw_burst_bit());
+    gw_probing=0;
     gw_self.evidence=0;
 }
 static void tick(uint64_t sender) {
@@ -107,7 +124,9 @@ static void tick(uint64_t sender) {
     }
     if (gw_probing) {
         for (gw_slot *w=gw_list;w;w=w->next) {
-            if (relay==2) w->evidence += gw_evidence(24,3,3000);
+            if (relay==4 || relay==5)
+                w->evidence += gw_evidence(38,3,6000) + (relay==4 ? 3 : 2)*gw_burst_bit();
+            else if (relay==2) w->evidence += gw_evidence(24,3,3000);
             else if (relay==3) w->evidence += gw_evidence(3,3,3000);
             else w->evidence += relay ? gw_evidence(24,1,4000) : gw_evidence(24,20,20000);
         }
@@ -155,6 +174,16 @@ int main(void) {
     relay=3;
     tick(41); tick(41); tick(41); tick(41); tick(41);
     assert(!gw_active && !gw_choice.last && strstr(latest,"skip_cover=4 "));
+    relay=5; // mostly relays, only two strong CPU samples
+    dm_guest_workers_pause(-1);
+    tick(41); tick(41); tick(41); assert(!gw_active && !gw_choice.last);
+    relay=4; // three distinct strong samples with the same late-frame burden
+    tick(41); assert(!gw_active && gw_choice.last==41);
+    tick(41); assert(gw_active==&gw_self && masks[0]==0xfe);
+    gpu=31; tick(41); assert(!gw_active && masks[0]==0x3e);
+    gpu=26;
+    dm_guest_workers_pause(-1);
+    relay=3; tick(41); tick(41); tick(41); tick(41);
     // A few substantial bursts amid many unrelated signals may now
     // qualify. One sender, two observations, no persistence on regression.
     relay=2;

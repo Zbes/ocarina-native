@@ -32,6 +32,17 @@ int main(void) {
     assert(!gw_supported(20,17,2,4000));
     assert(gw_supported(12,13,5,2500)); // a signal across a snapshot
     assert(!gw_supported(12,14,5,2500));
+    assert(gw_strong(5000000,2000000,1000000));
+    assert(!gw_strong(5000000,2000000,2000000)); // actual guest blocking
+    assert(!gw_strong(548000000,250000000,0)); // load or pause
+    assert(!gw_strong(5000000,0,0));
+    assert(!gw_supported(60,38,3,6000));
+    assert(gw_bursts(60,38,3,6000,3));
+    assert(!gw_bursts(60,38,3,5999,3));
+    assert(!gw_bursts(60,38,3,6000,2));
+    assert(!gw_bursts(60,38,3,6000,4));
+    assert(!gw_bursts(60,14,3,6000,3));
+    assert(!gw_bursts(60,61,3,6000,3));
     assert(gw_eligible((gw_cost){41,60000000,30000000,3},30));
     assert(!gw_eligible((gw_cost){41,60000000,30000000,2},30));
     gw_cost boundary = {42, 300000000, 150000000, 12};

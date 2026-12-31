@@ -59,14 +59,20 @@ static inline int scene_source(int large, int linear, int virt, int image, int c
 
 // A previously demanded array may stream complete layers into an existing
 // slot. The caller limits slot_bytes by the live backing extent as well.
-// Never cross a layer, a per-window ticket budget or the 8 MiB raw slot.
-static inline size_t scene_stream_span(size_t bytes, uint64_t layer, unsigned depth,
+// The largest slot can grow on demand, but a single layer must always fit
+// the ordinary slot. Source and decoded bytes each use one copy of the cap.
+enum { SCENE_WIDE_SLOT=12u<<20 };
+static inline size_t scene_layer_fit(size_t bytes, uint64_t layer, unsigned depth,
                                        size_t slot_bytes, size_t budget_bytes) {
     if (bytes<=(8u<<20) || bytes>(128u<<20) || depth<2 || depth>2048 ||
         !layer || layer>(8u<<20) || layer*depth!=bytes) return 0;
     size_t cap=slot_bytes<budget_bytes ? slot_bytes : budget_bytes;
-    if (cap>(8u<<20)) cap=8u<<20;
+    if (cap>SCENE_WIDE_SLOT) cap=SCENE_WIDE_SLOT;
     return cap/(size_t)layer*(size_t)layer;
+}
+static inline size_t scene_stream_span(size_t bytes, uint64_t layer, unsigned depth,
+                                       size_t slot, size_t budget) {
+    return scene_layer_fit(bytes,layer,depth,slot>(8u<<20) ? 8u<<20 : slot,budget);
 }
 
 // A real demand qualifies a layout for a small trial, not a full slot.
@@ -92,6 +98,21 @@ static inline size_t scene_stream_lead(size_t bytes, uint64_t layer, unsigned de
                 bytes>(16u<<20) && bytes<=(33u<<20);
     if ((room || surface) && layer>cap && layer<=slot) cap=(size_t)layer;
     return scene_stream_span(bytes,layer,depth,slot,cap);
+}
+
+// Called only after an upload of this exact layout. A 4-6 MiB layer may
+// exceed every speculative tier at typical scene-entry headroom. Grant one
+// whole layer first. Only a validated transfer can earn the larger slot.
+static inline size_t scene_demand_lead(size_t bytes, uint64_t layer, unsigned depth,
+                                      size_t slot, uint64_t mib, unsigned saver,
+                                      int balance, unsigned cost, int high_end, int packaged) {
+    size_t lead=scene_stream_lead(bytes,layer,depth,slot,mib,saver,balance,cost);
+    if (!high_end || saver || mib<2048 || bytes<=(16u<<20) || layer>(6u<<20)) return lead;
+    if (packaged && mib>=2560 && balance>=2 && (cost>=4 || balance>=4))
+        return scene_layer_fit(bytes,layer,depth,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT);
+    if (!lead && depth>=8 && depth<=32 && bytes<=(48u<<20))
+        return scene_layer_fit(bytes,layer,depth,slot,(size_t)layer);
+    return lead;
 }
 
 // Partial read-ahead is valid only for an already eligible layered prefix.

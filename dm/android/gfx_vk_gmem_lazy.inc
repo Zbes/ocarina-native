@@ -392,10 +392,17 @@ static void gm_pool_budget_predict(uint64_t now, uint64_t last) {
         ++g_gm_pool_budget.tried;
         unsigned probes = 0;
         uint32_t first = L->nch, end = 0;
-        for (uint32_t k = 0; k < L->nch; ++k) {
+        uint64_t generation=atomic_load(&g_gm_gen);
+        unsigned resume=pool_probe_resume(cycle,idx,(uintptr_t)L->pool,L->lo,L->hi,generation,&first);
+        if (resume) ++g_gm_reserve.resumed;
+        for (uint32_t k = resume; k < L->nch; ++k) {
             int touched = 0;
             if (L->st[k] == LZ_NO) {
-                if (probes == GM_POOL_BUDGET_PROBES || gm_now()-now >= 300000) break;
+                if (probes == GM_POOL_BUDGET_PROBES || gm_now()-now >= 300000) {
+                    if (k && first!=L->nch && k-first<128 && gm_reserve_limit()>GM_POOL_BUDGET_MAX)
+                        pool_probe_pause(cycle,idx,(uintptr_t)L->pool,L->lo,L->hi,generation,k,first);
+                    break;
+                }
                 ++probes; ++g_gm_pool_budget.probes;
                 touched = gm_lz_touched(L->lo + (uintptr_t)k * GM_CHUNK, gm_lz_end(L,k));
             }
@@ -411,7 +418,8 @@ static void gm_pool_budget_predict(uint64_t now, uint64_t last) {
         if (end > first) {
             uintptr_t a = L->lo + (uintptr_t)first * GM_CHUNK;
             size_t n = gm_lz_end(L,end-1) - a;
-            if (pool_budget_candidate(n, g_gm_piece) && gm_prep_size(n, 0) == n) {
+            int wide=n>GM_POOL_BUDGET_MAX && n<=g_gm_piece && n<=gm_reserve_limit();
+            if ((wide || pool_budget_candidate(n, g_gm_piece)) && gm_prep_size(n, 0) == n) {
                 gm_prep_key key = {(uintptr_t)L->pool, a, n, 0, n};
                 if (gm_prep_start(key)) {
                     g_gm_pool_budget_key = key;
@@ -420,18 +428,25 @@ static void gm_pool_budget_predict(uint64_t now, uint64_t last) {
                 }
             }
         }
-        if (probes) break;
+        if (probes || cycle->resume || gm_now()-now >= 300000) break;
     }
 }
 // mtl_sub_begin, under g_bk. All required writes remain visible by
 // the original boundary. Retrying a busy range after independent work
 // lets a pending write retire without an immediate all_wait().
 static void gm_lazy_tick(void) {
-    if (!atomic_load(&g_lz_any)) return;
+    if (!atomic_load(&g_lz_any)) {
+        if (atomic_load(&g_gm_held) && !pthread_mutex_trylock(&g_gm_pl)) {
+            gm_reserve_trim(gm_now());
+            pthread_mutex_unlock(&g_gm_pl);
+        }
+        return;
+    }
     static uint64_t last;
     uint64_t now = gm_now();
     int scan = now - last > GM_POOL_BUDGET_PERIOD_NS;
     if (pthread_mutex_trylock(&g_gm_pl)) { g_lz_busy++; return; }
+    if (scan || g_mp_level) gm_reserve_trim(now);
     int budget = gm_pool_budget_enabled();
     if (g_gm_pool_budget_key.owner && g_mp_level) gm_pool_budget_cancel();
     if (!scan && !g_lz_pend) {
@@ -498,6 +513,10 @@ static void gm_lazy_stat(void) {
     LOG("[vk] arena blocks kept by the chunks: %llu, %.1f MiB (gfx_vk_draw.inc ar_new)", (unsigned long long)g_ar_blocks, g_ar_bytes / 1048576.0);
     if (!g_lz_pools) return;
     uint64_t placed = 0, all = 0; pthread_mutex_lock(&g_gm_pl);
+    LOG("[perf] pool_reuse stored=%u taken=%u trimmed=%u held_kib=%llu reused_kib=%llu resumed_probes=%u",
+        g_gm_reserve.stores,g_gm_reserve.takes,g_gm_reserve.trims,
+        (unsigned long long)(g_gm_reserve.bytes>>10),(unsigned long long)(g_gm_reserve.reused_bytes>>10),
+        g_gm_reserve.resumed);
     for (int i = 0; i < g_nlz; i++) for (uint32_t k = 0; k < g_lz[i].nch; k++) { uint64_t len = gm_lz_end(&g_lz[i], k) - (g_lz[i].lo + (uintptr_t)k * GM_CHUNK); all += len; if (g_lz[i].st[k] == LZ_PLACED) placed += len; }
     LOG("[perf] pool_budget ticks=%llu tried=%llu probes=%llu offered=%llu used=%llu missed=%llu "
         "retries=%llu spared=%llu merge_deferred=%llu peak_ms=%.3f",

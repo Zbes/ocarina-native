@@ -63,6 +63,16 @@ static void tdc_reused(size_t bytes) {
     assert(test_disk && pthread_equal(pthread_self(),replay) && bytes==saved_total);
     ++disk_reuses;
 }
+// The real segmented reader and writer are exercised in t_texture_segments.c.
+static unsigned tdc_segment_layers(size_t layer) { (void)layer; return 0; }
+static int tdc_lookup(uint64_t shape,const void *src,size_t span,void *out,size_t bytes,int segment) {
+    assert(!segment);
+    return tdc_get(shape,src,span,out,bytes);
+}
+static void tdc_segments_reused(unsigned mask,unsigned step,unsigned layers,size_t stride) {
+    (void)mask; (void)step; (void)layers; (void)stride;
+    abort();
+}
 #include "../texture_async.h"
 
 static up_async first = UP_ASYNC_INIT, second = UP_ASYNC_INIT, cold = UP_ASYNC_INIT;
@@ -497,7 +507,7 @@ static void check_stream(int fd, unsigned group, int previously_excluded) {
     up_async_demand(&a,&desc,bytes,layer,2);
     size_t lookup=scene_stream_span(bytes,layer,layout.layers,8u<<20,12u<<20);
     assert(lookup && ua_span(&a,&desc,bytes,layer)==lookup);
-    WAIT_FOR(set_headroom(&a,2,2560));
+    WAIT_FOR(set_headroom(&a,2,previously_excluded ? 1900 : 2560));
     size_t full=scene_stream_span(bytes,layer,layout.layers,2u<<20,12u<<20);
     if (previously_excluded) {
         assert(!full);
@@ -663,6 +673,58 @@ static void check_progressive(int fd) {
     pthread_mutex_destroy(&a.mu);
     puts("PASS: incremental mip-major publication, shared slot lifetime and dirty prefix");
 }
+static void check_demand_lane(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    size_t bytes=layout.size, layer=layout.layer_size;
+    assert(layer>(4u<<20) && layer<=(6u<<20));
+    assert(set_headroom(&a,1,2200));
+    up_async_demand(&a,&desc,bytes,layer,1);
+    a.spent=12u<<20;
+    a.offers=12;
+    a.used_reserve=1;
+    assert(!offer(&a,fd,511,2)); // construction cannot spend demand tickets
+    assert(registered(&a,fd,511,2));
+    up_async_slot *s=&a.slots[UA_BASE-1];
+    assert(s->span==layer && s->state==UA_PENDING && s->streaming && !s->packaged);
+    assert(a.demand_spent==layer && a.demand_offers==1 && a.stats.demand_lane==1);
+    assert(a.spent==(12u<<20) && a.offers==12);
+    s->state=UA_WORKING;
+    assert(ua_demand_retry(&a,&desc,bytes,layer,512,2));
+    assert(!ua_demand_retry(&a,&desc,bytes,layer,511,2));
+    assert(ua_prepare(&a,s,UA_BASE-1)==1);
+    s->state=UA_DONE;
+    memset(buffer,FILL,total+2*GUARD);
+    assert(up_async_take_prefix(&a,&desc,bytes,511,3,source,buffer+GUARD,total,layout.layers)==1);
+    check_group(layout.layers,1);
+    assert(!registered(&a,fd,512,4)); // the remaining allowance cannot fit another layer
+    assert(a.stats.stream_budget>=2 && a.demand_offers==1);
+    assert(set_headroom(&a,31,2700));
+    assert(up_history_observe(&a.history,ua_key(&desc,bytes,layer),9000000,1));
+    size_t want=ua_file_span(&a,&desc,bytes,layer,1);
+    assert(want==2*layer && ua_file_span(&a,&desc,bytes,layer,0)==layer);
+    assert(up_async_offer_package(&a,&desc,bytes,layer,513,31,fd,prefix,1,want,1));
+    assert(!a.demand_offers && !a.demand_spent && a.stats.wide_slot==1);
+    assert(s->state==UA_PENDING && s->packaged && s->span==want && s->span>UA_MAX);
+    s->state=UA_WORKING;
+    assert(ua_prepare(&a,s,UA_BASE-1)==1);
+    s->state=UA_DONE;
+    memset(buffer,FILL,total+2*GUARD);
+    assert(up_async_take_prefix(&a,&desc,bytes,513,32,source,buffer+GUARD,total,layout.layers)==2);
+    check_group(layout.layers,2);
+    assert(set_headroom(&a,61,2200));
+    assert(registered(&a,fd,514,61));
+    s->state=UA_WORKING;
+    assert(ua_prepare(&a,s,UA_BASE-1)==1 && s->capacity==layer);
+    s->state=UA_DONE;
+    up_async_pressure(&a,1);
+    assert(!registered(&a,fd,515,62));
+    free(s->data);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: demand reserve, whole-layer admission, validated wide slot and shrink");
+}
 static void check_compact(int fd) {
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
@@ -737,6 +799,7 @@ static void check_large(void) {
     fd=make_file(43,8192);
     assert(layout.size>(33u<<20) && layout.layer_size<=(8u<<20));
     check_stream(fd,8,1);
+    check_demand_lane(fd);
     release_file(fd);
     puts("PASS: learned texture streaming, intact layers, reserved slot, retry budget and dirty fallback");
     desc=(nvn_texdesc){.target=4,.format=0x4b,.width=128,.height=128,.depth=200,.levels=8};
@@ -825,6 +888,47 @@ static void check_pages(int fd) {
     puts("PASS: delayed page probes, 1365 texture prefetch, bounded padding and overlapping views");
 }
 
+static void check_fault_pages(int fd) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    assert(set_headroom(&a,1,2200));
+    nvn_texdesc d=desc;
+    d.width=d.height=d.levels=1;
+    uint64_t lo=prefix, hi=lo+layout.size;
+    size_t n=512;
+    assert(!ua_page_candidate(&a,&d,n));
+    assert(!up_async_tiny(&a,&d,201,1,fd,lo,hi,lo,n));
+    ua_fault_note(&a,&d,n);
+    assert(ua_page_candidate(&a,&d,n) && !ua_page_candidate(&a,&d,n+1));
+    a.stats.page_backoff=1;
+    a.tiny_offers=64;
+    a.stream_quiet_until=8;
+    assert(!up_async_tiny(&a,&d,201,1,fd,lo,hi,hi-n+1,n));
+    for (unsigned i=0;i<8;++i) assert(up_async_tiny(&a,&d,201+i,1,fd,lo,hi,lo+i*n,n));
+    assert(!up_async_tiny(&a,&d,209,1,fd,lo,hi,lo,n));
+    assert(a.stats.fault_queued==8 && !a.tiny_spent);
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a));
+    pthread_mutex_unlock(&a.mu);
+    assert(!up_async_take(&a,&d,n,201,2,source,buffer+GUARD,total));
+    assert(a.stats.fault_matched==1 && !a.reused);
+    assert(set_headroom(&a,3,1900) && a.stats.tiny_cancel==7);
+    assert(!up_async_tiny(&a,&d,209,31,fd,lo,hi,lo,n));
+    assert(set_headroom(&a,32,2200));
+    d.width=d.height=512;
+    n=2*UA_READ_CHUNK;
+    ua_fault_note(&a,&d,n);
+    assert(up_async_tiny(&a,&d,210,32,fd,lo,hi,lo,n));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_read_tiny(&a) && !ua_read_tiny(&a));
+    assert(ua_tiny_drop(&a,210,33,1) && a.stats.fault_matched==2);
+    assert(a.stats.tiny_before_kib==UA_READ_CHUNK/1024);
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: observed fault pages, separate 64 KiB probes, mapping bounds and pressure");
+}
 static void check_tiny(int fd) {
     up_async a=UP_ASYNC_INIT;
     a.ready=1;
@@ -1085,6 +1189,7 @@ int main(void) {
     check_durable(dir,fd);
     check_priority();
     check_pages(fd);
+    check_fault_pages(fd);
     check_tiny(fd);
     check_early_advice();
     check_active_advice();

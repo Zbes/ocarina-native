@@ -207,6 +207,40 @@ static void compare_stream_suffix(nvn_texdesc d, unsigned prepared) {
 
 // Every output byte must agree with the mip-major serial path, including
 // the tiny compressed tails and a final group shorter than one ticket.
+static void compare_grid(nvn_texdesc d, unsigned prefix) {
+    nvn_texlayout t;
+    nvn_tex_layout(&d,&t);
+    nvn_row_layout rows[UP_MIP_LIMIT];
+    size_t n=0;
+    for (unsigned l=0;l<d.levels;l++) {
+        assert(!nvn_prepare_rows(&d,l,0,&rows[l]));
+        n+=(size_t)rows[l].rows*rows[l].row_bytes*t.layers;
+    }
+    uint8_t *src=malloc(t.size), *ref=malloc(n+64), *got=malloc(n+64);
+    assert(src && ref && got && t.layers>prefix);
+    up_strip_stats stats={0};
+    assert(!up_dispatch_grid(&d,t.layers,t.size-1,src,got+31,n,prefix,&stats));
+    assert(!up_dispatch_grid(&d,t.layers,t.size,src,got+31,n-1,prefix,&stats));
+    assert(!up_dispatch_grid(&d,t.layers,t.size,src,got+31,n,t.layers,&stats));
+    for (unsigned pass=0;pass<2;pass++) {
+        memset(ref,0xb3,n+64);
+        memset(got,0xb3,n+64);
+        uint32_t seed=31+pass;
+        for(size_t i=0;i<t.size;i++) { seed=seed*1664525u+1013904223u; src[i]=seed>>24; }
+        size_t off=31;
+        for(unsigned l=0;l<d.levels;++l) for(unsigned y=0;y<t.layers;++y) {
+            // The prepared prefix must stay untouched, even if the source differs.
+            if(y>=prefix) assert(!nvn_deswizzle(&d,l,y,src,ref+off,rows[l].row_bytes));
+            off+=(size_t)rows[l].rows*rows[l].row_bytes;
+        }
+        assert(up_dispatch_grid(&d,t.layers,t.size,src,got+31,n,prefix,&stats)==1);
+        assert(!memcmp(ref,got,n+64));
+    }
+    assert(stats.grid_jobs==2 && stats.grid_bytes==2*(n/t.layers)*(t.layers-prefix));
+    assert(stats.grid_tickets>=8 && stats.grid_help<=stats.grid_bytes);
+    free(src); free(ref); free(got);
+}
+
 static void compare_array(nvn_texdesc d, int exclusive) {
     nvn_texlayout t;
     nvn_tex_layout(&d, &t);
@@ -768,6 +802,11 @@ int main(int argc, char **argv) {
     compare_stream_suffix((nvn_texdesc){4,0x06,0,0,1800,1380,8,1,0,1},1);
     compare_stream_suffix((nvn_texdesc){4,0x80,0,0,1365,1365,24,11,0,1},3);
     puts("PASS: prepared streaming suffix, oversized surface and mip-major byte parity");
+    compare_grid((nvn_texdesc){1,0x25,0,0,1025,769,1,10,0},0);
+    compare_grid((nvn_texdesc){1,0x4b,0,0,4096,4096,1,1,0},0);
+    compare_grid((nvn_texdesc){4,0x80,0,0,1024,1024,4,11,0,1},1);
+    compare_grid((nvn_texdesc){4,0x25,0,0,513,511,7,9,0,1},2);
+    puts("PASS: combined mip schedule, 4K, odd sizes, prepared layers and serial parity");
     compare_array((nvn_texdesc){1, 0x25, 0, 0, 256, 256, 1, 9, 0}, 1);
     puts("PASS: streamed mip burst admission, existing helper reuse, bounded backoff and exact output");
     test_fault_watch();

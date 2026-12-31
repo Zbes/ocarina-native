@@ -31,6 +31,40 @@ int main(void) {
     assert(!pool_budget_candidate(GM_POOL_BUDGET_MAX, GM_POOL_BUDGET_MAX-1));
     assert(!pool_budget_candidate(GM_POOL_BUDGET_MAX+1, UINT64_MAX));
     assert(GM_POOL_BUDGET_PROBES == 64);
+    // A contiguous 116 x 2 MiB placement spans two bounded lookahead slices.
+    pool_budget_cycle p = {0};
+    unsigned first = 116;
+    pool_budget_restart(&p, 1, t);
+    assert(pool_budget_next(&p,1)==0);
+    pool_probe_pause(&p,0,19,400,500,3,64,0);
+    assert(pool_budget_next(&p,1)==0 && !p.left);
+    assert(pool_probe_resume(&p,0,19,400,500,3,&first)==64 && !first);
+    assert(!pool_probe_resume(&p,0,19,400,500,3,&first));
+    for (int i=0;i<5;i++) {
+        first=116;
+        pool_probe_pause(&p,0,19,400,500,3,64,0);
+        assert(!pool_probe_resume(&p,i==0,19+(i==1),400+(i==2),500+(i==3),3+(i==4),&first));
+        assert(first==116);
+    }
+    pool_probe_pause(&p,0,19,400,500,3,64,0);
+    pool_budget_restart(&p,1,t);
+    assert(!pool_probe_resume(&p,0,19,400,500,3,&first));
+    pool_reserve slot={0};
+    uint64_t cap=pool_reserve_cap(2304,0,1), bytes=116u<<21;
+    assert(!pool_reserve_cap(2047,0,1) && !pool_reserve_cap(4096,0,0));
+    assert(!pool_reserve_store(&slot,&b,bytes,pool_reserve_cap(2200,0,1),t));
+    assert(!pool_reserve_store(&slot,&b,cap+1,cap,t));
+    assert(pool_reserve_store(&slot,&b,bytes,cap,t));
+    assert(!pool_reserve_store(&slot,&p,bytes,cap,t));
+    assert(!pool_reserve_take(&slot,bytes-1));
+    assert(pool_reserve_take(&slot,bytes)==&b && slot.reused_bytes==bytes);
+    assert(!pool_reserve_take(&slot,bytes));
+    assert(pool_reserve_store(&slot,&p,bytes,cap,t));
+    assert(pool_reserve_trim(&slot,pool_reserve_cap(4100,1,1),now)==&p);
+    assert(pool_reserve_store(&slot,&b,bytes,cap,t));
+    assert(!pool_reserve_trim(&slot,cap,t+UINT64_C(11999999999)));
+    assert(pool_reserve_trim(&slot,cap,t+UINT64_C(12000000000))==&b);
+    assert(slot.stores==3 && slot.takes==1 && slot.trims==2);
     uint64_t since = 0;
     assert(pool_budget_defer_merge(1, 0, &since, t) && since == t);
     assert(pool_budget_defer_merge(1, 0, &since, t+GM_POOL_BUDGET_MERGE_SLACK_NS-1) && since == t);

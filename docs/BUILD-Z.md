@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.7 Scene streaming and frame stalls
+
+Use versionCode 52 and versionName/tag 1.7. Exercise a clean install and update from 1.6.2 (51), including the 4 GB preference. Run dm/android/tests/run_upload_stripes.sh on the host and ARM64. Compare the multi-level copy against the serial output, change or corrupt individual cache segments, and check reserve expiration and pool generation changes.
+
+For device testing keep driver, power mode, game route, resolution, frame cap and upscaler fixed. Run the same transition twice. Record the number of intervals over 50, 100 and 250 ms per minute, peak interval and memory pressure. Align tex_stream_prep, tex_disk, tex_grid, pool_reuse, pool_work and caller_producer by time. Treat a missing worker CPU sample as unknown. Validate first-use and repeated loads separately. DM_VK_POOL_REUSE=0 and DM_VK_UPLOAD_GRID=0 independently disable buffer recycling and batched mip copies for comparison.
+
 ### 1.6.2 Texture delivery and render scheduling
 
 Use versionCode 51 and versionName/tag 1.6.2. Check both a clean installation and the upgrade from 1.6.1 (50). Verify the cache selector in both locales and test legacy settings below and above the new 4–8 GB range. Check the host and ARM64 render, image, texture and worker tests, and the software Vulkan output comparisons.

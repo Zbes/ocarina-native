@@ -12,8 +12,43 @@ enum { PW_RETURN, PW_TIMEOUT, PW_CANCEL };
 typedef struct {
     uint64_t wall, cpu, owner, wait[4], long_signals;
 } pw_point;
+// A worker may wake the main thread immediately after a much longer
+// wait of its own. Keep the eight most recent substantial waits, plus
+// the latest long wait even across a flurry of short handoffs. These
+// timestamps and guest ids belong to the worker, never to another TLS.
+typedef struct { uint64_t start, end, sender; unsigned kind; } pw_block;
+typedef struct { pw_block recent[8], large; unsigned head; } pw_history;
+typedef struct {
+    uint64_t span, cpu_plus_one, dependency, blocked;
+    unsigned kind;
+} pw_chain;
+static inline void pw_remember(pw_history *h, unsigned kind, uint64_t start,
+                               uint64_t end, uint64_t sender) {
+    if (!start || end<=start || end-start<500000 || !kind || kind>=PW_END) return;
+    pw_block b = {start,end,sender,kind};
+    h->recent[h->head++ & 7u]=b;
+    if (end-start>=33333334) h->large=b;
+}
+// CPU covers the full main-thread wait, not the smaller part of that
+// wait overlapping a particular presenter. Unknown clocks stay unknown.
+static inline pw_chain pw_trace(const pw_history *h, uint64_t start,
+                                uint64_t end, uint64_t cpu_plus_one) {
+    if (!start || end<=start) return (pw_chain){0};
+    pw_chain r={.span=end-start,.cpu_plus_one=cpu_plus_one};
+    for (unsigned i=0;i<9;++i) {
+        pw_block b=i==8 ? h->large : h->recent[i];
+        uint64_t lo=b.start>start ? b.start : start;
+        uint64_t hi=b.end<end ? b.end : end;
+        if (hi<=lo || hi-lo<=r.blocked) continue;
+        r.blocked=hi-lo;
+        r.dependency=b.sender;
+        r.kind=b.kind;
+    }
+    return r;
+}
 typedef struct {
     uint64_t wall, cpu, wait[4], secondary_tid, secondary_ns, lost;
+    pw_chain chain;
 } pw_producer;
 static inline pw_producer pw_delta(pw_point a, pw_point b) {
     if (!a.owner || a.owner != b.owner || !a.cpu || b.cpu < a.cpu ||
@@ -37,6 +72,7 @@ static inline void pw_secondary(pw_producer *p, uint64_t lo, uint64_t hi,
     if (end <= start || end-start <= p->secondary_ns) return;
     p->secondary_tid = tid;
     p->secondary_ns = end-start;
+    p->chain = (pw_chain){0};
 }
 typedef struct {
     uint64_t ns[PW_END], peak, sender, before_signal, after_signal;

@@ -55,6 +55,19 @@ int main(void) {
     assert(scene_stream_span(8*surface,surface,8,8u<<20,8u<<20)==surface);
     assert(!scene_stream_span(8*surface,surface,8,4u<<20,8u<<20));
     assert(scene_stream_span(8*5046272u,5046272,8,SIZE_MAX,SIZE_MAX)==5046272);
+    // The ordinary and saver tiers retain their smaller ceilings. A high
+    // memory device can now use one 4.8 MiB layer at typical live headroom.
+    assert(scene_demand_lead(8*5046272u,5046272,8,8u<<20,2048,0,0,0,1,0)==5046272);
+    assert(scene_demand_lead(8*surface,surface,8,8u<<20,2048,0,0,0,1,1)==surface);
+    assert(!scene_demand_lead(8*5046272u,5046272,8,8u<<20,2047,0,6,6,1,1));
+    assert(!scene_demand_lead(8*5046272u,5046272,8,8u<<20,2500,0,0,0,0,1));
+    assert(!scene_demand_lead(8*5046272u,5046272,8,4u<<20,4096,1,6,6,1,1));
+    assert(scene_demand_lead(8*5046272u,5046272,8,8u<<20,2560,0,2,4,1,1)==2*5046272u);
+    assert(scene_demand_lead(8*5046272u,5046272,8,8u<<20,2560,0,2,4,1,0)==5046272);
+    assert(scene_demand_lead(90*layer,layer,90,8u<<20,2560,0,4,4,1,1)==(SCENE_WIDE_SLOT/layer)*layer);
+    assert(scene_layer_fit(90*layer,layer,90,SIZE_MAX,SIZE_MAX)==(SCENE_WIDE_SLOT/layer)*layer);
+    assert(!scene_layer_fit(90*layer,layer,89,SCENE_WIDE_SLOT,SCENE_WIDE_SLOT));
+    assert(!scene_layer_fit(8*5046272u,5046272,8,SCENE_WIDE_SLOT,5046271));
     puts("PASS: streaming spans obey physical slots, whole layers and admission budgets");
     assert(scene_file_span(3*layer-1,6*layer,90*layer,layer)==2*layer);
     assert(scene_file_span(layer-1,6*layer,90*layer,layer)==0);
