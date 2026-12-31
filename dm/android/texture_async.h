@@ -1570,7 +1570,9 @@ static inline int ua_offer_checked(up_async *a, const nvn_texdesc *d, size_t byt
     // Work from validated layout cost, even before this process has seen
     // its first demand. A previous score never validates texture bytes.
     uint64_t sk=wide ? ua_stream_key(d,bytes,layer_size) : 0;
-    size_t priority=wide && a->stats.stream_on && fd>=0 && !owned_source ?
+    // Only a live mapping carries the remaining extent. Legacy callers
+    // supplying a prefix still use the existing two-stage wave policy.
+    size_t priority=wide && remaining && a->stats.stream_on && fd>=0 && !owned_source ?
         scene_priority_prefix(bytes,layer_size,d->depth,d->levels,a->stream_mib,a->high_end,
             a->saver,up_yield_score(&a->yield_table,sk),score,
             packaged || ua_layout_matched(a,d,bytes,layer_size)) : 0;
