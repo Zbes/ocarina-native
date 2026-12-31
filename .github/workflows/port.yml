@@ -1,0 +1,94 @@
+name: Publish Ocarina Android 1.8.6
+on:
+  push:
+    branches: [build-1.8.6]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.8.6
+          run-id: 53011532864
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo 'c8495a9de27f75e10441628f17668f14e733b98b28619688f0ab2cc0968aa5dc  ocarina-native-z-1.80.6.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.80.6.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.80.6.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='59' versionName='1.80.6'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = '58a22b9a7395338b3be5c1582118453884191285'
+          test "$(gh api "$base/git/ref/heads/release/1.8.6" --jq .object.sha)" = '58a22b9a7395338b3be5c1582118453884191285'
+          test "$(gh api "$base/actions/runs/53012952435" --jq .head_sha)" = '58a22b9a7395338b3be5c1582118453884191285'
+          test "$(gh api "$base/actions/runs/53012952435" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/53011532864" --jq .head_sha)" = '59118fa148dc127127ea6743c02dfea5d1cd1d21'
+          test "$(gh api "$base/actions/runs/53011532864" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18349621292" --jq .digest)" = 'sha256:ca2d2522288cb3ec8fdeb0b7f360e54361d640116345b19493aca278cd6365c3'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.80.5'
+          if gh release view 1.80.6 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.80.6")'
+          cat > /tmp/notes.md <<'NOTES'
+          ## Ocarina Android 1.8.6
+
+          기존 앱 위에 설치할 수 있습니다. 앱은 **1.8.6**, Android와 GitHub는 업데이트 호환을 위해 **1.80.6**으로 표시합니다. 게임 데이터는 포함하지 않습니다.
+
+          ### 변경 사항
+
+          - **대형 텍스처 전용 공간**을 마련했습니다. RAM 여유가 있는 기기에서 직전 실행의 처리 비용이 높았던 배열을 최대 두 레이어까지 미리 준비합니다.
+          - **이미 준비한 첫 레이어를 유지**하면서 두 번째 레이어를 이어서 읽습니다. 실제 데이터가 다르면 기존 방식으로 처리합니다.
+          - **예약과 실제 사용을 구분**해 기록합니다. 파일 범위가 아직 짧거나 읽기가 진행 중이면 제한된 횟수만 다시 확인합니다.
+          - **불필요한 읽기 감소**를 위해 적중률이 낮을 때 작은 텍스처의 예측 읽기를 줄이고 대형 텍스처의 앞부분을 먼저 읽습니다.
+          - **긴 대기 진단**을 보강했습니다. 게임 스레드가 신호를 기다리는 동안 불필요한 코어 배정도 줄입니다.
+
+          점진적 텍스처 로딩을 켜고 게임을 다시 시작하세요. 기존 캐시는 그대로 두면 됩니다. 실기에서 장면 전환 시 멈춤이 얼마나 줄었는지는 아직 확인하지 못했습니다.
+
+          ### 장면 전환 확인 방법
+
+          - 같은 구간에서 드라이버, 해상도, 안티앨리어싱과 전원 모드를 맞춰 주세요.
+          - `tex_pair`의 `full`은 두 레이어 이상, `partial`은 한 레이어만 실제로 사용한 횟수입니다. `tex_pair_offer`와 `tex_slow`에서 같은 실행의 `tex_ref`를 대조할 수 있습니다.
+          - [ARM64·Vulkan 및 텍스처 검사](https://github.com/Zbes/ocarina-native/actions/runs/53010878142)와 [Android 14 설치·업데이트 검사](https://github.com/Zbes/ocarina-native/actions/runs/53011532864)를 통과했습니다. 1.8.5까지 Y700 4세대에서 플레이했으며 다른 기기와 게임 전체 진행은 확인하지 못했습니다.
+
+          ### English
+
+          Version **1.8.6** reserves space for costly two-layer reads when memory permits. A live file mapping can extend a single-layer job while keeping the first layer available. Diagnostics separate full and partial reuse and identify deferred attempts. Low-yield small reads yield to large textures. Long guest waits record a separate CPU sample for the signalling worker when available. Enable progressive texture loading, restart the game and retain existing caches.
+
+          Install over 1.80.5 without uninstalling. Device performance and a full playthrough remain unverified. The APK contains no game data.
+          NOTES
+          gh release create 1.80.6 delivery/ocarina-native-z-1.80.6.apk --target 58a22b9a7395338b3be5c1582118453884191285 --title 'Ocarina Android 1.8.6' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.80.6" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:c8495a9de27f75e10441628f17668f14e733b98b28619688f0ab2cc0968aa5dc" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.80.6" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:c8495a9de27f75e10441628f17668f14e733b98b28619688f0ab2cc0968aa5dc" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.80.6 --jq .object.sha)" = '58a22b9a7395338b3be5c1582118453884191285'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.80.6/ocarina-native-z-1.80.6.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.80.6/ocarina-native-z-1.80.6.apk' -o /tmp/public.apk
+          echo 'c8495a9de27f75e10441628f17668f14e733b98b28619688f0ab2cc0968aa5dc  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
