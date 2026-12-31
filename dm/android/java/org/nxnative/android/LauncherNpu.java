@@ -64,6 +64,15 @@ final class LauncherNpu {
     static final String ACCEPTED = "npu_license";   // in the app's preferences: the runtime whose license the player accepted
 
     volatile boolean busy, cancel; TextView state;
+    NpuStatus lastRun;
+
+    TextView previousResult() {
+        TextView result = l.text("", 13, Launcher.READY, 500);
+        result.setPadding(0, l.px(4), l.px(10), 0);
+        // Report the recorded result even if the user has since changed the next launch.
+        lastRun = new NpuStatus(result, l.ui, l.internal, 0, true);
+        return result;
+    }
     View section;          // the section's rows as last drawn (rows), for a redraw that brings them into view
     boolean focus;         // the next redraw scrolls to the section (the offer's Accept and set up)
     boolean pendingOn;     // a download the offer started: once installed, the toggle on, and on an Odin 3 the switch (the offer said so)

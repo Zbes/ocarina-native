@@ -27,14 +27,17 @@ typedef struct {
     int fd;
     unsigned mid;
 } ua_small_job;
+typedef int (*ua_advise_fn)(int, uint64_t, size_t);
 typedef struct {
     uint64_t serial, frame, offset;
     size_t bytes, read;
     int fd;
+    uint64_t early_offset;
+    size_t early_left;
+    ua_advise_fn issue;
 } ua_file_lead;
 // A demand hint lasts only while replay is uploading this array. The file
 // descriptor is process-owned. No guest or staging address crosses threads.
-typedef int (*ua_advise_fn)(int, uint64_t, size_t);
 typedef struct {
     _Atomic uint64_t live;
     uint64_t ticket, offset;
@@ -70,6 +73,7 @@ typedef struct {
     unsigned read_jobs, read_done, read_errors, read_cancel, read_kib, reserved_prefix;
     unsigned read_matched, read_before_kib;
     unsigned upload_queued, upload_done, upload_kib, upload_errors;
+    unsigned early_queued, early_kib, early_errors, prep_yields;
     unsigned tiny_queued, tiny_done, tiny_cancel, tiny_errors, tiny_reads, tiny_joined;
     unsigned tiny_matched, tiny_before_kib, tiny_kib, tiny_skipped;
     unsigned mid_queued, mid_done, mid_matched, mid_before_kib, padded, overlap, pad_bytes;
@@ -90,6 +94,7 @@ typedef struct {
     _Atomic unsigned stream_demand, stream_reused, stream_kib;
     uint64_t stream_quiet_until, stream_mib; // protected by mu
     ua_file_lead lead[UA_LEADS];
+    unsigned early_cursor;
     ua_upload_hint upload;
     ua_small_job tiny[UA_SMALL_N];
     uint64_t tiny_frame, tiny_counter;
@@ -349,6 +354,10 @@ static inline void ua_drop_lead(up_async *a, uint64_t serial) {
 static inline size_t ua_lead_limit(const up_async *a) {
     return scene_read_budget(a->stream_mib,a->high_end,a->saver);
 }
+static inline int ua_large_file_only(const nvn_texdesc *d, size_t bytes, uint64_t layer) {
+    return d->target==4 && d->depth>=8 && bytes>=(16u<<20) && bytes<=(128u<<20) &&
+        layer && layer<=bytes && bytes%layer==0 && bytes/layer==d->depth;
+}
 
 // A speculative prefix stops at demand. While the CPU decodes successive
 // layers, ask the existing reader for the array's file pages without any
@@ -408,8 +417,9 @@ static inline int ua_advise_upload(up_async *a) {
     }
     return 1;
 }
-static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, int fd,
-                                uint64_t offset, size_t bytes, uint64_t remaining) {
+static inline int up_async_lead_hint(up_async *a, uint64_t serial, uint64_t frame, int fd,
+                                     uint64_t offset, size_t bytes, uint64_t remaining,
+                                     ua_advise_fn issue) {
     if (!a->ready || !a->stats.stream_on || a->saver || a->pressure || !serial || fd<0 ||
         bytes>(128u<<20) || offset>INT64_MAX-bytes || pthread_mutex_trylock(&a->mu)) return 0;
     int sent=0;
@@ -435,6 +445,16 @@ static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, in
     size_t n=scene_read_range(bytes,skip,remaining,budget,a->lead_spent);
     if (!n) goto out;
     *pick=(ua_file_lead){.serial=serial,.frame=frame,.offset=offset+skip,.bytes=n,.fd=fd};
+    // Issue page hints for the same reserved range before the first
+    // blocking pread. No expansion of the 30-frame read budget. Align
+    // inward for 4/16/64 KiB pages and never touch the skipped prefix.
+    size_t pad=(-pick->offset)&(UA_READ_CHUNK-1);
+    if (issue && bytes>=(16u<<20) && n>=pad+UA_UPLOAD_PIECE) {
+        pick->early_offset=pick->offset+pad;
+        pick->early_left=(n-pad)&~(size_t)(UA_UPLOAD_PIECE-1);
+        pick->issue=issue;
+        ++a->stats.early_queued;
+    }
     a->lead_spent+=n;
     ++a->stats.read_jobs;
     sent=1;
@@ -442,6 +462,37 @@ static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, in
 out:
     pthread_mutex_unlock(&a->mu);
     return sent;
+}
+
+static inline int up_async_lead(up_async *a, uint64_t serial, uint64_t frame, int fd,
+                                uint64_t offset, size_t bytes, uint64_t remaining) {
+    return up_async_lead_hint(a,serial,frame,fd,offset,bytes,remaining,NULL);
+}
+
+// Called with mu held. Alternate arrays so a pair registered together
+// starts fetching in parallel. bytes==0 invalidates all outstanding work.
+static inline int ua_advise_lead(up_async *a) {
+    if (a->stop || a->purge || a->pressure || !ua_lead_limit(a)) return 0;
+    for (unsigned i=0;i<UA_LEADS;++i) {
+        unsigned index=(a->early_cursor+i)%UA_LEADS;
+        ua_file_lead *p=&a->lead[index];
+        if (!p->bytes || !p->early_left ||
+            (a->last_frame>p->frame && a->last_frame-p->frame>SCENE_RECENT)) continue;
+        ua_file_lead copy=*p;
+        p->early_offset+=UA_UPLOAD_PIECE;
+        p->early_left-=UA_UPLOAD_PIECE;
+        a->early_cursor=(index+1)%UA_LEADS;
+        pthread_mutex_unlock(&a->mu);
+        int error=copy.issue(copy.fd,copy.early_offset,UA_UPLOAD_PIECE);
+        pthread_mutex_lock(&a->mu);
+        if (error) {
+            ++a->stats.early_errors;
+            if (p->serial==copy.serial && p->frame==copy.frame && p->fd==copy.fd &&
+                p->early_offset==copy.early_offset+UA_UPLOAD_PIECE) p->early_left=0;
+        } else a->stats.early_kib+=UA_UPLOAD_PIECE>>10;
+        return 1;
+    }
+    return 0;
 }
 
 // Called with mu held. Yield after each chunk to new array decodes,
@@ -478,6 +529,19 @@ static inline int ua_read_chunk(up_async *a) {
     return 0;
 }
 
+// A speculative decode can already be running when replay requests cold
+// layers. Service that real upload between I/O chunks or row stripes on
+// this same reader. Do not take the lock on the ordinary decode path.
+static inline void ua_yield_to_upload(up_async *a) {
+    if (!atomic_load(&a->upload.live)) return;
+    pthread_mutex_lock(&a->mu);
+    uint64_t ticket=a->upload.ticket;
+    if (ua_advise_upload(a)) {
+        ++a->stats.prep_yields;
+        while (a->upload.ticket==ticket && ua_advise_upload(a)) {}
+    }
+    pthread_mutex_unlock(&a->mu);
+}
 static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     nvn_texlayout lay;
     nvn_tex_layout(&s->d, &lay);
@@ -495,6 +559,7 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
         s->capacity=s->span;
     }
     for (size_t n=0; s->fd>=0 && n<s->span;) {
+        ua_yield_to_upload(a);
         if (s->cancelled || a->pressure) return -1;
         size_t chunk=s->span-n;
         if (chunk>(256u<<10)) chunk=256u<<10;
@@ -515,11 +580,12 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
             // Let demand cancel a multi-MiB layer between GOB-aligned
             // stripes. Keep the same base pointer for every row range.
             unsigned step=r.rows;
-            if (s->streaming && stride>(256u<<10)) {
+            if (a->stats.stream_on && stride>(256u<<10)) {
                 step=((256u<<10)/r.row_bytes)&~7u;
                 if (!step) step=8;
             }
             for (unsigned row=0;row<r.rows;) {
+                ua_yield_to_upload(a);
                 if (s->cancelled || a->pressure) return -1;
                 unsigned end=r.rows-row>step ? row+step : r.rows;
                 if (nvn_deswizzle_rows(&r,s->data+y*lay.layer_size,s->data+s->capacity+total,
@@ -576,6 +642,7 @@ static void *ua_run(void *arg) {
         }
         // Real uploads take priority over speculative decodes and tiny reads.
         if (ua_advise_upload(a)) continue;
+        if (ua_advise_lead(a)) continue;
         unsigned best = UA_N;
         if (!a->stop && !a->pressure)
             for (unsigned i=0; i<(a->stats.loading ? UA_N : UA_BASE); ++i)

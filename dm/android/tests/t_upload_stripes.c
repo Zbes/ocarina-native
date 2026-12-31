@@ -676,7 +676,25 @@ static void *contend(void *unused) {
     return NULL;
 }
 
+static void check_copy_priority(void) {
+    // Run before any real worker starts. Simulate a copy arriving between
+    // the first and second chunks of a file hint.
+    up_stripes job={0};
+    up_file_hint h={count_advice,62,4096,3*UP_HINT_LIMIT};
+    up_ahead_save(&up_history,h,10);
+    assert(!up_hint_yield_copy(h.fd,h.offset,UP_HINT_LIMIT));
+    assert(up_ahead_seen(&up_history,h,10));
+    up_strip_pending=&job;
+    assert(up_hint_yield_copy(h.fd,h.offset,UP_HINT_LIMIT));
+    up_strip_pending=NULL;
+    assert(!up_ahead_seen(&up_history,h,10));
+    h.bytes=UP_HINT_LIMIT;
+    assert(up_ahead_seen(&up_history,h,10));
+    up_history=(up_ahead_history){0};
+    puts("PASS: copy preempts speculative advice and keeps only the completed range");
+}
 int main(int argc, char **argv) {
+    check_copy_priority();
     fail_start = argc > 1 && !strcmp(argv[1], "fail");
     up_chain_budget budget = {0};
     for (int i = 0; i < 12; ++i) assert(!up_chain_permit(&budget, 0));

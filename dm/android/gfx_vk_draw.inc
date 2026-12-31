@@ -1230,7 +1230,7 @@ static void ds_count(const VkDescriptorSetLayoutBinding *b, uint32_t nb, uint16_
         out[i] = (uint16_t)(n > 0xffff ? 0xffff : n); }
 }
 static int upsq_match(const vshader *s); static int upsq_run(const vshader *s); static void upsq_post(const vshader *s);   // gfx_vk_upsq.inc
-static int npu_run(const vshader *s, VkDescriptorSet set, const uint32_t *dyn, const uint32_t g[3], VkPipeline whole, VkPipelineLayout wpl);   // gfx_vk_npu.inc
+static int npu_run(const vshader *s, VkDescriptorSet set, const uint32_t *dyn, const uint32_t g[3], VkPipeline whole, VkPipelineLayout wpl, int base_enabled);   // gfx_vk_npu.inc
 static int ndve_role(const char *key); static int ndve_run(const vshader *s); static int ndve_mode(void);   // gfx_vk_upsq.inc: the movie network's picture through
 static vtex *g_upsq_src, *g_upsq_dst; static VkImageView g_upsq_src_iv;   // a listed upscaler's input and output, as stage_set binds them for the dispatch at hand (gfx_vk_upsq.inc)
 // A shader's set with far-apart binding numbers (spv_bind.h): the map from its res.json, made before its modules, which take it (lm_code); sh_bind_apply gives its
@@ -6747,7 +6747,14 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
 }
 
 // ---------------- Compute ----------------
-typedef struct { VkPipeline p; VkPipelineLayout pl; uint64_t heavy, last, seq; int ev; } cpipe_t;   // heavy, last, seq, ev: as pipe_t's (gfx_vk_pheavy.inc)
+#include "npu_pipeline.h"
+typedef struct { VkPipeline p; VkPipelineLayout pl; uint64_t heavy, last, seq; int ev, base_enabled; } cpipe_t;   // heavy, last, seq, ev: as pipe_t's (gfx_vk_pheavy.inc)
+// The immutable overlay names only networks with split stages. A live NPU
+// toggle can change at any time, so it must not decide the pipeline flags.
+static int npu_overlay_key(const char *key) {
+    char file[26]; memcpy(file, key, 16); memcpy(file + 16, ".npu.json", 10);
+    return g_nover && bsearch(file, g_over, (size_t)g_nover, sizeof *g_over, over_cmp) != NULL;
+}
 static nvn_hmap g_cpipes = {.klen = 8};
 static uint64_t g_dispatches;
 static cpipe_t *cpipe_make(vshader *s, cpipe_t *cp, lmod **mod);
@@ -6808,6 +6815,14 @@ static size_t ck_load(char **keys) {   // this device's list, then the seed's ke
     if (sd && *sd && (f = fopen(sd, "r"))) { int got = ck_read(f, keys, &n, &cap, 1); fclose(f); LOG("[vk] start-up list: the compute seed %s adds %zu of its %d shaders", sd, n - own, got); g_ck_full = n;
         // the seed's own shaders compiled into this cache at an earlier start (cs_seed_done): not made again, a dispatch makes each from the cache
         if (n > own && cs_seed_done(0)) { LOG("[vk] start-up list: the compute seed's %zu shaders are in the driver's cache from an earlier start: not compiled again", n - own); n = own; } }
+    if (g_ck_full && getenv("DM_VK_NPU") && g_vk.props.apiVersion >= VK_API_VERSION_1_1) {
+        shmk_lock(); pthread_once(&g_spk_once, spk_init); pthread_mutex_unlock(&g_shmk);
+        if (g_nover) {
+            size_t before = n;
+            n = npu_promote_keys(*keys, n, g_ck_full, &g_ck_own, npu_overlay_key);
+            LOG("[perf] npu_pipeline priority_added=%zu cached_seed_restored=%zu", g_ck_own - own, n - before);
+        }
+    }
     return n;
 }
 static cpipe_t *cpipe_get(vshader *s) {
@@ -6850,10 +6865,30 @@ static cpipe_t *cpipe_make(vshader *s, cpipe_t *cp, lmod **mod) {
     if (s->gm && g_gm_np && !gm_np_layout(sl, &nsl, g_empty_dsl)) return NULL;   // raw memory through the pools' descriptor array (gfx_vk_gmem_noptr.inc)
     VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = nsl, .pSetLayouts = sl};
     if (vkCreatePipelineLayout(g_vk.dev, &lc, NULL, &cp->pl) != VK_SUCCESS) return NULL;
-    VkComputePipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = cp->pl,
+    const VkComputePipelineCreateInfo plain = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = cp->pl,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"}};   // its module: lm_pipeline
+    // One cached pipeline for regular and non-zero-base dispatch. This same
+    // decision runs on the prewarm, compact-cache, replay and eviction paths.
+    VkComputePipelineCreateInfo pc = plain;
+    int base = mod == &s->mod && s->upsq && s->upsq < 3 && !s->memu && !s->pool
+        && !(s->gm && g_gm_np) && g_vk.props.apiVersion >= VK_API_VERSION_1_1
+        && getenv("DM_VK_NPU") && npu_overlay_key(s->key);
+    if (base) pc.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
     int pb = pb_begin('c', pbk, 0, 0, 0, 0); pgd_test_crash('c', pbk);
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); VkResult pr = lm_pipeline(NULL, &pc, &pc.stage, mod, 1, &cp->p);
+    cp->base_enabled = base && pr == VK_SUCCESS;
+    if (base) {
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        VkResult first = pr;
+        if (!cp->base_enabled && pr != VK_ERROR_DEVICE_LOST) {
+            // lm_pipeline may rewrite both flags and stage pointers. Start clean.
+            pc = plain; cp->p = VK_NULL_HANDLE;
+            pr = lm_pipeline(NULL, &pc, &pc.stage, mod, 1, &cp->p);
+        }
+        LOG("[perf] npu_pipeline stage=%s base=%d result=%d build_ms=%.3f fallback_ms=%.3f final=%d",
+            t_pcx ? "compact" : t_pw_worker ? "prewarm" : "replay", cp->base_enabled,
+            (int)first, (t1 - t0) / 1e6, (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t1) / 1e6, (int)pr);
+    }
     pb_end(pb);
     cp->heavy = pr == VK_SUCCESS && !t_pcx ? ph_note(1, s->key, NULL) : 0;   // its scratch block (gfx_vk_pheavy.inc); not for a lean copy's build (gfx_vk_pcx.inc)
     if (!t_pcx) { atomic_fetch_add(&g_cpso_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); atomic_fetch_add(&g_cpso_made, 1); }
@@ -6995,7 +7030,12 @@ static int vk_dispatch(const p_dispatch *dp) {
     if (!ok) return 0;
     if (s->upsq && upsq_run(s)) { g_dispatches++; C->ndraw++; return 1; }   // a game's upscaler network replaced (gfx_vk_upsq.inc)
     if (!cp || !cp->p) { cp = cpipe_get(s); if (!cp) return 0; }
-    if (s->upsq && !g_e5_need && !gpu_args && !dp->ind && npu_run(s, set, dyn, g, cp->p, cp->pl)) { g_dispatches++; if (C) C->ndraw++; upsq_post(s); return 1; }   // the game's network in parts, its matrix work apart (gfx_vk_npu.inc)
+    if (s->upsq && !g_e5_need && !gpu_args && !dp->ind && npu_run(s, set, dyn, g, cp->p, cp->pl, cp->base_enabled)) {
+        // The first weight copy and the GPU rows can bind the shared pipeline.
+        // Keep both it and its layout alive until this command chunk retires.
+        if (C) { cp->last = atomic_load(&g_presents); cp->seq = C->seq; C->ndraw++; }
+        g_dispatches++; upsq_post(s); return 1;
+    }
     if (g_e5_need) { cpipe_t *ce = cpipe_e5(s, g_e5_need); if (!ce) return 0; cp = ce; }   // E5B9G9R9 storage images: the pipeline that packs RGB9E5 into their R32_UINT views
     g_cs_in_disp = 1; VkCommandBuffer c = cb(); g_cs_in_disp = 0; if (!c) return 0;
     if (gpu_args == 1 && C->seq != aseq && ind_again_on()) { RED_ONCE(202, "indirect dispatch %s: its chunk moved again after its arguments were looked up again: dropped", s->key); return 0; }

@@ -32,7 +32,7 @@ final class UpscaleChoice {
             "NPU를 켜면 업스케일러가 ‘게임 기본’으로 바뀝니다. 다른 업스케일러를 선택하면 NPU가 꺼집니다.");
     }
     static String enabled() {
-        return UiLang.t("NPU enabled. Upscaler set to Game’s own.", "NPU 사용을 켜고 업스케일러를 ‘게임 기본’으로 설정했어요.");
+        return UiLang.t("NPU requested. Upscaler set to Game’s own.", "NPU 사용을 요청하고 업스케일러를 ‘게임 기본’으로 설정했어요.");
     }
     static String disabled() {
         return UiLang.t("This upscaler uses the GPU. NPU turned off.", "선택한 업스케일러는 GPU를 사용해 NPU를 껐어요.");

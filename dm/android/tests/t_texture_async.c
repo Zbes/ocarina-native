@@ -706,6 +706,55 @@ static int replaced_advice(int fd, uint64_t off, size_t n) {
     assert(up_async_upload(&active,88,16384,UA_UPLOAD_PIECE,fake_advice));
     return 0;
 }
+static unsigned early_calls[2];
+static int early_advice(int fd, uint64_t off, size_t n) {
+    assert(fd==45 || fd==46);
+    unsigned i=(unsigned)fd-45;
+    assert(n==UA_UPLOAD_PIECE);
+    assert(off==(uint64_t)UA_READ_CHUNK+(uint64_t)early_calls[i]*n);
+    assert(off+n<=1+(4u<<20));
+    ++early_calls[i];
+    return 0;
+}
+static void check_early_advice(void) {
+    up_async a=UP_ASYNC_INIT;
+    a.ready=1;
+    a.stats.stream_on=1;
+    const size_t bytes=32u<<20;
+    nvn_texdesc d={.target=4,.depth=8};
+    assert(ua_large_file_only(&d,bytes,bytes/8));
+    assert(!ua_large_file_only(&d,bytes,bytes/8+1));
+    assert(!ua_large_file_only(&d,bytes,0));
+    assert(set_headroom(&a,1,2303));
+    assert(!up_async_lead_hint(&a,1,1,45,1,bytes,bytes,early_advice));
+    assert(set_headroom(&a,2,2304));
+    assert(!up_async_lead_hint(&a,1,2,45,1,bytes,bytes-1,early_advice));
+    assert(up_async_lead_hint(&a,1,2,45,1,bytes,bytes,early_advice));
+    assert(!up_async_lead_hint(&a,1,2,45,1,bytes,bytes,early_advice));
+    assert(up_async_lead_hint(&a,2,2,46,1,bytes,bytes,early_advice));
+    assert(!up_async_lead_hint(&a,3,2,46,1,bytes,bytes,early_advice));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_advise_lead(&a) && ua_advise_lead(&a));
+    assert(early_calls[0]==1 && early_calls[1]==1);
+    ua_drop_lead(&a,1);
+    while (ua_advise_lead(&a)) {}
+    assert(early_calls[0]==1 && early_calls[1]==31);
+    assert(a.stats.early_kib==4096 && a.stats.early_queued==2 && !a.stats.read_kib);
+    ua_drop_lead(&a,0);
+    pthread_mutex_unlock(&a.mu);
+    assert(up_async_lead_hint(&a,3,32,45,1,bytes,bytes,failed_advice));
+    pthread_mutex_lock(&a.mu);
+    assert(ua_advise_lead(&a) && !ua_advise_lead(&a) && a.stats.early_errors==1);
+    pthread_mutex_unlock(&a.mu);
+    assert(up_async_lead_hint(&a,4,32,46,1,bytes,bytes,early_advice));
+    assert(set_headroom(&a,33,2303));
+    pthread_mutex_lock(&a.mu);
+    assert(!ua_advise_lead(&a));
+    pthread_mutex_unlock(&a.mu);
+    pthread_cond_destroy(&a.cv);
+    pthread_mutex_destroy(&a.mu);
+    puts("PASS: early advice stays in budget, alternates arrays and stops on demand or pressure");
+}
 static void check_active_advice(void) {
     const size_t bytes=56u<<20;
     up_async *a=&active;
@@ -732,6 +781,11 @@ static void check_active_advice(void) {
     pthread_mutex_lock(&a->mu);
     assert(ua_advise_upload(a) && !a->upload.live && a->stats.upload_errors==1);
     pthread_mutex_unlock(&a->mu);
+    advice_calls=0;
+    assert(up_async_upload(a,88,16384,2*UA_UPLOAD_PIECE,fake_advice));
+    ua_yield_to_upload(a);
+    ua_yield_to_upload(a);
+    assert(!a->upload.live && a->stats.prep_yields==1 && advice_calls==2);
     assert(up_async_upload(a,88,16384,bytes,fake_advice));
     up_async_pressure(a,1);
     assert(!a->upload.live && !up_async_upload(a,88,16384,bytes,fake_advice));
@@ -763,6 +817,7 @@ int main(void) {
     int fd=make_file(9,16384);
     check_pages(fd);
     check_tiny(fd);
+    check_early_advice();
     check_active_advice();
     up_async *a=&first;
     assert(up_async_start(a,dir,id));

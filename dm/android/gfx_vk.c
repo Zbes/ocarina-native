@@ -2800,8 +2800,10 @@ static void upload_stat(void) {
         atomic_exchange(&g_cold_kib, 0));
     up_async_stats ua = up_async_read(&g_async);
     if (ua.stream_on)
-        LOG("[perf] tex_active queued=%u done=%u advised_kib=%u errors=%u",
-            ua.upload_queued,ua.upload_done,ua.upload_kib,ua.upload_errors);
+        LOG("[perf] tex_active queued=%u done=%u advised_kib=%u errors=%u "
+            "early_queued=%u early_kib=%u early_errors=%u prep_yields=%u copy_yields=%u",
+            ua.upload_queued,ua.upload_done,ua.upload_kib,ua.upload_errors,
+            ua.early_queued,ua.early_kib,ua.early_errors,ua.prep_yields,atomic_load(&up_hint_yields));
     if (ua.stream_on)
         LOG("[perf] tex_stream_prep enabled=%u demand=%u queued=%u reused=%u kib=%u fallback=%u deferred=%u",
             ua.stream_on,ua.stream_demand,ua.stream_queued,ua.stream_reused,ua.stream_kib,ua.stream_fallback,ua.stream_deferred);
@@ -4244,6 +4246,7 @@ static int png_texels(const char *path, VkFormat f, int bpp, const uint8_t *p, u
 static void up_file_issue(int fd, uint64_t off, size_t n) {
     // Keep each request within a single readahead window. Count success
     // only if the helper issued the entire requested range.
+    uint64_t start=off;
     while (n) {
         size_t bytes = n > UP_HINT_LIMIT ? UP_HINT_LIMIT : n;
         if (posix_fadvise(fd, (off_t)off, (off_t)bytes, POSIX_FADV_WILLNEED) != 0) {
@@ -4252,6 +4255,7 @@ static void up_file_issue(int fd, uint64_t off, size_t n) {
         }
         off += bytes;
         n -= bytes;
+        if (n && up_hint_yield_copy(fd,start,(size_t)(off-start))) return;
     }
     atomic_fetch_add(&g_hint_ok, 1);
 }
@@ -4311,7 +4315,8 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
                                fd,off,registered,span);
     // A valid large file piece can be warmed even if no decoded slot
     // fits. Never count page reads as transfers into the GPU image.
-    if (large) up_async_lead(&g_async,r->serial,frame,fd,off,r->bytes,remaining);
+    if (large) up_async_lead_hint(&g_async,r->serial,frame,fd,off,r->bytes,remaining,
+        r->desc.depth>=8 && atomic_load(&g_cold_enabled) ? up_advise_active : NULL);
     else if (!ok && remaining<=INT64_MAX && off<=INT64_MAX-remaining)
         return up_async_tiny(&g_async,&r->desc,r->serial,frame,fd,piece,off+remaining,off,r->bytes);
     if (large && ok) {
@@ -4406,6 +4411,15 @@ static int up_queue_texture(const tex_t *t, uint64_t frame, int registration) {
     size_t span=ua_span(&g_async,&t->d,t->L.size,t->L.layer_size);
     if (!span) {
         if (large) atomic_fetch_add(&g_early.span,1);
+        // A whole layer may not fit a decode slot. In that case retain
+        // only the bounded file reader. Never snapshot a guest address
+        // or enqueue a speculative decoder for this fallback.
+        if (!large || !g_async.stats.stream_on || g_async.saver || !atomic_load(&g_cold_enabled) ||
+            !ua_large_file_only(&t->d,t->L.size,t->L.layer_size)) return 0;
+        tex_retry pages={.desc=t->d,.serial=t->serial,.addr=(uintptr_t)t->mem,.frame=frame,
+                         .layer=t->L.layer_size,.bytes=t->L.size,.want=t->L.layer_size,
+                         .file_only=1,.page_only=1};
+        (void)up_try_piece(&pages,frame,0);
         return 0;
     }
     tex_retry r={.desc=t->d,.serial=t->serial,.addr=(uintptr_t)t->mem,.frame=frame,
@@ -5319,6 +5333,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     static int last_up = -2, last_npu = -2;
     int requested_up = atomic_load_explicit(&g_up_mode, memory_order_relaxed);
     int requested_npu = atomic_load_explicit(&g_npu_m, memory_order_relaxed);
+    npu_status_present(requested_npu, atomic_load(&g_npu_base_unavailable));
     if (tk % 150 == 0 || requested_up != last_up || requested_npu != last_npu) {
         last_up = requested_up; last_npu = requested_npu;
         LOG("[perf] upscale_activity frame=%llu requested_id=%d npu_requested=%d sgsr_dispatches=%llu compact_dispatches=%llu "

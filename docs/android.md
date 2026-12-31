@@ -111,6 +111,8 @@ On a supported phone the NPU can run the matrix operations in the game's own ups
 and shows a notification. Switching to Bicubic, Snapdragon GSR or FSR 1 turns the NPU option off. Switching only the NPU off leaves **Game's own** on the GPU.
 The GPU also handles the network while the NPU prepares it or if preparation fails. Recommendation labels do not change saved preferences.
 
+The launcher shows the previous session. The side menu reads the running game's private status and only reports active after an actual NPU result. A successful inference counts one network operation. The counter is sampled and can lag behind the log. The renderer samples GPU row time and the following event wait once per 16 split operations. Two sets of 24 samples must agree before the next launch can move one workgroup row, at most two rows from the default split. Manual row overrides take priority.
+
 For a comparison, use the same route, resolution, frame cap, anti-aliasing and power mode. In two successive `upscale_activity` entries compare the changes in
 `game_dispatches` (game network work recorded), `npu_submitted` (jobs queued) and `npu_success` (runtime successes).
 The switch records intent. Jobs may still be in flight and these counters do not count displayed frames.

@@ -22,7 +22,11 @@
 // DM_VK_NPU_SAVE=n: the n-th one's buffers (the dump, the result, the network's weights) written to <external files>/npu_<key>_{dump,res,wts}.bin, with the group counts in
 // npu_<key>.txt: what the NPU's network is checked against (game data: they go to the work folder, never into the repository)
 enum { NPU_OFF, NPU_GPU, NPU_NPU };
+#include "npu_balance.h"
+static _Atomic unsigned g_npu_epoch;
+static void npu_report_send(int state, uint64_t count);
 static _Atomic int g_npu_m = -1;   // the mode in effect: DM_VK_NPU's at the first call, then the in-game menu's (vk_npu_live)
+static _Atomic int g_npu_base_unavailable;
 static int npu_mode(void) {
     int m = atomic_load(&g_npu_m); if (m >= 0) return m;
     const char *e = getenv("DM_VK_NPU"); m = NPU_OFF;
@@ -33,14 +37,17 @@ static int npu_mode(void) {
 }
 // The in-game menu's switch (GameMenu.java, front_android.c n_live): 1 the matrix work on the NPU (DM_VK_NPU=npu), 0 the network whole on the GPU, from the next dispatch
 // on; -1 only reads. -> 1 / 0, or -1 where the menu has none: the launcher wrote no DM_VK_NPU (its NPU runtime not downloaded, or not a game whose upscaler it offers),
-// DM_VK_NPU=gpu (a test), or no NPU device (LauncherNpu.npuOn). Turned on after the start, the next dispatch reads the weights back and the NPU thread makes the graph,
+// DM_VK_NPU=gpu (a test). Turned on after the start, the next dispatch reads the weights back and the NPU thread makes the graph,
 // as at a start (npu_run_npu, weights not read); its buffers are made mapped, as the NPU's are (npu_bufs), when they are first made under it. Turned off, what was made stays for
 // the next time; a run in flight completes, and its chunk's wait was recorded with it
 int vk_npu_live(int v) {
-    if (!getenv("DM_VK_NPU") || access("/dev/fastrpc-cdsp", F_OK)) return -1;
+    if (!getenv("DM_VK_NPU")) return -1;   // QNN decides availability, as at startup
     int m = npu_mode(); if (m == NPU_GPU) return -1;
     int want = v > 0 ? NPU_NPU : NPU_OFF;
-    if (v >= 0 && want != m) { atomic_store(&g_npu_m, want); m = want;
+    if (v >= 0 && want != m) {
+        atomic_fetch_add(&g_npu_epoch, 1);
+        atomic_store(&g_npu_m, want); m = want;
+        npu_report_send(m == NPU_NPU ? NPU_STAT_WAITING : NPU_STAT_OFF, 0);
         LOG("[vk] DM_VK_NPU: the upscaler network's matrix work %s (the in-game menu)", m == NPU_NPU ? "on the NPU from the next dispatch" : "back on the GPU: the network whole"); }
     return m == NPU_NPU;
 }
@@ -50,8 +57,8 @@ typedef struct { uint32_t gx, rows; _Atomic int st; npu_sess *sess; } npu_size;
 #define NPU_SIZES 6
 void dm_render_rows_busy(int d);   // loader.c
 // wst: the network's weights (NPU_NPU), 0 not read yet, 1 being read (the in-part that copies them recorded), 2 kept in w, -1 not to be (the network runs whole at every size)
-typedef struct { char key[17]; uint32_t words, ls; VkPipelineLayout pl; VkPipeline p[3], pw; lmod *m[3]; int failed; _Atomic int wst; uint32_t w[4096]; npu_size sz[NPU_SIZES]; int nsz; VkPipeline pb; int pb_failed;
-                uint32_t base, in_step, in_extra, in_x, in_x_extra, out_step, out_x, in_pitch, out_pitch; npu_shape sh; } npu_net;   // the frame layout (spv_npu_split.py): where tiles and blocks lie in the dump and the result; the tile's row pitches (halves); the network's shape   // pw: the in-part copying the weights too (SpecId 901); pb: the network with VK_PIPELINE_CREATE_DISPATCH_BASE_BIT (the row split)
+typedef struct { char key[17]; uint32_t words, ls; VkPipelineLayout pl; VkPipeline p[3], pw; lmod *m[3]; int failed; _Atomic int wst; uint32_t w[4096]; npu_size sz[NPU_SIZES]; int nsz;
+                uint32_t base, in_step, in_extra, in_x, in_x_extra, out_step, out_x, in_pitch, out_pitch; npu_shape sh; } npu_net;   // the frame layout (spv_npu_split.py): where tiles and blocks lie in the dump and the result; the tile's row pitches (halves); the network's shape   // pw: the in-part copying the weights too (SpecId 901)
 #define NPU_NETS 8
 static npu_net g_npu_net[NPU_NETS]; static int g_npu_nnet;
 static VkDescriptorSetLayout g_npu_dsl; static VkDescriptorPool g_npu_dp; static VkDescriptorSet g_npu_set;
@@ -226,7 +233,10 @@ static int npu_check(VkCommandBuffer c, const npu_net *e, const vshader *s, VkDe
 // ---- DM_VK_NPU=npu: the NPU thread. Jobs from the replay's thread: NJ_BUILD (the weights in once chunk seq completes: the runtime loaded, the graph made) and NJ_RUN
 // (slot k: event a seen set, the middle run from the dump into the result, event b set)
 #define NPU_RING 4
-typedef struct { VkEvent a, b; _Atomic int busy; uint64_t seq; } npu_slot;   // busy: a run's job is the thread's; seq: the chunk its commands are in
+typedef struct {
+    VkEvent a, b; _Atomic int busy; uint64_t seq;
+    int sampled; npu_profile profile; _Atomic uint32_t htp_us;
+} npu_slot;
 static npu_slot g_npu_slot[NPU_RING]; static unsigned g_npu_next;
 // The watchdog (npu_watch): a run the NPU has not finished in NPU_STUCK_MS would hold the GPU in its wait on b until the driver calls it a GPU hang (the game lost). The
 // thread marks the run it is in (g_npu_in_run: the slot + 1, its start in ms); the watchdog takes a run that is too long by clearing that mark, sets its b and every
@@ -244,7 +254,7 @@ int vk_hud_npu(float *ms, float *busy) {   // runs since the last call (0: no ro
 }
 static _Atomic int g_npu_in_run, g_npu_gave_up; static _Atomic uint64_t g_npu_run_t0; static npu_size *_Atomic g_npu_run_sz;
 enum { NJ_BUILD, NJ_RUN };
-typedef struct { int kind, slot, read; npu_net *e; npu_size *z; uint64_t seq; uint32_t gx, rows; const void *dump; void *res; } npu_job;   // rows: the NPU's rows of workgroups; read: a build that first takes the weights the in-part copied
+typedef struct { int kind, slot, read; npu_net *e; npu_size *z; uint64_t seq; uint32_t gx, rows, epoch; const void *dump; void *res; } npu_job;
 #define NPU_JOBS 16
 static npu_job g_npu_q[NPU_JOBS]; static unsigned g_npu_qh, g_npu_qt;   // g_npu_mx's
 static pthread_mutex_t g_npu_mx = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_npu_cv = PTHREAD_COND_INITIALIZER;
@@ -262,6 +272,7 @@ enum { NPU_DHIST = 32 }; static const double NPU_LEAD_MS = 2.0;
 static double g_npu_dh[NPU_DHIST]; static unsigned g_npu_dw, g_npu_dn; static uint64_t g_npu_naps, g_npu_late;   // the thread's
 static int npu_nap_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_NPU_NAP"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_NPU_NAP=0: the NPU thread polls the in-part's event from the job on, as before"); } return v; }
 static char g_npu_dir[600], g_npu_ext[600];
+#include "gfx_vk_npu_feedback.inc"
 // The selftest: <ext>/npu/npu_<key>_dump.bin and _res.bin (a frame DM_VK_NPU=gpu DM_VK_NPU_SAVE wrote, pushed back) run through the session once its graph is made: the
 // NPU's result against the GPU's for the NPU's rows (its blocks' out_x halves a row), and 20 runs timed. The files are in either layout: the frame layout's (as the
 // buffers are now) or the earlier tiles one after another (fa3033d05c0a41d6's: 1408 words each, 34 x 72 halves of luma, results in rows of 88 halves; the tile's pitches
@@ -314,15 +325,18 @@ static void *npu_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "dm_npu"); { void dm_android_host_thread_cpus(const char *who); dm_android_host_thread_cpus("npu"); }   // its CPUs, not its creator's (plat_android.c: the replay's are the fast cores with DM_FAST_CORES=1)
     char why[400];
     if (!npu_rt_load(g_npu_dir, g_npu_ext, why, sizeof why)) {
+        atomic_store(&g_npu_unavailable, 1);
         LOG("[RED] [npu] runtime initialization failed (%s): using GPU", npu_rt_load_status());
         return NULL;
     }
     pthread_t watch;
     if (pthread_create(&watch, NULL, npu_watch, NULL)) {
+        atomic_store(&g_npu_unavailable, 1);
         LOG("[RED] [npu] no watchdog thread: using GPU");
         return NULL;
     }
     pthread_detach(watch);
+    npu_profile_read();
     atomic_store(&g_npu_worker_ready, 1);
     double wait_sum = 0, run_sum = 0, run_max = 0; uint64_t nwin = 0;
     for (;;) {
@@ -352,12 +366,14 @@ static void *npu_thread(void *arg) {
                 }
             }
             if (!ss) {
+                atomic_store(&g_npu_last_failed, 1);
                 atomic_fetch_add(&g_npu_graph_fail, 1);
                 atomic_store(&j.z->st, -1); dm_render_rows_busy(-1);
                 atomic_store(&g_npu_building, 0);
                 continue;
             }
             npu_selftest(e, ss, j.gx, j.rows);
+            atomic_store(&g_npu_last_failed, 0);
             atomic_fetch_add(&g_npu_graph_ok, 1);
             j.z->sess = ss; atomic_store(&j.z->st, 2); dm_render_rows_busy(-1);
             atomic_store(&g_npu_building, 0);
@@ -391,6 +407,11 @@ static void *npu_thread(void *arg) {
         double t2 = npu_ms();
         if (atomic_exchange(&g_npu_in_run, 0) == 0) { LOG("[npu] the run the watchdog gave up on returned after %.0f ms", t2 - t1); continue; }   // its b set by the watchdog
         vkSetEvent(g_vk.dev, sl->b);   // (also after a failed run: the GPU waits on it)
+        if (ran_ok) {
+            atomic_store(&sl->htp_us, (uint32_t)((t2 - t1) * 1e3));
+            atomic_store(&g_npu_success_epoch, j.epoch);
+        }
+        atomic_store(&g_npu_last_failed, !ran_ok);
         atomic_store(&sl->busy, 0); atomic_fetch_add(&g_npu_done, 1);
         atomic_fetch_add_explicit(ran_ok ? &g_npu_success : &g_npu_failure, 1, memory_order_relaxed);
         atomic_fetch_add(&g_npu_hud_us, (uint64_t)((t2 - t1) * 1e3)); atomic_fetch_add(&g_npu_hud_n, 1);
@@ -407,6 +428,7 @@ static int npu_push(npu_job j) {   // 0: the queue is full (the job not taken)
     pthread_mutex_lock(&g_npu_mx);
     int ok = g_npu_qt - g_npu_qh < NPU_JOBS;
     if (ok) {
+        j.epoch = atomic_load(&g_npu_epoch);
         if (j.kind == NJ_BUILD) atomic_store(&g_npu_building, 1);
         g_npu_q[g_npu_qt++ % NPU_JOBS] = j;
         pthread_cond_signal(&g_npu_cv);
@@ -436,6 +458,7 @@ static int npu_npu_init(void) {   // the slots' events and the thread, once
     const char *dm_android_int_dir(void), *dm_android_ext_dir(void); const char *in = dm_android_int_dir(), *ex = dm_android_ext_dir();
     if (!in || !*in) { LOG("[RED] [npu] no app folder: the upscaler network runs whole"); return 0; }
     snprintf(g_npu_dir, sizeof g_npu_dir, "%s/npu", in); snprintf(g_npu_ext, sizeof g_npu_ext, "%s/npu", ex && *ex ? ex : in);
+    npu_sample_init();
     VkEventCreateInfo ec = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
     for (int i = 0; i < NPU_RING; i++)
         if (vkCreateEvent(g_vk.dev, &ec, NULL, &g_npu_slot[i].a) != VK_SUCCESS || vkCreateEvent(g_vk.dev, &ec, NULL, &g_npu_slot[i].b) != VK_SUCCESS) {
@@ -447,22 +470,16 @@ static int npu_npu_init(void) {   // the slots' events and the thread, once
 // DM_VK_NPU_ROWS=k: the row split. The NPU takes the first k rows of workgroups (their in-part, its middle, their out-part), and the GPU runs the network whole on the
 // rest (vkCmdDispatchBase from row k: the network reads WorkgroupId, never NumWorkgroups, which a base dispatch would change) while the NPU works, between event a and
 // the wait on b. Unset: share rows. Zero keeps the previous all-NPU policy.
-static uint32_t npu_rows(uint32_t ny) {
+static uint32_t npu_rows(uint32_t ny, const char *key) {
     static long k = -2;
     if (k == -2) {
         const char *v = getenv("DM_VK_NPU_ROWS");
         k = -1;
         if (v && *v) { k = atol(v); if (k < 0) k = 0; }
     }
+    if (k < 0 && g_npu_boot_profile.total == ny && !strcmp(g_npu_boot_profile.key, key))
+        return g_npu_boot_profile.rows;
     return npu_parallel_rows(ny, k);
-}
-static VkPipeline npu_pb(npu_net *e, const vshader *s, VkPipelineLayout wpl) {   // made at first use; NULL: not to be (the row split off, said once)
-    if (e->pb || e->pb_failed) return e->pb;
-    VkComputePipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT, .layout = wpl,
-        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"}};
-    lmod *m = s->mod;
-    if (!m || lm_pipeline(NULL, &pc, &pc.stage, &m, 1, &e->pb) != VK_SUCCESS) { e->pb_failed = 1; e->pb = VK_NULL_HANDLE; LOG("[RED] [vk] DM_VK_NPU_ROWS: no base-dispatch pipeline of upscaler network %s: every row on the NPU", e->key); }
-    return e->pb;
 }
 static void npu_disp_base(VkCommandBuffer c, VkPipeline p, VkPipelineLayout pl, VkDescriptorSet set, const vshader *s, const uint32_t *dyn, uint32_t gx, uint32_t y0, uint32_t ny) {
     cs_scratch_order(p);
@@ -502,13 +519,11 @@ static int npu_run_npu(npu_net *e, const vshader *s, VkDescriptorSet set, const 
         return 1;
     }
     if (atomic_load(&z->st) != 2) return 0;   // being made, or not to be: the network whole
-    // Avoid compiling a second GPU pipeline if the provider cannot make a session.
-    // A failed base pipeline leaves this frame on the GPU and the next graph unsplit.
-    VkPipeline pb = VK_NULL_HANDLE;
-    if (k < g[1] && !(pb = npu_pb(e, s, wpl))) return 0;
     npu_slot *sl = &g_npu_slot[g_npu_next % NPU_RING];
     if (atomic_load(&sl->busy) || atomic_load(&g_seq_done_a) < sl->seq) { atomic_fetch_add(&g_npu_whole, 1); return 0; }   // its last run not done by the thread, or its resets not by the GPU
     // Until a graph and slot are ready, leave the game's compute chain intact.
+    npu_sample_finish(sl);
+    atomic_store(&sl->htp_us, 0);
     // Its ordinary dispatch supplies its own barriers on the fallback path.
     VkCommandBuffer c = cb(); if (!c) return 0;
     cb_barrier();
@@ -517,6 +532,13 @@ static int npu_run_npu(npu_net *e, const vshader *s, VkDescriptorSet set, const 
     atomic_store(&sl->busy, 1); sl->seq = C->seq;
     if (!npu_push(j)) { atomic_store(&sl->busy, 0); atomic_fetch_add(&g_npu_whole, 1); return 0; }
     g_npu_next++;
+    uint32_t q0 = (uint32_t)j.slot * 3;
+    if (g_npu_timing && k < g[1] && g_npu_next % 16 == 0) {
+        sl->sampled = 1;
+        memcpy(sl->profile.key, e->key, sizeof sl->profile.key);
+        sl->profile.total = g[1]; sl->profile.rows = k;
+        vkCmdResetQueryPool(c, g_npu_timing, q0, 3);
+    }
     static uint32_t prev_k, prev_rows;
     if (k != prev_k || g[1] != prev_rows) {
         LOG("[npu] row_split npu_rows=%u gpu_rows=%u total_rows=%u", k, g[1] - k, g[1]);
@@ -526,26 +548,37 @@ static int npu_run_npu(npu_net *e, const vshader *s, VkDescriptorSet set, const 
     VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
     vkCmdSetEvent(c, sl->a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    if (k < g[1]) npu_disp_base(c, pb, wpl, set, s, dyn, g[0], k, g[1] - k);   // the GPU's rows, while the NPU runs (no barrier: its writes are other texels than the out-part's)
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0);
+    if (k < g[1]) npu_disp_base(c, whole, wpl, set, s, dyn, g[0], k, g[1] - k);   // the GPU's rows, while the NPU runs (no barrier: its writes are other texels than the out-part's)
     VkMemoryBarrier wb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 1);
     vkCmdWaitEvents(c, 1, &sl->b, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &wb, 0, NULL, 0, NULL);
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 2);
     npu_disp(c, e->p[2], e->pl, 2, sets, s, dyn, gk, k_npu_part[2]);
     vkCmdResetEvent(c, sl->a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); vkCmdResetEvent(c, sl->b, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);   // after the out-part: its wait has passed
     return 1;
 }
 // In place of the network's dispatch (vk_dispatch, after upsq_run left it to the game's network: g_up_post): 1 when its parts were recorded (they are the dispatch), 0
 // when the network runs whole
-static int npu_run(const vshader *s, VkDescriptorSet set, const uint32_t *dyn, const uint32_t g[3], VkPipeline whole, VkPipelineLayout wpl) {
+static int npu_run(const vshader *s, VkDescriptorSet set, const uint32_t *dyn, const uint32_t g[3], VkPipeline whole, VkPipelineLayout wpl, int base_enabled) {
     if (!g_up_post) return 0;
     // The menu can switch off during pipeline creation. Keep this dispatch's
     // pipeline set, mapped buffers and execution path on the same mode.
     const int mode = npu_mode();
     if (mode == NPU_OFF) return 0;
-    if (mode == NPU_NPU && (!npu_npu_init() || !atomic_load(&g_npu_worker_ready)
-            || atomic_load(&g_npu_gave_up) || atomic_load(&g_npu_building))) return 0;
+    if (mode == NPU_NPU) {
+        if (!npu_npu_init()) { atomic_store(&g_npu_unavailable, 1); return 0; }
+        if (!atomic_load(&g_npu_worker_ready) || atomic_load(&g_npu_gave_up) || atomic_load(&g_npu_building)) return 0;
+    }
+    const uint32_t rows = mode == NPU_NPU ? npu_rows(g[1], s->key) : g[1];
+    if (rows < g[1] && !base_enabled) {
+        if (!atomic_exchange(&g_npu_base_unavailable, 1))
+            LOG("[perf] npu_pipeline base=0 fallback=whole_gpu key=%s", s->key);
+        return 0;
+    }
+    if (mode == NPU_NPU) atomic_store(&g_npu_base_unavailable, 0);
     npu_net *e = npu_net_get(s, mode); if (!e) return 0;
     if (g[2] != 1) { RED_ONCE(232, "DM_VK_NPU: upscaler network %s dispatched %ux%ux%u groups: the parts number workgroups across x and y only, so it runs whole", s->key, g[0], g[1], g[2]); return 0; }
-    const uint32_t rows = mode == NPU_NPU && !e->pb_failed ? npu_rows(g[1]) : g[1];
     if (!npu_bufs(npu_dump_bytes(e, g[0], rows), npu_res_bytes(e, g[0], rows), mode)) return 0;
     static long check = -2, save = -2; if (check == -2) { const char *k = getenv("DM_VK_NPU_CHECK"), *v = getenv("DM_VK_NPU_SAVE"); check = k && *k ? atol(k) : 0; save = v && *v ? atol(v) : 0; }
     if (mode == NPU_NPU) {

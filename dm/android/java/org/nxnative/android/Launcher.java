@@ -231,6 +231,7 @@ public class Launcher extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (npu.lastRun != null) npu.lastRun.refresh();
         saves.incoming();
         quickPlay();
         updates.foreground();
@@ -915,6 +916,7 @@ public class Launcher extends Activity {
     void fill() {
         upscalerValue = null;
         npuSwitch = null;
+        npu.lastRun = null;
         list.removeAllViews();
         list.addView(quickRow());
         String section = null;
@@ -954,7 +956,8 @@ public class Launcher extends Activity {
         r.setMinimumHeight(px(52)); r.setPadding(0, px(9), 0, px(9));
         LinearLayout words = new LinearLayout(this); words.setOrientation(LinearLayout.VERTICAL);
         words.addView(text(s.label, 15, TEXT, 500));
-        String hint = fixed ? null : OptionHints.summary(s.key);
+        if (UpscaleChoice.NPU.equals(s.key)) words.addView(npu.previousResult());
+        String hint = fixed || UpscaleChoice.NPU.equals(s.key) ? null : OptionHints.summary(s.key);
         if (hint != null) words.addView(text(hint, 12, READY, 500));
         String note = fixed ? t("Set in env.txt  ", "env.txt에서 지정됨  ") + fk + "=" + envFile.get(fk) : s.note;
         final TextView detail = note == null ? null : text(note, 12, TEXT2, 400);

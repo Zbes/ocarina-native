@@ -307,6 +307,23 @@ static inline void up_ahead_save(up_ahead_history *a, up_file_hint h, uint64_t f
 // can complete a concurrent upload on its own and cancel the offer.
 enum { UP_HINT_BUSY, UP_HINT_SENT, UP_HINT_RECENT };
 static up_ahead_history up_history;
+static _Atomic unsigned up_hint_yields;
+// A copy can arrive while the primary stripe helper is in a multi-page
+// file request. Stop at a chunk boundary and leave the tail eligible for
+// a later request. Called by that helper only, with no mutex held.
+static inline int up_hint_yield_copy(int fd, uint64_t offset, size_t issued) {
+    pthread_mutex_lock(&up_strip_mu);
+    int yield = up_strip_pending != NULL;
+    if (yield) {
+        for (unsigned i=0; i<UP_AHEAD_RECENT; ++i) {
+            up_ahead_entry *e=&up_history.recent[i];
+            if (e->fd==fd && e->offset==offset && e->bytes>issued) e->bytes=issued;
+        }
+        atomic_fetch_add_explicit(&up_hint_yields,1,memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&up_strip_mu);
+    return yield;
+}
 static inline int up_hint_send(up_file_hint h, uint64_t frame, int early, int buffer) {
     if (pthread_mutex_trylock(&up_strip_mu)) return UP_HINT_BUSY;
     int ok = UP_HINT_BUSY;

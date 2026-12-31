@@ -1,0 +1,47 @@
+// Bounded feedback for an upscaler graph. Never change its shape mid-session.
+#pragma once
+#include <stdint.h>
+#include "npu_rt.h"
+
+enum { NPU_BALANCE_WINDOW = 24 };
+typedef struct { char key[17]; uint32_t total, rows; } npu_profile;
+typedef struct {
+    unsigned count, to_npu, to_gpu;
+    uint32_t gpu_us, wait_us, inference_us;
+} npu_balance;
+
+static inline int npu_balance_valid(uint32_t total, uint32_t rows) {
+    uint32_t base = npu_parallel_rows(total, -1);
+    return total >= 12 && total <= 128 && rows > 0 && rows < total
+        && rows + 2 >= base && rows <= base + 2;
+}
+
+// The GPU-side gap spans the event wait, not the delay until GPU input is ready.
+// Ignore tiny intervals, long stalls and mixed outcomes rather than chase a spike.
+static inline int npu_balance_sample(npu_balance *b, uint32_t gpu, uint32_t gap, uint32_t htp) {
+    if (!gpu || !htp || gpu > 10000 || gap > 10000 || htp > 10000 || b->count >= NPU_BALANCE_WINDOW)
+        return 0;
+    b->gpu_us += gpu; b->wait_us += gap; b->inference_us += htp;
+    if (gap > 400 && gap * 4 > htp) b->to_gpu++;
+    else if (gap < 150 && gpu > htp + 500) b->to_npu++;
+    return ++b->count == NPU_BALANCE_WINDOW;
+}
+
+static inline uint32_t npu_balance_next(const npu_balance *b, uint32_t total, uint32_t rows) {
+    if (!npu_balance_valid(total, rows) || b->count != NPU_BALANCE_WINDOW) return rows;
+    uint32_t next = rows;
+    if (4 * b->to_gpu >= 3 * b->count) --next;
+    else if (4 * b->to_npu >= 3 * b->count) ++next;
+    return npu_balance_valid(total, next) ? next : rows;
+}
+
+enum { NPU_STAT_OFF, NPU_STAT_WAITING, NPU_STAT_ACTIVE, NPU_STAT_FAILED, NPU_STAT_WATCHDOG, NPU_STAT_FALLBACK };
+static inline int npu_report_state(int on, int watchdog, int failed, int fallback,
+                                  int building, uint64_t completed) {
+    if (!on) return NPU_STAT_OFF;
+    if (watchdog) return NPU_STAT_WATCHDOG;
+    if (failed) return NPU_STAT_FAILED;
+    if (fallback) return NPU_STAT_FALLBACK;
+    if (building || !completed) return NPU_STAT_WAITING;
+    return NPU_STAT_ACTIVE;
+}

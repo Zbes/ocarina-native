@@ -82,6 +82,7 @@ final class GameMenu {
     final int primary, onPrimary, secCont, onSecCont, surface, surfHigh, surfHighest, onSurface, onSurfVar, outline, outlineVar;
     PopupWindow win; boolean open; View first; TextView info; String infoNow;
     View fpsRow; float fpsHz;
+    NpuStatus npuStatus;
     Pick overlay;   // the overlay row's, for the self-check (Gamepad.selfCheck)
 
     GameMenu(Gamepad pad, Activity act) {
@@ -124,7 +125,7 @@ final class GameMenu {
     void close() { if (win != null) win.dismiss(); }   // closed() follows, from the dismiss listener (Back and a tap beside the sheet dismiss it too)
     void closed() {
         if (!open) return;
-        open = false; win = null; first = null; info = null; fpsRow = null; h.removeCallbacks(tick);
+        open = false; win = null; first = null; info = null; fpsRow = null; npuStatus = null; h.removeCallbacks(tick);
         try { Gamepad.nativeSide(false); } catch (UnsatisfiedLinkError e) {}
         Gamepad.nativeLog("gamepad: menu closed");
     }
@@ -132,6 +133,7 @@ final class GameMenu {
         if (!open) return;
         String s = infoLine(); if (info != null && !s.equals(infoNow)) { info.setText(s); infoNow = s; }
         refreshFrameRateRow();
+        if (npuStatus != null) npuStatus.refresh();
         h.postDelayed(this, 500);
     } };
     private static int activeRate() {
@@ -433,10 +435,14 @@ final class GameMenu {
     }
     // Material 3's list item: the headline (Body Large) over the supporting text (Body Medium), a trailing control; rounded, inset in the sheet
     LinearLayout row(String label, String note) {
+        return row(label, note, null);
+    }
+    LinearLayout row(String label, String note, TextView status) {
         LinearLayout r = new LinearLayout(ui); r.setGravity(Gravity.CENTER_VERTICAL); r.setMinimumHeight(px(note != null ? 72 : 56)); r.setPadding(px(10), px(7), px(7), px(7));
         r.setFocusable(true); r.setClickable(true); r.setBackground(focusRing(5 * dp, 0x70543B23, false));
         LinearLayout words = new LinearLayout(ui); words.setOrientation(LinearLayout.VERTICAL);
         TextView l = text(label, 15, onSurface); l.setLetterSpacing(0.005f); words.addView(l);
+        if (status != null) words.addView(status);
         TextView n = text(note == null ? "" : note, 12, onSurfVar); n.setLetterSpacing(0.018f); n.setVisibility(note == null ? View.GONE : View.VISIBLE); words.addView(n);
         r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         r.setTag(n);   // the note, for a choice row's
@@ -476,7 +482,11 @@ final class GameMenu {
                 int result = unlink ? live(LV_NPU_PAIR, i) : Gamepad.nativeUpscaler(i);
                 if (result != i) return failed();
             } catch (UnsatisfiedLinkError e) { return failed(); }
-            if (unlink) { npu.set(false); message(UpscaleChoice.disabled()); }
+            if (unlink) {
+                npu.set(false);
+                if (npuStatus != null) npuStatus.requested(false);
+                message(UpscaleChoice.disabled());
+            }
             Gamepad.nativeLog("gamepad: menu: upscaler " + UPS_NAME[i] + (unlink ? " NPU off" : ""));
             return true;
         }
@@ -487,6 +497,7 @@ final class GameMenu {
                 showGame.run();
                 message(UpscaleChoice.enabled());
             } else if (live(LV_NPU, 0) != 0) return failed();
+            if (npuStatus != null) npuStatus.requested(on);
             Gamepad.nativeLog("gamepad: menu: the game's upscaler on the NPU " + (on ? "on" : "off"));
             return true;
         }
@@ -587,7 +598,13 @@ final class GameMenu {
         return toggle(label, note, on, flip, null);
     }
     View toggle(String label, String note, boolean on, final Flip flip, PairControls pair) {
-        LinearLayout r = row(label, note);
+        TextView result = null;
+        if (pair != null) {
+            result = text("", 13, primary);
+            result.setPadding(0, px(3), 0, px(3));
+            npuStatus = new NpuStatus(result, h, act.getFilesDir(), android.os.Process.myPid(), on);
+        }
+        LinearLayout r = row(label, note, result);
         final M3Switch sw = new M3Switch(on);
         if (pair != null) pair.npu = sw;
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = px(12); r.addView(sw, lp);

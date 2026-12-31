@@ -36,6 +36,7 @@ public class LauncherHomeTest {
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
         checkUpscaling(ko);
+        checkNpuStatus(ko);
         check(Launcher.gsrLabels().length == 4, "GSR sharpness presets");
         long[] classes = {16L << 30, 12L << 30, 8L << 30};
         for (int i = 1; i <= classes.length; i++) {
@@ -124,6 +125,26 @@ public class LauncherHomeTest {
         }
         System.out.println("PASS: display-aware FPS choices, preserved requests and effective labels");
         System.out.println("PASS: launcher skip, return, recovery and display settings in " + (ko ? "Korean" : "English"));
+    }
+
+    static void checkNpuStatus(boolean ko) {
+        String active = "pid=132\nstatus=active\nsuccess=1234\n";
+        String waiting = NpuStatus.describe(null, 132, true);
+        String previous = NpuStatus.describe(active, 0, true);
+        String live = NpuStatus.describe(active, 132, true);
+        check(previous.startsWith(ko ? "이전 실행" : "Previous run") && previous.contains("1,234"), "previous NPU activity");
+        check(live.startsWith(ko ? "현재 실행" : "Current run") && live.contains("1,234"), "confirmed NPU activity");
+        check(NpuStatus.describe(active, 133, true).equals(waiting), "do not reuse a previous process");
+        check(NpuStatus.describe(active, 132, false).contains(ko ? "꺼짐" : "off"), "off overrides a pending read");
+        for (String data : new String[] {"", active.replace("1234", "0"), active.replace("1234", "-1"),
+                active.replace("1234", "x"), active.replace("active", "waiting"), active.replace("active", "off"),
+                active.replace("active", "unknown"), "pid=132\nstatus=active\n"})
+            check(NpuStatus.describe(data, 132, true).equals(waiting), "no false NPU activity");
+        for (String code : new String[] {"device_denied", "device_missing", "watchdog", "failed", "fallback"}) {
+            String fallback = NpuStatus.describe(active.replace("active", code), 132, true);
+            check(fallback.contains("GPU") && !fallback.contains("1,234"), "fallback beats earlier success " + code);
+        }
+        System.out.println("PASS: current and prior NPU runtime feedback");
     }
 
     static void checkUpscaling(boolean ko) {
