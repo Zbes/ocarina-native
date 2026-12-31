@@ -165,6 +165,12 @@ static void check_deep(size_t bytes,size_t layer,int fd,uint8_t *source,
     assert(s->state==UA_FREE && a.changed==1);
     for (size_t i=0;i<total+2*GUARD;++i) assert(out[i]==FILL);
     up_async_window(&a,6380,2600,1,0);
+    // No live reader in this fixture. Drain the idle-slot trim it requested.
+    assert(a.trim && ua_trim_start(&a)==UA_PAIR && s->state==UA_FREE);
+    free(s->data);
+    s->data=NULL;
+    s->capacity=0;
+    a.trim=0;
     assert(ua_offer_traced(&a,&desc,bytes,layer,13,6380,fd,OFFSET,1,layer,NULL,0,bytes,&tr));
     assert(s->goal==4);
     ua_begin_decode(s);
@@ -273,9 +279,12 @@ int main(void) {
     pthread_mutex_lock(&worker.mu);
     assert(up_history_observe(&worker.history,key,146000000,0));
     pthread_mutex_unlock(&worker.mu);
+    int applied;
     WAIT_FOR((up_async_window(&worker,450,5040,1,0),
-              pthread_mutex_lock(&worker.mu), st=worker.stats,
-              pthread_mutex_unlock(&worker.mu), !st.loading));
+              pthread_mutex_lock(&worker.mu),
+              applied=worker.last_frame==450 && worker.stream_mib==5040 &&
+                      !worker.stats.loading && !worker.trim,
+              pthread_mutex_unlock(&worker.mu), applied));
     WAIT_FOR(ua_offer_checked(&worker,&desc,bytes,layer,103,450,fd,OFFSET,
                               1,layer,NULL,0,bytes));
     WAIT_FOR(up_async_read(&worker).pair_reserved==3 && up_async_read(&worker).prepared==3);

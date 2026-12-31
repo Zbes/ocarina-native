@@ -1357,9 +1357,9 @@ static void *ua_run(void *arg) {
             // A concurrent pressure request during a trim must still
             // trigger a full pass. Extra slots stay disabled until done.
             for (unsigned i=first; i<UA_N; ++i) {
+                up_async_slot *s = &a->slots[i];
                 if (first && i<UA_TEMP && !ua_pair_trim(a,s)) continue;
                 if (s->state==UA_DONE && i>=UA_PAIR && i<UA_TEMP) ++a->stats.aged_out;
-                up_async_slot *s = &a->slots[i];
                 if (s->state == UA_BORROWED) {
                     if (s->mip_borrow) s->cancelled=1;
                     continue;
@@ -1763,14 +1763,18 @@ static inline int ua_pair_admit(up_async *a, const nvn_texdesc *d, size_t bytes,
         if (p->state==UA_FREE) { s=p; break; }
         if (p->state!=UA_DONE || p->extend || frame<=p->frame ||
             frame-p->frame<=SCENE_RECENT) continue;
-        if (frame-p->frame<=UA_KEEP && p->rank>256+trace->score) continue;
+        if (frame-p->frame<=UA_KEEP &&
+            (p->rank>256+trace->score || (p->rank==256+trace->score && !p->credit))) continue;
         if (!s || p->rank<s->rank || (p->rank==s->rank && p->frame<s->frame)) s=p;
     }
     if (frame<a->pair_next || !s) {
         trace->reason=frame<a->pair_next ? "pair_budget" : "pair_busy";
         return -1;
     }
-    if (s->state==UA_DONE) ++a->stats.displaced;
+    if (s->state==UA_DONE) {
+        ++a->stats.displaced;
+        if (s->credit) up_yield_record(&a->yield_table,s->yield_key,s->credit==1,a->last_frame);
+    }
     ua_unused(a,s);
     // The previous allocation belongs to the worker. Reuse its capacity.
     s->serial=serial; s->frame=frame; s->d=*d; s->key=key;
