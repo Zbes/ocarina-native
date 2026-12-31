@@ -740,7 +740,11 @@ static int sc_encoding(VkFormat f) {   // 1: the swapchain is to be made again (
 static void sc_follow_window(void) {
     if (!g_app || !g_app->window || !g_sc) return;
     int ww = ANativeWindow_getWidth(g_app->window), wh = ANativeWindow_getHeight(g_app->window);
-    if (!g_sc_stale && (ww <= 1 || wh <= 1 || ((uint32_t)ww == g_window_extent.width && (uint32_t)wh == g_window_extent.height))) return;
+    // Different window backends report the requested buffer or the surface
+    // size. Neither is a resize. Always honor OUT_OF_DATE from the driver.
+    if (!g_sc_stale && (ww <= 1 || wh <= 1 ||
+        ((uint32_t)ww == g_window_extent.width && (uint32_t)wh == g_window_extent.height) ||
+        ((uint32_t)ww == g_ext2.width && (uint32_t)wh == g_ext2.height))) return;
     LOG("window now %dx%d (swapchain %ux%u%s): swapchain made again", ww, wh, g_ext2.width, g_ext2.height, g_sc_stale ? ", out of date" : "");
     g_sc_stale = 0; vk_window_down(); vk_window_up(g_app->window); g_shown = 0;
 }
