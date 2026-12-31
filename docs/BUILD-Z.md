@@ -6,7 +6,7 @@ The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate fr
 
 - Launcher 1.8.6, Android 1.80.6, code 59. Check a signed upgrade over 1.80.5 and a clean install. Keep the existing cache and sign with the same certificate.
 - Run the host and ARM64 texture worker tests with the normal slot occupied, a mapping one byte short, a changed source, early demand and cancellation. Verify the main thread never waits for the second layer. The additional reader allocation can include up to 12 MiB each of raw and decoded bytes. It is disabled in RAM saver modes.
-- Compare matching power profiles, routes and antialiasing with progressive loading enabled. Correlate tex_pair_offer serial with tex_slow and compare tex_pair full and partial delivery counts. An accepted job or a disk lookup alone does not prove a frame used both layers.
+- Compare matching power profiles, routes and antialiasing with progressive loading enabled. Correlate the short-lived tex_ref value on tex_pair_offer and tex_slow and compare tex_pair full and partial delivery counts. An accepted job or a disk lookup alone does not prove a frame used both layers.
 - Check secondary_tail_ms and secondary_tail_cpu_ms when secondary_cpu_ms is unavailable. The later sample covers only the end of a wait and does not train the CPU placement policy. Measure actual frame gaps on a device separately.
 
 ### 1.8.5 Texture history and prioritized reads
