@@ -3,7 +3,8 @@
 // much CPU work. Its elapsed wake time on its own never qualifies it.
 #pragma once
 #include <stdint.h>
-enum { GW_FRAMES = 150, GW_TRIAL_PAIRS = 3 };
+enum { GW_FRAMES = 150, GW_STEP = 30, GW_TRIAL_PAIRS = 3, GW_COOLDOWN = 6 * GW_FRAMES / GW_STEP };
+_Static_assert(GW_FRAMES % GW_STEP == 0, "whole worker samples per diagnostic window");
 typedef struct {
     uint64_t id, cpu_ns, wake_ns, wakes;
 } gw_cost;
@@ -13,22 +14,37 @@ typedef struct {
 } gw_policy;
 
 static inline uint64_t gw_delta(uint64_t previous, uint64_t now, uint64_t frames, uint64_t wall) {
-    if (!previous || now <= previous || frames != GW_FRAMES || !wall || now - previous > wall + 1000000) return 0;
+    if (!previous || now <= previous || (frames != GW_FRAMES && frames != GW_STEP) ||
+        !wall || now - previous > wall + 1000000) return 0;
     return now - previous;
+}
+
+// Sample the sender only while the main thread is waiting for its
+// signal. Work done elsewhere in the frame cannot qualify a relay.
+static inline int gw_overlap(uint64_t wall, uint64_t before, uint64_t after) {
+    if (!before || after <= before || wall <= 2000000 || wall > 33333334) return 0;
+    uint64_t cpu = after - before;
+    return cpu <= wall + 100000 && cpu >= 500000 && cpu >= wall / 5;
+}
+static inline int gw_supported(uint64_t wakes, unsigned checked, unsigned active) {
+    // Unseen senders and a single burst are not enough to grant a trial.
+    return active >= 2 && active <= checked && checked <= wakes &&
+        active * 2 >= checked && active * 4 >= wakes;
 }
 
 static inline int gw_eligible(gw_cost c, unsigned frames) {
     // Count CPU time separately from the excess wait charged to a sender.
     // A recurrent 2-4 ms worker can delay the main thread even when no
     // individual worker spends 6 ms per frame on the CPU.
-    return frames && c.id && c.wakes >= 12 && c.wake_ns >= UINT64_C(1000000)*frames &&
+    return frames && c.id && c.wakes >= (12*frames + GW_FRAMES-1)/GW_FRAMES &&
+        c.wake_ns >= UINT64_C(1000000)*frames &&
         c.cpu_ns >= UINT64_C(2000000)*frames;
 }
 
 static inline int gw_recurrent(unsigned late, unsigned slow) {
     // Count a sender at most once per late frame. A high wake count
     // during loading or unrelated late frames must not trigger a trial.
-    return late >= 3 && late * 4 >= slow;
+    return late >= 2 && late * 4 >= slow;
 }
 
 // A signal may finish a wait that began during a loading stall. If the
@@ -44,7 +60,7 @@ static inline int gw_stalled(unsigned late, uint64_t late_ns) {
 // often-used signal on *healthy* frames must not crowd out a worker that
 // repeatedly delays late ones. Eligibility still uses unweighted totals.
 static inline gw_cost gw_rank(gw_cost c, unsigned slow, uint64_t late_ns) {
-    c.wake_ns = late_ns + (c.wake_ns / GW_FRAMES) * slow;
+    c.wake_ns = late_ns + (c.wake_ns / GW_STEP) * slow;
     return c;
 }
 
@@ -70,17 +86,27 @@ static inline int gw_bridge(const gw_policy *p, gw_cost incumbent, gw_cost leade
            old_late_ns >= new_late_ns - new_late_ns / 3;
 }
 
+static inline int gw_safe(int thermal, float heat, double gpu_ms) {
+    // Some devices expose only Android status. Require nominal in that case.
+    int cool = (thermal == 0 && heat == -1.f) ||
+               (thermal >= 0 && thermal <= 1 && heat >= 0.f && heat < 0.85f);
+    return cool && gpu_ms > 0 && gpu_ms < 30.0;
+}
+
 static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
         unsigned good, unsigned slow, int thermal, float heat, double gpu_ms) {
     // Require two complete, comparable windows with steady pressure before
     // expanding ONE thread's allowed set. Missing CPU/GPU/status data,
     // switching caps and thermal pressure all return to the normal set.
     if (p->cooldown) { --p->cooldown; return 0; }
-    // Some devices expose only Android status. Require nominal in that case.
-    int cool = (thermal == 0 && heat == -1.f) ||
-               (thermal >= 0 && thermal <= 1 && heat >= 0.f && heat < 0.85f);
-    if (!allowed || cap != 30 || good < GW_FRAMES-3 || slow < 6 || !cool ||
-            !(gpu_ms > 0 && gpu_ms < 30.0) || !gw_eligible(c, GW_FRAMES)) {
+    // Stop a clear regression after one sample, even if a new sender
+    // has taken the lead. A small fluctuation gets the full trial.
+    if (p->streak >= 2 && good >= GW_STEP-1 && 2 * slow > p->reference + 4) {
+        *p = (gw_policy){.cooldown = GW_COOLDOWN};
+        return 0;
+    }
+    if (!allowed || cap != 30 || good < GW_STEP-1 || good > GW_STEP || slow < 3 ||
+            !gw_safe(thermal, heat, gpu_ms) || !gw_eligible(c, GW_STEP)) {
         *p = (gw_policy){0};
         return 0;
     }
@@ -91,15 +117,15 @@ static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
     if (p->streak == 1) { p->reference += slow; p->streak = 2; }
     else {
         // Compare pairs of windows. Require at least 10% fewer late frames
-        // to keep the extra CPUs, or leave six windows to cool.
+        // to keep the extra CPUs. Retain the original 30-second cooldown.
         p->trial += slow;
         if (++p->streak == 4) {
             if (p->trial * 10 > p->reference * 9) {
-                *p = (gw_policy){.cooldown = 6};
+                *p = (gw_policy){.cooldown = GW_COOLDOWN};
                 return 0;
             }
             // A reference taken in a loading burst can make every later
-            // scene look faster. After three passing pairs (~30 s), restore
+            // scene look faster. After three passing pairs (~6 s), restore
             // the original mask for two fresh control windows.
             if (++p->pairs == GW_TRIAL_PAIRS) {
                 *p = (gw_policy){0};

@@ -2166,15 +2166,22 @@ static size_t spv_fit_harr(const uint32_t *code, size_t nw, const char *what, ui
 #include "gfx_vk_fileback.inc"   // memory pools backed by a file (DM_VK_POOL_FILEBACK)
 
 // ---------------- Render passes and framebuffers ----------------
+#include "load_clear.h"
 typedef struct { VkFormat color[8]; VkFormat depth; uint32_t ncolor, samples; } rp_key;
 static nvn_hmap g_rps = {.klen = sizeof(rp_key)}, g_fbs = {.klen = 9 * sizeof(VkImageView) + 12};
-static VkRenderPass rp_get(const rp_key *k) {
-    VkRenderPass rp = nvn_hm_get(&g_rps, k); if (rp) return rp;
+// Load/store ops do not affect render pass compatibility. Only the begin command
+// uses the variant. P.rp, the framebuffer and the persisted pipeline keys keep
+// using the ordinary LOAD pass, including when this same target is reopened.
+static nvn_hmap g_clear_rps = {.klen = sizeof(rp_key)};
+static VkRenderPass rp_variant(const rp_key *k, int clear_first) {
+    nvn_hmap *cache = clear_first ? &g_clear_rps : &g_rps;
+    VkRenderPass rp = nvn_hm_get(cache, k); if (rp) return rp;
     VkAttachmentDescription at[9]; VkAttachmentReference cr[8], dr; uint32_t na = 0;
     for (uint32_t i = 0; i < k->ncolor; i++) {
         if (!k->color[i]) { cr[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL}; continue; }
         at[na] = (VkAttachmentDescription){0, k->color[i], (VkSampleCountFlagBits)k->samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
+        if (clear_first && i == 0) at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         cr[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     if (k->depth) {
@@ -2187,13 +2194,15 @@ static VkRenderPass rp_get(const rp_key *k) {
                                   {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0}};
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = na, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 2, .pDependencies = dep};
     if (vkCreateRenderPass(g_vk.dev, &ci, NULL, &rp) != VK_SUCCESS) { RED_ONCE(82, "render pass creation failed"); return VK_NULL_HANDLE; }
-    nvn_hm_put(&g_rps, k, rp);
+    nvn_hm_put(cache, k, rp);
     return rp;
 }
+static VkRenderPass rp_get(const rp_key *k) { return rp_variant(k, 0); }
 static struct { int active, layered; VkRenderPass rp; rp_key key; uint32_t w, h, layers; VkFramebuffer fb; vtex *cv[8], *dv; uint32_t clv[8], cly[8], dlv, dly;
                 uint8_t dwrote, dread;   // dlv, dly: the depth attachment's level and layer; dwrote, dread: a draw of the open pass wrote its depth or stencil / sampled it directly (gfx_vk_dsfeed.inc)
                 uint8_t *snap[8]; size_t snap_cap[8], snap_n[8]; uint8_t *snap_dst[8]; VkImage snap_img[8]; } P;   // snap: a linear target's guest bytes at rp_prepare (lsnap_take), until its write-back takes them
 static uint64_t g_passes;
+static uint64_t g_clear_loads, g_clear_load_fallbacks;
 // DM_VK_DUMP=<frame>: every render pass of that frame (counted in presents from 1) has its colour targets copied out when it ends, written to
 // $DM_DUMP_DIR/f<frame>_p<pass>_a<attachment>_<w>x<h>_vk<format>_s<serial>.raw once the frame is presented, with a log line per draw (shaders, viewport, textures)
 typedef struct { stg_t s; uint32_t w, h; VkFormat f; int pass, att; uint64_t ser; } dump_t;   // att < 0: a texture the pass's draws read
@@ -2910,17 +2919,19 @@ static int rp_prepare_(int layered) {
 }
 static int rp_prepare(void) { return rp_prepare_(0); }
 static void copied_depth_pass(VkCommandBuffer c);   // gfx_vk_dscopy.inc
-static int rp_start(void) {
-    if (P.active) return 1;
+static int rp_start_with(VkRenderPass rp, const VkClearValue *first) {
+    if (P.active) return !first;
     VkCommandBuffer c = cb(); if (!c) return 0;
     lsc_copy(0);   // the layers into their scratch images, each time the pass begins (gfx_vk_layerscratch.inc)
-    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = P.rp, .framebuffer = P.fb, .renderArea = {{0, 0}, {P.w, P.h}}};
+    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = P.fb, .renderArea = {{0, 0}, {P.w, P.h}},
+                                .clearValueCount = first ? 1u : 0u, .pClearValues = first};
     if (prof_on()) prof_pass_begin();
     vkCmdBeginRenderPass(c, &bi, VK_SUBPASS_CONTENTS_INLINE); bf_reset(); crumb('p', NULL, NULL, P.w, P.h);
     copied_depth_pass(c);   // a depth target a copy wrote: a draw Qualcomm's driver needs first (gfx_vk_dscopy.inc)
     P.active = 1; P.dwrote = P.dread = 0; g_passes++;
     return 1;
 }
+static int rp_start(void) { return rp_start_with(P.rp, NULL); }
 // a completed chunk's draw resources (the completion thread, after its fence, before busy = 0): arena blocks kept for reuse, texel buffer views destroyed, and its descriptor
 // sets free again for its next recording (ds_chunk_done; DM_VK_SET_RECYCLE=0: its pools reset)
 static void ds_chunk_done(chunk *c);
@@ -7196,11 +7207,36 @@ static int clear_in_pass(const vtex *v, int slot, unsigned level, int depth) {
 // adds its lights into 32x32x32 volumes with additive blending, and in shirai91/nx2android's replay the fog boxes that read them changed every frame on its first road
 // (37c76f613 there). The masked clears below are a draw of layer 0, which a layered pass cannot widen without a layer-writing shader: a red line says when one meets it
 static VkClearRect clear_rect_layers(VkRect2D r) { return (VkClearRect){r, 0, P.layers ? P.layers : 1}; }
-// A colour clear of target idx limited by the scissor and / or a channel mask (gfx_vk.c clear_color takes the full ones)
-static void clear_color_pass(const p_clear_color *cc) {
+// At the start of a pass, a full clear can replace the tile load. Preserve the
+// usual ordering for copied depth, scratch targets, aliases and layered views.
+static int clear_at_load(const p_clear_color *cc, const vtex *v, const VkImageSubresourceRange *rg, VkRect2D r) {
+    if (!load_clear_eligible((load_clear_scope){
+            .slot = cc->index, .active = P.active, .layered = P.layered, .copied_depth = P.dv && P.dv->ds_copied,
+            .mask = cc->mask, .samples = P.key.samples, .layers = P.layers, .w = P.w, .h = P.h,
+            .x = r.offset.x, .y = r.offset.y, .width = r.extent.width, .height = r.extent.height})) return 0;
+    if (!P.key.ncolor || !P.key.color[0] || P.cv[0] != v || P.clv[0] != rg->baseMipLevel ||
+        P.cly[0] != rg->baseArrayLayer || g_dup_mask) return 0;
+    for (uint32_t i = 0; i < P.key.ncolor; i++)
+        if (g_lsc_pend[i].sc || g_bcrt_pend[i].sh || (i && P.cv[i] == v)) return 0;
+    static int enabled = -1;
+    if (enabled < 0) { const char *e = getenv("DM_VK_LOAD_CLEAR"); enabled = !(e && *e == '0'); }
+    if (!enabled) return 0;
+    VkRenderPass rp = rp_variant(&P.key, 1);
+    if (rp) {
+        VkClearValue first = {.color = clear_value(P.key.color[0], cc->rgba)};
+        if (rp_start_with(rp, &first)) { ++g_clear_loads; return 1; }
+    } else enabled = 0;   // creation failed: keep using LOAD and vkCmdClearAttachments
+    ++g_clear_load_fallbacks;
+    return 0;
+}
+// For a whole target clear_in_pass already prepared the pass and verified that
+// its dimensions and layer coverage match. Partial clears still prepare here.
+static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg) {
     bf_reset();   // its pipeline and dynamic state are set behind the bind filter (bf_*)
-    uint32_t nl; if (!clear_rp_prepare(cc->index, (cc->mask & 0xf) == 0xf, &nl) || !rp_start()) return;
-    VkRect2D r = clear_rect(); if (!r.extent.width || !r.extent.height) return;
+    uint32_t nl = 1; if (!whole && !clear_rp_prepare(cc->index, (cc->mask & 0xf) == 0xf, &nl)) return;
+    VkRect2D r = clear_rect();
+    if (whole && clear_at_load(cc, whole, rg, r)) return;
+    if (!rp_start() || !r.extent.width || !r.extent.height) return;
     int ci = dup_slot(cc->index); VkFormat f = P.key.color[ci];
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "clear of colour slot %d in a pass of %u layers, its view %u: the layers past the pass are not cleared", cc->index, P.layers, nl);
     if ((cc->mask & 0xf) == 0xf) {

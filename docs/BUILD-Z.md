@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.6.1 Worker scheduling and Vulkan frame costs
+
+Use versionCode 50 and versionName/tag 1.6.1. Verify fresh install and an update over 1.6 (49), using the same signing certificate. Run the host sanitizer and ARM64 tests, software Vulkan comparisons including the alternate clear pass, and both launcher locales. No game assets are needed.
+
+For device validation hold the scene, power mode, resolution, driver and upscaler fixed. Separate first visits and repeats. Compare matched slow frames, game and GPU p95, frame presentation gaps and large hitches across comparable runs. Check `game_workers` for CPU-active signal senders and restores, `render_budget` for actual extensions, fallback clears and spread scans, and `present_cost` for the component times on a single slow frame. The latter measures host wall time including frontend pacing. Use `fg_gpu` for sampled flow and warp times where timestamps are supported. These timings overlap other work. Check images after scene transitions and avoid inferring a device performance gain from CI.
+
 ### 1.6 Persistent texture conversions and load order
 
 Build versionCode 49 and versionName/tag 1.6. Test the 1.5.5 (48) upgrade and fresh install. Run the texture_disk test under host sanitizers and ARM64 QEMU and check launcher cache ownership, limits and deletion isolation. On device, run the same route twice with the same driver, resolution, power mode and upscaler. Compare long frames, tex_disk hit_pct and delivered_kib, tex_disk_store file_bytes versus raw_bytes, tex_order slice_hits and image_slow allocation and bind times. Counters are cumulative per process. The 4/8/16 GB estimates model only the last 8192 distinct requests by uncompressed size in this run. They exclude earlier runs and cannot measure frame savings.

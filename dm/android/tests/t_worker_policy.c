@@ -4,7 +4,7 @@
 #include "../../host/worker_policy.h"
 
 static uint64_t sample(gw_policy *p, gw_cost c, unsigned slow) {
-    return gw_pick(p,c,1,30,150,slow,0,0.50f,26.4);
+    return gw_pick(p,c,1,30,GW_STEP,slow,0,0.50f,26.4);
 }
 int main(void) {
     gw_cost c = {41, 405000000, 300000000, 60};  // 2.7 ms CPU per frame
@@ -13,17 +13,30 @@ int main(void) {
     assert(!gw_delta(1, 20, 300, 25));
     assert(!gw_delta(1, 2000000, 150, 25));
     assert(gw_delta(1, 20, 150, 25) == 19);
+    assert(gw_delta(1, 20, 30, 25) == 19);
+    assert(!gw_delta(1, 20, 60, 25));
+    assert(gw_overlap(5000000,100,1000100));
+    assert(!gw_overlap(5000000,100,1000099));
+    assert(!gw_overlap(2100000,100,500099));
+    assert(!gw_overlap(40000000,100,10000100));
+    assert(!gw_overlap(5000000,0,1000100));
+    assert(!gw_overlap(5000000,100,6000100));
+    assert(!gw_supported(4,4,1) && gw_supported(4,4,2));
+    assert(!gw_supported(9,2,2) && !gw_supported(2,3,2));
+    assert(!gw_supported(4,1,2));
+    assert(gw_eligible((gw_cost){41,60000000,30000000,3},30));
+    assert(!gw_eligible((gw_cost){41,60000000,30000000,2},30));
     gw_cost boundary = {42, 300000000, 150000000, 12};
     assert(gw_eligible(boundary,150));
     --boundary.cpu_ns;
     assert(!gw_eligible(boundary,150));
-    assert(!gw_recurrent(2,6) && gw_recurrent(3,12));
+    assert(!gw_recurrent(1,4) && gw_recurrent(2,6) && gw_recurrent(3,12));
     assert(!gw_recurrent(4,17) && gw_recurrent(5,17));
     assert(!gw_stalled(3,100000002) && gw_stalled(3,100000003));
     assert(gw_stalled(5,UINT64_C(1268930000)));
     gw_cost rival = {42, 495000000, 375000000, 50};
     gw_cost focused = gw_rank(c,15,80000000);
-    assert(focused.wake_ns==110000000 && focused.id==c.id && focused.cpu_ns==c.cpu_ns);
+    assert(focused.wake_ns==230000000 && focused.id==c.id && focused.cpu_ns==c.cpu_ns);
     assert(gw_prefer(focused,gw_rank(rival,15,20000000),0));
     assert(!gw_prefer(focused,gw_rank(rival,15,80000000),0));
     assert(gw_prefer(c,rival,41) && !gw_prefer(rival,c,41));
@@ -45,12 +58,13 @@ int main(void) {
     gw_policy p = {0};
     assert(!sample(&p,c,20) && sample(&p,c,20) == 41);
     assert(sample(&p,c,17) == 41 && sample(&p,c,19) == 41);
-    assert(sample(&p,c,19) == 41 && !sample(&p,c,18) && p.cooldown == 6);
-    for (int i = 0; i < 6; ++i) assert(!sample(&p,c,20));
+    assert(sample(&p,c,19) == 41 && !sample(&p,c,18) && p.cooldown == GW_COOLDOWN);
+    assert(GW_COOLDOWN*GW_STEP == 900);
+    for (int i = 0; i < GW_COOLDOWN; ++i) assert(!sample(&p,c,20));
     assert(!sample(&p,c,20) && sample(&p,c,20) == 41);
     ++c.id;
     assert(!sample(&p,c,20) && sample(&p,c,20) == 42);
-    assert(!sample(&p,c,5));
+    assert(!sample(&p,c,2));
     gw_cost weak = c; weak.cpu_ns = 2000000;
     assert(!sample(&p,weak,21) && !sample(&p,weak,20));
     weak = c; weak.wakes = 1;
@@ -61,29 +75,30 @@ int main(void) {
     assert(!sample(&p,c,20)); \
     assert(!gw_pick(&p,c,on,cap,n,20,th,h,gpu) && !p.last); \
 } while (0)
-    REFUSE(0,30,150,0,0.5f,22);
-    REFUSE(1,40,150,0,0.5f,22);
-    REFUSE(1,30,140,0,0.5f,22);
-    REFUSE(1,30,150,-1,-1,22);
-    REFUSE(1,30,150,2,0.5f,22);
-    REFUSE(1,30,150,1,-1,22);
-    REFUSE(1,30,150,0,0.85f,22);
-    REFUSE(1,30,150,0,NAN,22);
-    REFUSE(1,30,150,0,0.5f,-1);
-    REFUSE(1,30,150,0,0.5f,0);
-    REFUSE(1,30,150,0,0.5f,NAN);
-    REFUSE(1,30,150,0,0.5f,30.0);
-    REFUSE(1,30,150,0,0.5f,31.5);
-    assert(!sample(&p,c,20) && gw_pick(&p,c,1,30,150,20,0,-1,26.0) == 42);
+    REFUSE(0,30,30,0,0.5f,22);
+    REFUSE(1,40,30,0,0.5f,22);
+    REFUSE(1,30,28,0,0.5f,22);
+    REFUSE(1,30,30,-1,-1,22);
+    REFUSE(1,30,30,2,0.5f,22);
+    REFUSE(1,30,30,1,-1,22);
+    REFUSE(1,30,30,0,0.85f,22);
+    REFUSE(1,30,30,0,NAN,22);
+    REFUSE(1,30,30,0,0.5f,-1);
+    REFUSE(1,30,30,0,0.5f,0);
+    REFUSE(1,30,30,0,0.5f,NAN);
+    REFUSE(1,30,30,0,0.5f,30.0);
+    REFUSE(1,30,30,0,0.5f,31.5);
+    assert(!sample(&p,c,20) && gw_pick(&p,c,1,30,30,20,0,-1,26.0) == 42);
+    assert(!sample(&p,c,23) && p.cooldown==GW_COOLDOWN);
     // A high initial reference from a busy scene must expire even if
     // every trial passes. Qualify again on the new, lower baseline.
     p = (gw_policy){0};
-    assert(!sample(&p,c,66) && sample(&p,c,58)==42 && p.reference==124);
+    assert(!sample(&p,c,26) && sample(&p,c,28)==42 && p.reference==54);
     for (int i=0;i<5;++i) assert(sample(&p,c,17)==42);
     assert(p.pairs==2 && !sample(&p,c,17));
     assert(!p.last && !p.reference && !p.cooldown && !p.pairs);
     assert(!sample(&p,c,17) && sample(&p,c,17)==42 && p.reference==34);
-    assert(sample(&p,c,17)==42 && !sample(&p,c,17) && p.cooldown==6);
+    assert(sample(&p,c,17)==42 && !sample(&p,c,17) && p.cooldown==GW_COOLDOWN);
     puts("PASS: worker attribution, thermal gates, repeated pressure and cooldown");
     return 0;
 }

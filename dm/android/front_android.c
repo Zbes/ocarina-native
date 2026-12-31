@@ -1364,19 +1364,19 @@ static int fg_begin(vkb_frame *fr) {
     int credit=0;
     if (g_fg_adaptive) {
         int dm_fps_unlock_on(void);
-        double vk_hud_gpu_ms(void);
+        double mtl_gpu_ms(uint64_t);
         fg_load *l=&fg_state.load;
         int was=l->hold;
         int eligible=fg_load_eligible(dm_fps_fixed(),refresh) && dm_fps_unlock_on();
-        int hold=fg_load_tick_mode(l,eligible,fr->n,now,vk_hud_gpu_ms,g_fg_recover);
+        int hold=fg_load_tick_source(l,eligible,fr->n,now,fr->gpu_tag,mtl_gpu_ms,NULL,g_fg_recover);
         if (hold!=was) {
             // fg_begin is only reached after completing any pending original.
             // Retain the resources, but never interpolate across a hold.
             fg_state.clock=(fg_clock){0}; fg.valid=0;
         }
         if (l->reason)
-            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d trial_gpu_ms=%.2f near_windows=%u",
-                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows);
+            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d trial_gpu_ms=%.2f near_windows=%u gpu_samples=%u",
+                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows,l->gpu_samples);
         if (hold) return 0;
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
@@ -1423,6 +1423,12 @@ static void fg_submitted(int generated, uint64_t now) {
     if (generated && g_fg_adaptive) fg_state.load.pairs++;
     if (now-fg_state.start>=5000000000ull) {
         double dt=(double)(now-fg_state.start)*1e-9;
+        if (fg.time_count) {
+            LOG("[perf] fg_gpu samples=%u flow_ms=%.3f warp_ms=%.3f",fg.time_count,
+                fg.flow_ms/fg.time_count,fg.warp_ms/fg.time_count);
+            fg.flow_ms=fg.warp_ms=0;
+            fg.time_count=0;
+        }
         LOG("[fg] source_fps=%.2f present_fps=%.2f generated=%u skipped=%u unpaired=%u size=%ux%u",
             fg_state.source/dt, fg_state.present/dt, fg_state.generated,fg_state.skipped,
             fg_state.source-fg_state.generated,fg.w,fg.h);
@@ -1640,6 +1646,7 @@ static int frame_draw(void) {
         }
         g_async_fence=0;
     }
+    fg_collect_times();
     fg_apply_request();
     vkb_frame fr;
     int extra = fg_state.real.img != VK_NULL_HANDLE;

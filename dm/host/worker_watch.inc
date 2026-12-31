@@ -13,9 +13,11 @@ extern float dm_thermal_headroom(void);
 
 typedef struct gw_slot {
     struct gw_slot *next;
-    uint64_t id, previous, original;
+    uint64_t id, previous, step_cpu, original;
     int32_t tid;
     clockid_t clock;
+    _Atomic unsigned checked, working;
+    unsigned checked0, working0;
 } gw_slot;
 static __thread gw_slot gw_self;
 static pthread_mutex_t gw_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -23,6 +25,45 @@ static gw_slot *gw_list, *gw_active;
 static uint64_t gw_extra, gw_frame, gw_wall;
 static gw_policy gw_choice;
 static int gw_enabled, gw_paused, gw_refused;
+static uint64_t gw_step_frame, gw_step_wall;
+static gc_stats gw_base;
+static unsigned gw_trials, gw_reverts, gw_checks, gw_working;
+static _Atomic int gw_probing;
+
+// Only the main guest's address waits enter these two functions, with
+// the existing scheduler lock held. Keep no thread pointers. A task that
+// exits or a recycled Linux tid cannot earn credit for another guest.
+// Recheck at most the last two long-wait senders for this address.
+typedef struct { uint64_t id, cpu; clockid_t clock; } gw_probe;
+typedef struct { uint64_t addr, start; gw_probe recent[2]; } gw_address;
+static gw_address gw_addresses[16];
+static inline gw_address *gw_address_for(uint64_t addr) {
+    return &gw_addresses[((addr >> 2) ^ (addr >> 8)) & 15];
+}
+static inline void gw_probe_wait(uint64_t addr, uint64_t start) {
+    if (!atomic_load_explicit(&gw_probing, memory_order_relaxed)) return;
+    gw_address *a = gw_address_for(addr);
+    if (a->addr != addr) return;
+    a->start = start;
+    for (unsigned i = 0; i < 2 && a->recent[i].id; ++i)
+        a->recent[i].cpu = gc_time_ns(a->recent[i].clock);
+}
+static inline void gw_probe_signal(uint64_t addr, uint64_t start, uint64_t at, uint64_t id) {
+    if (!atomic_load_explicit(&gw_probing, memory_order_relaxed) ||
+        !id || id != gw_self.id || !gc_excess(start, at)) return;
+    gw_address *a = gw_address_for(addr);
+    if (a->addr != addr) *a = (gw_address){.addr=addr};
+    unsigned i = a->recent[0].id == id ? 0 : 1;
+    gw_probe p = a->recent[i];
+    if (a->start == start && p.id == id && p.clock == gw_self.clock && p.cpu) {
+        uint64_t cpu = gc_time_ns(p.clock);
+        atomic_fetch_add_explicit(&gw_self.checked, 1, memory_order_relaxed);
+        if (gw_overlap(at-start, p.cpu, cpu))
+            atomic_fetch_add_explicit(&gw_self.working, 1, memory_order_relaxed);
+    }
+    if (i) a->recent[1] = a->recent[0];
+    a->recent[0] = (gw_probe){.id=id, .clock=gw_self.clock};
+}
 
 static void gw_init(int clock_enabled) {
     gw_enabled = clock_enabled;
@@ -67,7 +108,10 @@ static void gw_unregister(void) {
 void dm_guest_workers_pause(int on) {
     pthread_mutex_lock(&gw_lock);
     if (on >= 0) gw_paused = on;  // -1 resets on cap or CPU changes without resuming
-    gw_frame = gw_wall = 0;
+    gw_frame = gw_wall = gw_step_frame = gw_step_wall = 0;
+    gw_base = (gc_stats){0};
+    gw_checks = gw_working = gw_trials = gw_reverts = 0;
+    atomic_store_explicit(&gw_probing, 0, memory_order_relaxed);
     gw_choice = (gw_policy){0};
     gw_restore();
     pthread_mutex_unlock(&gw_lock);
@@ -89,7 +133,31 @@ static void gw_apply(gw_slot *w) {
     }
 }
 
-void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double gpu_ms) {
+// The presenter grows a single sender table in insertion order for 150
+// frames. Read a 30-frame delta without changing its diagnostic totals.
+static int gw_slice(const gc_stats *s, gc_stats *out) {
+    unsigned span = s->n + s->missed;
+    if (span == GW_STEP) gw_base = (gc_stats){0};
+    int valid = span == gw_base.n + gw_base.missed + GW_STEP &&
+        s->n >= gw_base.n && s->missed >= gw_base.missed &&
+        s->slow >= gw_base.slow && s->wake_lost == gw_base.wake_lost;
+    out->n = s->n - gw_base.n;
+    out->slow = s->slow - gw_base.slow;
+    for (unsigned j = 0; j < GC_SENDERS; ++j) {
+        gc_sender a = gw_base.senders[j], b = s->senders[j];
+        if ((a.tid && a.tid != b.tid) || b.n < a.n || b.ns < a.ns ||
+            s->slow_frames[j] < gw_base.slow_frames[j] ||
+            s->slow_excess[j] < gw_base.slow_excess[j]) valid = 0;
+        if (!b.tid) break;
+        out->senders[j] = (gc_sender){b.tid,b.ns-a.ns,b.n-a.n};
+        out->slow_frames[j] = s->slow_frames[j] - gw_base.slow_frames[j];
+        out->slow_excess[j] = s->slow_excess[j] - gw_base.slow_excess[j];
+    }
+    gw_base = *s;
+    return valid;
+}
+
+void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, double gpu_ms) {
     if (!gw_enabled) return;
     // Thermal probes can call binder. Do not hold any registry lock.
     int probe = gw_extra && dm_worker_cores_on() && cap == 30;
@@ -99,35 +167,59 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     if (gw_paused) { pthread_mutex_unlock(&gw_lock); return; }
     int requested = dm_worker_cores_on();
     uint64_t now = gc_time_ns(CLOCK_MONOTONIC);
+    int report = totals->n + totals->missed == GW_FRAMES;
+    gc_stats step = {0};
+    int valid = gw_slice(totals, &step);
+    const gc_stats *s = &step;
+    uint64_t span = gw_step_frame && frame > gw_step_frame ? frame - gw_step_frame : 0;
+    uint64_t dt = gw_step_wall && now > gw_step_wall ? now - gw_step_wall : 0;
+    gw_step_frame = frame;
+    gw_step_wall = now;
+    valid = valid && span == GW_STEP && dt && dt <= UINT64_C(2400000000);
+    int permit = requested && probe && !gw_refused && gw_safe(thermal,heat,gpu_ms);
+    atomic_store_explicit(&gw_probing, permit && gw_choice.cooldown <= 1, memory_order_relaxed);
     uint64_t frames = gw_frame && frame > gw_frame ? frame - gw_frame : 0;
     uint64_t wall = gw_wall && now > gw_wall ? now - gw_wall : 0;
-    gw_wall = now;
-    gw_frame = frame;
+    if (report) { gw_wall = now; gw_frame = frame; }
     // A skipped window, a clock discontinuity or a pause invalidates
     // every delta. The unlocked pacer's per-frame cpu_seen is untouched.
-    if (!wall || wall > UINT64_C(12000000000)) frames = 0;
-    const gc_sender *top = &s->senders[s->top];
+    if (!wall || wall > UINT64_C(12000000000) || frames != GW_FRAMES) frames = 0;
+    const gc_sender *top = &totals->senders[totals->top];
     gw_cost first = {.id = top->tid, .wake_ns = top->ns, .wakes = top->n};
     gw_cost other = {0}, busy = {0}, candidate = {0};
     gw_cost incumbent = {0}, rank = {0};
     gw_slot *sender = NULL, *selected = NULL, *prior = NULL;
     unsigned count = 0, index = 0, prior_index = 0, stalled = 0;
     for (gw_slot *w = gw_list; w; w = w->next) {
-        uint64_t cpu = gc_time_ns(w->clock);
-        uint64_t ns = gw_delta(w->previous, cpu, frames, wall);
-        w->previous = cpu;
-        if (ns) ++count;
-        if (ns > busy.cpu_ns) busy = (gw_cost){.id = w->id, .cpu_ns = ns};
-        if (w->id == first.id) { sender = w; first.cpu_ns = ns; }
+        uint64_t cpu = (report || permit) ? gc_time_ns(w->clock) : 0;
+        uint64_t ns = valid ? gw_delta(w->step_cpu, cpu, span, dt) : 0;
+        w->step_cpu = cpu;
+        unsigned checked = atomic_load_explicit(&w->checked, memory_order_relaxed);
+        unsigned working = atomic_load_explicit(&w->working, memory_order_relaxed);
+        unsigned checks = checked - w->checked0, active = working - w->working0;
+        w->checked0 = checked;
+        w->working0 = working;
+        gw_checks += checks;
+        gw_working += active;
+        uint64_t full = 0;
+        if (report) {
+            full = gw_delta(w->previous, cpu, frames, wall);
+            w->previous = cpu;
+            if (full) ++count;
+            if (full > busy.cpu_ns) busy = (gw_cost){.id = w->id, .cpu_ns = full};
+            if (w->id == first.id) { sender = w; first.cpu_ns = full; }
+        }
         for (unsigned j = 0; j < GC_SENDERS && s->senders[j].tid; ++j) {
             const gc_sender *v = &s->senders[j];
             if (v->tid != w->id) continue;
             gw_cost cost = {w->id, ns, v->ns, v->n};
-            if (w->id != first.id && v->ns > other.wake_ns) other = cost;
+            const gc_sender *all = &totals->senders[j];
+            if (report && w->id != first.id && all->ns > other.wake_ns)
+                other = (gw_cost){w->id,full,all->ns,all->n};
             // A relay with long elapsed waits can hide the actual worker.
             // Rank only recurrent senders doing measurable CPU work.
-            if (requested && gw_recurrent(s->slow_frames[j], s->slow) &&
-                    gw_eligible(cost, GW_FRAMES)) {
+            if (permit && gw_recurrent(s->slow_frames[j], s->slow) &&
+                    gw_eligible(cost, GW_STEP) && gw_supported(v->n, checks, active)) {
                 if (gw_stalled(s->slow_frames[j], s->slow_excess[j])) {
                     ++stalled;
                     break;
@@ -167,12 +259,17 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
     uint64_t excess = selected ? s->slow_excess[index] : 0;
     uint64_t previous = gw_active ? gw_active->id : 0;
     uint64_t before = sender ? dm_worker_affinity(sender->tid) : 0;
-    unsigned late = s->slow_frames[s->top];
-    uint64_t chosen = gw_pick(&gw_choice, candidate, requested && gw_extra && !gw_refused && !s->wake_lost,
+    unsigned late = totals->slow_frames[totals->top];
+    uint64_t chosen = gw_pick(&gw_choice, candidate, permit && valid,
                               cap, s->n, s->slow, thermal, heat, gpu_ms);
     gw_choice.bridged = bridge && chosen;
     gw_apply(chosen ? selected : NULL);
     uint64_t active = gw_active ? gw_active->id : 0;
+    if (previous && active != previous) ++gw_reverts;
+    if (active) ++gw_trials;
+    if (!report) { pthread_mutex_unlock(&gw_lock); return; }
+    unsigned trials = gw_trials, reverts = gw_reverts, checks = gw_checks, working = gw_working;
+    gw_checks = gw_working = gw_trials = gw_reverts = 0;
     uint64_t after = sender ? dm_worker_affinity(sender->tid) : 0;
     uint64_t active_mask = !gw_active ? 0 :
         gw_active == sender ? after : dm_worker_affinity(gw_active->tid);
@@ -187,14 +284,15 @@ void dm_guest_worker_window(const gc_stats *s, uint64_t frame, int cap, double g
         "thermal=%d forecast=%.2f gpu_ms=%.2f cooldown=%u wake_slow_frames=%u "
         "candidate_tid=%llu candidate_cpu_ms=%.3f candidate_late=%u "
         "leader_tid=%llu prev_active_tid=%llu active_mask=%llx bridged=%d candidate_late_ms=%.3f "
-        "stalled_senders=%u trial_pairs=%u reference_slow=%u",
+        "stalled_senders=%u trial_pairs=%u reference_slow=%u decision_span=%u "
+        "probe_n=%u probe_active=%u active_steps=%u restores=%u",
         (unsigned long long)frame, cap, count, (unsigned long long)frames,
         (unsigned long long)busy.id, busy.cpu_ns*ms, (unsigned long long)first.id, first.cpu_ns*ms,
         (unsigned long long)other.id, other.cpu_ns*ms, other.wake_ns*ms,
         (unsigned long long)before, (unsigned long long)after, requested, (unsigned long long)gw_extra,
         (unsigned long long)active, refused, thermal, (double)heat, gpu_ms, cooldown, late,
-        (unsigned long long)candidate.id, candidate.cpu_ns*ms, selected_late,
+        (unsigned long long)candidate.id, candidate.cpu_ns*1e-6/GW_STEP, selected_late,
         (unsigned long long)leader, (unsigned long long)previous, (unsigned long long)active_mask,
         bridge && chosen, selected_late ? excess * 1e-6 / selected_late : 0.0,
-        stalled, pairs, reference);
+        stalled, pairs, reference, (unsigned)GW_STEP, checks, working, trials, reverts);
 }

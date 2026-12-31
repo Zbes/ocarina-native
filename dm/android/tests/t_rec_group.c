@@ -62,6 +62,19 @@ static void barrier_tests(void) {
         dep(i)->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; stop(); put(i, R_BARRIER);
     }
     hdr(1)->n = 48; stop();
+    put(1, R_SCISSOR);
+    check(3 * STRIDE, 3 * STRIDE, 1, 1, 3, 2);
+    assert(stats.barriers == 2);
+    check(3 * STRIDE, 3 * STRIDE, 1, 0, 1, 1);
+    check(3 * STRIDE - 1, 3 * STRIDE, 1, 1, 1, 1);
+    check(3 * STRIDE, 3 * STRIDE - 1, 1, 1, 1, 1);
+    hdr(2)->cb = (VkCommandBuffer)(uintptr_t)2;
+    check(3 * STRIDE, 3 * STRIDE, 1, 1, 1, 1);
+    put(2,R_BARRIER); args(2)->nb = 1;
+    check(3 * STRIDE, 3 * STRIDE, 1, 1, 1, 1);
+    put(2,R_BARRIER);
+    put(1,R_BINDDS);
+    check(3 * STRIDE, 3 * STRIDE, 1, 1, 1, 1);
     put(1, R_DRAW);
     check(3 * STRIDE, 3 * STRIDE, 1, 1, 1, 1);
     // Two acquisitions separated by a direct drain must both reach the driver.
@@ -96,7 +109,7 @@ static void short_tests(void) {
 }
 
 // A long mixed stream with changing snapshot limits. Compare the sequence
-// of driver calls to the original offsets except for adjacent duplicate
+// of driver calls to the original offsets except for redundant duplicate
 // dependencies in the same group.
 static void mixed(void) {
     uint32_t seed = 9183;
@@ -119,8 +132,15 @@ static void mixed(void) {
             assert(used && used % STRIDE == 0 && used <= end - pos && used <= STRIDE * RQ_GROUP_MAX);
             uint32_t count = used / STRIDE;
             if (calls - before != count) {
-                assert(calls == before + 1 && called[before] == pos);
-                for (uint32_t j = 0; j < count; ++j) assert(hdr(pos / STRIDE + j)->fn == R_BARRIER);
+                assert(called[before] == pos && hdr(pos / STRIDE)->fn == R_BARRIER);
+                uint32_t seen = before + 1;
+                for (uint32_t j = 1; j < count; ++j) {
+                    uint32_t fn = hdr(pos / STRIDE + j)->fn;
+                    if (fn == R_BARRIER) continue;
+                    assert(fn == R_VIEWPORT && seen < calls && called[seen++] == pos + j * STRIDE);
+                    assert(j + 1 < count && hdr(pos / STRIDE + j + 1)->fn == R_BARRIER);
+                }
+                assert(seen == calls);
             } else {
                 for (uint32_t j = 0; j < count; ++j) assert(called[before + j] == pos + j * STRIDE);
             }

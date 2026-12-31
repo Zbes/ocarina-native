@@ -75,7 +75,7 @@ int vkb_fallback(const char *why);   // a DM_VK_DRIVER driver's device and insta
 
 // The window texture the game presented last (NVN QueuePresentTexture), for the front end to draw: always in VK_IMAGE_LAYOUT_GENERAL.
 // vkb_frame_lock holds it (the texture is not destroyed meanwhile) until vkb_frame_unlock; 0 = no frame yet
-typedef struct { VkImage img; VkFormat fmt; uint32_t w, h; int crop[4]; uint64_t n; int flip; uint64_t show_at; } vkb_frame;   // flip: stored bottom-up (NVN's lower-left window origin), shown flipped;
+typedef struct { VkImage img; VkFormat fmt; uint32_t w, h; int crop[4]; uint64_t n; int flip; uint64_t show_at, gpu_tag; } vkb_frame;   // flip: stored bottom-up (NVN's lower-left window origin), shown flipped;
                                                                                                                       // show_at: when to show it (CLOCK_MONOTONIC ns, 0 = as soon as drawn; gfx_vk_vsync.inc)
 int vkb_frame_lock(vkb_frame *f);
 void vkb_pipeline_cache_save(void);   // the driver's compiled pipelines to DM_PIPELINE_CACHE, when they grew (the app paused or stopped)

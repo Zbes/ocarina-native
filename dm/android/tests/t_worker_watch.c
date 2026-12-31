@@ -10,7 +10,7 @@
 // Run the same window and registration code with deterministic per-thread
 // clocks and simulated kernel masks. No changes to the host's real CPUs.
 static uint64_t elapsed, cpu[3], masks[3];
-static int reject, restrict_mask, fast, thermal, alternate, lost;
+static int reject, restrict_mask, fast, thermal, alternate, lost, relay;
 static double gpu = 26.0;
 static uint64_t first_cpu = 405000000, runner_wait = 150000000;
 static uint64_t first_late = 60000000, runner_late = 44000000;
@@ -22,7 +22,8 @@ static uint64_t fake_ns(clockid_t id) {
     return cpu[id - 100];
 }
 #define LOG(...) do { char line[1024]; int n = snprintf(line,sizeof line,__VA_ARGS__); \
-    assert(n>0 && n<(int)sizeof line && strstr(line, "[perf] game_workers ")); ++logs; } while (0)
+    assert(n>0 && n<(int)sizeof line && strstr(line, "[perf] game_workers ")); \
+    assert(strstr(line,"decision_span=30 ") && strstr(line,"active_steps=")); ++logs; } while (0)
 #define gc_time_ns fake_ns
 #include "../../host/worker_watch.inc"
 #undef gc_time_ns
@@ -42,19 +43,57 @@ int dm_worker_set_cpus(int32_t tid,uint64_t mask) {
     return 1;
 }
 static uint64_t frame;
+static gc_stats s;
+static void check_signal(void) {
+    const uint64_t address = 4096;
+    gw_probing = 1;
+    cpu[0] = 100000;
+    gw_probe_wait(address,100);
+    gw_probe_signal(address,100,5000100,41); // learn signaller
+    assert(!gw_self.checked);
+    gw_probe_wait(address,6000000);
+    cpu[0] += 20000; // busy elsewhere, blocked during this wait
+    gw_probe_signal(address,6000000,11000000,41);
+    assert(gw_self.checked==1 && !gw_self.working);
+    gw_probe_wait(address,12000000);
+    cpu[0] += 2000000;
+    gw_probe_signal(address,12000000,17000000,41);
+    assert(gw_self.checked==2 && gw_self.working==1);
+    gw_probe_wait(address,18000000);
+    gw_probe_signal(address,18000000,19000000,41); // below 2 ms
+    gw_probe_signal(address,18000000,23000000,42); // foreign signal
+    gw_probe_signal(address,24000000,29000000,41); // no matching start
+    gw_probing = 0;
+    gw_probe_wait(address,30000000);
+    gw_probe_signal(address,30000000,35000000,41);
+    assert(gw_self.checked==2 && gw_self.working==1);
+    gw_self.checked=gw_self.working=0;
+}
 static void tick(uint64_t sender) {
-    elapsed += UINT64_C(5000000000);
-    cpu[0] += first_cpu;
-    cpu[1] += 465000000;
-    frame += 150;
-    gc_stats s = {.n = 150, .slow = 16};
-    s.slow_frames[0] = 8;
-    s.slow_frames[1] = alternate ? 6 : 0;
-    s.wake_lost = lost;
-    s.senders[0] = (gc_sender){sender,350000000,60};
-    s.senders[1] = (gc_sender){sender == 41 ? 42 : 41,runner_wait,30};
-    s.slow_excess[0] = first_late;
-    s.slow_excess[1] = alternate ? runner_late : 0;
+    elapsed += UINT64_C(1000000000);
+    cpu[0] += first_cpu/5;
+    cpu[1] += 93000000;
+    frame += GW_STEP;
+    if (s.n == GW_FRAMES) s = (gc_stats){0};
+    s.n += GW_STEP;
+    s.slow += 16;
+    s.wake_lost += lost;
+    for (unsigned j=0;j<2;++j) {
+        gc_sender *v = &s.senders[j];
+        v->tid=41+j;
+        int leader = sender==v->tid;
+        v->n += leader ? 60 : 30;
+        v->ns += (leader ? 350000000 : runner_wait)/5;
+        s.slow_frames[j] += leader ? 8 : alternate ? 6 : 0;
+        s.slow_excess[j] += leader ? first_late : alternate ? runner_late : 0;
+        if (v->ns > s.senders[s.top].ns) s.top=j;
+    }
+    if (gw_probing) {
+        for (gw_slot *w=gw_list;w;w=w->next) {
+            w->checked += 24;
+            w->working += relay ? 1 : 20;
+        }
+    }
     dm_guest_worker_window(&s,frame,30,gpu);
 }
 int main(void) {
@@ -68,8 +107,9 @@ int main(void) {
     gw_self = (gw_slot){.id=41,.tid=7,.clock=100,.next=&second};
     gw_list = &gw_self;
     masks[0]=0x3e; masks[1]=0x3f;
-    tick(41); tick(41); tick(41);
-    assert(!gw_active && !gw_choice.last && !probes && masks[0]==0x3e);
+    check_signal();
+    tick(41); tick(41); tick(41); tick(41); tick(41);
+    assert(!gw_active && !gw_choice.last && !probes && masks[0]==0x3e && logs==1);
     logs = 0;
     fast=1;
     dm_guest_workers_pause(-1);
@@ -86,7 +126,13 @@ int main(void) {
     assert(!pthread_mutex_lock(&gw_lock));
     tick(41); // presenter skips a busy list
     assert(!pthread_mutex_unlock(&gw_lock));
-    assert(logs==5);
+    assert(logs==1);
+    // Heavy CPU outside the actual waits does not qualify a relay.
+    relay=1;
+    tick(41); tick(41); tick(41);
+    assert(!gw_active && !gw_choice.last && masks[0]==0x3e);
+    relay=0;
+    dm_guest_workers_pause(-1);
     // Comparable alternation starts one trial, sustained change drops
     // the incumbent before a new trial. Only one mask expands at a time.
     alternate=1; runner_wait=245000000;
@@ -95,7 +141,7 @@ int main(void) {
     tick(42); assert(!gw_choice.bridged && !gw_active && masks[0]==0x3e);
     tick(42); assert(gw_active==&second && masks[1]==0xff && masks[0]==0x3e);
     tick(41); assert(gw_active==&second && gw_choice.bridged);
-    tick(42); assert(!gw_active && gw_choice.cooldown==6 && masks[1]==0x3f);
+    tick(42); assert(!gw_active && gw_choice.cooldown==GW_COOLDOWN && masks[1]==0x3f);
     dm_guest_workers_pause(-1);
     tick(41); tick(41);
     thermal=2; tick(42); assert(!gw_active && !gw_choice.last && !gw_choice.bridged);
@@ -129,17 +175,17 @@ int main(void) {
     thermal=2;
     tick(41); assert(!gw_active && masks[0]==0x3e);
     thermal=0;
-    tick(41); tick(41); assert(gw_active==&gw_self);
+    tick(41); tick(41); tick(41); assert(gw_active==&gw_self);
     gpu=30.1;
     tick(41); assert(!gw_active && masks[0]==0x3e);
     gpu=26.0;
-    tick(41); tick(41); assert(gw_active==&gw_self);
+    tick(41); tick(41); tick(41); assert(gw_active==&gw_self);
     lost=1;
     tick(41); assert(!gw_active && masks[0]==0x3e);
     lost=0;
     tick(41); tick(41); assert(gw_active==&gw_self);
     tick(41); tick(41);
-    assert(!gw_active && masks[0]==0x3e && gw_choice.cooldown==6);
+    assert(!gw_active && masks[0]==0x3e && gw_choice.cooldown==GW_COOLDOWN);
     dm_guest_workers_pause(-1);
     tick(41); tick(41); tick(41);
     assert(gw_active==&gw_self);

@@ -1013,6 +1013,7 @@ static void caller_watch(pw_stats *out) { (void)out; }
 static _Atomic uint64_t g_caller_epoch;
 #if defined(__ANDROID__)
 #include "../../host/game_clock.h"
+#include "../../host/worker_policy.h"
 // Graphics-only test binaries may link without the guest scheduler.
 extern int dm_guest_main_point(gc_point *) __attribute__((weak));
 extern void dm_guest_worker_window(const gc_stats *, uint64_t, int, double) __attribute__((weak));
@@ -1035,7 +1036,12 @@ static void gc_at_present(uint64_t f) {
     if (dm_guest_main_point) dm_guest_main_point(&p);
     gc_tick(&w, p, f, epoch);
     gc_stats *s = &w.stats;
-    if (s->n + s->missed < 150) return;
+    unsigned span = s->n + s->missed;
+    // Worker decisions consume short deltas of this same cumulative
+    // snapshot. Keep the original main-thread diagnostics intact.
+    if (!(span % GW_STEP) && dm_guest_worker_window)
+        dm_guest_worker_window(s, f, cap, gc_gpu_window(0));
+    if (span < GW_FRAMES) return;
     double ms = s->n ? 1e-6 / s->n : 0.0;
     double slow = s->slow ? 1e-6 / s->slow : 0.0;
     const gc_sender *top = &s->senders[s->top];
@@ -1055,7 +1061,6 @@ static void gc_at_present(uint64_t f) {
         (s->slow_address-s->slow_resume)*slow,
         (unsigned long long)top->tid, (unsigned long long)top->n, top->ns*ms, s->wake_total*ms,
         (unsigned long long)s->wake_lost);
-    if (dm_guest_worker_window) dm_guest_worker_window(s, f, cap, gc_gpu_window(0));
     *s = (gc_stats){0};
 }
 #endif
@@ -2054,7 +2059,7 @@ static double gc_gpu_window(int reset) {
     static uint64_t previous;
     uint64_t end = g_hn, begin = previous;
     previous = end;
-    if (reset || end < begin || end - begin < 120 || end - begin > 150) return -1;
+    if (reset || end < begin || end - begin < GW_STEP * 4 / 5 || end - begin > GW_STEP) return -1;
     double sum = 0;
     for (uint64_t i = begin; i < end; ++i) sum += g_hr[i % HRN];
     return sum / (double)(end-begin);

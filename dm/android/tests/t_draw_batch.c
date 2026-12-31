@@ -36,8 +36,37 @@ static void stencil(unsigned c, unsigned mask, uint32_t v) {
     calls++;
 }
 #include "../draw_batch.h"
+#include "../load_clear.h"
+
+static void test_load_clear(void) {
+    const load_clear_scope full = {.mask = 15, .samples = 1, .layers = 1, .w = 1280, .h = 720, .width = 1280, .height = 720};
+    assert(load_clear_eligible(full));
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        load_clear_scope s = full;
+        s.mask = mask;
+        assert(load_clear_eligible(s) == (mask == 15));
+    }
+    for (int slot = -1; slot < 8; ++slot) {
+        load_clear_scope s = full;
+        s.slot = slot;
+        assert(load_clear_eligible(s) == (slot == 0));
+    }
+    load_clear_scope s = full;
+    s.active = 1; assert(!load_clear_eligible(s));
+    s = full; s.layered = 1; assert(!load_clear_eligible(s));
+    s = full; s.layers = 2; assert(!load_clear_eligible(s));
+    s = full; s.samples = 4; assert(!load_clear_eligible(s));
+    s = full; s.copied_depth = 1; assert(!load_clear_eligible(s));
+    s = full; s.x = 1; assert(!load_clear_eligible(s));
+    s = full; s.y = 1; assert(!load_clear_eligible(s));
+    s = full; s.width--; assert(!load_clear_eligible(s));
+    s = full; s.height--; assert(!load_clear_eligible(s));
+    s = full; s.w = s.width = 0; assert(!load_clear_eligible(s));
+    s = full; s.h = s.height = 0; assert(!load_clear_eligible(s));
+}
 
 int main(void) {
+    test_load_clear();
     vshader vs = {SH_VS, 0, 0}, ps = {SH_PS, 1, 0}, gs = {SH_GS, 2, 0};
     vshader *sh[4] = {&vs, &ps, NULL, NULL};
     VkDescriptorSet sets[4] = {45,55,65,0};
@@ -101,6 +130,6 @@ int main(void) {
         assert(saved == (i == 15));
         assert(calls + saved == (i & 1u) + ((i >> 1) & 1u));
     }
-    puts("PASS: dynamic offset order, exact static pairs, invalidation, both stencil faces");
+    puts("PASS: load clear scope, dynamic offset order, exact static pairs, invalidation, both stencil faces");
     return 0;
 }

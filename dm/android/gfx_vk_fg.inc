@@ -40,6 +40,11 @@ typedef struct {
     VkPipeline flow, warp;
     VkSampler sampler;
     PFN_vkDestroySampler destroy_sampler;
+    VkQueryPool times;
+    PFN_vkDestroyQueryPool destroy_times;
+    uint64_t time_mask;
+    double tick_ms, flow_ms, warp_ms;
+    unsigned pairs, time_pending, time_count;
     unsigned index;
     int valid, left, top, flip, tiled;
     uint32_t source_w, source_h;
@@ -62,6 +67,7 @@ static void fg_image_free(fg_image *a) {
     if (a->mem) vkFreeMemory(g_dev, a->mem, NULL);
 }
 static void fg_gpu_down(void) {
+    if (fg.times) fg.destroy_times(g_dev,fg.times,NULL);
     if (fg.pool) vkDestroyDescriptorPool(g_dev, fg.pool, NULL);
     if (fg.flow) vkDestroyPipeline(g_dev, fg.flow, NULL);
     if (fg.warp) vkDestroyPipeline(g_dev, fg.warp, NULL);
@@ -175,7 +181,36 @@ static int fg_setup_format(VkFormat fmt, uint32_t w, uint32_t h, int compact) {
         }
         vkUpdateDescriptorSets(g_dev,4,wr,0,NULL);
     }
+    // Optional sparse diagnostics only. Lack of timestamps, entry points
+    // or query memory must not interfere with the generation path.
+    unsigned bits=queues[g_qf].timestampValidBits;
+    const char *timing=getenv("DM_VK_FG_TIMING");
+    if (bits && bits<=64 && (!timing || strcmp(timing,"0"))) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(g_pd,&props);
+        fg.destroy_times=(PFN_vkDestroyQueryPool)vkGetDeviceProcAddr(g_dev,"vkDestroyQueryPool");
+        VkQueryPoolCreateInfo info={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=3};
+        if (fg.destroy_times && props.limits.timestampComputeAndGraphics && props.limits.timestampPeriod>0 &&
+            vkCreateQueryPool(g_dev,&info,NULL,&fg.times)==VK_SUCCESS) {
+            fg.time_mask=UINT64_MAX>>(64-bits);
+            fg.tick_ms=props.limits.timestampPeriod*1e-6;
+        } else fg.times=VK_NULL_HANDLE;
+    }
     return 1;
+}
+
+// The window thread calls this after the existing g_cb fence (not just
+// the prefix copy), before reuse. No new host wait or queue submission.
+static inline void fg_collect_times(void) {
+    if (!fg.time_pending) return;
+    fg.time_pending=0;
+    uint64_t t[3];
+    if (vkGetQueryPoolResults(g_dev,fg.times,0,3,sizeof t,t,sizeof t[0],
+                              VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS) return;
+    fg.flow_ms+=((t[1]-t[0])&fg.time_mask)*fg.tick_ms;
+    fg.warp_ms+=((t[2]-t[1])&fg.time_mask)*fg.tick_ms;
+    ++fg.time_count;
 }
 
 // Match the generated frame to linear RGBA8 inputs. Keep sRGB, HDR
@@ -251,13 +286,25 @@ static int fg_record(VkImage src, uint32_t w, uint32_t h, int crop[4], int flip)
     if (!fg.valid) { fg.valid=1; return 0; }
     crop[0]=crop[1]=0;   // flip is applied once at presentation, as for a seed
     fg_barrier(&fg.mid,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+    // One sample per 16 generated pictures, in the same command buffer as
+    // both dispatches. Warp includes the flow-to-warp memory dependency.
+    int timing=fg.times && !fg.time_pending && !(fg.pairs++ & 15u);
+    if (timing) {
+        vkCmdResetQueryPool(g_cb,fg.times,0,3);
+        vkCmdWriteTimestamp(g_cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,fg.times,0);
+    }
     vkCmdBindPipeline(g_cb,VK_PIPELINE_BIND_POINT_COMPUTE,fg.flow);
     vkCmdBindDescriptorSets(g_cb,VK_PIPELINE_BIND_POINT_COMPUTE,fg.pl,0,1,&fg.sets[i],0,NULL);
     vkCmdDispatch(g_cb,(fg.w+15)/16,(fg.h+15)/16,1);
+    if (timing) vkCmdWriteTimestamp(g_cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,fg.times,1);
     VkMemoryBarrier flow={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT};
     vkCmdPipelineBarrier(g_cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&flow,0,NULL,0,NULL);
     vkCmdBindPipeline(g_cb,VK_PIPELINE_BIND_POINT_COMPUTE,fg.warp);
     vkCmdDispatch(g_cb,(fg.w+7)/8,(fg.h+7)/8,1);
+    if (timing) {
+        vkCmdWriteTimestamp(g_cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,fg.times,2);
+        fg.time_pending=1;
+    }
     fg_barrier(&fg.mid,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
     return 1;
 }

@@ -1803,10 +1803,13 @@ static void cg_stat(unsigned long long frame) {
     (void)nin; f0 = frame; memcpy(in0, g_cg_in, sizeof in0); memcpy(cp0, g_cp_h, sizeof cp0); inns0 = g_cg_in_ns; outns0 = g_cg_out_ns; nout0 = g_cg_nout; cpns0 = g_cp_ns; cpn0 = g_cp_n;
 }
 #include "rt_gap.h"
+#include "render_budget.h"
+static _Atomic uint64_t g_mid_grant;
 static void *chunk_thread(void *arg) {
     const char *filter = getenv("DM_VK_FENCE_NOTIFY");
     const int notify_ready = !(filter && *filter == '0');
     rt_gap_sample gap_sample = {0};
+    rb_gaps pacing = {0};
     int last_tagged = 0;
     (void)arg; pthread_setname_np(pthread_self(), "vk-done");
     uint64_t last = 0, last_gf = 0;   // the GPU time the previous chunk ended (g_fgpu: each chunk counts its span after it)
@@ -1820,6 +1823,8 @@ static void *chunk_thread(void *arg) {
         uint64_t waited = clock_gettime_nsec_np(CLOCK_MONOTONIC) - w0, t_fd = tl_now(); int cut = 0;   // the chunk's time on the GPU (the one before had completed), at most (gpu_slow)
         int ts = c->ts, nq = c->nq, ntq = c->ntq, npq = c->npq;   // the queries it used, reset once read (qr_done): the counts are zeroed on the way
         c->t_end = 0; uint64_t busy = 0, tg[2] = {0, 0};
+        if (c->gtag && c->gf != pacing.frame)
+            atomic_store_explicit(&g_mid_grant, rb_gap_close(&pacing,c->gf), memory_order_relaxed);
         if (c->ts) { uint64_t t[2]; c->ts = 0;
             VkResult tr = vkGetQueryPoolResults(g_vk.dev, g_tsq, 2 * (uint32_t)(c - g_ch), 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT); cut = tr == VK_NOT_READY && fr == VK_SUCCESS;
             if (tr == VK_SUCCESS) { tg[0] = t[0]; tg[1] = t[1]; }
@@ -1827,7 +1832,12 @@ static void *chunk_thread(void *arg) {
                 { atomic_fetch_add(&g_gpu_ns, (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod)); atomic_fetch_add(&g_gpu_chunks, 1); c->t_end = t[1];
                   if (last && t[0] > last && t[0] - last < (uint64_t)(1e9 / g_vk.props.limits.timestampPeriod)) {   // (cg_stat: gaps under a second)
                       uint64_t gap = (uint64_t)((double)(t[0] - last) * g_vk.props.limits.timestampPeriod);
-                      if (last_tagged && c->gtag && c->gf == last_gf) rt_gap_note(&gap_sample, c->gf, gap);
+                    if (last_tagged && c->gtag && c->gf == last_gf) {
+                        rt_gap_note(&gap_sample, c->gf, gap);
+                        pacing.gap_ns += gap;
+                        if (pacing.gap_ns > 500000)
+                            atomic_store_explicit(&g_mid_grant, 0, memory_order_relaxed);
+                    }
                       if (c->gtag && c->gf != last_gf) { g_cg_out_ns += gap; g_cg_nout++; } else { g_cg_in_ns += gap; g_cg_in[cg_bin(gap)]++; } }
                   if (c->gtag) last_gf = c->gf;
                   uint64_t s = t[1] > last && t[0] < last ? last : t[0];   // from the previous chunk's end when it started before it; an end at or before that one (the counter started again) counts the whole span
@@ -1859,6 +1869,12 @@ static void *chunk_thread(void *arg) {
         { unsigned di = (unsigned)(c->seq & (DGEN_N - 1)); atomic_store(&g_dgen_seq[di], 0); atomic_store(&g_dgen[di], nvn_dirty_now()); atomic_store(&g_dgen_seq[di], c->seq); }   // (cpw_copy)
         atomic_fetch_add_explicit(&g_q_done, 1, memory_order_relaxed);   // (dm_sprof_tag)
         g_seq_done = c->seq; atomic_store(&g_seq_done_a, c->seq);   // (g_seq_done_a, g_seq_sub_a: read without g_cmu in the fault handler, DM_VK_SB_INPLACE_CHECK sbw_hook)
+        if (c->gtag && tg[1] > tg[0] && fr == VK_SUCCESS) {
+            if (last_tagged) ++pacing.samples;
+        } else {
+            pacing = (rb_gaps){.backoff = 30};
+            atomic_store_explicit(&g_mid_grant, 0, memory_order_relaxed);
+        }
         last_tagged = c->gtag && tg[1] > tg[0];
         if (c->gtag) { fgpu_done(c->gf, busy); c->gtag = 0; }
         if (c->hold > c->seq) c->held = 1; else { c->busy = 0; c->hold = 0; }
@@ -4225,7 +4241,8 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
 }
 
 // ---------------- Clears ----------------
-static void clear_color_pass(const p_clear_color *cc); static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a);   // gfx_vk_draw.inc: partial and masked ones
+static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg);
+static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a);
 static int clear_in_pass(const vtex *v, int slot, unsigned level, int depth);   // gfx_vk_draw.inc: whether a full clear of v (colour slot, -1 depth) can be made in the bound targets' pass
 static struct { p_set_rt rt; int has_rt; p_scissor sc; int has_sc; } R;
 static int full_scissor(const vtex *v, unsigned level) {
@@ -4259,10 +4276,10 @@ static void clear_color(const p_clear_color *cc) {
     if (!R.has_rt || cc->index < 0 || cc->index >= R.rt.n || !R.rt.color[cc->index]) { RED_ONCE(60, "color clear of target %d, which is not set", cc->index); return; }
     vtex *v = vt_get_w(R.rt.color[cc->index]); if (!v) return;
     VkImageSubresourceRange rg = view_range(v, &R.rt.cview[cc->index], R.rt.has_cview[cc->index], VK_IMAGE_ASPECT_COLOR_BIT); rg.levelCount = 1;
-    if ((cc->mask & 0xf) != 0xf || !full_scissor(v, rg.baseMipLevel)) { if (cc->mask & 0xf) clear_color_pass(cc); return; }
-    // a full clear of a target the size of the bound targets' pass: in the pass (vkCmdClearAttachments), on a tiler a clear of the tile memory, instead of writing the
+    if ((cc->mask & 0xf) != 0xf || !full_scissor(v, rg.baseMipLevel)) { if (cc->mask & 0xf) clear_color_pass(cc, NULL, NULL); return; }
+    // a full clear of a target the size of the bound targets' pass: in the pass (loadOp CLEAR or vkCmdClearAttachments), instead of writing the
     // whole image to memory outside it, a full barrier, and the pass loading it back. Only one layer of one level is a pass attachment
-    if (rg.layerCount == 1 && clear_in_pass(v, cc->index, rg.baseMipLevel, 0)) { clear_color_pass(cc); return; }
+    if (rg.layerCount == 1 && clear_in_pass(v, cc->index, rg.baseMipLevel, 0)) { clear_color_pass(cc, v, &rg); return; }
     VkCommandBuffer c = cb(); if (!c) return;
     VkClearColorValue cv = clear_value(v->fmt, cc->rgba);
     vkCmdClearColorImage(c, v->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg); cb_barrier();
@@ -4830,6 +4847,7 @@ static int g_mid_draws = MID_DRAWS;
 // Field 31.8 and 31.3 against 30.0 and 30.1 over four runs a phone, Kokiri Forest 37.3 and 38.8 against 36.0 and 39.1, the castle 36.5 and 36.4 against 30.1 and 30.2
 // in one run each, at 1,100 MHz against 1,050). So 2 stays
 enum { MID_AHEAD = 2, MID_CAP = 512 };
+static uint64_t g_mid_extended, g_mid_open;
 static uint64_t g_mid_kept, g_mid_cut;   // marks passed with the chunk going on (enough queued), cuts made at a mark
 static int mid_cut(int mark) {   // the chunk being recorded has reached a cut's mark: cut it now?
     static int ahead = -1, cap; if (ahead < 0) { const char *e = getenv("DM_VK_MID_AHEAD"); ahead = e && *e ? atoi(e) : MID_AHEAD; e = getenv("DM_VK_MID_CAP"); cap = e && *e ? atoi(e) : MID_CAP;
@@ -4837,7 +4855,26 @@ static int mid_cut(int mark) {   // the chunk being recorded has reached a cut's
         LOG("[vk] chunks are cut at their marks (%d draws at new targets, %d in a pass) %s, up to %d draws", EARLY_DRAWS, g_mid_draws, ahead > 0 ? "while fewer than DM_VK_MID_AHEAD chunks are queued ahead" : "whatever is queued (DM_VK_MID_AHEAD=0)", cap);
         if (ahead > 0) LOG("[vk] DM_VK_MID_AHEAD=%d", ahead); }
     if (!C || C->ndraw < mark || vk_safe()) return 0;
-    if (ahead <= 0 || C->ndraw >= cap || __atomic_load_n(&g_fifo_n, __ATOMIC_RELAXED) < ahead) { g_mid_cut++; return 1; }
+    int queued = __atomic_load_n(&g_fifo_n, __ATOMIC_RELAXED);
+    if (ahead <= 0 || C->ndraw >= cap || queued < ahead) {
+        static int adapt = -1;
+        if (adapt < 0) {
+            const char *v = getenv("DM_VK_MID_ADAPT");
+            adapt = !(v && *v == '0') && !getenv("DM_VK_MID_AHEAD") &&
+                    !getenv("DM_VK_MID_DRAWS") && !getenv("DM_VK_MID_CAP");
+        }
+        if (adapt && mark == MID_DRAWS && C->ndraw < cap && queued == 1 &&
+            rb_extend(atomic_load_explicit(&g_mid_grant,memory_order_relaxed),
+                      atomic_load_explicit(&g_cur_frame,memory_order_relaxed),
+                      C->ndraw,mark,queued,P.active)) {
+            static uint64_t stretched;
+            if (stretched != C->seq) { stretched = C->seq; ++g_mid_extended; }
+            return 0;
+        }
+        g_mid_open += !!P.active;
+        g_mid_cut++;
+        return 1;
+    }
     static uint64_t kept_seq; if (kept_seq != C->seq) { kept_seq = C->seq; g_mid_kept++; }   // (once a chunk)
     return 0;
 }
@@ -5334,12 +5371,19 @@ static void draw_window(uint64_t present) {
     vin0 = g_vin_reused; dyn0 = g_dyn_reused; waits0 = waits; builds0 = builds; ns0 = ns;
 }
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
+    const uint64_t before_lock = replay_clock_ns();
     bk_lock_fg();
+    const uint64_t locked = replay_clock_ns();
+    const uint64_t source_tag = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
     { unsigned k = g_tl_np++ & 15; g_tl_pres[k].pres = tl_now(); g_tl_pres[k].pace0 = g_tl_pres[k].pace1 = 0; g_tl_pres[k].seq = g_seq; }   // (the timeline)
     apw_rec_drain();   // waited and needed pipelines built in the background since the last present: into the device's list (gfx_vk_draw.inc)
     pc_retry_lists();
     pcache_made_n(0);   // the driver's cache file, when a request for it came inside the gap after the last write (gfx_vk_draw.inc)
-    vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
+    const uint64_t pipelines = replay_clock_ns();
+    vtex *v = vt_get(t); flush();
+    const uint64_t flushed = replay_clock_ns();
+    rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
+    const uint64_t drained = replay_clock_ns();
     draw_window(atomic_load(&g_presents) + 1);
     mp_poll(atomic_load(&g_presents));   // the device's memory pressure, for the sweeps below and the geometry cache (gfx_vk_mpress.inc)
     atomic_store_explicit(&g_sp_avail, g_mp_avail, memory_order_relaxed);
@@ -5357,10 +5401,21 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     }
     if (g_sp_reserve_on || g_sp_wide_on) atomic_store_explicit(&g_sp_pressure, g_mp_level != 0, memory_order_relaxed);
     ia_tick(&g_image_ahead,atomic_load(&g_presents),g_mp_avail,g_mp_level!=0);
+    const uint64_t prepared = replay_clock_ns();
     vt_evict();   // images no draw has used for a while (gfx_vk_evict.inc)
     if (g_vd_n) vt_destroy_flush();   // the images new shared textures took over since the last present (share_take_over): their views in one pass
+    const uint64_t evicted = replay_clock_ns();
     ph_sweep();   // pipelines with scratch blocks no draw has bound for a while (gfx_vk_pheavy.inc)
     spare_sweep(atomic_load(&g_presents));   // spare image memory unused for a while (gfx_vk_spare.inc)
+    const uint64_t reclaimed = replay_clock_ns();
+    if ((atomic_load(&g_presents) + 1) % 150 == 0) {
+        static uint64_t ext, cuts, clears, missed, spread;
+        LOG("[perf] render_budget frames=150 pass_extensions=%llu open_cuts=%llu clear_loads=%llu clear_fallbacks=%llu spread_scans=%llu",
+            (unsigned long long)(g_mid_extended-ext), (unsigned long long)(g_mid_open-cuts),
+            (unsigned long long)(g_clear_loads-clears), (unsigned long long)(g_clear_load_fallbacks-missed),
+            (unsigned long long)(g_retire_spread-spread));
+        ext=g_mid_extended; cuts=g_mid_open; clears=g_clear_loads; missed=g_clear_load_fallbacks; spread=g_retire_spread;
+    }
     // Avoid the first pipeline compilation burst. Never queue a new
     // allocation once the first scene has started requesting large images.
     {
@@ -5386,11 +5441,22 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         g_frame = (vkb_frame){v->img, v->fmt, v->w, v->h, {0, 0, (int)v->w, (int)v->h}, atomic_load(&g_presents) + 1, g_origin_ll}; g_frame_serial = v->serial;
         if (crop && crop[2] > 0 && crop[3] > 0) memcpy(g_frame.crop, crop, sizeof g_frame.crop);
         g_frame.show_at = vs_show_time(period_s > 0 ? (uint64_t)(period_s * 1e9) : 0);
+        g_frame.gpu_tag = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
         pthread_mutex_unlock(&g_frame_mu);
     }
     pthread_mutex_unlock(&g_bk);
     g_pace_per = period_s > 0 ? (uint64_t)(period_s * 1e9) : 16666667ull; g_pace_due = 1;
+    const uint64_t ready_front = replay_clock_ns();
     void front_android_present(const tex_t *t, const int crop[4]); front_android_present(t, crop);
+    const uint64_t returned = replay_clock_ns();
+    if (returned - before_lock >= 20000000 || reclaimed - prepared >= 2000000 ||
+        (atomic_load(&g_presents) + 1) % 150 == 0)
+        LOG("[perf] present_cost frame=%llu tag=%llu total_ms=%.3f lock_ms=%.3f pipeline_ms=%.3f image_flush_ms=%.3f "
+            "rec_drain_ms=%.3f prepare_ms=%.3f eviction_ms=%.3f reclaim_ms=%.3f publish_ms=%.3f front_ms=%.3f",
+            (unsigned long long)(atomic_load(&g_presents)+1), (unsigned long long)source_tag,
+            (returned-before_lock)/1e6, (locked-before_lock)/1e6, (pipelines-locked)/1e6, (flushed-pipelines)/1e6,
+            (drained-flushed)/1e6, (prepared-drained)/1e6, (evicted-prepared)/1e6, (reclaimed-evicted)/1e6,
+            (ready_front-reclaimed)/1e6, (returned-ready_front)/1e6);
     // DM_HITCH_DUMP (hle_thread.c) times stalls from this; only nvn_mtl.m's present set it, so on Android the dump never fired
     extern _Atomic uint64_t dm_present_ns; atomic_store(&dm_present_ns, now_ns());
     uint64_t tk = atomic_fetch_add(&g_presents, 1) + 1;

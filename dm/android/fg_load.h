@@ -20,8 +20,26 @@ typedef struct {
     double trial_gpu;
     fg_load_history recent;
     double mean_ms, gpu_ms, baseline_ms;
+    uint64_t gpu_tag[FG_LOAD_WINDOW];
+    unsigned gpu_samples;
     const char *reason;
 } fg_load;
+
+// Read only completed replay work from this exact block of source arrivals.
+// HUD averages reach back across a mode transition. Recorder frame numbers
+// need not equal present serials, so use the tag published with each image.
+// Exclude the open tail and reject ambiguous tags. Never wait for a result.
+static inline double fg_load_completed(fg_load *l, double (*read_tag)(uint64_t)) {
+    l->gpu_samples=0;
+    for (unsigned i=1; i<FG_LOAD_WINDOW; ++i)
+        if (l->gpu_tag[i] <= l->gpu_tag[i-1]) return -1;
+    double total=0;
+    for (unsigned i=0; i<FG_LOAD_WINDOW-1; ++i) {
+        double ms=read_tag(l->gpu_tag[i]);
+        if (ms>=0) { total+=ms; ++l->gpu_samples; }
+    }
+    return l->gpu_samples>=FG_LOAD_WINDOW/2 ? total/l->gpu_samples : -1;
+}
 
 // A panel where 30 fps cannot be scheduled exactly (e.g. a 50 Hz panel)
 // must not trigger protection simply because the cap rounded down.
@@ -86,8 +104,9 @@ static inline int fg_near_gain(const fg_load *l) {
            l->gpu_ms > 0 && l->trial_gpu - l->gpu_ms >= 2.0;
 }
 
-static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, uint64_t now,
-                                    double (*read_ms)(void), int fast) {
+static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial, uint64_t now,
+                                      uint64_t tag, double (*read_tag)(uint64_t),
+                                      double (*read_ms)(void), int fast) {
     l->reason = 0;
     if (!eligible || !l->last || now <= l->last) {
         int held = l->hold;
@@ -112,12 +131,15 @@ static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, u
     if (!l->n || dt < l->shortest) l->shortest = dt;
     if (!l->n || dt > l->longest) l->longest = dt;
     l->span += dt;
+    // n restarts on a reset, a skipped source and every mode decision.
+    // Only accepted (post-settle) intervals fill the block.
+    l->gpu_tag[l->n]=tag;
     if (++l->n < FG_LOAD_WINDOW) return l->hold;
 
     // Use the same trimmed interval estimate on both sides. A single
     // upload stall and the fast catch-up frame do not count as a gain.
     l->mean_ms = (l->span - l->shortest - l->longest) / ((FG_LOAD_WINDOW - 2) * 1e6);
-    l->gpu_ms = read_ms();
+    l->gpu_ms = read_tag ? fg_load_completed(l,read_tag) : read_ms();
     int cool = l->mean_ms <= 34.5 && l->gpu_ms >= 0 && l->gpu_ms <= 26.5;
     int hot = l->pairs >= 4 && l->late >= 4 && l->mean_ms >= 36.0 && l->gpu_ms >= 28.0;
     if (l->bypass) {
@@ -199,6 +221,10 @@ static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, u
     return l->hold;
 }
 
+static inline int fg_load_tick_mode(fg_load *l, int eligible, uint64_t serial, uint64_t now,
+                                    double (*read_ms)(void), int fast) {
+    return fg_load_tick_source(l,eligible,serial,now,0,0,read_ms,fast);
+}
 static inline int fg_load_tick(fg_load *l, int eligible, uint64_t serial, uint64_t now, double (*read_ms)(void)) {
     return fg_load_tick_mode(l, eligible, serial, now, read_ms, 1);
 }

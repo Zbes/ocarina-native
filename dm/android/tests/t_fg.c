@@ -27,6 +27,52 @@ static uint32_t vkb_mem_type(uint32_t bits, VkMemoryPropertyFlags flags) {
 static unsigned gpu_reads;
 static double fake_gpu;
 static double gpu_sample(void) { gpu_reads++; return fake_gpu; }
+
+// Replay IDs are independent of presentation serials. The last eight
+// frames in this fake backend are still in flight at a decision.
+static uint64_t tag_first, tag_ready;
+static unsigned tag_reads;
+static double tagged_ms(uint64_t tag) {
+    assert(tag>=tag_first && tag<tag_first+FG_LOAD_WINDOW-1);
+    ++tag_reads;
+    return tag<tag_ready ? fake_gpu : -1;
+}
+static int tagged_window(fg_load *l, uint64_t dt, double ms, unsigned ready, int duplicate) {
+    fake_gpu=ms;
+    tag_reads=0;
+    tag_first=1000+l->serial+1+l->settle;
+    tag_ready=tag_first+ready;
+    unsigned intervals=l->settle+FG_LOAD_WINDOW;
+    for (unsigned i=0;i<intervals;i++) {
+        uint64_t tag=1000+l->serial+1;
+        if (duplicate && i==intervals-1) --tag;
+        if (!l->hold) ++l->pairs;
+        fg_load_tick_source(l,1,l->serial+1,l->last+dt,tag,tagged_ms,NULL,1);
+    }
+    assert(tag_reads==(duplicate ? 0 : FG_LOAD_WINDOW-1));
+    assert(l->gpu_samples==(duplicate ? 0 : ready));
+    return l->hold;
+}
+static void tagged_load(void) {
+    fg_load l={0};
+    assert(!fg_load_tick_source(&l,1,1,1000000000,1001,tagged_ms,NULL,1));
+    assert(!tagged_window(&l,39000000,32,8,0));
+    assert(tagged_window(&l,39000000,32,8,0));
+    assert(l.settle==2 && l.trial_gpu==32);
+    assert(tagged_window(&l,34000000,20,8,0));
+    assert(l.gpu_ms==20 && l.ready==1);
+    assert(!tagged_window(&l,34000000,21,8,0));
+    assert(!strcmp(l.reason,"headroom"));
+    assert(!tagged_window(&l,34000000,32,7,0) && l.gpu_ms<0);
+    assert(!tagged_window(&l,34000000,32,8,1) && l.gpu_ms<0);
+    l=(fg_load){0};
+    assert(!fg_load_tick_source(&l,1,1,1000000000,1001,tagged_ms,NULL,1));
+    assert(!tagged_window(&l,39000000,32,8,0));
+    assert(tagged_window(&l,39000000,32,8,0));
+    assert(!tagged_window(&l,34000000,20,0,0));
+    assert(!strcmp(l.reason,"no_sample") && !l.recent.failed_at);
+    puts("PASS: adaptive FG uses completed, mode-local replay tags and fails open on sparse samples");
+}
 static int tick(fg_load *l, uint64_t step, int generated) {
     if (generated) l->pairs++;
     return fg_load_tick(l,1,l->serial+1,l->last+step,gpu_sample);
@@ -258,6 +304,12 @@ static void submit(uint32_t *data, VkBuffer io, fg_image *src, fg_image *dst, in
         vkDestroyFence(g_dev,capture,NULL);
     }
     OK(vkQueueWaitIdle(queue));
+    unsigned pending=fg.time_pending, previous=fg.time_count;
+    if (fg.times && step==1 && fg.pairs==1) assert(pending);
+    fg_collect_times();
+    assert(!fg.time_pending && fg.time_count==previous+pending);
+    fg_collect_times();
+    assert(fg.time_count==previous+pending);
     for (int y=0;y<h;y++) {
         // The real image queued for the following present is unchanged.
         assert(!memcmp(data+(top+y)*W+left,data+N*2+y*w,(size_t)w*4));
@@ -315,6 +367,7 @@ static void scenario(VkFormat fmt,VkBuffer io,uint32_t *data) {
 int main(void) {
     timing();
     adaptive();
+    tagged_load();
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VkInstance inst;

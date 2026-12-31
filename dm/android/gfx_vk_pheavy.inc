@@ -52,19 +52,31 @@ static uint64_t ph_avail_mib(void) {   // /proc/meminfo's MemAvailable, in MiB (
 }
 static void ph_sweep(void) {   // mtl_present, under g_bk
     if (g_ph_on <= 0) return;
-    uint64_t now = atomic_load(&g_presents); if (now % PH_EVERY) return;
+    // Offset the normal pipeline sweep from the image scan. Re-scan the
+    // live tables and the completed sequence on every slice, never carry
+    // table offsets or driver handles across frames.
+    static unsigned retries;
+    uint64_t now = atomic_load(&g_presents);
+    if (!retries && now % PH_EVERY != (g_mp_level ? 0 : PH_EVERY/2)) return;
     uint64_t avail = ph_avail_mib(), age = phr_age(avail, (uint64_t)ph_age(), PH_LOW_AGE, PH_LOW_MIB); int low = age != (uint64_t)ph_age();
-    if (now < age) return;
+    if (now < age) { retries = 0; return; }
+    unsigned delayed = 0;
+    unsigned remaining = rb_cleanup_limit(g_mp_level || low, avail, ram_level(), 0, retries);
+    if (remaining != UINT32_MAX) remaining = 8;
     pthread_mutex_lock(&g_cmu); uint64_t done = g_seq_done; pthread_mutex_unlock(&g_cmu);
     uint64_t n0 = g_ph_gone[0], n1 = g_ph_gone[1], b0 = g_ph_gone_bytes;
     for (uint32_t i = 0; i < g_pipes.cap; i++) { pipe_t *pp = g_pipes.vals[i];   // (one being made in the background has no pipeline yet: APQ_PENDING)
         if (!pp || !phr_goes(pp->heavy, pp->p != VK_NULL_HANDLE, pp->last, pp->seq, now, done, age)) continue;
+        if (!rb_admit(&remaining,&delayed)) continue;
         vkDestroyPipeline(g_vk.dev, pp->p, NULL); vkDestroyPipelineLayout(g_vk.dev, pp->pl, NULL); pp->p = VK_NULL_HANDLE; pp->pl = VK_NULL_HANDLE; pp->ev = 1;
         g_ph_gone[0]++; g_ph_gone_bytes += pp->heavy; }
     for (uint32_t i = 0; i < g_cpipes.cap; i++) { cpipe_t *cp = g_cpipes.vals[i];
         if (!cp || !phr_goes(cp->heavy, cp->p != VK_NULL_HANDLE, cp->last, cp->seq, now, done, age)) continue;
+        if (!rb_admit(&remaining,&delayed)) continue;
         vkDestroyPipeline(g_vk.dev, cp->p, NULL); vkDestroyPipelineLayout(g_vk.dev, cp->pl, NULL); cp->p = VK_NULL_HANDLE; cp->pl = VK_NULL_HANDLE; cp->ev = 1;
         g_ph_gone[1]++; g_ph_gone_bytes += cp->heavy; }
+    retries = delayed ? retries + 1 : 0;
+    if (delayed) ++g_retire_spread;
     if (g_ph_gone[0] == n0 && g_ph_gone[1] == n1) return;
     g_ph_sweeps++;
     g_pso_m.pp = NULL; bf_reset();   // the memo's pipeline may be gone; a handle the driver gives again is no bind the command buffer holds

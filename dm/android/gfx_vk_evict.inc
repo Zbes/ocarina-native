@@ -161,16 +161,24 @@ static void ev_drain(uint64_t now) {
         g_ih_drain_b[k] = b; at[k] = now; g_ih_drains[k]++;
     }
 }
+static uint64_t g_retire_spread;
 static void vt_evict(void) {   // under g_bk, at a present
+    static unsigned retries;
     static uint64_t last; uint64_t now = atomic_load(&g_presents);
     if (!ev_on()) return;
     uint64_t target = ie_budget_target(g_im_live, ev_budget());   // (UINT64_MAX: within the budget)
-    if (now - last < (target != UINT64_MAX || g_mp_level ? EV_EVERY_PRESSED : EV_EVERY)) return;
+    if (now - last < (retries ? 2 : target != UINT64_MAX || g_mp_level ? EV_EVERY_PRESSED : EV_EVERY)) return;
+    unsigned delayed = 0;
+    unsigned remaining = rb_cleanup_limit(g_mp_level, g_mp_avail, ram_level(), target != UINT64_MAX, retries);
     last = now;
     uint64_t age = mp_age(g_mp_level, ev_age(), EV_LOW_AGE, EV_CRIT_AGE);   // (shorter while the device's memory is low: gfx_vk_mpress.inc)
     if (age < ev_age()) g_ev_press_scans++;
     ev_keep_begin(now, ev_budget() != 0);
-    for (uint32_t i = 0; i < g_share.cap; i++) { vtex *v = g_share.vals[i]; if (v && !v->evict && ev_clean(v, now, age)) v->evict = age < ev_age() ? 6 : 1; }
+    for (uint32_t i = 0; i < g_share.cap; i++) {
+        vtex *v = g_share.vals[i];
+        if (v && !v->evict && ev_clean(v, now, age) && rb_admit(&remaining,&delayed))
+            v->evict = age < ev_age() ? 6 : 1;
+    }
     for (uint32_t i = 0; i < g_tex.cap; i++) {
         vtex *v = g_tex.vals[i];
         if (!v || v->evict || !ev_clean(v, now, age)) continue;
@@ -179,8 +187,13 @@ static void vt_evict(void) {   // under g_bk, at a present
         if (g_ev_keep.cap && ev_keep_candidate(v) &&
             vt_keep_defer(&g_ev_keep, v->serial, v->mem_bytes, v->last_present, v->stamp, now, age))
             continue;
-        v->evict = age < ev_age() ? 6 : 1;
+        if (rb_admit(&remaining,&delayed)) v->evict = age < ev_age() ? 6 : 1;
     }
+    // A deferred image is unmarked. Repeat the normal live checks on the
+    // next pass, including any draw or store since this one. Forced victims
+    // from aliasing, budget and heap drains below never use this limit.
+    retries = delayed ? retries + 1 : 0;
+    if (delayed) ++g_retire_spread;
     ev_overwritten(now, ev_alias_age(), 3);
     if (target != UINT64_MAX) ev_over_budget(now, target);
     ev_drain(now);   // a packaged textures' block whose few images go, so that it empties (gfx_vk_iheap.inc)

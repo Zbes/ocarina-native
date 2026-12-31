@@ -398,7 +398,10 @@ static void wake_from(thr_t *t, int64_t res, thr_t *sender) {
     if (t->track_present || (t->track_address && t->wkind == 3)) {
         uint64_t at = gc_time_ns(CLOCK_MONOTONIC);
         uint64_t tid = sender ? sender->id : 0;
-        if (t->track_address && t->wkind == 3) gc_signal_from(&g_guest_clock, at, tid);
+        if (t->track_address && t->wkind == 3) {
+            if (!res) gw_probe_signal(t->waddr, g_guest_clock.start, at, tid);
+            gc_signal_from(&g_guest_clock, at, tid);
+        }
         if (t->track_present) { t->present_signal = at; t->present_sender = tid; }
         if (t->track_present && t->wkind == 3 && sender && g_clock_owner && !res)
             pw_main_signal(t, at);
@@ -455,6 +458,7 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
             t->producer_work = (pw_producer){0};
         }
         if (g_clock_owner) gc_enter(&g_guest_clock, (unsigned)kind, start);
+        if (t->track_address) gw_probe_wait(t->waddr, start);
         int64_t result = block_inner(t, kind, ns);
         uint64_t end = gc_time_ns(CLOCK_MONOTONIC);
         if (g_clock_owner) gc_finish(&g_guest_clock, end, result == R_TIMEOUT);
