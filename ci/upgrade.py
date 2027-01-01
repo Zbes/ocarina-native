@@ -368,12 +368,10 @@ mode='독 (실험)'
 hand='휴대'
 opt='점진적 텍스처 로딩 (실험)'
 touch(locate(mode)[mode])
-# The resolution row sits above the mode row; scroll back up before locating it.
-for _ in range(6):
-    shell('input','swipe','1620','500','1620','820','410')
-    time.sleep(.5)
-d=locate('864p (기본)')
-touch(d['864p (기본)'])
+# The 1.9.5 preset default (DM_RENDER_ROWS=630) also seeds the dock profile,
+# so the dock resolution starts at the 630p target, not 864p.
+d=wait('630p 목표',hand)
+touch(d['630p 목표'])
 touch(wait('720p 목표')['720p 목표'])
 touch(locate(hand)[hand])
 wait(res,mode)
