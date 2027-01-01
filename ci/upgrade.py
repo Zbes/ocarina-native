@@ -368,7 +368,7 @@ mode='독 (실험)'
 hand='휴대'
 opt='점진적 텍스처 로딩 (실험)'
 touch(locate(mode)[mode])
-d=wait('864p (기본)',hand)
+d=locate('864p (기본)')
 touch(d['864p (기본)'])
 touch(wait('720p 목표')['720p 목표'])
 touch(locate(hand)[hand])
