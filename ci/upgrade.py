@@ -434,8 +434,11 @@ for _ in range(10):
     seen.update(d)
     if '프레임 생성 2배 (실험)' in d:
         fg=d['프레임 생성 2배 (실험)']
-        assert fg.get('checked')=='false'
+        # The 1.9.5 smoothness preset defaults frame generation on.
+        assert fg.get('checked')=='true'
         touch(fg)
+        assert wait('프레임 생성 2배 (실험)')['프레임 생성 2배 (실험)'].get('checked')=='false'
+        touch(wait('프레임 생성 2배 (실험)')['프레임 생성 2배 (실험)'])
         assert wait('프레임 생성 2배 (실험)')['프레임 생성 2배 (실험)'].get('checked')=='true'
         break
     x,y,u,v=map(int,re.findall(r'\d+',d['게임 시작'].get('bounds')))
@@ -444,24 +447,29 @@ for _ in range(10):
     shell('input','swipe',str(width*3//4),str(height*83//100),str(width*3//4),str(height*42//100),'360')
     time.sleep(0.6)
 else:raise AssertionError(list(seen)[:55])
-print('PASS: opt-in 2x switch appears, defaults off and toggles on')
+print('PASS: 2x switch appears, preset defaults on and toggles both ways')
 guard='원본 30 FPS 우선'
 weak='약한 FXAA'
 guard_node=locate(guard)[guard]
-assert guard_node.get('checked')=='false'
+# The preset also defaults Prioritize 30 game FPS on.
+assert guard_node.get('checked')=='true'
 touch(guard_node)
+assert wait(guard)[guard].get('checked')=='false'
+touch(wait(guard)[guard])
 assert wait(guard)[guard].get('checked')=='true'
 assert '성능 비교 · 1.2.1 기준' not in view()
 own='게임 기본'
-d=locate(own)
-touch(d[own])
 gsr='Snapdragon GSR · 균형 권장'
 base_game='게임 기본 · 내장 신경망'
+# The preset defaults the upscaler to Snapdragon GSR, not the game's own.
+d=locate('Snapdragon GSR')
+touch(d['Snapdragon GSR'])
+options=wait(gsr,base_game,'바이큐빅 · 부드럽게','AMD FSR 1 · 선명하게')
+touch(options[base_game])
+touch(wait(own)[own])
 options=wait(gsr,base_game,'바이큐빅 · 부드럽게','AMD FSR 1 · 선명하게')
 touch(options[gsr])
-touch(wait('Snapdragon GSR')['Snapdragon GSR'])
-touch(wait(base_game)[base_game])
-wait(own)
+wait('Snapdragon GSR')
 print('PASS: labeled upscalers, GPU-only device and compact selected values')
 d=locate('안티앨리어싱')
 if weak not in d:
