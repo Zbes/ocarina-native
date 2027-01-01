@@ -217,6 +217,11 @@ public final class UpdateReleaseTest {
         assert UpdateRelease.label("1.80.2").equals("1.8.2");
         assert UpdateRelease.label("1.80.3").equals("1.8.3");
         assert UpdateRelease.label("1.80.8").equals("1.8.8");
+        assert UpdateRelease.label("1.90.1").equals("1.9.1");
+        assert UpdateRelease.newer("1.90.1", "1.90");
+        assert !UpdateRelease.newer("1.90", "1.90.1");
+        assert UpdateRelease.showBadge("1.90", "1.90", "1.90.1", now, now);
+        assert !UpdateRelease.showBadge("1.90.1", "1.90.1", "1.90.1", now, now);
         assert UpdateRelease.label("1.90").equals("1.9");
         assert UpdateRelease.newer("1.90", "1.80.8");
         assert UpdateRelease.newer("1.90", "1.8.8");

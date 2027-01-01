@@ -2,7 +2,49 @@
 #include <assert.h>
 #include <stdio.h>
 
+typedef struct { unsigned first, end, probes; } pages;
+static int touched(void *arg, unsigned k) {
+    pages *p = arg;
+    assert(k < 256);
+    ++p->probes;
+    return k >= p->first && k < p->end;
+}
+static void test_ahead(void) {
+    uint8_t state[256] = {2,2}; // immediate pointer range already placed
+    unsigned first = 0, end = 0;
+    pages p = {2,115,0};
+    assert(pool_ahead_run(state,115,0,16,touched,&p,&first,&end));
+    assert(first == 2 && end == 115 && p.probes <= 19);
+    // Every dense run that reaches an edge or the middle is detectable.
+    for (unsigned lo=2; lo<=240; ++lo) for (unsigned hi=lo+16; hi<=256; ++hi) {
+        p = (pages){lo,hi,0};
+        int found = pool_ahead_run(state,256,0,16,touched,&p,&first,&end);
+        assert(p.probes <= 19);
+        assert(found == (lo==2 || hi==256 || (lo<=129 && hi>129)));
+        if (found) assert(first==lo && end==hi);
+    }
+    state[49] = 1; // pending write splits the range, leave it unchanged
+    p = (pages){0,200,0};
+    assert(pool_ahead_run(state,200,0,16,touched,&p,&first,&end));
+    assert(first==50 && end==200 && state[49]==1);
+    p = (pages){0,0,0};
+    assert(!pool_ahead_run(state,200,0,16,touched,&p,&first,&end) && p.probes==3);
+    assert(!pool_ahead_run(state,257,0,16,touched,&p,&first,&end));
+    assert(!pool_ahead_run(state,15,0,16,touched,&p,&first,&end));
+    uint64_t m=1u<<20, n=226*m;
+    assert(pool_ahead_room(n,256*m,2500,0,0,0,0));
+    assert(!pool_ahead_room(n,256*m,2499,0,0,0,0));
+    assert(!pool_ahead_room(n,256*m,4096,1,0,0,0));
+    assert(!pool_ahead_room(n,n-1,4096,0,0,0,0));
+    assert(!pool_ahead_room(n,256*m,4096,0,10*m,462*m-1,0));
+    assert(pool_ahead_room(n,256*m,4096,0,10*m,462*m,n));
+    assert(!pool_ahead_room(n,256*m,4096,0,10*m,512*m,32*m));
+    assert(!pool_ahead_room(31*m,256*m,4096,0,0,0,0));
+    assert(!pool_ahead_room(257*m,512*m,4096,0,0,0,0));
+}
+
 int main(void) {
+    test_ahead();
     pool_budget_cycle b = {0};
     uint64_t t = UINT64_C(5000000000), now = t + 24000000;
     pool_budget_restart(&b, 4041, t);

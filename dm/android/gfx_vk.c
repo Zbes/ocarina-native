@@ -3001,6 +3001,12 @@ static void upload_stat(void) {
             ua.preview_queued,ua.preview_blocked,ua.refill_wait,ua.reclaimed);
         LOG("[perf] tex_hot_pages queued=%u matched=%u late=%u before_kib=%u",
             ua.hot_queued,ua.hot_matched,ua.hot_late,ua.hot_kib);
+        if (g_async.lab_v2)
+            LOG("[perf] tex_page_cost read_us=%llu hot_us=%llu head_us=%llu "
+                "hot_skipped=%u head_issued=%u head_used=%u head_late=%u head_skipped=%u",
+                (unsigned long long)ua.tiny_read_us,(unsigned long long)ua.hot_read_us,
+                (unsigned long long)ua.head_read_us,ua.hot_skipped,ua.head_issued,
+                ua.head_used,ua.head_late,ua.head_skipped);
         LOG("[perf] tex_mip_cache tail_hits=%u top_hits=%u kib=%u disk_kib=%u changed=%u late=%u",
             ua.mip_tail_hits,ua.mip_top_hits,ua.mip_kib,ua.mip_disk_kib,ua.mip_changed,ua.mip_late);
         LOG("[perf] tex_burst saved=%u queued=%u hits=%u expired=%u demand_first=%u cooldown=%u duplicate=%u late=%u released=%u",
@@ -3108,6 +3114,9 @@ static int upload_parallel_on(void) {
 }
 // Start with the device, before the first scene allocates its textures.
 // vk_make runs under g_vk_mu and may run twice on driver fallback.
+// Registrations precede the first present. Keep the initial reading
+// private to the texture reader; it must not enable early staging growth.
+static uint64_t g_up_boot_mib;
 static void up_async_boot(void) {
 #ifdef __ANDROID__
     extern const char *dm_android_int_dir(void);
@@ -3124,6 +3133,13 @@ static void up_async_boot(void) {
     up_async_set_saver(&g_async,ram_level());
     g_async.lab_v2=lab_textures_v2() && !vk_safe();
     g_async.page_mips=mip_stream_enabled();
+    if (g_async.lab_v2 && !g_async.saver) {
+        g_async.high_end=scene_high_end(ram_level(),ram_total_bytes());
+        g_up_boot_mib=g_async.high_end && mp_mode()==1 ? mp_read_mib() : 0;
+        g_async.stream_mib=g_up_boot_mib;
+        LOG("[perf] tex_boot available_mib=%llu high_end=%u",
+            (unsigned long long)g_up_boot_mib,(unsigned)g_async.high_end);
+    }
     if (!up_async_start(&g_async,dm_android_int_dir(),up_history_profile()))
         LOG("[vk] texture preparation unavailable, continuing with normal uploads");
 #endif
@@ -4272,7 +4288,8 @@ static void tex_init_source(const tex_t *t, int packaged) {
         unsigned init=atomic_fetch_add_explicit(&g_scene_inits,1,memory_order_relaxed)+1;
         if ((init==16 || (init<=4 && t->L.size>UA_MAX)) &&
             frame>=atomic_load_explicit(&g_scene_pause,memory_order_relaxed))
-            up_async_window(&g_async,frame,atomic_load(&g_sp_avail),scene_high_end(ram_level(),ram_total_bytes()),1);
+            up_async_window(&g_async,frame,frame ? atomic_load(&g_sp_avail) : g_up_boot_mib,
+                            scene_high_end(ram_level(),ram_total_bytes()),1);
     }
     if (up_queue_texture(t,frame,packaged ? 2 : 0)) return;
     int fine = frame < until && t->L.size < UP_HINT_LIMIT &&

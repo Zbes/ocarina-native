@@ -312,7 +312,7 @@ static AHardwareBuffer *gm_reserve_get(size_t n) {
 #define MADV_POPULATE_WRITE 23
 #endif
 #define GM_PREP_WAIT_NS 1000000000ull
-typedef struct { gm_prep_key key; AHardwareBuffer *ahb; int fd; void *p; uint64_t asked, ns; size_t warm; unsigned retries; } gm_prep_t;
+typedef struct { gm_prep_key key; AHardwareBuffer *ahb; int fd; void *p; uint64_t asked, ns; size_t warm; unsigned retries; int storage_only; } gm_prep_t;
 static gm_prep_t g_prep = {.fd = -1}; static _Atomic int g_prep_st;
 // Owned by the same state machine as g_prep, never separately published.
 // Only storage is staged. Guest bytes are copied under the original freeze.
@@ -341,6 +341,7 @@ static void gm_prep_release(void) {   // replay with a published result, or work
 }
 static int gm_prep_storage(gm_prep_t *b) {
     size_t n = b->key.n;
+    if (b->storage_only && (atomic_load(&g_reload_pressure) || atomic_load(&g_sp_avail)<2304)) return 0;
     AHardwareBuffer_Desc d = {.width = (uint32_t)n, .height = 1, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_BLOB,
                               .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER};
     if (!n || atomic_load(&g_prep_st) != GM_BUILDING ||
@@ -396,7 +397,9 @@ static void *gm_prep_thread(void *arg) {
             // copy's 41-48 ms in the merge. A part that can't be is faulted in by the copy itself, as before
             // Never touch guest memory after cancellation or during a
             // remap. For a tail the replay already holds the freeze.
-            for (size_t o = 0; !g_prep.key.offset && o < n;) {
+            // A sampled prediction can include untouched holes. Never
+            // fault in guest pages or take the placement lock for it.
+            for (size_t o = 0; !g_prep.storage_only && !g_prep.key.offset && o < n;) {
                 if (pthread_mutex_trylock(&g_gm_pl)) {
                     if (!gm_warm_retry(atomic_load(&g_prep_st), g_prep.retries)) break;
                     ++g_prep.retries;
@@ -428,7 +431,7 @@ static void *gm_prep_thread(void *arg) {
 // Only g_gm_pl's owner starts a build. Publish immutable metadata before
 // waking the worker. Preparation itself neither reads nor copies guest
 // bytes. A later, separate copy offer requires a successful freeze.
-static int gm_prep_start(gm_prep_key k) {
+static int gm_prep_start_job(gm_prep_key k, int storage_only) {
     if (!k.n || atomic_load(&g_prep_st) != GM_EMPTY) return 0;
     static int started, failed; if (failed) return 0;
     if (!started) {
@@ -437,10 +440,10 @@ static int gm_prep_start(gm_prep_key k) {
         pthread_t t; if (pthread_create(&t, NULL, gm_prep_thread, NULL)) { failed = 1; g_prep_split = 0; return 0; } pthread_detach(t); started = 1;
     }
     pthread_mutex_lock(&g_prep_mu);
-    g_prep.key = k; g_prep.asked = gm_now();
+    g_prep.key = k; g_prep.asked = gm_now(); g_prep.storage_only = storage_only;
     g_prep.ahb = gm_reserve_get(k.n);
     g_prep_tail=(gm_prep_t){.fd=-1};
-    if (!k.offset && k.n<k.total && !vk_safe()) {
+    if (!storage_only && !k.offset && k.n<k.total && !vk_safe()) {
         const char *pair=getenv("DM_VK_POOL_PAIR");
         size_t tail=gm_prep_bytes(k.total,k.n,g_gm_piece,g_gm_bytes,g_gm_cap,g_mp_level);
         if ((!pair || *pair!='0') && pool_pair_allowed(k.total,k.n,k.offset,tail,atomic_load(&g_sp_avail),
@@ -456,6 +459,7 @@ static int gm_prep_start(gm_prep_key k) {
     pthread_mutex_unlock(&g_prep_mu);
     return 1;
 }
+static int gm_prep_start(gm_prep_key k) { return gm_prep_start_job(k, 0); }
 static size_t gm_prep_size(size_t total, size_t offset) {
     return gm_prep_bytes(total, offset, g_gm_piece, g_gm_bytes, g_gm_cap, g_mp_level);
 }

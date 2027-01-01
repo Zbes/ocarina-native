@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.1 Scene loading
+
+- Keep Android 1.90.1, code 63 and the launcher's 1.9.1 label together. Compare the preparation tools and signing certificate with the public 1.90 APK.
+- On the system driver, compare identical routes with the same power mode, 720p, 30 FPS, and unchanged GSR and frame generation settings. Record cold entry and repeat entry separately. Check `swap_images` timing before comparing the maximum display gap and gaps over 50 ms per minute.
+- Check `tex_boot`, both `chain_prefix` plans and the corresponding `lab_array` demand records. A queued request is not proof of reuse. Match `pool_work` with `pool_ahead` and `replay_peak` by frame. Pool allocation is part of placement time. The cumulative `tex_page_cost` reports wall time in worker reads, not extra frame time.
+- The 1.9 Y700 Gen 4 log (system Qualcomm, 720p GSR, 30 FPS, adaptive 2x) showed a 603 ms source interval during a transition around 91 seconds. Use synthetic workloads for the Android build. Device testing of this update is pending.
+
 ### 1.9 Scene transitions
 
 - Keep Android 1.90, code 62 and the launcher's 1.9 label together. Verify a signed upgrade over 1.80.8. Check the preparation stamp, tool archive and native packer against the previous APK.

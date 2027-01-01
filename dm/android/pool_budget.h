@@ -64,6 +64,61 @@ static inline int pool_cold_split(size_t total,size_t n,int frozen,int idle,
     return frozen && idle && eligible && !pressure && avail>=2048 &&
            n==total && n>=(32u<<20) && n<=(256u<<20);
 }
+
+// The first pointer into a large pool often claims just two chunks.
+// Predict the dense part of the remaining hole without walking its
+// pagemap page by page on the replay thread. Matching is still exact at
+// consumption. A gap between samples can only waste the prediction.
+enum { GM_AHEAD_MIN = 32u << 20, GM_AHEAD_CHUNKS = 256 };
+typedef int (*pool_ahead_probe)(void *, unsigned);
+static inline int pool_ahead_run(const uint8_t *state, unsigned count, uint8_t empty,
+                                 unsigned min_chunks, pool_ahead_probe touched, void *ctx,
+                                 unsigned *first, unsigned *end) {
+    if (!min_chunks || count < min_chunks || count > GM_AHEAD_CHUNKS) return 0;
+    unsigned a = 0, z = 0;
+    for (unsigned k = 0; k < count;) {
+        if (state[k] != empty) { ++k; continue; }
+        unsigned start = k;
+        while (k < count && state[k] == empty) ++k;
+        if (k-start > z-a) { a = start; z = k; }
+    }
+    if (z-a < min_chunks) return 0;
+    // Find a written seed, then the two edges. At most 19 pagemap
+    // probes even for a half-GiB pool. Never change a chunk's state.
+    unsigned seed = a + (z-a)/2;
+    if (!touched(ctx,seed)) {
+        if (touched(ctx,a)) seed = a;
+        else if (touched(ctx,z-1)) seed = z-1;
+        else return 0;
+    }
+    unsigned lo = a, hi = seed;
+    while (lo < hi) {
+        unsigned mid = lo + (hi-lo)/2;
+        if (touched(ctx,mid)) hi = mid;
+        else lo = mid+1;
+    }
+    a = lo;
+    lo = seed+1; hi = z;
+    while (lo < hi) {
+        unsigned mid = lo + (hi-lo)/2;
+        if (touched(ctx,mid)) lo = mid+1;
+        else hi = mid;
+    }
+    if (lo-a < min_chunks) return 0;
+    *first = a; *end = lo;
+    return 1;
+}
+// Account for both a late worker and the immediate demand fallback.
+// The released exact-size reserve, if any, transfers to the worker.
+static inline int pool_ahead_room(uint64_t n, uint64_t piece, uint64_t avail_mib, int pressure,
+                                  uint64_t placed, uint64_t cap, uint64_t reserved) {
+    if (pressure || n < GM_AHEAD_MIN || n > (256u<<20) || n > piece || avail_mib < 2304) return 0;
+    uint64_t extra = reserved == n ? 0 : reserved;
+    if (extra > (256u<<20) || extra+n > (256u<<20)) return 0;
+    uint64_t need = 2*n+extra;
+    return (avail_mib-2048) >= ((need+1048575)>>20) &&
+           (!cap || (placed <= cap && need <= cap-placed));
+}
 // Carry just the scan position between bounded probes. Never retain L,
 // a pointer to its state, or the result of a placement decision.
 static inline void pool_probe_pause(pool_budget_cycle *s, unsigned i, uintptr_t owner,

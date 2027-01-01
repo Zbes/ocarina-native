@@ -33,6 +33,13 @@ static uint64_t g_lz_pools, g_lz_bind, g_lz_res, g_lz_waited, g_lz_busy, g_lz_sc
 // by g_gm_pl. The worker gets no pointer into the movable g_lz array.
 static pool_budget_cycle g_gm_pool_budget_cycle;
 static gm_prep_key g_gm_pool_budget_key;
+// One address hint, owned by g_gm_pl and cleared at Finalize. Only a
+// single job can own the existing allocator, including merge requests.
+static struct {
+    uintptr_t lo, hi;
+    uint64_t next, probes, offered, used_kib, late, last_scan;
+    int active;
+} g_gm_ahead;
 static struct {
     uint64_t ticks, tried, offered, used, missed, retry, spared, delayed, probes, peak, revisits;
 } g_gm_pool_budget;
@@ -48,6 +55,7 @@ static void gm_pool_budget_cancel(void) {
     if (!g_gm_pool_budget_key.owner) return;
     gm_prep_discard(g_gm_pool_budget_key.owner, g_gm_pool_budget_key.lo, g_gm_pool_budget_key.total);
     g_gm_pool_budget_key = (gm_prep_key){0};
+    g_gm_ahead.active = 0;
     ++g_gm_pool_budget.missed;
 }
 static int gm_lazy_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_RAW_GMEM_LAZY"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_RAW_GMEM_LAZY=0: memory pools are placed whole at their first buffer address"); } return v; }
@@ -109,6 +117,52 @@ static void gm_lz_scan(gm_lz *L) {   // the chunks not placed with a page writte
     for (uint32_t c = 0; c < L->nch; c++) if (L->st[c] == LZ_NO && gm_lz_touched(L->lo + (uintptr_t)c * GM_CHUNK, gm_lz_end(L, c))) { L->st[c] = LZ_WANT; L->want = 1; g_lz_res++; }
     g_lz_scans++; g_lz_scan_ns += gm_now() - t0;
 }
+// A pointer can arrive between two busy submissions. The ordinary
+// round-robin predictor may not see the pool before the next scan.
+// Remember it while walking pointers. Sample only after the immediate
+// pointer chunks have been placed, so the inferred run excludes them.
+static void gm_pool_ahead_watch(gm_lz *L) {
+    if (L->hi-L->lo < GM_AHEAD_MIN || L->nch > GM_AHEAD_CHUNKS ||
+        L->hi-L->lo <= g_gm_ahead.hi-g_gm_ahead.lo || g_gm_mode != 2 ||
+        !lab_textures_v2() || !gm_pool_budget_enabled() || !gm_prep_on() ||
+        !(gm_lz_written() || gm_lz_reached()) || !scene_high_end(ram_level(),ram_total_bytes())) return;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *v = getenv("DM_VK_POOL_AHEAD");
+        enabled = !v || strcmp(v,"0");
+    }
+    if (!enabled) return;
+    g_gm_ahead.lo = L->lo;
+    g_gm_ahead.hi = L->hi;
+    g_gm_ahead.next = 0;
+}
+static int gm_pool_ahead_touched(void *arg, unsigned k) {
+    const gm_lz *L = arg;
+    ++g_gm_ahead.probes;
+    return gm_lz_touched(L->lo + (uintptr_t)k * GM_CHUNK, gm_lz_end(L,k));
+}
+static void gm_pool_ahead_pump(uint64_t now) {
+    if (!g_gm_ahead.lo || now < g_gm_ahead.next || g_gm_pool_budget_key.owner ||
+        atomic_load(&g_prep_st) != GM_EMPTY || g_mp_level || atomic_load(&g_reload_pressure) ||
+        atomic_load(&g_sp_avail) < 2304 || now-g_gm_ahead.last_scan >= UINT64_C(180000000)) return;
+    g_gm_ahead.next = now + UINT64_C(12000000);
+    gm_lz *L = gm_lz_of(g_gm_ahead.lo);
+    if (!L || L->lo != g_gm_ahead.lo || L->hi != g_gm_ahead.hi || !L->raw || L->merge || L->want) return;
+    unsigned first, end;
+    if (!pool_ahead_run(L->st,L->nch,LZ_NO,GM_AHEAD_MIN/GM_CHUNK,
+                        gm_pool_ahead_touched,L,&first,&end)) return;
+    uintptr_t a = L->lo + (uintptr_t)first * GM_CHUNK;
+    size_t n = gm_lz_end(L,end-1) - a;
+    if (!pool_ahead_room(n,g_gm_piece,atomic_load(&g_sp_avail),g_mp_level,
+                         g_gm_bytes,g_gm_cap,g_gm_reserve.bytes) || gm_prep_size(n,0) != n) return;
+    gm_prep_key key = {(uintptr_t)L->pool,a,n,0,n};
+    if (!gm_prep_start_job(key,1)) return;
+    g_gm_pool_budget_key = key;
+    g_gm_ahead.active = 1;
+    ++g_gm_ahead.offered;
+    ++g_gm_pool_budget.offered;
+    g_gm_ahead.lo = g_gm_ahead.hi = 0;
+}
 // chunks [c, e), all wanted, as one swap. may_wait 0 (inside stage_set): when a pending write overlaps them they stay wanted, -1. → chunks placed
 static int gm_lz_run(gm_lz *L, uint32_t c, uint32_t e, int live, int may_wait) {
     uintptr_t a = L->lo + (uintptr_t)c * GM_CHUNK; size_t n = gm_lz_end(L, e - 1) - a; int got = 0;
@@ -127,12 +181,23 @@ static int gm_lz_run(gm_lz *L, uint32_t c, uint32_t e, int live, int may_wait) {
     // A predicted buffer is only storage. The normal pending-write check,
     // freeze, copy from live pages, import and commit still run in gm_swap.
     // Exactly one complete piece, so no speculative tail can be queued.
-    int warm = live && g_gm_pool_budget_key.owner && !g_mp_level &&
-        gm_same_pool(g_gm_pool_budget_key, (uintptr_t)L->pool, a, n) &&
+    int match = live && g_gm_pool_budget_key.owner &&
+        gm_same_pool(g_gm_pool_budget_key, (uintptr_t)L->pool, a, n);
+    int warm = match && !g_mp_level &&
         atomic_load(&g_prep_st) == GM_READY && gm_same_piece(g_prep.key, g_gm_pool_budget_key);
+    // Demand never waits for a prediction. Abandon an unfinished build
+    // or one whose sampled range overlaps a differently sized run.
+    if (g_gm_ahead.active && !warm &&
+        ((g_gm_pool_budget_key.lo < a+n && a < g_gm_pool_budget_key.lo+g_gm_pool_budget_key.n) ||
+         !gm_fits(g_gm_bytes,n + g_gm_pool_budget_key.n,g_gm_cap))) {
+        if (match) ++g_gm_ahead.late;
+        gm_pool_budget_cancel();
+    }
     int r = gm_swap(L->pool, a, n, live, live, may_wait, warm, &fail, &probe);
     if (warm && r >= 0) {
         if (atomic_load(&g_prep_st) == GM_EMPTY) {
+            if (g_gm_ahead.active) g_gm_ahead.used_kib += n>>10;
+            g_gm_ahead.active = 0;
             g_gm_pool_budget_key = (gm_prep_key){0};
             g_gm_pool_budget.used++;
         } else gm_pool_budget_cancel();
@@ -171,6 +236,7 @@ static void gm_lazy_add(const void *pool, uintptr_t lo, size_t size, int live) {
 }
 static void gm_lazy_drop(const void *pool) {   // gm_unplace, the pool's Finalize (its placed chunks are segments of the pool and given back with them)
     for (int i = 0; i < g_nlz; i++) if (g_lz[i].pool == pool) {
+        if (g_gm_ahead.lo == g_lz[i].lo) g_gm_ahead.lo = g_gm_ahead.hi = 0;
         if (g_gm_pool_budget_key.owner == (uintptr_t)pool) gm_pool_budget_cancel();
         gm_prep_discard((uintptr_t)pool, g_lz[i].lo, g_lz[i].hi - g_lz[i].lo);
         free(g_lz[i].st); memmove(g_lz + i, g_lz + i + 1, (size_t)(--g_nlz - i) * sizeof *g_lz); atomic_fetch_add(&g_gm_gen, 1); return; }
@@ -216,7 +282,8 @@ static void gm_lz_ptr_scan(uintptr_t addr, size_t n, int depth, gm_lz **hit, int
     for (size_t k = 0; k < nw; k++) {
         uint64_t v = w[k]; gm_lz *L = v >> 40 ? NULL : gm_lz_of((uintptr_t)v); if (!L) continue;
         g_lz_ptr_hits++; uint32_t c = (uint32_t)(((uintptr_t)v - L->lo) / GM_CHUNK); int got = 0;
-        if (!L->raw) {
+        int newly_reached = !L->raw;
+        if (newly_reached) {
             L->raw = 1; g_lz_raw_pools++; L->want = 1; g_lz_pend = 1;
             // Hint only. Immediate pointer chunks still go through
             // gm_lz_place. Probe the rest before the next 200 ms scan.
@@ -226,6 +293,9 @@ static void gm_lz_ptr_scan(uintptr_t addr, size_t n, int depth, gm_lz **hit, int
                 ++g_gm_pool_budget.revisits;
         }
         for (uint32_t x = c; x < L->nch && x <= c + 1; x++) if (L->st[x] == LZ_NO) { L->st[x] = LZ_WANT; L->want = 1; g_lz_ptr++; got = 1; g_lz_pend = 1; }
+        // A newly addressed chunk in an old pool can start another
+        // burst long after the first raw reference.
+        if ((newly_reached || got) && !g_gm_ahead.active) gm_pool_ahead_watch(L);
         if (got) { int dup = 0; for (int i = 0; i < *nhit && !dup; i++) dup = hit[i] == L; if (!dup && *nhit < 8) hit[(*nhit)++] = L; }
         if (!depth) gm_lz_ptr_scan((uintptr_t)v, L->hi - (uintptr_t)v, 1, hit, nhit);
     }
@@ -238,6 +308,7 @@ static void gm_lazy_ptrs(uint64_t addr, size_t n) {
     memo[h].a = addr; memo[h].t = now;
     gm_lz *hit[8]; int nhit = 0; gm_lz_ptr_scan((uintptr_t)addr, n, 0, hit, &nhit);
     for (int i = 0; i < nhit; i++) gm_lz_place(hit[i], 1, 0);   // a pending write over one keeps it wanted for the tick
+    if (g_gm_ahead.lo) gm_pool_ahead_pump(now);
     g_lz_ptr_ns += gm_now() - now;   // the scans and their placements, on the replay's thread
     pthread_mutex_unlock(&g_gm_pl);
 }
@@ -457,7 +528,9 @@ static void gm_lazy_tick(void) {
     if (pthread_mutex_trylock(&g_gm_pl)) { g_lz_busy++; return; }
     if (scan || g_mp_level) gm_reserve_trim(now);
     int budget = gm_pool_budget_enabled();
-    if (g_gm_pool_budget_key.owner && g_mp_level) gm_pool_budget_cancel();
+    if (g_gm_pool_budget_key.owner && (g_mp_level || (g_gm_ahead.active &&
+        (atomic_load(&g_reload_pressure) || atomic_load(&g_sp_avail)<2304)))) gm_pool_budget_cancel();
+    if (!scan && g_gm_ahead.lo) gm_pool_ahead_pump(now);
     if (!scan && !g_lz_pend) {
         if (budget) gm_pool_budget_predict(now, last);
         pthread_mutex_unlock(&g_gm_pl);
@@ -469,6 +542,7 @@ static void gm_lazy_tick(void) {
     uint64_t scans = g_lz_scan_ns, merges = g_lz_merge_ns, waits = g_gm_waits;
     uint64_t place = 0, alloc = 0, copy = 0, peak = 0, placed = 0;
     uint64_t cold0=g_prep_cold_kib;
+    uint64_t ahead0=g_gm_ahead.used_kib;
     for (int pass = 0; pass == 0 || (pass == 1 && retry); ++pass) {
         for (int i = 0; i < g_nlz; i++) {
             gm_lz *L = &g_lz[i];
@@ -504,6 +578,8 @@ static void gm_lazy_tick(void) {
     g_lz_pend = pend;
     if (scan) {
         gm_pool_budget_cancel();
+        g_gm_ahead.last_scan = now;
+        g_gm_ahead.lo = g_gm_ahead.hi = 0;
         last = now;
         pool_budget_restart(&g_gm_pool_budget_cycle, (unsigned)g_nlz, now);
     }
@@ -513,10 +589,10 @@ static void gm_lazy_tick(void) {
         LOG("[perf] pool_tick total_ms=%.3f scan_ms=%.3f merge_ms=%.3f pending=%d",
             work*1e-6, (g_lz_scan_ns-scans)*1e-6, (g_lz_merge_ns-merges)*1e-6, pend);
         LOG("[perf] pool_work frame=%llu chunks=%llu place_ms=%.3f peak_pool_ms=%.3f alloc_ms=%.3f "
-            "copy_ms=%.3f retry=%d drains=%llu cold_helper_kib=%llu",
+            "copy_ms=%.3f retry=%d drains=%llu cold_helper_kib=%llu ahead_kib=%llu",
             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)placed,
             place*1e-6, peak*1e-6, alloc*1e-6, copy*1e-6, retry, (unsigned long long)(g_gm_waits-waits),
-            (unsigned long long)(g_prep_cold_kib-cold0));
+            (unsigned long long)(g_prep_cold_kib-cold0),(unsigned long long)(g_gm_ahead.used_kib-ahead0));
     }
     pthread_mutex_unlock(&g_gm_pl);
 }
@@ -524,6 +600,9 @@ static void gm_lazy_stat(void) {
     LOG("[vk] arena blocks kept by the chunks: %llu, %.1f MiB (gfx_vk_draw.inc ar_new)", (unsigned long long)g_ar_blocks, g_ar_bytes / 1048576.0);
     if (!g_lz_pools) return;
     uint64_t placed = 0, all = 0; pthread_mutex_lock(&g_gm_pl);
+    LOG("[perf] pool_ahead probes=%llu offered=%llu used_kib=%llu late=%llu",
+        (unsigned long long)g_gm_ahead.probes,(unsigned long long)g_gm_ahead.offered,
+        (unsigned long long)g_gm_ahead.used_kib,(unsigned long long)g_gm_ahead.late);
     LOG("[perf] pool_reuse stored=%u taken=%u trimmed=%u held_kib=%llu reused_kib=%llu resumed_probes=%u raw_revisits=%llu paired=%llu",
         g_gm_reserve.stores,g_gm_reserve.takes,g_gm_reserve.trims,
         (unsigned long long)(g_gm_reserve.bytes>>10),(unsigned long long)(g_gm_reserve.reused_bytes>>10),

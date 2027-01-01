@@ -11,9 +11,10 @@ typedef struct {
     unsigned texel;
     uint64_t born, build_ns, peak_ns;
 } lab_gpu_entry;
-static lab_gpu_entry g_lab_pre[UA_TEMP-UA_PAIR];
+static lab_gpu_entry g_lab_pre[UA_CHAIN-UA_PAIR];
 static struct {
-    unsigned starts, ready, hits, discarded, busy;
+    unsigned starts, ready, hits, discarded, busy, idle_probes;
+    uint64_t build_ns, check_ns;
     // Count observations on eligible presents, not unique textures.
     unsigned lock_busy, partial, layout, memory, occupied, header, demand_misses;
 } g_lab_gpu_stats;
@@ -33,6 +34,7 @@ static void lab_gpu_report(const lab_gpu_entry *p, const char *event, uint64_t c
 // ordinary image after its views have been detached. Never wait on a fence.
 static void lab_gpu_discard(lab_gpu_entry *p, const char *reason, uint64_t ns) {
     ++g_lab_gpu_stats.discarded;
+    g_lab_gpu_stats.check_ns+=ns;
     lab_gpu_report(p,reason,ns);
     if (p->image) vt_destroy_end(p->image);
     atomic_store(&p->src->state,UA_FREE);
@@ -40,7 +42,7 @@ static void lab_gpu_discard(lab_gpu_entry *p, const char *reason, uint64_t ns) {
 }
 
 static void lab_gpu_forget(uint64_t serial) {
-    for (unsigned i=0;i<UA_TEMP-UA_PAIR;++i) {
+    for (unsigned i=0;i<UA_CHAIN-UA_PAIR;++i) {
         lab_gpu_entry *p=&g_lab_pre[i];
         if (p->src && p->src->serial==serial) lab_gpu_discard(p,"released",0);
     }
@@ -50,11 +52,17 @@ static void lab_gpu_forget(uint64_t serial) {
 // The borrow prevents replacement or trim during recording and validation.
 // Release and pressure can cancel it through the existing atomic flag.
 static lab_gpu_entry *lab_gpu_borrow(uint64_t frame) {
+    // Only inspect atomic state without the reader lock. A concurrent
+    // publication can wait for the next tick. Recheck ownership under mu.
+    unsigned first=UA_PAIR;
+    while (first<UA_CHAIN && atomic_load_explicit(&g_async.slots[first].state,memory_order_relaxed)!=UA_DONE)
+        ++first;
+    if (first==UA_CHAIN) { ++g_lab_gpu_stats.idle_probes; return NULL; }
     if (pthread_mutex_trylock(&g_async.mu)) { ++g_lab_gpu_stats.lock_busy; return NULL; }
     lab_gpu_entry *pick=NULL;
     if (!g_async.stop && !g_async.purge && !g_async.pressure && !g_async.saver &&
         g_async.high_end && g_async.stats.stream_on) {
-        for (unsigned i=UA_PAIR;i<UA_TEMP;++i) {
+        for (unsigned i=UA_PAIR;i<UA_CHAIN;++i) {
             up_async_slot *s=&g_async.slots[i];
             if (s->state!=UA_DONE || !s->priority || s->cancelled || s->credit) continue;
             if (s->extend || s->layers!=s->d.depth || s->layers!=s->goal) {
@@ -132,6 +140,7 @@ static void lab_gpu_step(lab_gpu_entry *p) {
         g_up_bytes+=r.bytes;
     }
     uint64_t ns=clock_gettime_nsec_np(CLOCK_MONOTONIC)-t0;
+    g_lab_gpu_stats.build_ns+=ns;
     p->build_ns+=ns;
     if (p->peak_ns<ns) p->peak_ns=ns;
     if (!p->cursor) lab_gpu_report(p,"start",0);
@@ -154,15 +163,18 @@ static void lab_gpu_tick(uint64_t frame, uint64_t draws) {
     if (frame && frame%300==0) {
         LOG("[perf] lab_gpu_status mode=%c frame=%llu starts=%u ready=%u hits=%u discarded=%u "
             "busy_frames=%u memory_frames=%u lock_busy=%u partial_obs=%u layout_obs=%u "
-            "header_obs=%u occupied_obs=%u demand_misses=%u disk_skipped=%u",
+            "header_obs=%u occupied_obs=%u demand_misses=%u disk_skipped=%u "
+            "empty_skips=%u build_us=%llu check_us=%llu",
             lab_mode(),(unsigned long long)frame,g_lab_gpu_stats.starts,g_lab_gpu_stats.ready,
             g_lab_gpu_stats.hits,g_lab_gpu_stats.discarded,g_lab_gpu_stats.busy,g_lab_gpu_stats.memory,
             g_lab_gpu_stats.lock_busy,g_lab_gpu_stats.partial,g_lab_gpu_stats.layout,
             g_lab_gpu_stats.header,g_lab_gpu_stats.occupied,g_lab_gpu_stats.demand_misses,
-            atomic_load(&g_async.lab_disk_skipped));
+            atomic_load(&g_async.lab_disk_skipped),g_lab_gpu_stats.idle_probes,
+            (unsigned long long)(g_lab_gpu_stats.build_ns/1000),
+            (unsigned long long)(g_lab_gpu_stats.check_ns/1000));
     }
     lab_gpu_entry *next=NULL;
-    for (unsigned i=0;i<UA_TEMP-UA_PAIR;++i) {
+    for (unsigned i=0;i<UA_CHAIN-UA_PAIR;++i) {
         lab_gpu_entry *p=&g_lab_pre[i];
         if (!p->src) continue;
         if (pressure || p->src->cancelled || frame<p->born || frame-p->born>UA_KEEP) {
@@ -185,7 +197,7 @@ static void lab_gpu_tick(uint64_t frame, uint64_t draws) {
 // normal tracked upload. File offsets, dimensions and serials are never
 // proof of content. A stale/partial image never enters g_tex.
 static vtex *lab_gpu_take(const tex_t *t) {
-    for (unsigned i=0;i<UA_TEMP-UA_PAIR;++i) {
+    for (unsigned i=0;i<UA_CHAIN-UA_PAIR;++i) {
         lab_gpu_entry *p=&g_lab_pre[i];
         up_async_slot *s=p->src;
         if (!s || s->serial!=t->serial) continue;
@@ -239,6 +251,7 @@ static vtex *lab_gpu_take(const tex_t *t) {
         if (s->disk_step && atomic_load(&s->disk_mask))
             tdc_segments_reused(atomic_load(&s->disk_mask),s->disk_step,s->layers,s->total/s->layers);
         ++g_lab_gpu_stats.hits;
+        g_lab_gpu_stats.check_ns+=ns;
         lab_gpu_report(p,"hit",ns);
         atomic_store(&s->state,UA_FREE);
         *p=(lab_gpu_entry){0};
