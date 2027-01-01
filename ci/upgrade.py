@@ -368,6 +368,10 @@ mode='독 (실험)'
 hand='휴대'
 opt='점진적 텍스처 로딩 (실험)'
 touch(locate(mode)[mode])
+# The resolution row sits above the mode row; scroll back up before locating it.
+for _ in range(6):
+    shell('input','swipe','1620','500','1620','820','410')
+    time.sleep(.5)
 d=locate('864p (기본)')
 touch(d['864p (기본)'])
 touch(wait('720p 목표')['720p 목표'])
