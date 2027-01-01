@@ -188,9 +188,31 @@ static void sw_frame(double shown_ms, double hold_ms, double game_ms, double rep
     g_sw_frame[(unsigned)(shown_ms * 4)]++;   // 0 < shown_ms < SW_GAP_MS
     sw_add(&g_sw_win, shown_ms, st);
     if (g_sw_fr++ % SW_SAMPLE == 0) {   // the GPU's clock and the thermal state
-        if (g_sw_clk_fd == -2) g_sw_clk_fd = open("/sys/class/kgsl/kgsl-3d0/clock_mhz", O_RDONLY | O_CLOEXEC);
+        // clock_mhz (MHz) where the sandbox lets it be read; where it
+        // does not (gpu_mhz=-1 in the Y700 Gen 4 logs), gpuclk and the
+        // devfreq node the overlay reads (Hud.java), both in Hz. The
+        // source is logged once, so a -1 says every node refused.
+        static double clk_div = 1;
+        if (g_sw_clk_fd == -2) {
+            static const struct { const char *path; double div; } src[] = {
+                {"/sys/class/kgsl/kgsl-3d0/clock_mhz", 1},
+                {"/sys/class/kgsl/kgsl-3d0/gpuclk", 1e6},
+                {"/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", 1e6},
+            };
+            g_sw_clk_fd = -1;
+            for (size_t i = 0; i < sizeof src / sizeof *src; i++) {
+                int fd = open(src[i].path, O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue;
+                char b[32]; ssize_t r = pread(fd, b, sizeof b - 1, 0);
+                if (r > 0) b[r] = 0;
+                if (r > 0 && atof(b) > 0) { g_sw_clk_fd = fd; clk_div = src[i].div;
+                    LOG("[slow] the GPU clock is read from %s (gpu_mhz in stage_window)", src[i].path); break; }
+                close(fd);
+            }
+            if (g_sw_clk_fd < 0) LOG("[slow] the GPU clock is not readable (clock_mhz, gpuclk and devfreq/cur_freq all refused): gpu_mhz stays -1");
+        }
         char b[32]; ssize_t r = g_sw_clk_fd >= 0 ? pread(g_sw_clk_fd, b, sizeof b - 1, 0) : -1;
-        if (r > 0) { b[r] = 0; unsigned mhz = (unsigned)atoi(b); if (mhz) { g_sw_win.clk += mhz; g_sw_win.nclk++; if (!g_sw_win.clk_min || mhz < g_sw_win.clk_min) g_sw_win.clk_min = mhz; } }
+        if (r > 0) { b[r] = 0; unsigned mhz = (unsigned)(atof(b) / clk_div + 0.5); if (mhz) { g_sw_win.clk += mhz; g_sw_win.nclk++; if (!g_sw_win.clk_min || mhz < g_sw_win.clk_min) g_sw_win.clk_min = mhz; } }
         int dm_thermal_now(void); int t = dm_thermal_now(); if (t > g_sw_win.therm) g_sw_win.therm = t;
     }
     if (g_sw_win.ms >= SW_WIN_MS) sw_window_end(now);

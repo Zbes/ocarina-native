@@ -864,8 +864,10 @@ static int g_fg_odd_grid, g_fg_rebase, g_fg_quality;   // DM_VK_FG_ODD_GRID / DM
 // Scanouts the compositor reported, and how many of their gaps were
 // even against the cap's promise (fg_count_even), cumulative for the
 // overlay's OUT rate and EVEN share; the even counters restart when
-// generation is toggled or the display changes, so the share is the
-// current mode's. Written on the window thread, read by the overlay.
+// generation is toggled, the cap changes or the display changes, and
+// their window is capped (fg_even_window), so the share is the
+// current mode's recent gaps. Written on the window thread, read by
+// the overlay.
 static _Atomic int64_t g_scanouts;
 static _Atomic unsigned g_even_ok, g_even_n;
 static _Atomic unsigned g_fg_request, g_fg_active;   // JNI owns the selection; the window thread owns all GPU resources
@@ -932,10 +934,20 @@ static void vs_read(void) {   // the main thread, before a present
             uint64_t gap=at-scan.last;
             fg_count_gap(&reports.count,gap,period);
             unsigned before_n=reports.count.even_n, before_ok=reports.count.even;
-            fg_count_even(&reports.count,gap,period,dm_fps_fixed(),
-                          (atomic_load(&g_fg_active)&1u)!=0);
-            atomic_fetch_add(&g_even_n,reports.count.even_n-before_n);
-            atomic_fetch_add(&g_even_ok,reports.count.even-before_ok);
+            int cap=dm_fps_fixed(), gen=(atomic_load(&g_fg_active)&1u)!=0;
+            // The promise the gaps are scored against: a cap or
+            // generation change restarts the overlay's share, as a
+            // display change does, instead of mixing two promises.
+            static int even_cap=-1, even_gen=-1;
+            if (cap!=even_cap || gen!=even_gen) {
+                even_cap=cap; even_gen=gen;
+                atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);
+            }
+            fg_count_even(&reports.count,gap,period,cap,gen);
+            unsigned ok=atomic_load(&g_even_ok)+(reports.count.even-before_ok);
+            unsigned n=atomic_load(&g_even_n)+(reports.count.even_n-before_n);
+            fg_even_window(&ok,&n);   // recent gaps, not the whole session (fg_present.h)
+            atomic_store(&g_even_ok,ok); atomic_store(&g_even_n,n);
             scan.total+=gap;
             if (gap>scan.longest) scan.longest=gap;
             scan.slow+=gap>50000000ull; scan.gaps++;
@@ -1297,7 +1309,7 @@ static jint JNICALL n_even_permille(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     unsigned n=atomic_load(&g_even_n);
     if (!(atomic_load(&g_fg_active)&1u) || n<30) return -1;
-    return (jint)(atomic_load(&g_even_ok)*1000u/n);
+    return (jint)fg_even_permille(atomic_load(&g_even_ok),n);
 }
 static jboolean JNICALL n_preparing(JNIEnv *e, jclass c) {
     (void)e; (void)c;
@@ -2068,7 +2080,7 @@ static void JNICALL n_side(JNIEnv *e, jclass c, jboolean on) {   // the in-game 
 // on and writes both choices to the game folder's panel.txt, which the next start reads over launcher.txt and the launcher's settings screen takes in; -1 only reads.
 // Returns the choice in effect
 static const char *const k_upscalers[] = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, *const k_antialias[] = {"game", "fxaa", "fxaa_light"};
-int vk_sgsr_sharp_live(int value), vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void);
+int vk_sgsr_sharp_live(int value), vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void), dm_render_rows_ceiling(void);
 static int abxy_live(int v);   // the controller's face buttons by position (0) or by label (1): DM_PAD_ABXY, below
 static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 0 off, 1 the frame rate, 2 all of it, 3 horizontal), for panel.txt; -1 not chosen there
 static const char *const k_hud[] = {"0", "fps", "1", "wide"};   // DM_HUD's values in that order
@@ -2085,7 +2097,10 @@ static void panel_write(void) {   // every choice the menu has here, as it stand
     if (sharp > 0) fprintf(f, "DM_VK_UPSCALER_SGSR_SHARP=%d.%d\n", sharp/10, sharp%10);
     fprintf(f, "DM_FPS_CAP=%d\n", dm_fps_fixed());
     fprintf(f, "DM_VK_FG=%u\n", atomic_load(&g_fg_request)&1u);
-    if ((v = dm_render_rows_live(-1)) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v); else if (v == 0) fprintf(f, "DM_RENDER_ROWS=dynamic\n");   // (0: Dynamic)
+    // The fallback's ceiling is the chosen size; the rows in effect
+    // may be a step below it and must not become the saved choice.
+    if ((v = dm_render_rows_ceiling()) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v);
+    else if ((v = dm_render_rows_live(-1)) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v); else if (v == 0) fprintf(f, "DM_RENDER_ROWS=dynamic\n");   // (0: Dynamic)
     if ((v = vk_npu_live(-1)) >= 0) fprintf(f, "DM_VK_NPU=%s\n", v ? "npu" : "0");
     if ((v = vk_gpu_floor_live(-1)) >= 0) fprintf(f, "DM_VK_GPU_FLOOR=%d\n", v ? vk_gpu_floor_pct() : 0);
     if ((v = dm_android_fast_cores_live(-1)) >= 0) fprintf(f, "DM_FAST_CORES=%d\n", v);

@@ -338,6 +338,7 @@ static void install_fps_state(module_t *m) {
 // hle_nvn.c dyn_tick picks one of them each frame from here on, from the rows in effect. -> the rows in effect (0 while Dynamic), or -1 where the module has no
 // render-scale stub or the profile no render_base. dm_render_rows_hi: the most rows taken (above the game's own only with the view-size stubs, in handheld mode)
 static int g_rows_dyn, g_rows_lv[16], g_rows_nlv;   // Dynamic on; the levels it walks (DM_RENDER_LEVELS, largest first)
+static int g_rows_fallback, g_rows_ceil;   // DM_RENDER_FALLBACK=1 (opt-in, off by default): a fixed size is a ceiling the Dynamic rule may step below under sustained GPU load and back up to (hle_nvn.c dyn_tick)
 static void rows_put(int rows, const char *why) {
     float sc = rows == g_rows_own ? 1.0f : (float)rows / (float)g_rows_own;
     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
@@ -355,6 +356,7 @@ int dm_render_rows_live(int rows) {
         if (rows < g_rows_lo || rows > g_rows_hi) { LOG("[RED] 3D views at %d rows (the in-game menu): must be %d to %d; keeping %d", rows, g_rows_lo, g_rows_hi, g_rows_now); return g_rows_dyn ? 0 : g_rows_now; }
         if (g_rows_dyn) LOG("%s: 3D resolution Dynamic off (the in-game menu)", g_fps_mod);
         g_rows_dyn = 0;
+        if (g_rows_fallback) g_rows_ceil = rows;   // the menu's fixed size is the fallback's new ceiling
         if (rows != g_rows_now) rows_put(rows, "the in-game menu");
     }
     return g_rows_dyn ? 0 : g_rows_now;
@@ -367,14 +369,18 @@ int dm_render_rows_hi(void) { return dm_fps_state && g_render_scale_cap && g_row
 static _Atomic int g_rows_busy;
 void dm_render_rows_busy(int d) { atomic_fetch_add(&g_rows_busy, d); }
 int dm_render_rows_dyn(const int **levels, int *now, int *busy) {
-    if (!g_rows_dyn || !dm_fps_state) return 0;
+    if ((!g_rows_dyn && !g_rows_fallback) || !dm_fps_state) return 0;
     if (levels) *levels = g_rows_lv;
     if (now) *now = g_rows_now;
     if (busy) *busy = atomic_load(&g_rows_busy) > 0;
     return g_rows_nlv;
 }
+// The fallback's ceiling in rows, or 0 while Dynamic itself (or
+// neither) is in effect: dyn_tick then walks only levels at or below
+// it, from the size in effect, and never above the chosen size.
+int dm_render_rows_ceiling(void) { return g_rows_fallback && !g_rows_dyn ? g_rows_ceil : 0; }
 int dm_render_rows_auto(int rows) {
-    if (g_rows_dyn && dm_fps_state && rows >= g_rows_lo && rows <= g_rows_hi && rows != g_rows_now) rows_put(rows, NULL);
+    if ((g_rows_dyn || g_rows_fallback) && dm_fps_state && rows >= g_rows_lo && rows <= g_rows_hi && rows != g_rows_now) rows_put(rows, NULL);
     return g_rows_now;
 }
 
@@ -424,6 +430,23 @@ void dm_fps_state_apply(void) {
         if (!g_rows_nlv) LOG("[RED] DM_RENDER_ROWS=dynamic: %s; keeping the game's size", own <= 0 ? "the game's profile names no render_base" : docked ? "the profile's levels are handheld mode's (DM_OPMODE=0)" : "the profile lists no levels for it (DM_RENDER_LEVELS)");
         else { g_rows_dyn = 1; if (g_rows_lv[0] != g_rows_now) rows_put(g_rows_lv[0], NULL);
                LOG("%s: 3D resolution Dynamic: one of the game's %d levels, %d to %d rows, for the frame rate chosen (DM_RENDER_ROWS=dynamic; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_nlv, g_rows_lv[0], g_rows_lv[g_rows_nlv - 1]); }
+    }
+    // DM_RENDER_FALLBACK=1 (env.txt; opt-in, off by default, not
+    // measured on a device yet): the fixed size chosen above is a
+    // ceiling, and the Dynamic rule (dyn_rows.h) may step below it,
+    // to the profile levels' floor, while the GPU's time a frame
+    // stays over the chosen rate's hold, and back up to the ceiling
+    // when it fits again. Off by default because a fixed size is an
+    // explicit choice the launcher writes the same way as the
+    // preset's default, so the host cannot tell the two apart and
+    // must not silently override either. Dynamic itself needs no
+    // fallback. DM_RENDER_FALLBACK=0 or unset: the size stays fixed.
+    const char *fb = getenv("DM_RENDER_FALLBACK");
+    if (fb && *fb && strcmp(fb, "0") && strcmp(fb, "1")) LOG("[RED] DM_RENDER_FALLBACK=%s: must be 0 or 1; keeping the fixed size", fb);
+    else if (fb && !strcmp(fb, "1") && !g_rows_dyn) {
+        if (!g_rows_nlv) LOG("[RED] DM_RENDER_FALLBACK=1: %s; keeping the fixed size", own <= 0 ? "the game's profile names no render_base" : docked ? "the profile's levels are handheld mode's (DM_OPMODE=0)" : "the profile lists no levels for it (DM_RENDER_LEVELS)");
+        else { g_rows_fallback = 1; g_rows_ceil = g_rows_now;
+               LOG("%s: 3D resolution fallback: %d rows is a ceiling, stepping down to %d under sustained GPU load and back up when it fits (DM_RENDER_FALLBACK=1; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_ceil, g_rows_lv[g_rows_nlv - 1]); }
     }
     // The shadow maps' size tier in handheld mode, for builds whose stub takes it (the SHADOW_TIER capability: Ocarina of Time's graphics mode setup, patches.py shadow_tier):
     // 0 (the default) the game's own, 1 console mode's, 2 the game's largest (Ocarina of Time: 1000, 1600 and 3072 px for the sun's cascades). Console mode keeps its own tier

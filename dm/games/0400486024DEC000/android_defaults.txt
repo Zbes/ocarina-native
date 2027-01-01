@@ -20,12 +20,15 @@ DM_VK_RAW_GMEM_NOPTR=0
 # hmma_lds) fa3033d05c0a41d6 takes 7.0 ms a frame on the Odin 3 with Qualcomm's driver (25.6 before), 11.2 on Turnip; the picture is the game's own.
 # DM_VK_UPSCALER (2026-12-01): game, bicubic, sgsr (Snapdragon GSR 1) or fsr (AMD FSR 1) in the network's place, the launcher's Upscaler; Back in the
 # game slides in the in-game menu, which switches between them as the game runs (gfx_vk_upsq.inc). DM_VK_UPSCALER_SQUARE=1, the old switch, is bicubic now
-# The smoothness preset for a new player (2027-01-02, from the Y700 Gen 4 logs of 2027-01-01/02; the preset as a whole has not been
+# The smoothness preset (2027-01-02, from the Y700 Gen 4 logs of 2027-01-01/02; the preset as a whole has not been
 # measured on a device yet): 630p below, Snapdragon GSR here, a 30 fps cap with 2x frame generation and Prioritize 30 game FPS, low
 # shadows, fast CPU cores, the GPU clock floor off, handheld, the system driver. At 30 fps on a 120 Hz screen generation's gaps were
 # mostly two refreshes (gap_2 about 75 %); at a 40 fps cap the three-refresh hold cannot split evenly and most midpoints were late.
 # The game's network on the NPU measured slower than GSR there (its GPU rows alone about 1.4 ms, before the in/out parts), so GSR is
-# the speed choice and the network stays a quality choice. A saved choice in the launcher or panel.txt still wins over every line here.
+# the speed choice and the network stays a quality choice. A saved choice in the launcher or panel.txt still wins over every line here,
+# but a line also reaches an existing player who never saved that setting: there is no migration that tells the two apart, so these
+# are defaults for anyone without a saved choice, not only a new player's. Generation's default is held off where the cap is not
+# 30 fps on a refresh 30 divides an even number of times (Launcher.fgPresetFits).
 DM_VK_UPSCALER=sgsr
 DM_RENDER_ROWS=630
 DM_VK_FG=1
@@ -104,5 +107,9 @@ DM_RENDER_SIZES=1707x960:1.18519,1440x810:1.0,1280x720:0.88889,1120x630:0.77778
 # phone's GPU never meets here, so it would sit at 480 rows; the host's rule (dm/gfx/nvn/dyn_rows.h, hle_nvn.c dyn_tick) picks the level instead, from the GPU's time a
 # frame at its top clock against the frame rate chosen (30 fps's while Unlocked). The NPU takes every level (each of its networks one graph a size: the game note, NPU)
 DM_RENDER_LEVELS=810,768,720,672,630,576,540,480
+# DM_RENDER_FALLBACK=1 in env.txt (opt-in, off by default, not measured on a device yet): the fixed size above is a ceiling and the
+# Dynamic rule steps below it (630 to 576/540, floor 480) while the GPU's time a frame stays over the chosen rate's hold, back up to
+# the ceiling when it fits (loader.c, hle_nvn.c dyn_tick). A fixed 630p alone never moves, which the 1.9.5 logs showed at a 42 ms
+# GPU average in a heavy scene; off by default because a fixed size is an explicit choice the host cannot tell from the preset's.
 DM_OUTPUT_HEIGHT=1080
 DM_ANTIALIAS=game

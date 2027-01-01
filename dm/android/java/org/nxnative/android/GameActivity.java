@@ -78,6 +78,11 @@ public class GameActivity extends NativeActivity {
         Gamepad.nativeLog("[perf] android_game_mode=" + mode + " thermal_status=" + thermal + " power_save=" + saver);
     }
 
+    private static String envOr(String name) {
+        String v = Gamepad.nativeEnv(name);
+        return v != null && !v.isEmpty() ? v : "-";
+    }
+
     private final Handler clock = new Handler(Looper.getMainLooper());
     private long lastTime, lastFrame, lastOutput = -1;
     private final int[] dimensions = new int[4];
@@ -94,10 +99,19 @@ public class GameActivity extends NativeActivity {
                 if (frames > 0) {
                     logDeviceState();
                     long prewarm = Gamepad.nativePrewarm();
+                    // The settings a frame-time reading is judged by, beside the cap: the shadow tier and
+                    // Prioritize 30 as the host's environment has them (nativeEnv), the live fast-cores
+                    // and GPU clock floor switches and the 3D rows in effect (0: Dynamic) from the menu's
+                    // own reads. "-" / -1 where a value is not known, never a guessed default.
                     Gamepad.nativeLog("[perf] fps_cap=" + Gamepad.nativeFrameRate(-1)
                         + " upscaler_id=" + Gamepad.nativeUpscaler(-1)
                         + " gsr_tenths=" + Gamepad.nativeLive(GameMenu.LV_GSR_SHARP, -1)
                         + " npu_setting=" + Gamepad.nativeLive(GameMenu.LV_NPU, -1)
+                        + " shadow_tier=" + envOr("DM_SHADOW_TIER")
+                        + " fg_adaptive=" + envOr("DM_VK_FG_ADAPTIVE")
+                        + " fast_cores=" + Gamepad.nativeLive(GameMenu.LV_FAST_CORES, -1)
+                        + " gpu_floor=" + Gamepad.nativeLive(GameMenu.LV_GPU_FLOOR, -1)
+                        + " render_rows=" + Gamepad.nativeLive(GameMenu.LV_ROWS, -1)
                         + " fg_enabled=" + (Gamepad.outputCount() >= 0 ? 1 : 0)
                         + " warm_done=" + (prewarm < 0 ? prewarm : prewarm >>> 32)
                         + " warm_total=" + (prewarm < 0 ? 0 : prewarm & 0xffffffffL));

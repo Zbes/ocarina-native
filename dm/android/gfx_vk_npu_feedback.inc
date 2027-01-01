@@ -100,7 +100,11 @@ static void npu_status_present(int mode, int base_missing) {
 // out_us sit beside gpu_us/wait_us in the log. Read only on reuse of a
 // completed ring slot, with no WAIT flag, no extra queue submission
 // and no new GPU dependency. The split decision reads gpu/wait/htp
-// exactly as before; in/out are diagnostics.
+// exactly as before; in/out are diagnostics. A sample is refused on
+// the decision's own span alone (after the in-part to after the wait,
+// t[1]..t[3], the three timestamps the split always had): an odd
+// in/out stamp or a long in/out part must not refuse a sample the
+// decision would have taken, so those only drop in_us/out_us.
 static VkQueryPool g_npu_timing;
 static void npu_sample_init(void) {
     if (!g_tsq || !(g_vk.props.limits.timestampPeriod > 0)) return;
@@ -115,16 +119,22 @@ static void npu_sample_finish(npu_slot *sl) {
     uint32_t htp = atomic_load(&sl->htp_us);
     if (!htp || vkGetQueryPoolResults(g_vk.dev, g_npu_timing, (uint32_t)(sl - g_npu_slot) * 5, 5,
             sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
-        t[1] < t[0] || t[2] <= t[1] || t[3] < t[2] || t[4] < t[3]) return;
+        t[2] <= t[1] || t[3] < t[2]) return;
     double us = g_vk.props.limits.timestampPeriod * 0.001;
-    if ((double)(t[4] - t[0]) * us > 20000) return;
+    if ((double)(t[3] - t[1]) * us > 20000) return;
+    // in/out past the balance's own cap are left out of its sums
+    // (npu_balance.h), as a stamp out of order is here.
+    double in_d = t[1] >= t[0] ? (double)(t[1]-t[0]) * us : -1;
+    double out_d = t[4] >= t[3] ? (double)(t[4]-t[3]) * us : -1;
+    uint32_t in_us = in_d >= 0 && in_d <= 10000 ? (uint32_t)(in_d + 0.5) : UINT32_MAX;
+    uint32_t out_us = out_d >= 0 && out_d <= 10000 ? (uint32_t)(out_d + 0.5) : UINT32_MAX;
     static npu_balance b; static npu_profile shape;
     static uint32_t candidate; static int saved;
     if (sl->profile.total != shape.total || sl->profile.rows != shape.rows || strcmp(shape.key, sl->profile.key)) {
         shape = sl->profile; b = (npu_balance){0}; candidate = 0;
     }
     if (!npu_balance_sample(&b, (uint32_t)((t[2]-t[1])*us + 0.5), (uint32_t)((t[3]-t[2])*us + 0.5), htp,
-                            (uint32_t)((t[1]-t[0])*us + 0.5), (uint32_t)((t[4]-t[3])*us + 0.5))) return;
+                            in_us, out_us)) return;
     uint32_t next = npu_balance_next(&b, shape.total, shape.rows);
     LOG("[perf] npu_split samples=%u npu_rows=%u gpu_rows=%u gpu_us=%u wait_us=%u htp_us=%u proposed=%u in_us=%u out_us=%u",
         b.count, shape.rows, shape.total - shape.rows, b.gpu_us/b.count, b.wait_us/b.count, b.inference_us/b.count, next,

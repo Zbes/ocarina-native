@@ -2,6 +2,16 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.6 Docked default, generation guard, resolution fallback and clock reading
+
+- Pair Android 1.90.6 (code 68) with launcher 1.9.6. Verify an upgrade from signed 1.90.5 and compare the preparation stamp, tools and pack library.
+- Docked mode with no saved dock choice defaults to 864p again: the profile-defaults overwrite in `Launcher.define` skips `DM_RENDER_ROWS` while docked (`defaultApplies`). Verify handheld still defaults to the preset's 630p and a saved dock choice still wins.
+- The preset's generation default applies only with no saved `DM_VK_FG` choice, a 30 fps cap and a refresh 30 divides an even number of times (`fgPresetFits`: 60/120/240 Hz, not 90/144/165). A default also reaches an existing player who never saved that setting; the docs now say so instead of "new player" only.
+- `DM_RENDER_FALLBACK=1` in `env.txt` (opt-in, off by default, unmeasured): a fixed size is a ceiling and the Dynamic rule walks levels at or below it (630 → 576/540 → 480 floor), stepping down on a 60-frame window whose GPU p90 at the top clock (as read where the clock is unknown) is over the hold, undoing a step that frees under 3 % of the hold, and climbing back to the ceiling when it fits. Log lines say `3D resolution fallback`. A menu pick changes the ceiling; Dynamic itself is unchanged. A/B the heavy scene with it off/on and read the step lines, source fps and `gpu_p95_ms`.
+- The `fps_cap` log line gains `shadow_tier`, `fg_adaptive`, `fast_cores`, `gpu_floor` and `render_rows` (0: Dynamic; `-`/-1 unknown). `gpu_mhz` falls back from `clock_mhz` to `gpuclk` to `devfreq/cur_freq`, logging the source once; on the Y700 it read -1 before, so check the `[slow] the GPU clock is read from` line first.
+- `fg_grid_mid` clears the odd slot count an odd pair snapped; the EVEN counters restart on a cap or generation change, their window is capped at 7,200 gaps (halved past it) and permille is computed in 64 bits. NPU sample rejection is back to the decision span (after the in-part to after the wait, 20 ms); odd in/out stamps only drop `in_us`/`out_us`.
+- `docs/30fps-roadmap.md` records the arithmetic (26 ms GPU fits the 33.3 ms cap, 42 ms needs about a 24 % cut for margin) and the lever priorities. On-device effects are unmeasured.
+
 ### 1.9.5 Frame-generation evenness, odd-slot grid and smoothness preset
 
 - Pair Android 1.90.5 (code 67) with launcher 1.9.5. Verify an upgrade from signed 1.90.4 and compare the preparation stamp, tools and pack library.

@@ -101,6 +101,26 @@ class DynRows(unittest.TestCase):
         rows, _ = self.run_scene(lambda r: 4.5, 60, hitch_every=20)
         self.assertEqual(set(rows), {810})
 
+    def test_fallback_walks_below_its_ceiling_only(self):
+        # DM_RENDER_FALLBACK=1 at a fixed 630p: dyn_tick hands the rule
+        # only the levels at or below the ceiling. A heavy scene steps
+        # down towards the 480 floor, a light one climbs back to 630
+        # and never above it.
+        levels = [630, 576, 540, 480]
+        self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), 0)
+        at, t, seen = 0, 0.0, []
+        for phase, cost in enumerate((lambda r: 3.4 + 1.6 * (r / 630) ** 2,
+                                      lambda r: 1.6 + 0.8 * (r / 630) ** 2)):
+            for _ in range(120 * 30):
+                t += 1 / 30
+                at = self.lib.r_frame(cost(levels[at]), HOLD, HOLD, int(t * 1e9))
+                seen.append(levels[at])
+            if phase == 0:
+                self.assertLess(seen[-1], 630)
+        self.assertEqual(max(seen), 630)
+        self.assertEqual(seen[-1], 630)
+        self.assertGreaterEqual(min(seen), 480)
+
     def test_level_of(self):
         self.lib.r_init((ctypes.c_int * len(LEVELS))(*LEVELS), len(LEVELS), 0)
         self.assertEqual([self.lib.r_level_of(r) for r in (960, 810, 780, 700, 480, 300)], [0, 0, 1, 2, 7, 7])

@@ -537,6 +537,12 @@ public class Launcher extends Activity {
                 prefs.edit().putString(s.key, kept).apply();
             chosen.put(s.key, kept);
         }
+        // The preset's generation default reaches anyone with no saved
+        // choice for it, an existing player included; keep it off
+        // where the cap and refresh cannot split evenly (fgPresetFits).
+        if (!prefs.contains("DM_VK_FG") && "1".equals(chosen.get("DM_VK_FG"))
+                && !fgPresetFits(fpsValue(chosen.get("DM_FPS_CAP")), screenHz()))
+            chosen.put("DM_VK_FG", "0");
         reconcileUpscaler();
         setContentView(build(g));
     }
@@ -779,7 +785,30 @@ public class Launcher extends Activity {
         }
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
-        for (Setting t : settings) if (defaults.containsKey(t.key)) t.def = defaults.get(t.key);
+        for (Setting t : settings) if (defaults.containsKey(t.key) && defaultApplies(t.key, dock)) t.def = defaults.get(t.key);
+    }
+
+    // The profile's defaults are handheld mode's. Docked mode's 3D
+    // resolution has its own sizes and default (dockSizes: 864p, the
+    // game's own docked rows); the blanket overwrite above took the
+    // handheld preset's 630p over it, so a docked start with no saved
+    // dock choice asked for 630 rows the docked picker never offered
+    // as its default.
+    static boolean defaultApplies(String key, boolean dock) {
+        return !(dock && "DM_RENDER_ROWS".equals(key));
+    }
+
+    // Whether the preset's frame generation fits this screen and cap:
+    // a 30 fps cap on a refresh 30 divides an even number of times
+    // (60, 120, 240 Hz), so a generated midpoint lands on the display
+    // grid. At 90 Hz the three-refresh hold cannot split evenly, at
+    // 144/165 Hz 30 does not divide the refresh, and at any other cap
+    // the preset was not measured: the default stays off there. A
+    // saved choice still wins either way (showSettings).
+    static boolean fgPresetFits(int cap, float hz) {
+        if (cap != 30 || !knownHz(hz)) return false;
+        int slots = Math.round(hz / 30f);
+        return slots >= 2 && slots % 2 == 0 && Math.abs(hz - 30f * slots) <= hz * 0.01f;
     }
 
     static Setting sceneSetting() {

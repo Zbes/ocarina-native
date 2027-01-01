@@ -89,6 +89,19 @@ public class LauncherHomeTest {
         check("720".equals(Launcher.rowsOfScale(sizes, "0.88889")), "keep 720p scale");
         check("dynamic".equals(Launcher.nearest(rows, "dynamic")), "keep dynamic");
         check(sizes[1][0].endsWith(ko ? "기본)" : "Original)"), "localized resolution");
+        // Docked mode keeps its own 864p default: the handheld preset's
+        // 630p must not overwrite it, and every other default applies.
+        check("864".equals(Launcher.dockSizes()[3][0]), "dock default is 864p");
+        check(!Launcher.defaultApplies("DM_RENDER_ROWS", true), "handheld rows default skips docked mode");
+        check(Launcher.defaultApplies("DM_RENDER_ROWS", false), "handheld rows default applies handheld");
+        check(Launcher.defaultApplies("DM_VK_FG", true), "other defaults apply docked");
+        // The preset's generation default only where 30 fps splits evenly.
+        check(Launcher.fgPresetFits(30, 60) && Launcher.fgPresetFits(30, 119.88f) && Launcher.fgPresetFits(30, 240),
+            "generation preset fits even 30 fps holds");
+        check(!Launcher.fgPresetFits(30, 90) && !Launcher.fgPresetFits(30, 144) && !Launcher.fgPresetFits(30, 165),
+            "generation preset stays off uneven refreshes");
+        check(!Launcher.fgPresetFits(40, 120) && !Launcher.fgPresetFits(0, 120) && !Launcher.fgPresetFits(30, 0),
+            "generation preset needs the 30 fps cap on a known refresh");
         String[] limits = {"0", "60", "40", "30", "24", "20"};
         check(Launcher.fpsChoices(120, 30)[1][0].equals(ko ? "제한 해제" : "Unlocked"), "localized frame rate");
         for (float hz : new float[] {Float.NaN, Float.POSITIVE_INFINITY, 0, 48, 300})

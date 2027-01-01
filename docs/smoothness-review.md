@@ -25,12 +25,15 @@ smooth when it is on, not turning it off.
 | Fast CPU cores | On | Render threads on fast cores; already the profile default. |
 | Keep GPU clock up | Off | Heat first; a warm phone limits harder than the governor does. |
 
-A new player's defaults now carry this preset (`android_defaults.txt`:
+The defaults now carry this preset (`android_defaults.txt`:
 630p, GSR, generation and Prioritize 30 on, low shadows; the 30 fps
 cap, fast cores and GPU floor off were already there). A saved choice
-in the launcher or the in-game menu still wins, so an existing player
-keeps their settings. The preset as a whole has not been measured on
-a device yet.
+in the launcher or the in-game menu still wins, but a default also
+reaches an existing player who never saved that setting — there is
+no migration that tells the two apart, so this is not a new player's
+preset only (corrected 2027-01-02; generation's default is held off
+where the cap and refresh cannot split evenly since 1.9.6). The
+preset as a whole has not been measured on a device yet.
 
 ## What the logs showed
 
@@ -95,7 +98,7 @@ worse:
    serial-chain signature) and `borrow_shadow`/`borrow_ms` (every
    stage fits the hold yet the frame showed longer; a shadow count
    of what pacing-slack borrowing could cover, log only).
-6. **Preset defaults** for a new player, above.
+6. **Preset defaults** for anyone without a saved choice, above.
 
 Deferred, with reasons:
 

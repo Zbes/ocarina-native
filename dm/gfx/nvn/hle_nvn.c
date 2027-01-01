@@ -2510,23 +2510,35 @@ static void ul_step(int h, uint64_t r) {
 // and the time read grows with it) against the hold of the frame rate chosen, 30 fps's when unlocked. A new rate starts the rule afresh at the level in effect; work that
 // makes the frames cost more than they will (an NPU graph being made for a size's network, which runs whole on the GPU meanwhile) restarts its window
 #include "dyn_rows.h"
-int dm_render_rows_dyn(const int **levels, int *now, int *busy), dm_render_rows_auto(int rows);
+int dm_render_rows_dyn(const int **levels, int *now, int *busy), dm_render_rows_auto(int rows), dm_render_rows_ceiling(void);
 static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, double hz, uint64_t tnow) {
-    static dr_state s; static int on, hold_was; static uint64_t nlog;
+    static dr_state s; static int on, hold_was, ceil_was; static uint64_t nlog;
     const int *lv = NULL; int now = 0, busy = 0, n = dm_render_rows_dyn(&lv, &now, &busy);
     if (!n) { on = 0; return; }
     if (busy) { if (on) dr_restart(&s); return; }   // a size's frames not yet what they will cost (an NPU graph being made: loader.c dm_render_rows_busy)
+    // DM_RENDER_FALLBACK=1 (loader.c): the fixed size is a ceiling;
+    // the same rule walks only the levels at or below it, so it can
+    // step down under sustained load (a 60-frame window's 90th
+    // percentile over the hold) and back up to the ceiling, never
+    // above the size chosen. A ceiling under the smallest level, or
+    // with no level below it, leaves nothing to walk.
+    const int ceil = dm_render_rows_ceiling();
+    int sub[DR_MAX], m = 0;
+    for (int i = 0; i < n; i++) if (!ceil || lv[i] <= ceil) sub[m++] = lv[i];
+    if (m < 2) { on = 0; return; }
     const int hold = fix ? (fix < kmin ? kmin : fix) : nvn_fstep_cap_refreshes(hz, 30);
-    if (!on || hold != hold_was) {
-        dr_init(&s, lv, n, 0); s.at = dr_level_of(&s, now); on = 1; hold_was = hold;
-        LOG("[nvn] 3D resolution Dynamic: from %d rows, one of %d levels (%d to %d) for a frame every %d refreshes (%.1f fps%s): the GPU's time a frame at its top clock under %.0f %% of that",
-            s.rows[s.at], n, lv[0], lv[n - 1], hold, hz / hold, fix ? "" : ", 30 fps's while unlocked", DR_FIT * 100);
+    if (!on || hold != hold_was || ceil != ceil_was) {
+        dr_init(&s, sub, m, 0); s.at = dr_level_of(&s, now); on = 1; hold_was = hold; ceil_was = ceil;
+        LOG("[nvn] 3D resolution %s: from %d rows, one of %d levels (%d to %d) for a frame every %d refreshes (%.1f fps%s): the GPU's time a frame at its top clock under %.0f %% of that",
+            ceil ? "fallback (DM_RENDER_FALLBACK=1)" : "Dynamic",
+            s.rows[s.at], m, sub[0], sub[m - 1], hold, hz / hold, fix ? "" : ", 30 fps's while unlocked", DR_FIT * 100);
     }
     const int was = s.at, undone = s.undone, at = dr_frame(&s, gpu > 0 ? (sc > 0 ? gpu * sc : gpu) : -1, shown, hold, tnow);
     if (at == was) return;
     dm_render_rows_auto(s.rows[at]);
     if (nlog++ < 60 || nlog % 50 == 0)
-        LOG("[nvn] 3D resolution Dynamic: %d rows (from %d)%s: the GPU at its top clock %.2f refreshes a frame there (90th percentile; %.0f %% of the %d-refresh hold)%s; %d changes so far",
+        LOG("[nvn] 3D resolution %s: %d rows (from %d)%s: the GPU at its top clock %.2f refreshes a frame there (90th percentile; %.0f %% of the %d-refresh hold)%s; %d changes so far",
+            ceil ? "fallback" : "Dynamic",
             s.rows[at], s.rows[was], s.undone != undone ? ", back: the smaller size freed under 3 % of the hold" : "", s.p90[was], 100.0 * s.p90[was] / hold, hold,
             sc > 0 ? "" : ", its clock not known: the time as read", s.changes);
 }

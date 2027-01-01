@@ -55,6 +55,7 @@ static inline uint64_t fg_grid_mid(fg_grid *g, uint64_t at, uint64_t now,
         floor = g->last_real+r;
     g->refresh = r;
     g->last_real = 0;
+    g->odd = 0;   // an even hold's original sits two refreshes on (fg_odd_real_slots), whatever an odd pair before it snapped
     return fg_grid_forward(at, floor, r);
 }
 
@@ -337,7 +338,20 @@ static inline void fg_count_even(fg_counts *c, uint64_t gap, uint64_t period,
 // would mostly keep generation off there, which is why it is opt-in
 // and the odd-grid snap is the first thing to try.
 static inline int fg_quality_hold(unsigned even, unsigned even_n) {
-    return even_n >= 240 && even * 1000u < even_n * 350u;
+    return even_n >= 240 && (uint64_t)even * 1000u < (uint64_t)even_n * 350u;
+}
+
+// The overlay's EVEN share and its window: permille in 64 bits (the
+// counters pass 4.29M gaps in a long session, where even*1000 in
+// 32 bits wraps), and the window halved past FG_EVEN_WINDOW gaps so
+// the share and the quality gate judge recent gaps, not the whole
+// session since generation was toggled. Halving keeps the share.
+enum { FG_EVEN_WINDOW = 7200 };   // about two minutes of generated gaps at 60 a second
+static inline int fg_even_permille(unsigned even, unsigned even_n) {
+    return even_n ? (int)((uint64_t)even * 1000u / even_n) : -1;
+}
+static inline void fg_even_window(unsigned *even, unsigned *even_n) {
+    if (*even_n > FG_EVEN_WINDOW) { *even /= 2; *even_n /= 2; }
 }
 
 // The midpoint's desired timestamp can be advanced independently of

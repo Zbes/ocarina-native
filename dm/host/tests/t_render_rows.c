@@ -33,6 +33,7 @@ static fields start(uint32_t largest, int view, int docked, const char *rows, co
 static int is(fields f, float level, float view) { return f.level == level && f.view == view; }
 
 int main(void) {
+    unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
     char s[32]; fields f;
     const int hh = DM_GAME_RENDER_ROWS_HANDHELD, dk = DM_GAME_RENDER_ROWS_DOCKED;
     // The factor alone, whatever the profile: as before for a stub that only lowers the size, and its largest scale holds
@@ -71,6 +72,24 @@ int main(void) {
     snprintf(s, sizeof s, "%d", dk); assert(is(start(2, 1, 1, s, NULL), 1.0f, 1.0f));
     snprintf(s, sizeof s, "%d", dk * 5 / 6); f = start(2, 1, 1, s, NULL); assert(f.view == 1.0f && f.level == (float)(dk * 5 / 6) / (float)dk);
     snprintf(s, sizeof s, "%d", dk * 5 / 4); assert(is(start(2, 1, 1, s, NULL), 1.0f, 1.0f));
+    // DM_RENDER_FALLBACK=1: the fixed size is a ceiling for the Dynamic
+    // rule (hle_nvn.c dyn_tick); off, the rule sees no levels at all.
+    if (hh == 810) {
+    setenv("DM_RENDER_LEVELS", "810,768,720,672,630,576,540,480", 1);
+    start(2, 1, 0, "630", NULL);
+    { const int *lv; int now, busy; assert(dm_render_rows_dyn(&lv, &now, &busy) == 0 && dm_render_rows_ceiling() == 0); }
+    setenv("DM_RENDER_FALLBACK", "1", 1);
+    start(2, 1, 0, "630", NULL);
+    { const int *lv; int now, busy;
+      assert(dm_render_rows_ceiling() == 630);
+      assert(dm_render_rows_dyn(&lv, &now, &busy) == 8 && now == 630 && lv[7] == 480);
+      assert(dm_render_rows_auto(540) == 540);          // the rule steps below the ceiling
+      assert(dm_render_rows_live(720) == 720);          // a menu pick is the new ceiling
+      assert(dm_render_rows_ceiling() == 720);
+      assert(dm_render_rows_live(0) == 0);              // Dynamic itself: no ceiling
+      assert(dm_render_rows_ceiling() == 0); }
+    unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
+    }
     printf("t_render_rows: PASS (own rows %d handheld, %d console)\n", hh, dk);
     return 0;
 }

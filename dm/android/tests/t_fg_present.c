@@ -928,10 +928,20 @@ static void check_odd_grid(void) {
     uint64_t mid5=fg_odd_grid_mid(&g,t+2*r5,t,r5,5*r5/2,30,0);
     assert(g.odd==5 && fg_odd_real_slots(&g)==3 && mid5==t+2*r5-r5/2);
     assert(fg_grid_real(&g,mid5+3*r5,mid5)==mid5+3*r5);
+    // An even pair after an odd one: the four-slot grid clears the odd
+    // count, so its original sits two refreshes on, not three.
+    assert(fg_grid_mid(&g,t+4*r,t+3*r,r,2*r,30)==t+4*r && !g.odd && fg_odd_real_slots(&g)==2);
     // Quality fallback gate: a full window, under 35% even.
     assert(!fg_quality_hold(0,239) && fg_quality_hold(0,240));
     assert(fg_quality_hold(83,240) && !fg_quality_hold(84,240));
     assert(!fg_quality_hold(240,240));
+    // EVEN permille past the 32-bit wrap, and the capped window.
+    assert(fg_even_permille(5000000u,10000000u)==500);
+    assert(fg_even_permille(0,0)==-1 && fg_even_permille(3,4)==750);
+    unsigned ok=6000, n=8000; fg_even_window(&ok,&n);
+    assert(ok==3000 && n==4000);
+    ok=100; n=200; fg_even_window(&ok,&n);
+    assert(ok==100 && n==200);
     puts("PASS: odd-slot grid snap, late-pair rebase gate and even-gap counting");
 }
 
