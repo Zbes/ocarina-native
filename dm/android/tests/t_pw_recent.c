@@ -44,6 +44,21 @@ static void expect(unsigned first, unsigned end) {
 }
 
 int main(void) {
+    reset();
+    FILE *last = history(64, 96), *prior = history(16, 96);
+    rewind(last); rewind(prior);
+    pw_history route = pw_recent_plan((uint8_t *)keys, N, WIDTH, last, prior, norm, 1);
+    assert(route.latest == 96 && route.prior == 96 && route.repeated == 48);
+    for (unsigned i = 0; i < 96; i++) assert(keys[i][1] == 159-i);
+    pos = 96;
+    expect(16, 64); expect(0, 16); expect(160, N);
+    reset();
+    assert(fseek(last, 0, SEEK_END) == 0 && fputc(42, last) != EOF);
+    rewind(last); rewind(prior);
+    route = pw_recent_plan((uint8_t *)keys, N, WIDTH, last, prior, norm, 1);
+    assert(!route.latest && route.prior == 96 && !route.repeated);
+    expect(16, 112); expect(0, 16); expect(112, N);
+    fclose(last); fclose(prior);
     pw_history h = run(history(64, 96), history(16, 96));
     assert(h.latest == 96 && h.prior == 96 && h.repeated == 48);
     expect(64, 112); expect(112, 160); expect(16, 64); expect(0, 16); expect(160, N);

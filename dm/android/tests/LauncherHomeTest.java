@@ -131,6 +131,12 @@ public class LauncherHomeTest {
     }
 
     static void checkTextures(boolean ko) throws Exception {
+        Launcher.Setting scene = Launcher.sceneSetting();
+        check("DM_SCENE_LAB".equals(scene.key) && "toggle".equals(scene.kind), "scene option");
+        check(scene.label.equals(ko ? "장면 전환 최적화" : "Scene transition optimization"), "scene label");
+        check("E".equals(scene.on) && "A".equals(scene.off) && "E".equals(scene.def), "combined scene default");
+        check("E".equals(Launcher.nearest(scene, scene.def)) && "A".equals(Launcher.nearest(scene, "A"))
+              && "A".equals(Launcher.nearest(scene, "B")), "preserve opt-out and reject unsupported selections");
         Launcher.Setting s = Launcher.textureCacheSetting();
         check("DM_VK_TEXTURE_CACHE_GB".equals(s.key) && "4".equals(s.def), "default texture limit");
         check("choice".equals(s.kind) && java.util.Arrays.equals(s.values, new String[]{"0","4","8"}),

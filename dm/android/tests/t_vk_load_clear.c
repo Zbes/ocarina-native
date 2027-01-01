@@ -49,23 +49,37 @@ static void test_header_and_load_ops(void) {
     VkFormat colors[8] = {[2]=VK_FORMAT_R8G8B8A8_UNORM, [6]=VK_FORMAT_R8G8B8A8_UNORM};
     CHECK(load_clear_index(colors, 2) == 0 && load_clear_index(colors, 6) == 1 && load_clear_index(colors, 8) == 2);
     CHECK(!load_clear_ds_kind(0) && !load_clear_ds_kind(VK_IMAGE_ASPECT_COLOR_BIT));
+    CHECK(!load_clear_mask(0) && !load_clear_mask(LC_BOTH+1));
+    for (unsigned mask=0; mask<1024; ++mask) {
+        for (unsigned slot=0; slot<8; ++slot) {
+            CHECK(load_clear_mask(slot+1) == (1u<<slot));
+            CHECK(load_clear_can_add(mask,slot+1) == !(mask & (1u<<slot)));
+        }
+        CHECK(load_clear_can_add(mask,LC_DEPTH) == !(mask & LC_DS_BITS));
+        CHECK(load_clear_can_add(mask,LC_STENCIL) == !(mask & LC_DS_BITS));
+        CHECK(load_clear_can_add(mask,LC_BOTH) == !(mask & LC_DS_BITS));
+    }
     for (unsigned i=0; i<4; i++) {
         VkAttachmentDescription at = {.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD, .stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD};
         VkImageAspectFlags a = (i & 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (i & 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         load_clear_ds_ops(&at, load_clear_ds_kind(a));
+        VkAttachmentDescription group = {.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD, .stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD};
+        load_clear_apply_mask(&group, load_clear_mask(load_clear_ds_kind(a)) | 0xffu, 8);
+        CHECK(at.loadOp == group.loadOp && at.stencilLoadOp == group.stencilLoadOp);
         CHECK(at.loadOp == (i & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD));
         CHECK(at.stencilLoadOp == (i & 2 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD));
     }
 }
 
-static VkRenderPass make_pass(VkDevice dev, unsigned kind) {
+static VkRenderPass make_pass(VkDevice dev, unsigned mask) {
     VkAttachmentDescription at[2];
     VkAttachmentReference refs[2];
     for (unsigned i=0; i<2; ++i) {
         at[i]=(VkAttachmentDescription){.format=VK_FORMAT_R8G8B8A8_UNORM,.samples=VK_SAMPLE_COUNT_1_BIT,
-            .loadOp=kind == i+1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
+            .loadOp=VK_ATTACHMENT_LOAD_OP_LOAD,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout=VK_IMAGE_LAYOUT_GENERAL,.finalLayout=VK_IMAGE_LAYOUT_GENERAL};
+        load_clear_apply_mask(&at[i],mask,i);
         refs[i]=(VkAttachmentReference){i,VK_IMAGE_LAYOUT_GENERAL};
     }
     VkSubpassDescription sub={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -169,7 +183,10 @@ static void test_ds(VkDevice dev, VkPhysicalDevice gpu, VkQueue queue, VkCommand
     vkFreeMemory(dev,im,NULL);
 }
 
+#include "t_lab_clear.inc"
+
 int main(void) {
+    test_lab_clear_packets();
     test_header_and_load_ops();
     VkInstance instance;
     VkInstanceCreateInfo ic={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -203,7 +220,7 @@ int main(void) {
     vkGetImageMemoryRequirements(dev,image,&req);
     VkDeviceMemory im=allocate(dev,gpu,req,0);
     VK(vkBindImageMemory(dev,image,im,0));
-    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=4*READBACK,
+    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=6*READBACK,
         .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkBuffer buf;
     VK(vkCreateBuffer(dev,&bi,NULL,&buf));
@@ -213,7 +230,7 @@ int main(void) {
     void *mapped;
     VK(vkMapMemory(dev,bm,0,VK_WHOLE_SIZE,0,&mapped));
     uint8_t *data=mapped;
-    memset(data,0xa5,4*READBACK);
+    memset(data,0xa5,6*READBACK);
     VkCommandPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=family};
     VkCommandPool pool;
     VK(vkCreateCommandPool(dev,&pi,NULL,&pool));
@@ -229,7 +246,7 @@ int main(void) {
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&b);
 
     VkRenderPass load=make_pass(dev,0);
-    VkRenderPass clear[2]={make_pass(dev,1),make_pass(dev,2)};
+    VkRenderPass clear[3]={make_pass(dev,1),make_pass(dev,2),make_pass(dev,3)};
     VkImageView views[2];
     for (unsigned i=0; i<2; ++i) {
         VkImageViewCreateInfo vi={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=image,
@@ -246,20 +263,27 @@ int main(void) {
     const VkClearRect part={.rect={{5,3},{11,7}},.layerCount=1};
     load_clear_scope scope={.samples=1,.layers=1,.mask=15,.w=W,.h=H,.width=W,.height=H};
     CHECK(load_clear_eligible(scope));
-    for (unsigned run=0; run<4; ++run) {
-        unsigned slot=run/2, use_load_clear=run%2;
+    for (unsigned run=0; run<6; ++run) {
+        unsigned group=run/2, slot=group==2 ? 0 : group, use_load_clear=run%2;
         VkClearValue values[2];
         memset(values,0,sizeof(values));
         values[slot]=red;
+        if (group==2) values[1]=green;
         // Initialize both layers each time so a missing clear cannot inherit red.
         vkCmdClearColorImage(cb,image,VK_IMAGE_LAYOUT_GENERAL,&blue,1,&b.subresourceRange);
         sync_memory(cb);
         VkRenderPassBeginInfo start={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass=use_load_clear ? clear[slot] : load,.framebuffer=fb,.renderArea=full.rect,
-            .clearValueCount=use_load_clear ? slot+1 : 0,.pClearValues=use_load_clear ? values : NULL};
+            .renderPass=use_load_clear ? clear[group] : load,.framebuffer=fb,.renderArea=full.rect,
+            .clearValueCount=use_load_clear ? (group==2 ? 2 : slot+1) : 0,.pClearValues=use_load_clear ? values : NULL};
         VkClearAttachment color={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.colorAttachment=slot,.clearValue=red};
         vkCmdBeginRenderPass(cb,&start,VK_SUBPASS_CONTENTS_INLINE);
-        if (!use_load_clear) vkCmdClearAttachments(cb,1,&color,1,&full);
+        if (!use_load_clear) {
+            vkCmdClearAttachments(cb,1,&color,1,&full);
+            if (group==2) {
+                VkClearAttachment other={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.colorAttachment=1,.clearValue=green};
+                vkCmdClearAttachments(cb,1,&other,1,&full);
+            }
+        }
         vkCmdEndRenderPass(cb);
         sync_memory(cb);
         start.renderPass=load;
@@ -282,19 +306,20 @@ int main(void) {
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};
     VK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));
     VK(vkQueueWaitIdle(queue));
-    for (unsigned slot=0; slot<2; ++slot) {
-        const uint8_t *pair=data+2*slot*READBACK;
+    for (unsigned group=0; group<3; ++group) {
+        const unsigned slot=group==2 ? 0 : group;
+        const uint8_t *pair=data+2*group*READBACK;
         CHECK(!memcmp(pair,pair+READBACK,READBACK));
         for (unsigned layer=0; layer<2; ++layer) for (unsigned y=0; y<H; ++y) for (unsigned x=0; x<W; ++x) {
             const uint8_t *p=pair+4*((layer*H+y)*W+x);
-            unsigned channel=layer!=slot ? 2u : (unsigned)(x>=5 && x<16 && y>=3 && y<10);
+            unsigned channel=layer!=slot ? (group==2 ? 1u : 2u) : (unsigned)(x>=5 && x<16 && y>=3 && y<10);
             for (unsigned c=0; c<4; ++c) CHECK(p[c]==((c==channel || c==3) ? 255 : 0));
         }
     }
     vkDestroyFramebuffer(dev,fb,NULL);
     for (unsigned i=0; i<2; ++i) vkDestroyImageView(dev,views[i],NULL);
     vkDestroyRenderPass(dev,load,NULL);
-    for (unsigned slot=0; slot<2; ++slot) vkDestroyRenderPass(dev,clear[slot],NULL);
+    for (unsigned slot=0; slot<3; ++slot) vkDestroyRenderPass(dev,clear[slot],NULL);
     test_ds(dev,gpu,queue,pool,buf,data);
     vkUnmapMemory(dev,bm);
     vkDestroyCommandPool(dev,pool,NULL);

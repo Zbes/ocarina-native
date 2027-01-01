@@ -29,6 +29,7 @@
 #include "nvn_deswizzle.h"
 #include "nvn_fmt_mtl.h"
 #include "gfx_vk.h"
+#include "scene_lab.h"
 #include "dmsh_chain.h"   // the translated shaders' chain (DMSH_CHAIN): the driver's cache file is named for it (gfx_vk_draw.inc pc_stamp)
 #include "spv_readonly.h"
 #include "spv_alpha.h"
@@ -3121,6 +3122,7 @@ static void up_async_boot(void) {
         if (v && !strcmp(v,"0")) return;
     }
     up_async_set_saver(&g_async,ram_level());
+    g_async.lab_v2=lab_textures_v2() && !vk_safe();
     g_async.page_mips=mip_stream_enabled();
     if (!up_async_start(&g_async,dm_android_int_dir(),up_history_profile()))
         LOG("[vk] texture preparation unavailable, continuing with normal uploads");
@@ -3147,9 +3149,24 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
     struct rusage ru0, ru1; int fl = up_faults_on() && !getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int lab_large=t->has_layout && t->L.size>=(8u<<20) && v->layers>1;
+    int trace=lab_large ? lab_trace_begin("OCN array upload") : 0;
+    struct rusage lab_start;
+    int lab_sample=lab_large && !getrusage(RUSAGE_THREAD,&lab_start);
     int r = vt_upload_(v, t, track, &times, mode);
+    lab_trace_end(trace);
     up_async_upload_end(&g_async,times.upload_ticket);
     uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC), dt = end - t0;
+    if (lab_sample) {
+        struct rusage ru;
+        if (!getrusage(RUSAGE_THREAD,&ru)) {
+            LOG("[perf] lab_array mode=%c frame=%llu tex_ref=%u size=%ux%u layers=%u levels=%u "
+                "prepared=%u elapsed_us=%llu majflt=%ld nvcsw=%ld ok=%d",
+                lab_mode(),(unsigned long long)atomic_load(&g_presents),(unsigned)(t->serial&0xffffffu),
+                v->w,v->h,v->layers,v->levels,times.cached_layers,
+                (unsigned long long)(dt/1000),ru.ru_majflt-lab_start.ru_majflt,ru.ru_nvcsw-lab_start.ru_nvcsw,r);
+        }
+    }
     atomic_fetch_add(&g_up_ns, dt);
     t_replay_cost.upload += dt;
     if (mip_stream_enabled())
@@ -3630,7 +3647,8 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
         up_async_demand(&g_async,&t->d,t->L.size,t->L.layer_size,atomic_load(&g_presents));
     // Separate live source validation and staging copy from deswizzle work.
     // Only the replay thread consumes a prepared result. No I/O here.
-    int measure_cache=times->sampled && candidate && t->L.size>=32768;
+    int measure_cache=(times->sampled || lab_surface(t->d.target,v->levels,v->layers,t->L.size))
+                      && candidate && t->L.size>=32768;
     uint64_t disk_before=measure_cache ? atomic_load(&tdc.stats.delivered) : 0;
     uint64_t check_start=measure_cache ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     if (grouped) {
@@ -4061,6 +4079,7 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
     if (!file_backed) g_mips.tracked_only++;
     return (uint32_t)bytes;
 }
+#include "gfx_vk_lab_gpu.inc"
 static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial || !vkb_up()) return NULL;
@@ -4134,6 +4153,17 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     if (!pkg && t->pool) {   // another object over the same storage, the same description: the same texture
         vtex *s = nvn_hm_get(&g_share, &k);
         if (s) { vt_ref(t->serial, s); s->used = atomic_load(&g_fence); return s; }
+    }
+    if (pkg && t->d.target==4 && g_async.lab_v2 && (v=lab_gpu_take(t))) {
+        // Preserve the first-use ownership handoff. A later GPU write must
+        // detach an uncompressed initial upload from CPU storage tracking.
+        v->taken = took == 2;
+        v->used=atomic_load(&g_fence);
+        ev_made(v);
+        ++g_pkg_uploads;
+        edges_take(v,t);
+        vt_ref(t->serial,v);
+        return v;
     }
     if (pkg && !sparse_tex(t)) tex_willneed(t);   // (a sparse pool's storage is read through its page table)
     g_ih_cls = !pkg && t->pool;   // (a shared GPU texture's memory beside the others of its kind: gfx_vk_iheap.inc)
@@ -4600,8 +4630,10 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
 }
 
 // ---------------- Clears ----------------
-static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg);
-static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a, const vtex *whole, const VkImageSubresourceRange *rg);
+// The replay cursor advances over additional clears only after the grouped pass begins.
+typedef struct { const uint8_t *next; unsigned absorbed; } lab_clear_tail;
+static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg, lab_clear_tail *tail);
+static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a, const vtex *whole, const VkImageSubresourceRange *rg, lab_clear_tail *tail);
 static int clear_in_pass(const vtex *v, int slot, unsigned level, int depth);   // gfx_vk_draw.inc: whether a full clear of v (colour slot, -1 depth) can be made in the bound targets' pass
 static struct { p_set_rt rt; int has_rt; p_scissor sc; int has_sc; } R;
 static int full_scissor(const vtex *v, unsigned level) {
@@ -4631,26 +4663,26 @@ static VkClearColorValue clear_value(VkFormat f, const float rgba[4]) {
     }
     return c;
 }
-static void clear_color(const p_clear_color *cc) {
+static void clear_color(const p_clear_color *cc, lab_clear_tail *tail) {
     if (!R.has_rt || cc->index < 0 || cc->index >= R.rt.n || !R.rt.color[cc->index]) { RED_ONCE(60, "color clear of target %d, which is not set", cc->index); return; }
     vtex *v = vt_get_w(R.rt.color[cc->index]); if (!v) return;
     VkImageSubresourceRange rg = view_range(v, &R.rt.cview[cc->index], R.rt.has_cview[cc->index], VK_IMAGE_ASPECT_COLOR_BIT); rg.levelCount = 1;
-    if ((cc->mask & 0xf) != 0xf || !full_scissor(v, rg.baseMipLevel)) { if (cc->mask & 0xf) clear_color_pass(cc, NULL, NULL); return; }
+    if ((cc->mask & 0xf) != 0xf || !full_scissor(v, rg.baseMipLevel)) { if (cc->mask & 0xf) clear_color_pass(cc, NULL, NULL, NULL); return; }
     // a full clear of a target the size of the bound targets' pass: in the pass (loadOp CLEAR or vkCmdClearAttachments), instead of writing the
     // whole image to memory outside it, a full barrier, and the pass loading it back. Only one layer of one level is a pass attachment
-    if (rg.layerCount == 1 && clear_in_pass(v, cc->index, rg.baseMipLevel, 0)) { clear_color_pass(cc, v, &rg); return; }
+    if (rg.layerCount == 1 && clear_in_pass(v, cc->index, rg.baseMipLevel, 0)) { clear_color_pass(cc, v, &rg, tail); return; }
     VkCommandBuffer c = cb(); if (!c) return;
     VkClearColorValue cv = clear_value(v->fmt, cc->rgba);
     vkCmdClearColorImage(c, v->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg); cb_barrier();
 }
-static void clear_ds(const p_clear_ds *cd) {
+static void clear_ds(const p_clear_ds *cd, lab_clear_tail *tail) {
     if (!R.has_rt || !R.rt.depth) { RED_ONCE(62, "depth-stencil clear with no depth target set"); return; }
     vtex *v = vt_get_w(R.rt.depth); if (!v) return;
     VkImageAspectFlags a = (cd->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((cd->stencil_mask & 0xff) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     a &= v->aspect; if (!a) return;
-    if (((cd->stencil_mask & 0xff) && (cd->stencil_mask & 0xff) != 0xff) || !full_scissor(v, 0)) { clear_ds_pass(cd, a, NULL, NULL); return; }
+    if (((cd->stencil_mask & 0xff) && (cd->stencil_mask & 0xff) != 0xff) || !full_scissor(v, 0)) { clear_ds_pass(cd, a, NULL, NULL, NULL); return; }
     VkImageSubresourceRange rg = view_range(v, &R.rt.dview, R.rt.has_dview, a); rg.levelCount = 1;
-    if (rg.layerCount == 1 && clear_in_pass(v, -1, rg.baseMipLevel, 1)) { clear_ds_pass(cd, a, v, &rg); return; }   // in the pass, as colour clears
+    if (rg.layerCount == 1 && clear_in_pass(v, -1, rg.baseMipLevel, 1)) { clear_ds_pass(cd, a, v, &rg, tail); return; }   // in the pass, as colour clears
     VkCommandBuffer c = cb(); if (!c) return;
     VkClearDepthStencilValue dv = {cd->depth, (uint32_t)cd->stencil};
     vkCmdClearDepthStencilImage(c, v->img, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rg); cb_barrier();
@@ -4747,6 +4779,19 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     ua_pair_trace pair={0};
     int ok=!r->page_only && ua_offer_traced(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
                                fd,off,registered,span,NULL,!r->file_only,remaining,&pair);
+    if (g_async.lab_v2 && r->desc.target==4 && r->bytes>=(24u<<20) &&
+        (r->desc.levels==1 || r->desc.depth>=64)) {
+        static _Atomic unsigned attempts;
+        if (atomic_fetch_add(&attempts,1)<96)
+            LOG("[perf] lab_gpu_plan mode=%c frame=%llu tex_ref=%u size=%ux%u layers=%u levels=%u "
+                "flags=%u format=%u mapped=%llu score=%u trial=%u selected=%u goal=%u reason=%s accepted=%d",
+                lab_mode(),(unsigned long long)frame,(unsigned)(r->serial&0xffffffu),
+                r->desc.width,r->desc.height,r->desc.depth,r->desc.levels,
+                (unsigned)r->desc.flags,(unsigned)r->desc.format,(unsigned long long)(r->layer ?
+                scene_wave_extent(remaining,r->bytes,r->layer)/r->layer : 0),
+                pair.score,pair.full_trial,pair.selected,pair.goal,
+                pair.reason ? pair.reason : r->page_only ? "page_only" : "ordinary",ok);
+    }
     if (pair.reason) {
         static _Atomic unsigned logged;
         if (atomic_fetch_add(&logged,1)<96)
@@ -5183,7 +5228,9 @@ void mtl_sub_begin(void) {
     hint_note();
     { extern uint64_t nq_idle_ns; extern int nq_idle_kind; g_tl_cont_t = tl_now(); g_tl_cont++; g_tl_idle = nq_idle_ns; g_tl_ik = nq_idle_kind; nq_idle_ns = 0; nq_idle_kind = 0; }   // (the timeline)
     uint64_t before_pool = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int pool_trace=lab_trace_begin("OCN pool placement");
     gm_lazy_tick();   // chunks of large pools placed between submissions (gfx_vk_gmem_lazy.inc)
+    lab_trace_end(pool_trace);
     uint64_t after_pool = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     if (after_pool - before_lock >= 4000000)
         LOG("[perf] vk_begin frame=%llu lock_ms=%.3f hint_ms=%.3f pool_ms=%.3f",
@@ -5415,8 +5462,18 @@ static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
                 } else rt_submit_if_needed(had_rt_pass, same_rt);
                 R.rt = *(const p_set_rt *)a; R.has_rt = 1; break;
             case OP_SCISSOR: R.sc = *(const p_scissor *)a; R.has_sc = 1; break;
-            case OP_CLEAR_COLOR: if (!rc_skips()) clear_color((const p_clear_color *)a); break;
-            case OP_CLEAR_DS: if (!rc_skips()) clear_ds((const p_clear_ds *)a); break;
+            case OP_CLEAR_COLOR: case OP_CLEAR_DS: {
+                if (rc_skips()) break;
+                lab_clear_tail tail = {.next = h.size ? p + h.size : NULL};
+                if (h.op == OP_CLEAR_COLOR) clear_color((const p_clear_color *)a, &tail);
+                else clear_ds((const p_clear_ds *)a, &tail);
+                if (tail.absorbed) {
+                    walk->stats->work[RP_TARGET] += tail.absorbed;
+                    p = tail.next;
+                    continue;
+                }
+                break;
+            }
             case OP_CLEAR_TEX: clear_tex((const p_clear_tex *)a); break;
             case OP_DRAW: if (rc_skips()) break;
                 replay_mid_flush(walk);
@@ -5787,6 +5844,11 @@ static void draw_window(uint64_t present) {
         draw_batch_on(), (unsigned long long)g_stencil_saved, (unsigned long long)g_pair_dynamic,
         (unsigned long long)g_pair_reused);
     g_stencil_saved = g_pair_dynamic = g_pair_reused = 0;
+    LOG("[perf] lab_render mode=%c enabled=%d candidates=%llu groups=%llu folded=%llu pixels=%llu fallback=%llu",
+        lab_mode(), lab_render_v2() && !vk_safe(), (unsigned long long)g_lab_clear.candidates,
+        (unsigned long long)g_lab_clear.groups, (unsigned long long)g_lab_clear.folded,
+        (unsigned long long)g_lab_clear.pixels, (unsigned long long)g_lab_clear.fallback);
+    memset(&g_lab_clear, 0, sizeof g_lab_clear);
     peak = 0; start = present; draws0 = g_draws; passes0 = g_passes; skips0 = g_layout_skips;
     vin0 = g_vin_reused; dyn0 = g_dyn_reused; waits0 = waits; builds0 = builds; ns0 = ns;
 }
@@ -5800,7 +5862,9 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     pc_retry_lists();
     pcache_made_n(0);   // the driver's cache file, when a request for it came inside the gap after the last write (gfx_vk_draw.inc)
     const uint64_t pipelines = replay_clock_ns();
-    vtex *v = vt_get(t); flush();
+    vtex *v = vt_get(t);
+    if (g_async.lab_v2) lab_gpu_tick(atomic_load(&g_presents),g_draws);
+    flush();
     const uint64_t flushed = replay_clock_ns();
     rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
     const uint64_t drained = replay_clock_ns();
@@ -5860,7 +5924,11 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if (prof_on()) { if (g_prof_auto) g_prof_wait = atomic_load(&g_presents) + 1; else { all_wait(); prof_write(); } }   // the slow-places journal's: written once its chunks completed
     else if (g_prof_wait && (prof_all_read() || atomic_load(&g_presents) > g_prof_wait + 60)) prof_write();
     rdump_present();   // DM_VK_RDUMP (gfx_vk_draw.inc)
-    if (atomic_load(&g_presents) == 30) prewarm_start();   // the pipelines of earlier sessions (gfx_vk_draw.inc), once the game draws
+    lab_met_flush(); // still under g_bk
+    // Only move an already planned, nonblocking restore. Preserve delayed
+    // planning for drivers with no static pool profile and explicit overrides.
+    if (atomic_load(&g_presents) == (lab_prewarm_v2() && g_pw_nw ? 1u : 30u))
+        prewarm_start();
     if (dump_on()) { if (v) LOG("[dump] frame %ld presents ser=%llu %ux%u vk%d", dump_frame(), (unsigned long long)v->serial, v->w, v->h, v->fmt); all_wait(); dump_write();
         if (v) { char p[700]; snprintf(p, sizeof p, "%s/f%ld_present.png", getenv("DM_DUMP_DIR") ? getenv("DM_DUMP_DIR") : ".", dump_frame()); shot_write(v, crop, p); } }
     shot_poll(atomic_load(&g_presents), v, crop);
@@ -6335,6 +6403,7 @@ static void tex_drop(uint64_t serial) {   // g_bk held
         nvn_hm_del(&g_cpuw, &serial);
     }
     pthread_mutex_unlock(&g_pin_mu);
+    if (detached && g_async.lab_v2) lab_gpu_forget(serial);
     if (detached) up_async_cancel(&g_async,serial);
     if (v) { g_vt_gen++; vt_unref(v); }
 }

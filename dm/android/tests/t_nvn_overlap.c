@@ -37,12 +37,13 @@ static uint64_t clock_gettime_nsec_np(clockid_t clock_id) {
 #define pthread_setname_np(name) ((void)0)
 #define pthread_set_qos_class_self_np(q, p) ((void)0)
 #define dm_host_mutex_lock pthread_mutex_lock
-static _Atomic unsigned short_parks, regular_parks, first_tick;
+static _Atomic unsigned short_parks, regular_parks, first_tick, signal_parks;
 static int pthread_cond_timedwait_relative_np(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
     // Client waits below use only zero/infinite timeouts. Observe the
     // worker entering real timed sleeps, without relying on wall time.
     if (t->tv_nsec == 125000 || t->tv_nsec == 250000 || t->tv_nsec == 500000) ++short_parks;
     if (t->tv_nsec == 1000000) ++regular_parks;
+    if (t->tv_nsec == 2000000) ++signal_parks;
     unsigned armed = 1;
     atomic_compare_exchange_strong(&first_tick, &armed, (unsigned)t->tv_nsec);
     struct timespec end;
@@ -677,10 +678,15 @@ static void test_multi_waits(void) {
     const char *multi = getenv("DM_NVN_MULTI_WAIT"), *poll = getenv("DM_NVN_MAPPED_POLL");
     int enabled = !(multi && *multi=='0') && !(poll && *poll=='0') && !getenv("DM_VK_SAFE");
 
-    for (unsigned round = 0; round < NQ_MULTI_CONFIRM + 2; ++round) {
+    const char *wake = getenv("DM_NVN_EVENT_WAKE");
+    int signal_test = enabled && nq_handoff && !(wake && *wake=='0') &&
+                      nq_signal_lab(getenv("DM_SCENE_LAB"));
+    unsigned release = signal_test ? NQ_NOTIFY_CONFIRM : NQ_MULTI_CONFIRM;
+    for (unsigned round = 0; round < release + 2; ++round) {
         // Install both blocked heads before allowing a scan. Inspect the
         // requested first timeout, independent of scheduling jitter.
         nvn_queue_test_hold(1);
+        unsigned before=atomic_load(&signal_parks);
         for (unsigned i = 0; i < 2; ++i) {
             atomic_store(&words[i], 0);
             rec.event = (uintptr_t)&words[i];
@@ -690,9 +696,15 @@ static void test_multi_waits(void) {
         atomic_store(&first_tick, 1);
         nvn_queue_test_hold(0);
         wait_for_park(&first_tick, 1);
-        int trained = round == NQ_MULTI_CONFIRM;
-        assert(first_tick == (enabled && trained ? 500000u : 250000u));
-        const char *wake = getenv("DM_NVN_EVENT_WAKE");
+        int trained = round >= NQ_MULTI_CONFIRM && round <= release;
+        if (signal_test && round==release) {
+            // Two unchanged timeouts come before the bounded fallback.
+            // A raw store still has to release this wait without a wake.
+            assert(first_tick==1000000u);
+            wait_for_park(&signal_parks, before);
+        } else if (signal_test && trained) {
+            assert(first_tick==500000u || first_tick==1000000u);
+        } else assert(first_tick == (enabled && trained ? 500000u : 250000u));
         int filter = enabled && trained && nq_handoff && !(wake && *wake=='0');
         pthread_mutex_lock(&nq_mu);
         assert(nq_multi_parked && !nq_multi_published && nq_wake.trained==(unsigned)filter);
@@ -709,13 +721,14 @@ static void test_multi_waits(void) {
 
         // A raw store must make progress without a signal even after both
         // queues train. This one writer forces the next pair to fall back.
-        if (trained) atomic_store_explicit(&words[0], 1, memory_order_release);
+        if (round==release) atomic_store_explicit(&words[0], 1, memory_order_release);
         else nvn_event_publish((volatile uint32_t *)&words[0], 0, 1);
         assert(nvn_sync_wait(&done[0], UINT64_MAX));
         assert(!nvn_sync_wait(&done[1], 0));
         nvn_event_publish((volatile uint32_t *)&words[1], 0, 1);
         assert(nvn_sync_wait(&done[1], UINT64_MAX));
     }
+    assert(!!signal_parks==signal_test);
     for (unsigned i = 0; i < 2; ++i) {
         nvn_sync_release(&done[i]);
         nvn_queue_forget(&readers[i]);

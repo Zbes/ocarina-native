@@ -11,18 +11,19 @@
 enum { PW_HISTORY_MIN = 64, PW_HISTORY_LIMIT = 65536 };
 typedef struct { size_t latest, prior, repeated; } pw_history;
 
-static inline pw_history pw_recent_rank(uint8_t *keys, size_t count, uint32_t width,
-                                        FILE *latest, FILE *prior, int (*normalize)(uint8_t *)) {
+static inline pw_history pw_recent_plan(uint8_t *keys, size_t count, uint32_t width,
+                                        FILE *latest, FILE *prior, int (*normalize)(uint8_t *), int route) {
     pw_history result = {0};
     if (!keys || !width || count < PW_HISTORY_MIN || count > PW_HISTORY_LIMIT ||
         count > SIZE_MAX / width || (!latest && !prior)) return result;
 
-    // Index the original keys by position. Even at the cap, scratch space
-    // is below 1 MiB plus one record. Never allocate from a file's length.
+    // The optional last-route order adds at most 256 KiB per plan. Never
+    // allocate from a file's length or put an unknown key in the plan.
     size_t cap = 1;
     while (cap < 2 * count) cap *= 2;
     uint32_t *slots = calloc(cap, sizeof *slots);
     uint32_t *source = malloc(count * sizeof *source);
+    uint32_t *order = route && latest ? malloc(count * sizeof *order) : NULL;
     uint8_t *seen = calloc(count, 1), *record = malloc(width);
     unsigned valid = 0;
     size_t next = 0;
@@ -52,7 +53,10 @@ static inline pw_history pw_recent_rank(uint8_t *keys, size_t count, uint32_t wi
             while (slots[s]) {
                 size_t i = slots[s] - 1;
                 if (!memcmp(keys + i * width, record, width)) {
-                    if (!(seen[i] & bit)) { ++matches; seen[i] |= bit; }
+                    if (!(seen[i] & bit)) {
+                        if (bit == 2 && order) order[matches] = (uint32_t)i;
+                        ++matches; seen[i] |= bit;
+                    }
                     break;
                 }
                 s = (s + 1) & (cap - 1);
@@ -61,8 +65,16 @@ static inline pw_history pw_recent_rank(uint8_t *keys, size_t count, uint32_t wi
     }
     if (!valid) goto done;
 
-    // Stable buckets: both sessions, latest only, prior only, other.
+    // Replay the last route in first-use order. A corrupt or incomplete
+    // latest file never displaces the verified previous session.
+    if (order && (valid & 2)) {
+        memcpy(source, order, result.latest * sizeof *source);
+        next = result.latest;
+        for (size_t i = 0; i < next; ++i)
+            if ((seen[order[i]] & valid) == 3) ++result.repeated;
+    }
     for (int rank = 3; rank >= 0; --rank) {
+        if (rank >= 2 && order && (valid & 2)) continue;
         for (size_t i = 0; i < count; ++i)
             if ((seen[i] & valid) == (unsigned)rank) source[next++] = (uint32_t)i;
         if (rank == 3) result.repeated = next;
@@ -82,6 +94,11 @@ static inline pw_history pw_recent_rank(uint8_t *keys, size_t count, uint32_t wi
         source[dst] = (uint32_t)dst;
     }
 done:
-    free(slots); free(source); free(seen); free(record);
+    free(slots); free(source); free(seen); free(record); free(order);
     return result;
+}
+
+static inline pw_history pw_recent_rank(uint8_t *keys, size_t count, uint32_t width,
+                                        FILE *latest, FILE *prior, int (*normalize)(uint8_t *)) {
+    return pw_recent_plan(keys, count, width, latest, prior, normalize, 0);
 }

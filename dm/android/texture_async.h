@@ -151,6 +151,9 @@ typedef struct {
     uint64_t deep_last, deep_window;
     size_t deep_spent;
     uint64_t pair_next; // at most one additional pair every 30 presents
+    uint64_t lab_chain_next;
+    unsigned lab_v2; // immutable after the reader starts (Lab D/E only)
+    _Atomic unsigned lab_disk_skipped;
     uint64_t history_next_save, preview_frame;
     unsigned preview_tick, preview_window, refill_window;
     ua_refill_job backlog[UA_REFILL_N];
@@ -1190,6 +1193,13 @@ static int ua_prepare(up_async *a, up_async_slot *s, unsigned index) {
     else if (total!=s->total) return 0;
     if (s->cancelled || a->pressure) return -1;
     int disk=(s->packaged || s->file_segment) && s->fd>=0 && tdc_enabled();
+    // An unproven, read-only offer still had to hash, open and check its
+    // backing file. Keep the decoder but avoid that pass during a load.
+    // The next useful or measured expensive shape can use the cache again.
+    if (a->lab_v2 && disk && s->skip_store && s->bytes<=UA_MAX) {
+        disk=0;
+        atomic_fetch_add(&a->lab_disk_skipped,1);
+    }
     if (!extending) {
         s->disk_step=disk && s->bytes>UA_MAX ? tdc_segment_layers(lay.layer_size) : 0;
         // Publish the first complete layer even with the disk cache off.
@@ -1846,7 +1856,80 @@ typedef struct {
     const char *reason;
     unsigned score, mapped, retry, selected;
     int balance;
+    unsigned full_trial, goal;
 } ua_pair_trace;
+
+// A full first-use image needs every layer in a single live piece. Only
+// plain tiled 2D arrays supported by the incremental Vulkan copier may
+// spend a dedicated ticket without a prior high-cost observation. This
+// gives the reader permission to try, never permission to adopt bytes.
+static inline int ua_lab_full_trial(const up_async *a, const nvn_texdesc *d,
+                                    size_t bytes, size_t mapped, int balance) {
+    if (!a->lab_v2 || !a->high_end || a->saver || a->stream_mib<2816 ||
+        a->pressure || a->purge || a->trim || balance<0 || mapped!=bytes ||
+        d->target!=4 || d->levels!=1 || d->depth!=8 || bytes>UA_DEEP_MAX ||
+        bytes%8 || !scene_priority_shape(bytes,bytes/8,d->depth,d->levels) ||
+        (d->flags & 0x78)) return 0; // compressible, linear, sparse, linear RT
+    int bw=0,bh=0,b=nvn_fmt_bpb(d->format,&bw,&bh);
+    return bw==1 && bh==1 && (b==1 || b==2 || b==4);
+}
+
+// A deep mip chain cannot be adopted as a single-mip Vulkan image.
+// Protect one bounded group of whole layers from registration bursts
+// until replay consumes it. No new storage slot, no guest pointers and
+// no second read for a duplicate. The normal mip-major reader, live
+// byte check and suffix decoder handle the protected prefix as usual.
+static inline int ua_lab_chain_admit(up_async *a,const nvn_texdesc *d,size_t bytes,
+                                    size_t layer,size_t mapped,uint64_t serial,uint64_t frame,
+                                    int fd,uint64_t offset,int packaged,uint64_t key,
+                                    uint64_t sk,ua_pair_trace *tr) {
+    tr->mapped=(unsigned)(mapped/layer);
+    tr->balance=up_yield_score(&a->yield_table,sk);
+    if (!a->high_end || a->saver || a->stream_mib<2304 || a->trim) {
+        tr->reason="chain_memory"; return -1;
+    }
+    if (tr->balance<0 || up_yield_defer(&a->yield_table,sk,frame)) {
+        tr->reason="chain_yield"; return -1;
+    }
+    for (unsigned i=0;i<UA_N;++i) {
+        up_async_slot *s=&a->slots[i];
+        if (s->state!=UA_FREE && s->serial==serial) {
+            tr->reason="chain_existing";
+            ++a->stats.duplicates;
+            return 0;
+        }
+    }
+    // Keep the first slot for a full surface. Do not displace a pending,
+    // finished or borrowed result, even if the new array scores higher.
+    up_async_slot *s=&a->slots[UA_TEMP-1];
+    if (s->state!=UA_FREE || frame<a->lab_chain_next) {
+        tr->reason="chain_busy"; return -1;
+    }
+    size_t limit=mapped<UA_EXTRA ? mapped : UA_EXTRA;
+    unsigned layers=(unsigned)(limit/layer);
+    if (layers<2) { tr->reason="chain_short"; return -1; }
+    ua_credit(a,s);
+    s->serial=serial; s->frame=frame; s->d=*d; s->key=key;
+    s->bytes=bytes; s->span=layers*layer; s->layers=s->goal=layers;
+    s->fd=fd; s->offset=offset; s->packaged=packaged;
+    s->ready_layers=0; s->cancelled=0; s->disk_hit=0;
+    s->mip_borrow=s->demanded=s->credit=s->extend=0;
+    s->refill=s->preview=s->compact=s->boosted=0;
+    s->priority=s->wave=0; s->warm_after=0;
+    s->streaming=1; s->rank=220; s->yield_key=sk;
+    s->file_segment=!packaged && ua_file_layout_known(a,s);
+    s->skip_store=tr->balance==0;
+    if (s->file_segment) ++a->stats.file_segments;
+    if (s->skip_store) ++a->stats.read_only_offers;
+    tr->selected=tr->goal=layers; tr->reason="chain_prefix";
+    s->state=UA_PENDING;
+    a->lab_chain_next=frame+30;
+    ++a->stats.stream_queued; ++a->stats.large_queued;
+    ++a->stats.queued; ++a->stats.cold;
+    up_yield_probe(&a->yield_table,sk,frame);
+    pthread_cond_signal(&a->cv);
+    return 1;
+}
 
 // Admission only. The reader allocates, validates the layout and decodes.
 // One separate two-layer ticket per 30 presents survives a saturated queue.
@@ -1931,7 +2014,8 @@ static inline int ua_pair_admit(up_async *a, const nvn_texdesc *d, size_t bytes,
     s->goal=2;
     if (a->stream_mib>=2304 && trace->mapped>=4 && layer<=UA_DEEP_MAX/4)
         s->goal=4;
-    if (a->stream_mib>=2816 && trace->mapped>=8 && trace->score>=10 && layer<=UA_DEEP_MAX/8)
+    if (a->stream_mib>=2816 && trace->mapped>=8 &&
+        (trace->score>=10 || trace->full_trial) && layer<=UA_DEEP_MAX/8)
         s->goal=8;
     s->fd=fd; s->offset=offset; s->packaged=packaged;
     s->ready_layers=0; s->cancelled=0; s->disk_hit=0;
@@ -1955,6 +2039,7 @@ admitted:
     ++a->stats.priority_queued;
     if (2*layer>UA_MAX) ++a->stats.wide_slot;
     trace->selected=2;
+    trace->goal=s->goal;
     pthread_cond_signal(&a->cv);
     return 1;
 }
@@ -2007,6 +2092,13 @@ static inline int ua_offer_traced(up_async *a, const nvn_texdesc *d, size_t byte
     // its first demand. A previous score never validates texture bytes.
     uint64_t sk=wide ? ua_stream_key(d,bytes,layer_size) : 0;
     size_t priority=0;
+    if (a->lab_v2 && wide && remaining && a->stats.stream_on && fd>=0 && !owned_source &&
+        d->target==4 && d->levels>=7 && d->depth>=64 && layer_size<=(1u<<20) &&
+        bytes>=(32u<<20) && layer_size*d->depth==bytes && !(d->flags&0x20)) {
+        int admitted=ua_lab_chain_admit(a,d,bytes,layer_size,mapped,serial,frame,
+                                       fd,offset,packaged,key,sk,trace);
+        if (admitted>=0) { ok=admitted; goto out; }
+    }
     if (watch && wide && remaining && a->stats.stream_on && fd>=0 && !owned_source) {
         trace->score=score;
         trace->mapped=(unsigned)(mapped/layer_size);
@@ -2018,6 +2110,11 @@ static inline int ua_offer_traced(up_async *a, const nvn_texdesc *d, size_t byte
         int trial=!known && score>=5 && mapped>=2*layer_size;
         priority=scene_priority_prefix(bytes,layer_size,d->depth,d->levels,
             a->stream_mib,a->high_end,a->saver,trace->balance,score,known || trial);
+        if (ua_lab_full_trial(a,d,bytes,mapped,trace->balance)) {
+            trace->full_trial=1;
+            priority=2*layer_size;
+            if (!known) trial=1;
+        }
         if (!a->high_end || a->saver || a->stream_mib<2048) trace->reason="memory";
         else if (trace->balance<0) trace->reason="low_reuse";
         else if (mapped<2*layer_size) {
@@ -2025,7 +2122,7 @@ static inline int ua_offer_traced(up_async *a, const nvn_texdesc *d, size_t byte
             if (score>=5 || priority) { ++a->stats.priority_short; trace->retry=1; }
             priority=0;
         } else if (!priority) trace->reason="cost";
-        if (priority && span<=priority) {
+        if (priority && (span<=priority || trace->full_trial)) {
             int admitted=ua_pair_admit(a,d,bytes,layer_size,serial,frame,fd,offset,
                                       packaged,key,sk,trace);
             if (admitted>=0) {
@@ -2335,7 +2432,7 @@ static inline int ua_offer_traced(up_async *a, const nvn_texdesc *d, size_t byte
     s->boosted=boosted;
     s->packaged=packaged && !preview && !owned_source && fd>=0;
     s->skip_store=s->packaged && a->stats.stream_on && a->stats.loading &&
-        !wide && !boosted && !useful && score<2 && span<=(512u<<10);
+        !wide && !boosted && !useful && score<2 && span<=(a->lab_v2 ? 1u<<20 : 512u<<10);
     if (s->skip_store) ++a->stats.read_only_offers;
     if (s->packaged && !wide && !boosted && score<4 && balance<0 &&
         span<=(1u<<20) && a->stats.stream_on) {
@@ -2643,7 +2740,26 @@ static inline unsigned ua_take_checked(up_async *a, const nvn_texdesc *d, size_t
         size_t verified=(s->span/s->layers)*layers;
         size_t copied=(s->total/s->layers)*layers;
         uint64_t before=probe ? ua_now_us() : 0;
+#if defined(__ANDROID__) && defined(OCN_SCENE_LAB)
+        // Time both first deliveries and repeats. A cache lookup includes
+        // separate reads of the live texture and the prepared staging data.
+        struct rusage lab_r0,lab_r1,lab_r2;
+        int lab_record=layers && (lab_surface(d->target,d->levels,d->depth,bytes) ||
+                       (a->lab_v2 && d->target==4 && d->levels>=7 && d->depth>=64 &&
+                        bytes>=(32u<<20))) &&
+                       !getrusage(RUSAGE_THREAD,&lab_r0);
+        int lab_event=lab_record ? lab_trace_begin("OCN compare source") : 0;
+        uint64_t lab_t0=lab_record ? ua_now_us() : 0, lab_t1=0;
+#endif
         int match=layers && !memcmp(src,s->data,verified);
+#if defined(__ANDROID__) && defined(OCN_SCENE_LAB)
+        if (lab_record) {
+            lab_t1=ua_now_us();
+            lab_trace_end(lab_event);
+            lab_record=!getrusage(RUSAGE_THREAD,&lab_r1);
+            lab_event=match && lab_record ? lab_trace_begin("OCN copy snapshot") : 0;
+        }
+#endif
         if (probe) {
             uint64_t after=ua_now_us();
             atomic_fetch_add(&a->compare_us,after-before);
@@ -2682,6 +2798,18 @@ static inline unsigned ua_take_checked(up_async *a, const nvn_texdesc *d, size_t
                     to+=s->stride[l]*group_layers;
                 }
             }
+#if defined(__ANDROID__) && defined(OCN_SCENE_LAB)
+            if (lab_record) {
+                uint64_t lab_end=ua_now_us();
+                lab_trace_end(lab_event);
+                if (!getrusage(RUSAGE_THREAD,&lab_r2))
+                    LOG("[perf] lab_cpu mode=%c frame=%llu tex_ref=%u layers=%u compare_us=%llu copy_us=%llu "
+                        "compare_majflt=%ld copy_majflt=%ld repeat=%d",
+                        lab_mode(),(unsigned long long)frame,(unsigned)(serial&0xffffffu),layers,
+                        (unsigned long long)(lab_t1-lab_t0),(unsigned long long)(lab_end-lab_t1),
+                        lab_r1.ru_majflt-lab_r0.ru_majflt,lab_r2.ru_majflt-lab_r1.ru_majflt,(int)probe);
+            }
+#endif
             if (probe) atomic_fetch_add(&a->copy_us,ua_now_us()-before);
             taken=layers;
             if (!s->priority && s->wave==2 && layers>s->disk_step) {

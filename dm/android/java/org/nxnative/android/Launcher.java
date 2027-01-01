@@ -75,7 +75,7 @@ public class Launcher extends Activity {
 
     // A setting: an environment variable the host reads, one row of the settings screen
     static final class Setting {
-        final String key, kind, section, label, note; String[] values, labels; float lo, hi, step; String def; String on = "1";   // on: the value a toggle writes when on
+        final String key, kind, section, label, note; String[] values, labels; float lo, hi, step; String def; String on = "1", off = "0";
         String alias;   // an earlier variable for the same thing (DM_RENDER_SCALE beside the 3D resolution's DM_RENDER_ROWS): env.txt naming it fixes the row too, and Play leaves the key out so the host takes env.txt's
         Setting(String key, String kind, String section, String label, String note) { this.key = key; this.kind = kind; this.section = section; this.label = label; this.note = note; }
     }
@@ -557,6 +557,7 @@ public class Launcher extends Activity {
     // file goes: from here on the screen's choice is the one the next start takes (Play writes launcher.txt). Only keys this screen has are taken
     // A choice of numbers whose kept value is not one of them (a render scale from the earlier slider, 0.75) reads as the nearest one
     static String nearest(Setting s, String v) {
+        if ("DM_SCENE_LAB".equals(s.key)) return s.on.equals(v) ? s.on : s.off;
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
         if (s.key.equals(TextureCache.KEY)) {
@@ -664,6 +665,7 @@ public class Launcher extends Activity {
         s.values = new String[]{"0","720","900","1080","1440"};
         s.labels = new String[]{t("Native","기기 기본"),"720p","900p","1080p","1440p"};
         s.def = "0"; settings.add(s);
+        settings.add(sceneSetting());
         s = new Setting("DM_VK_MIP_STREAM", "toggle", "Game", t("Progressive textures (test)", "점진적 텍스처 로딩 (실험)"),
             t("Draw eligible textures at lower detail first, then restore detail over subsequent frames. Some surfaces may briefly look soft. Restart to apply.",
               "지원하는 텍스처를 먼저 낮은 해상도로 표시하고 이후 프레임에서 선명하게 복원합니다. 잠시 흐리게 보일 수 있습니다. 재시작하면 적용됩니다."));
@@ -778,6 +780,16 @@ public class Launcher extends Activity {
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
         for (Setting t : settings) if (defaults.containsKey(t.key)) t.def = defaults.get(t.key);
+    }
+
+    static Setting sceneSetting() {
+        Setting s = new Setting("DM_SCENE_LAB", "toggle", "Game", t("Scene transition optimization", "장면 전환 최적화"),
+            t("Prepare pipelines and large textures ahead of time and group compatible rendering work. Turn off if a scene stutters more or looks wrong. Restart the game to apply.",
+              "파이프라인과 대형 텍스처를 미리 준비하고 함께 처리할 수 있는 렌더링 작업을 묶습니다. 끊김이 심해지거나 화면에 이상이 생기면 꺼 보세요. 게임을 다시 시작하면 적용됩니다."));
+        s.on = "E";
+        s.off = "A";
+        s.def = s.on;
+        return s;
     }
 
     static Setting textureCacheSetting() {
@@ -1208,10 +1220,10 @@ public class Launcher extends Activity {
             } });
             ctl = v;
         } else if (s.kind.equals("toggle")) {
-            Switch sw = toggle(s.label, !"0".equals(cur));
+            Switch sw = toggle(s.label, !s.off.equals(cur));
             if (UpscaleChoice.NPU.equals(s.key)) npuSwitch = sw;
             sw.setOnCheckedChangeListener((button, on) -> {
-                if (!updatingPair && !set(s, on ? s.on : "0")) button.setChecked(!on);
+                if (!updatingPair && !set(s, on ? s.on : s.off)) button.setChecked(!on);
             });
             ctl = sw;
         } else {

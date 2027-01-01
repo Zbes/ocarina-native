@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9 Scene transitions
+
+- Keep Android 1.90, code 62 and the launcher's 1.9 label together. Verify a signed upgrade over 1.80.8. Check the preparation stamp, tool archive and native packer against the previous APK.
+- The launcher sets DM_SCENE_LAB to E by default, or A to disable. B, C and D isolate pipeline, renderer/wait and texture paths in an env override. Only opt into progressive texture loading separately.
+- Compare the same route and power mode after one warm-up. Check prewarm_cache and lab_prewarm, lab_render folded, lab_sync and lab_gpu_status hits. A ready image alone does not prove reuse. Review lab_array prepared and the first six complete foreground windows in lab_summary, plus nvn_hitch at scene entry. Synthetic results do not measure gameplay.
+
 ### 1.8.8 Scene entry and reuse
 
 - Check code 61, Android 1.80.8 and launcher 1.8.8. Test a signed update over 1.80.7 with an existing 4 GB cache.
