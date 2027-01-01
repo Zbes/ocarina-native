@@ -18,7 +18,7 @@
 
 - 독 모드 해상도 기본값 수정: 저장한 선택이 없을 때 휴대 모드 프리셋의 630p가 독 기본값 864p를 덮던 문제를 고쳤습니다.
 - 프레임 생성 기본값 가드: 저장한 선택이 없을 때 30 FPS 제한이면서 주사율이 30으로 짝수 번 나눠떨어지는 화면(60·120·240Hz)에서만 프리셋의 프레임 생성이 기본으로 켜집니다. 직접 저장한 선택은 그대로 유지됩니다. 기본값은 해당 설정을 한 번도 저장하지 않은 기존 사용자에게도 적용됩니다.
-- 동적 해상도 폴백(프리셋 기본 켜짐): 고정 해상도가 상한이 되어 GPU 부하가 계속 높을 때 480p까지 단계적으로 낮추고 여유가 생기면 다시 올립니다.
+- 동적 해상도 폴백(프리셋 기본 켜짐): 고정 해상도가 상한이 되어 GPU 부하가 계속 높을 때 480p까지 단계적으로 낮추고(판정 윈도우 60→30프레임으로 반응을 빠르게), 여유가 생기면 다시 올립니다.
 - 계측 보강: `fps_cap` 로그에 그림자 티어, 원본 30 FPS 우선, 고성능 코어, GPU 클럭 유지, 현재 3D 해상도가 함께 남고, `gpu_mhz`는 읽을 수 있는 다른 클럭 노드에서 읽습니다.
 - 표시 진단 수정: 홀수 슬롯 쌍 뒤 짝수 쌍의 원본 위치, 긴 세션에서 `EVEN` 비율이 넘치거나 상한 변경 전 간격과 섞이던 문제, NPU 샘플 거부 구간을 고쳤습니다.
 
@@ -47,7 +47,7 @@ The launcher shows **1.9.6**. The Android version and GitHub tag are **1.90.6** 
 
 - Docked resolution default fixed: the handheld preset's 630p no longer overwrites docked mode's own 864p default.
 - Frame-generation default guard: with no saved choice, the preset's generation defaults on only at a 30 fps cap on a refresh 30 divides an even number of times (60/120/240 Hz). Saved choices still win; a default also reaches an existing player who never saved that setting.
-- Dynamic-resolution fallback (preset on): makes a fixed size a ceiling, stepping down to a 480p floor under sustained GPU load and back up when it fits.
+- Dynamic-resolution fallback (preset on): makes a fixed size a ceiling, stepping down faster (30-frame windows) to a 480p floor under sustained GPU load and back up when it fits.
 - Better readings: the `fps_cap` log line names the shadow tier, Prioritize 30, fast cores, the GPU clock floor and the render rows in effect, and `gpu_mhz` falls back to other clock nodes where `clock_mhz` is refused.
 - Display-diagnostic fixes: an even pair after an odd one, the EVEN share overflowing or mixing promises across a cap change, and the NPU sample rejection span.
 
