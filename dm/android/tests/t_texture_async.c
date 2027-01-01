@@ -1615,14 +1615,17 @@ static void check_hot_registration(int fd) {
     up_async_window(&a,63,2047,1,0);
     assert(!ua_offer_pages(&a,&d,22,63,fd,prefix,prefix+n,prefix,n,1));
     up_async_window(&a,100,4096,1,0);
+    // Both serials 20 and 21 queued an actual request. Only 20
+    // completed its read before demand.
+    assert(a.stats.hot_queued==2 && a.stats.hot_matched==1 && a.stats.hot_late==1);
     a.lab_v2=1;
     a.learned_budget=(page_yield){.issued=32,.start=5,.matched=1,.late=1};
     assert(!ua_offer_pages(&a,&d,23,100,fd,prefix,prefix+n,prefix,n,1));
-    assert(a.stats.hot_skipped==1 && a.stats.hot_queued==1);
+    assert(a.stats.hot_skipped==1 && a.stats.hot_queued==2);
     // A real stall on the same shape must bypass prediction backoff.
     ua_fault_note(&a,&d,n);
     assert(ua_offer_pages(&a,&d,24,100,fd,prefix,prefix+n,prefix,n,1));
-    assert(a.stats.hot_skipped==1 && a.stats.hot_queued==1 && a.fault_offers==1);
+    assert(a.stats.hot_skipped==1 && a.stats.hot_queued==2 && a.fault_offers==1);
     assert(ua_tiny_drop(&a,24,100,1));
     puts("PASS: learned small reads, bounded I/O, demand interruption and low RAM");
 }
