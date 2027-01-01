@@ -459,7 +459,7 @@ touch(wait(guard)[guard])
 assert wait(guard)[guard].get('checked')=='true'
 assert '성능 비교 · 1.2.1 기준' not in view()
 own='게임 기본'
-gsr='Snapdragon GSR · 균형 권장'
+gsr='Snapdragon GSR · 성능 권장'
 base_game='게임 기본 · 내장 신경망'
 # The preset defaults the upscaler to Snapdragon GSR, not the game's own.
 d=locate('Snapdragon GSR')
