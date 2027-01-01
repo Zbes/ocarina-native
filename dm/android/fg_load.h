@@ -21,7 +21,7 @@ typedef struct {
     fg_load_history recent;
     double mean_ms, gpu_ms, baseline_ms;
     uint64_t gpu_tag[FG_LOAD_WINDOW];
-    unsigned gpu_samples;
+    unsigned gpu_samples, gpu_over30, source_over24, relief_windows;
     const char *reason;
 } fg_load;
 
@@ -30,13 +30,17 @@ typedef struct {
 // need not equal present serials, so use the tag published with each image.
 // Exclude the open tail and reject ambiguous tags. Never wait for a result.
 static inline double fg_load_completed(fg_load *l, double (*read_tag)(uint64_t)) {
-    l->gpu_samples=0;
+    l->gpu_samples=l->gpu_over30=0;
     for (unsigned i=1; i<FG_LOAD_WINDOW; ++i)
         if (l->gpu_tag[i] <= l->gpu_tag[i-1]) return -1;
     double total=0;
     for (unsigned i=0; i<FG_LOAD_WINDOW-1; ++i) {
         double ms=read_tag(l->gpu_tag[i]);
-        if (ms>=0) { total+=ms; ++l->gpu_samples; }
+        if (ms>=0) {
+            total+=ms;
+            ++l->gpu_samples;
+            l->gpu_over30+=ms>1000.0/30;
+        }
     }
     return l->gpu_samples>=FG_LOAD_WINDOW/2 ? total/l->gpu_samples : -1;
 }
@@ -86,7 +90,7 @@ static inline int fg_similar_failure(const fg_load *l, uint64_t now) {
 }
 
 static inline void fg_start_probe(fg_load *l, const char *reason) {
-    l->slow = l->ready = l->near_windows = 0;
+    l->slow = l->ready = l->near_windows = l->relief_windows = 0;
     l->bypass = l->room_reported = l->helped = 0;
     l->recent = (fg_load_history){0};
     l->hold = 1;
@@ -102,6 +106,25 @@ static inline int fg_near_gain(const fg_load *l) {
     return !l->helped && l->mean_ms > 35.0 && l->mean_ms <= 36.5 &&
            l->baseline_ms - l->mean_ms >= 4.0 && l->trial_gpu >= 30.5 &&
            l->gpu_ms > 0 && l->trial_gpu - l->gpu_ms >= 2.0;
+}
+
+// At 19-23 source FPS, a second full baseline window can take another
+// 700-850 ms. A single upload spike must not trigger this path. Require
+// frequent misses on both clocks, real generated pairs and completed
+// frame-local GPU timestamps. Preserve the normal retry and cooldown rules.
+static inline int fg_severe_load(const fg_load *l) {
+    return l->mean_ms>=44.0 && l->source_over24>=FG_LOAD_WINDOW/2 &&
+           l->gpu_ms>=36.5 && l->gpu_samples>=FG_LOAD_WINDOW/2 &&
+           l->gpu_over30*2>l->gpu_samples;
+}
+
+// A large improvement can still miss the 35 ms recovery target in a
+// loaded scene. Permit at most two extra measurement windows, never a
+// permanent original-only mode on the strength of a partial recovery.
+static inline int fg_partial_relief(const fg_load *l) {
+    return !l->helped && !l->near_windows && l->mean_ms>36.5 &&
+           l->baseline_ms>=44.0 && l->baseline_ms-l->mean_ms>=6.0 &&
+           l->trial_gpu>=36.5 && l->gpu_ms>0 && l->trial_gpu-l->gpu_ms>=3.0;
 }
 
 static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial, uint64_t now,
@@ -127,6 +150,8 @@ static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial,
     l->last = now;
     l->serial = serial;
     if (l->settle) { l->settle--; l->pairs = 0; return l->hold; }
+    if (!l->n) l->source_over24=0;
+    l->source_over24+=dt>41666667;
     l->late += dt > 35000000;
     if (!l->n || dt < l->shortest) l->shortest = dt;
     if (!l->n || dt > l->longest) l->longest = dt;
@@ -163,7 +188,7 @@ static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial,
         if (l->ready >= 3) {
             l->ready = 0;
             l->bypass = 0;
-            l->near_windows = 0;
+            l->near_windows = l->relief_windows = 0;
             l->reason = "rearmed";
         }
     } else if (!l->hold) {
@@ -172,6 +197,8 @@ static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial,
             l->baseline_ms = l->mean_ms;
             l->trial_gpu = l->gpu_ms;
             l->slow = 1;
+            if (fast && read_tag && fg_severe_load(l) && !fg_similar_failure(l,now))
+                fg_start_probe(l, "overload");
         } else {
             l->baseline_ms = (l->baseline_ms + l->mean_ms) * 0.5;
             l->trial_gpu = (l->trial_gpu + l->gpu_ms) * 0.5;
@@ -193,14 +220,18 @@ static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial,
     } else {
         // Completed GPU timestamps lag arrivals. Judge a full recovery by
         // source cadence. Confirm a partial recovery with GPU relief.
-        if (fast && fg_near_gain(l)) {
+        if (fast && read_tag && fg_partial_relief(l)) {
+            if (l->relief_windows>=2) fg_load_resume(l,"relief_limit");
+            else { ++l->relief_windows; l->reason="relief"; }
+        } else if (fast && fg_near_gain(l)) {
             ++l->near_windows;
             if (l->near_windows >= 3) fg_load_resume(l, "near_limit");
             else l->reason = l->near_windows == 1 ? "near_check" : "near_gain";
         } else if (l->mean_ms > 35.0 || l->baseline_ms - l->mean_ms < 2.0) {
             // Never learn from missing readings, or penalize an earlier
             // gain when the workload changes later in a successful hold.
-            if (!l->helped && !l->near_windows && l->gpu_ms >= 0 && l->baseline_ms - l->mean_ms < 2.0)
+            if (!l->helped && !l->near_windows && !l->relief_windows &&
+                l->gpu_ms >= 0 && l->baseline_ms - l->mean_ms < 2.0)
                 l->recent = (fg_load_history){.failed_at=now, .gpu_ms=l->trial_gpu, .source_ms=l->baseline_ms};
             fg_load_resume(l, "no_gain");
         } else if (!(l->gpu_ms >= 0))

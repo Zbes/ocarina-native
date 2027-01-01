@@ -184,6 +184,49 @@ static void test_restore_backlog(void) {
         assert(mip_plan_restore(&t,&q,20,1,i,small,1)==(i<=4));
 }
 
+static void test_cold_surges(void) {
+    mip_traffic t = {0};
+    mip_ledger q = {0};
+    const unsigned unit = 128u << 10;
+    // Y700 entry, 225.61 MiB in 310 uploads, followed by a second burst.
+    assert(!mip_base_bytes(256,512,9,4,4,16));
+    assert(!mip_narrow_base(&t,1,256,512,9,4,4,16));
+    for (unsigned i=0; i<310; ++i) mip_charge(&t,10,763126,193871);
+    assert(t.surges==1 && t.bursts==1);
+    assert(!mip_plan_restore(&t,&q,10,3,7,unit,1) && t.surge_holds==1 && q.next==7);
+    assert(!mip_narrow_base(&t,10,255,512,9,4,4,16));
+    assert(!mip_narrow_base(&t,10,256,512,1,4,4,16));
+    assert(!mip_narrow_base(&t,10,256,512,9,1,1,4));
+    assert(!mip_narrow_base(&t,10,256,2048,9,4,4,16));
+    assert(!mip_narrow_base(&t,10,512,512,9,4,4,16));
+    assert(!mip_narrow_base(&t,11,256,512,9,4,4,16));
+    for (unsigned i=0; i<8; ++i) {
+        assert(mip_offer_top(&t,10)==(i<4));
+        assert(mip_narrow_base(&t,10,256,512,9,4,4,16)==unit);
+        mip_narrow_note(&t,unit);
+    }
+    assert(t.offer_skips==4 && t.narrow_count==8 && t.narrow_bytes==(1u<<20));
+    assert(!mip_narrow_base(&t,10,256,512,9,4,4,16));
+    mip_charge(&t,11,272u<<20,349690000);
+    assert(t.prior_surge && t.surges==2 && mip_offer_top(&t,11));
+    assert(!mip_narrow_base(&t,11,256,512,9,4,4,16));
+    assert(mip_plan_restore(&t,&q,11,3,7,unit,1)==1);
+    // Even a texture used only on isolated peaks gets a turn after aging.
+    mip_charge(&t,18,209u<<20,158760000);
+    assert(!t.prior_surge && t.surges==3);
+    assert(mip_plan_restore(&t,&q,18,6,8,unit,1)==1);
+    for (unsigned i=0; i<4; ++i) {
+        assert(mip_narrow_base(&t,18,1024,256,9,4,4,16)==2*unit);
+        mip_narrow_note(&t,2*unit);
+    }
+    assert(t.narrow_jobs==4 && !mip_narrow_base(&t,18,256,256,9,4,4,16));
+    assert(mip_offer_top(&t,19));
+    mip_charge(&t,28,4096,10000);
+    for (int i=0; i<20; ++i) assert(mip_offer_top(&t,28));
+    assert(!mip_narrow_base(&t,28,256,512,9,4,4,16));
+    puts("PASS: cold scene upload budgets, narrow previews, bounded offers and aged progress");
+}
+
 // Model a scene with 516 newly visible previews. Synthetic costs exercise
 // the scheduler, not the device's frame rate. The 192 KiB jobs can fill a
 // fifth slot on inexpensive frames but a sixth would exceed one MiB.
@@ -319,6 +362,7 @@ int main(void) {
     test_traffic();
     test_restore();
     test_restore_backlog();
+    test_cold_surges();
     test_restore_scene();
     test_budget();
     test_module();

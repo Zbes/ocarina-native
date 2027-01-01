@@ -108,6 +108,12 @@ static void check_pair(size_t bytes, size_t layer, int fd, uint8_t *source,
 // One costly array arrives at frame 450. Simulate unrelated work and
 // two later uploads of that original reference, including a split staging
 // buffer. Keep deterministic boundaries in addition to the live reader.
+static int probe_index, cold_at;
+static int fake_resident(const uint8_t *p,size_t n,size_t page) {
+    assert(p && n>0 && page>=4096);
+    if (cold_at<0) return -1;
+    return probe_index++!=cold_at;
+}
 static void check_deep(size_t bytes,size_t layer,int fd,uint8_t *source,
                        uint8_t *expected,uint8_t *out,size_t total,size_t stride) {
     up_async a=UP_ASYNC_INIT;
@@ -154,13 +160,56 @@ static void check_deep(size_t bytes,size_t layer,int fd,uint8_t *source,
     assert(ua_take_into(&a,&desc,bytes,11,3858,source,out+GUARD,total,8,1,&flat)==8);
     assert(!memcmp(out,expected,total+2*GUARD) && s->state==UA_DONE);
     memset(out,FILL,total+2*GUARD);
-    assert(up_async_take_prefix(&a,&desc,bytes,11,6322,source,out+GUARD,total,8)==8);
+    int resident=ua_resident(s->data+1,ua_page_bytes(),ua_page_bytes());
+    assert(resident==1 || resident==-1);
+    cold_at=99; probe_index=0;
+    assert(ua_take_checked(&a,&desc,bytes,11,6322,source,out+GUARD,total,8,1,NULL,fake_resident)==8);
     assert(!memcmp(out,expected,total+2*GUARD));
-    assert(a.used8==2 && a.repeat==1 && a.priority_hits==1);
+    assert(a.used8==2 && a.repeat==1 && a.priority_hits==1 && a.probes==1);
+    // Suppress the scan under pressure, then recover one bounded chunk per
+    // quiet present. A real upload wins even when the reader has been woken.
+    for (unsigned f=6000;f<6008;f++) ua_scene_window(&a,f,2100,1,0,1);
+    assert(!a.warm_serial);
+    for (unsigned f=6008;f<6014;f++) ua_scene_window(&a,f,2256,1,0,1);
+    assert(a.warm_serial==11 && a.stats.warm_starts==1);
+    pthread_mutex_lock(&a.mu);
+    a.upload.live=1;
+    assert(!ua_warm_slice(&a));
+    a.upload.live=0;
+    assert(ua_warm_slice(&a) && a.warm_cursor>0 && a.warm_cursor<=(2u<<20));
+    assert(!ua_warm_slice(&a));
+    pthread_mutex_unlock(&a.mu);
+    for (unsigned f=6014;f<7200 && !a.stats.warm_done;f++) {
+        ua_scene_window(&a,f,2256,1,0,1);
+        pthread_mutex_lock(&a.mu);
+        size_t prev=a.warm_cursor;
+        assert(ua_warm_slice(&a) && a.warm_cursor-prev<=(2u<<20));
+        pthread_mutex_unlock(&a.mu);
+    }
+    assert(a.stats.warm_done==1 && !a.warm_serial && a.warm_cursor==s->span+s->total);
+    // A cold decoded page in the third pair must leave the suffix and all
+    // guards untouched, even across two separate destination buffers.
+    probe_index=0; cold_at=5;
+    memset(out,FILL,total+2*GUARD);
+    assert(ua_take_checked(&a,&desc,bytes,11,6322,source,out+GUARD,total,8,1,&flat,fake_resident)==4);
+    assert(a.cold_prefix==1 && !memcmp(out,expected,GUARD+4*stride));
+    for (size_t i=GUARD+4*stride;i<total+2*GUARD;i++) assert(out[i]==FILL);
+    cold_at=-1;
+    assert(ua_take_checked(&a,&desc,bytes,11,6322,source,out+GUARD,total,8,1,&flat,fake_resident)==8);
+    assert(a.probe_errors==1 && !memcmp(out,expected,total+2*GUARD));
+    // A fully cold slot takes no writes and must fall back to the live source.
+    cold_at=probe_index=0;
+    memset(out,FILL,total+2*GUARD);
+    assert(!ua_take_checked(&a,&desc,bytes,11,6322,source,out+GUARD,total,8,1,&flat,fake_resident));
+    assert(a.cold_skip==1 && s->state==UA_FREE && !a.changed);
+    for (size_t i=0;i<total+2*GUARD;i++) assert(out[i]==FILL);
+    s->state=UA_DONE; // fixture re-publishes the identical allocation
+    puts("PASS: quiet reader, cold prefix and suffix, no telemetry and complete cold fallback");
     // No destination writes when only the final verified byte differs.
     source[bytes-1]^=1;
     memset(out,FILL,total+2*GUARD);
-    assert(!ua_take_into(&a,&desc,bytes,11,6323,source,out+GUARD,total,8,1,&flat));
+    cold_at=99; probe_index=0;
+    assert(!ua_take_checked(&a,&desc,bytes,11,6323,source,out+GUARD,total,8,1,&flat,fake_resident));
     source[bytes-1]^=1;
     assert(s->state==UA_FREE && a.changed==1);
     for (size_t i=0;i<total+2*GUARD;++i) assert(out[i]==FILL);
@@ -182,7 +231,7 @@ static void check_deep(size_t bytes,size_t layer,int fd,uint8_t *source,
     assert(ua_prepare(&a,s,UA_PAIR)==1);
     s->state=UA_DONE;
     assert(ua_take_into(&a,&desc,bytes,13,6384,source,out+GUARD,total,8,1,&flat)==4);
-    assert(a.used4==1 && !memcmp(out,expected,GUARD+4*stride));
+    assert(a.used4==2 && !memcmp(out,expected,GUARD+4*stride));
     for (size_t i=GUARD+4*stride;i<total+2*GUARD;++i) assert(out[i]==FILL);
     assert(up_async_cancel(&a,13) && s->state==UA_FREE);
     up_async_window(&a,6390,1800,1,0);

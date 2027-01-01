@@ -191,7 +191,10 @@ int main(int argc,char **argv) {
         memset(mapped,0xff,OUTPUT);
         if (frame==1) {
             upload(cmd,buf,image,mapped,MIP_PREVIEW,0,LAYERS);
-            if (subset) mip_charge(&traffic,frame,431u<<20,315510000);
+            if (subset) {
+                mip_charge(&traffic,frame,431u<<20,315510000);
+                CHECK(mip_narrow_base(&traffic,frame,256,512,9,4,4,16)==131072);
+            }
             CHECK(!mip_plan_restore(&traffic,&ledger,frame,2,77,bytes,LAYERS));
         } else {
             unsigned count=mip_plan_restore(&traffic,&ledger,frame,2,77,bytes,LAYERS-copied);
@@ -235,6 +238,7 @@ int main(int argc,char **argv) {
     } while (copied<LAYERS);
     CHECK(frame==5+subset && traffic.held==subset);
     CHECK(traffic.bursts==subset && traffic.throttled==2*subset);
+    CHECK(traffic.surges==subset && !traffic.surge_holds);
     if (subset) puts("PASS: reused ID, burst hold and restricted layer/mip range on Vulkan");
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyPipeline(dev,pipeline,NULL);

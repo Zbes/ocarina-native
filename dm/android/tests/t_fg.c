@@ -106,6 +106,55 @@ static void rearm(fg_load *l) {
     assert(!run_window(l,33333333,25,1) && !l->bypass);
     assert(l->reason && !strcmp(l->reason,"rearmed"));
 }
+
+static double gpu_outlier(uint64_t tag) { return tag==1002 ? 190.0 : 29.0; }
+static void overload(void) {
+    // A Y700 trace reached 50.01 ms/source and 42.19 ms/GPU, then
+    // 43.72/32.29 with interpolation paused. A partial improvement
+    // warrants a second sample, not a permanent switch to originals.
+    fg_load l={0};
+    assert(!fg_load_tick_source(&l,1,1,1000000000,1001,tagged_ms,NULL,1));
+    assert(tagged_window(&l,50010000,42.19,15,0));
+    assert(!strcmp(l.reason,"overload") && l.source_over24==16 && l.gpu_over30==15);
+    assert(tagged_window(&l,43720000,32.29,15,0));
+    assert(!strcmp(l.reason,"relief") && l.relief_windows==1);
+    assert(tagged_window(&l,42800000,33.0,15,0));
+    assert(!tagged_window(&l,42800000,33.0,15,0));
+    assert(!strcmp(l.reason,"relief_limit") && l.relief_windows==2 && l.bypass);
+    assert(!tagged_window(&l,50010000,42.19,15,0));
+    rearm(&l);
+    assert(tagged_window(&l,50010000,42.19,8,0));
+    assert(!tagged_window(&l,49600000,30.0,8,0)); // GPU relief alone
+    assert(l.recent.failed_at && !strcmp(l.reason,"no_gain"));
+    rearm(&l);
+    assert(!tagged_window(&l,50010000,42.19,8,0));
+    assert(!tagged_window(&l,50010000,42.19,8,0));
+    assert(!strcmp(l.reason,"repeat_load"));
+
+    l=(fg_load){.serial=1,.last=1000000000};
+    assert(!tagged_window(&l,50010000,42.19,7,0)); // incomplete timestamps
+    assert(!tagged_window(&l,50010000,42.19,8,1)); // duplicate timestamp
+    assert(!tagged_window(&l,50010000,22,15,0));   // CPU alone
+    assert(!tagged_window(&l,33333333,42.19,15,0)); // source on time
+    assert(tagged_window(&l,50010000,42.19,15,0));
+    assert(!tagged_window(&l,43000000,41,15,0)); // source relief alone
+    assert(l.bypass && !strcmp(l.reason,"no_gain"));
+
+    // A single GPU spike, a disabled recovery path or too few actual
+    // generated pairs must not start the early trial.
+    for (unsigned test=0; test<3; ++test) {
+        l=(fg_load){.serial=1,.last=1000000000};
+        tag_first=1002; tag_ready=1017; fake_gpu=42.19;
+        for (unsigned i=0; i<FG_LOAD_WINDOW; ++i) {
+            if (test!=2 || i<3) ++l.pairs;
+            assert(!fg_load_tick_source(&l,1,l.serial+1,l.last+50010000,1002+i,
+                                         test==0 ? gpu_outlier : tagged_ms,NULL,test!=1));
+        }
+        assert(l.gpu_ms>36.5 && l.gpu_over30==(test==0 ? 1u : 15u));
+    }
+    puts("PASS: bounded FG overload probe, paired relief, cooldown and outlier rejection");
+}
+
 static void adaptive(void) {
     assert(fg_load_eligible(30,8333333) && fg_load_eligible(30,16666667));
     assert(fg_load_eligible(30,11111111) && fg_load_eligible(30,0));
@@ -368,6 +417,7 @@ int main(void) {
     timing();
     adaptive();
     tagged_load();
+    overload();
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VkInstance inst;

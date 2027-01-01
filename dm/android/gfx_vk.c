@@ -2808,7 +2808,7 @@ static void upload_stat(void) {
             (unsigned long long)g_mips.restored, (unsigned long long)g_mips.forced,
             (unsigned long long)g_mips.delays, (unsigned long long)g_mips.ready,
             (unsigned long long)g_mips.preview_views, (unsigned long long)g_mips.tracked_only);
-        LOG("[perf] mip_traffic crowded=%llu held=%llu grace=%llu direct=%llu pool=%llu other=%llu storage=%llu cpu_block=%llu tail=%llu active=%llu rechecked=%llu exact_restore=%llu rewritten=%llu bursts=%llu budget_blocks=%llu limited_grants=%llu catchup_grants=%llu",
+        LOG("[perf] mip_traffic crowded=%llu held=%llu grace=%llu direct=%llu pool=%llu other=%llu storage=%llu cpu_block=%llu tail=%llu active=%llu rechecked=%llu exact_restore=%llu rewritten=%llu bursts=%llu budget_blocks=%llu limited_grants=%llu catchup_grants=%llu surges=%llu surge_holds=%llu narrow_jobs=%llu narrow_kib=%llu offer_skips=%llu",
             (unsigned long long)g_mip_traffic.crowded, (unsigned long long)g_mip_traffic.held,
             (unsigned long long)g_mip_traffic.grace, (unsigned long long)g_mip_first.direct,
             (unsigned long long)g_mip_first.pool, (unsigned long long)g_mip_first.other,
@@ -2817,7 +2817,9 @@ static void upload_stat(void) {
             (unsigned long long)g_mip_first.rechecked, (unsigned long long)g_mip_first.forced,
             (unsigned long long)g_mip_first.rewritten, (unsigned long long)g_mip_traffic.bursts,
             (unsigned long long)g_mip_traffic.blocked, (unsigned long long)g_mip_traffic.throttled,
-            (unsigned long long)g_mip_traffic.drained);
+            (unsigned long long)g_mip_traffic.drained, (unsigned long long)g_mip_traffic.surges,
+            (unsigned long long)g_mip_traffic.surge_holds, (unsigned long long)g_mip_traffic.narrow_count,
+            (unsigned long long)(g_mip_traffic.narrow_bytes >> 10), (unsigned long long)g_mip_traffic.offer_skips);
         LOG("[perf] mip_bind ps=%llu unsafe=%llu mixed=%llu slots=%llu sampler=%llu view=%llu eligible=%llu",
             (unsigned long long)g_mips.ps, (unsigned long long)g_mips.unsafe, (unsigned long long)g_mips.mixed,
             (unsigned long long)g_mips.slots, (unsigned long long)g_mips.sampler,
@@ -2984,9 +2986,16 @@ static void upload_stat(void) {
         LOG("[perf] tex_priority_array queued=%u hits=%u kib=%u short_map=%u",
             ua.priority_queued,ua.priority_hits,ua.priority_kib,ua.priority_short);
         LOG("[perf] tex_pair reserved=%u promoted=%u deferred=%u full=%u partial=%u failed=%u"
-            " ready4=%u ready8=%u used4=%u used8=%u repeat=%u displaced=%u trimmed=%u ahead_kib=%u advice_error=%u",
+            " ready4=%u ready8=%u used4=%u used8=%u repeat=%u displaced=%u trimmed=%u ahead_kib=%u advice_error=%u"
+            " warm_starts=%u warm_done=%u warm_kib=%u probes=%u cold_skip=%u cold_prefix=%u probe_errors=%u"
+            " probe_us=%llu compare_us=%llu copy_us=%llu",
             ua.pair_reserved,ua.pair_promoted,ua.pair_deferred,ua.pair_full,ua.pair_partial,ua.pair_failed,
-            ua.deep4,ua.deep8,ua.used4,ua.used8,ua.repeat,ua.displaced,ua.aged_out,ua.ahead_kib,ua.advice_error);
+            ua.deep4,ua.deep8,ua.used4,ua.used8,ua.repeat,ua.displaced,ua.aged_out,ua.ahead_kib,ua.advice_error,
+            ua.warm_starts,ua.warm_done,ua.warm_kib,atomic_load(&g_async.probes),
+            atomic_load(&g_async.cold_skip),atomic_load(&g_async.cold_prefix),atomic_load(&g_async.probe_errors),
+            (unsigned long long)atomic_load(&g_async.probe_us),
+            (unsigned long long)atomic_load(&g_async.compare_us),
+            (unsigned long long)atomic_load(&g_async.copy_us));
         LOG("[perf] tex_demand preview_queued=%u preview_blocked=%u retry_wait=%u reclaimed=%u",
             ua.preview_queued,ua.preview_blocked,ua.refill_wait,ua.reclaimed);
         LOG("[perf] tex_hot_pages queued=%u matched=%u late=%u before_kib=%u",
@@ -4015,6 +4024,9 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
     if (atomic_load(&g_sp_pressure) || atomic_load(&g_reload_pressure)) { g_mips.pressure++; return 0; }
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     size_t bytes = mip_base_bytes(v->w, v->h, v->levels, bw, bh, bpb);
+    if (!bytes && !pool && t->d.target == 1 && v->layers == 1)
+        bytes = mip_narrow_base(&g_mip_traffic, atomic_load(&g_presents),
+                                v->w, v->h, v->levels, bw, bh, bpb);
     if (!bytes || bytes * v->layers >= t->L.size || bytes * v->layers > (64u << 20)) { g_mips.size++; return 0; }
     int tracked = nvn_dirty_span(t->mem, t->L.size) != NULL;
     if (!mip_source_ok(bytes, tracked, v->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
@@ -4039,7 +4051,8 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
         // from the same full, exact mapping. The aligned advice offset can
         // include bytes before the texture and must never be used here.
         if (exact!=UINT64_MAX && t->d.target==1 && !v->sparse &&
-            t->L.size>=(128u<<10) && t->L.size<=(1u<<20) && t->L.layer_size==t->L.size)
+            t->L.size>=(128u<<10) && t->L.size<=(1u<<20) && t->L.layer_size==t->L.size &&
+            mip_offer_top(&g_mip_traffic,atomic_load(&g_presents)))
             (void)ua_offer_checked(&g_async,&t->d,t->L.size,t->L.layer_size,t->serial,
                 atomic_load(&g_presents),h.fd,exact,UA_PREVIEW_OFFER,t->L.size,NULL,1,t->L.size);
         // A prefix or in-flight job can supply this tail or a later
@@ -4140,7 +4153,10 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
             v->mip_bytes = mip_candidate(v, t, v->mip_pool);
         }
         int previewed = v->mip_bytes && vt_upload_range(v, t, 1, MIP_PREVIEW);
-        if (previewed) ++g_mip_first.tail;
+        if (previewed) {
+            ++g_mip_first.tail;
+            if (v->w < 384 || v->h < 384) mip_narrow_note(&g_mip_traffic, v->mip_bytes);
+        }
         if (v->mip_bytes && !previewed) g_mips.failed++;
         if (previewed || vt_upload(v, t, 1)) {
             g_pkg_uploads++;
@@ -5799,8 +5815,11 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         unsigned init=atomic_exchange_explicit(&g_scene_inits,0,memory_order_relaxed);
         int loading=scene_tick(&g_scene,frame,g_draws-draws0,init,uploads-uploads0,g_up_bytes-bytes0,g_mp_level!=0);
         atomic_store_explicit(&g_scene_pause,g_scene.quiet_until,memory_order_relaxed);
+        // Revisit private pages only during quiet transitions.
+        int quiet=!loading && g_draws-draws0<700 && uploads-uploads0<8 &&
+                  g_up_bytes-bytes0<(1u<<20) && !g_mp_level;
         draws0=g_draws; uploads0=uploads; bytes0=g_up_bytes;
-        up_async_window(&g_async,frame,g_mp_avail,scene_high_end(ram_level(),ram_total_bytes()),loading);
+        ua_scene_window(&g_async,frame,g_mp_avail,scene_high_end(ram_level(),ram_total_bytes()),loading,quiet);
         up_retry_tick(frame,g_mp_level!=0);
         if (!g_mp_level) ua_burst_pump(&g_async,frame);
     }
@@ -5833,7 +5852,8 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         uint64_t frame=atomic_load(&g_presents);
         unsigned turns=g_mid_stage_on ? 1+IL_MID_COUNT : 1;
         if (g_image_ahead.idle_turns<turns && g_image_ahead.idle_once &&
-            il_first_window(frame,vk_prewarm_state()==1,g_mp_level,g_mp_avail))
+            il_stage_window(frame,vk_prewarm_state()==1,g_mp_level,g_mp_avail,
+                            g_mid_stage_on && g_image_ahead.idle_turns!=0))
             ia_queue_stage(&g_image_ahead,frame,turns);
     }
     dump_poll(atomic_load(&g_presents)); prof_poll(atomic_load(&g_presents)); mid_poll(atomic_load(&g_presents)); fl_poll(atomic_load(&g_presents));

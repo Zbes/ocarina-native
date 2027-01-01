@@ -11,6 +11,11 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #ifdef __ANDROID__
 #include <sys/resource.h>
 #endif
@@ -65,6 +70,7 @@ typedef struct {
     unsigned rank, boosted, streaming, packaged, disk_hit, compact;
     unsigned disk_step, file_segment, skip_store, refill, priority, preview;
     unsigned extend; // completed first layer, next piece approved under mu
+    uint64_t warm_after; // earliest idle revisit of this serial, under mu
     unsigned goal;   // immutable ceiling for a live, checked dedicated array
     unsigned wave; // 0 ordinary, 1 spare capacity reserved, 2 second group started
     _Atomic unsigned disk_mask;
@@ -78,6 +84,7 @@ typedef struct {
     unsigned priority_queued, priority_hits, priority_kib, priority_short;
     unsigned pair_reserved, pair_promoted, pair_deferred, pair_full, pair_partial, pair_failed;
     unsigned deep4, deep8, used4, used8, repeat, displaced, aged_out, ahead_kib, advice_error;
+    unsigned warm_starts, warm_done, warm_kib;
     unsigned preview_queued, preview_blocked, refill_wait, reclaimed;
     unsigned hot_queued, hot_matched, hot_late, hot_kib;
     unsigned cold, failed, replaced, refused, store_errors;
@@ -136,6 +143,11 @@ typedef struct {
     _Atomic unsigned refill_hits, priority_hits, priority_kib;
     _Atomic unsigned pair_full, pair_partial;
     _Atomic unsigned used4, used8, repeat, ahead_kib, advice_error;
+    _Atomic unsigned probes, cold_skip, cold_prefix, probe_errors;
+    _Atomic uint64_t probe_us, compare_us, copy_us;
+    uint64_t idle_tick, warm_tick, warm_after, warm_serial;
+    size_t warm_cursor;
+    unsigned idle_count;
     uint64_t deep_last, deep_window;
     size_t deep_spent;
     uint64_t pair_next; // at most one additional pair every 30 presents
@@ -1324,6 +1336,134 @@ static inline unsigned ua_trim_start(const up_async *a) {
         if (ua_pair_trim(a,&a->slots[i])) return i;
     return UA_TEMP;
 }
+// A repeat can fault on both private buffers even when the lookup hit.
+// Residency is a scheduling hint only. Never trust a page in lieu of
+// comparing its bytes, and never query a guest mapping on this path.
+static inline size_t ua_page_bytes(void) {
+    long n=sysconf(_SC_PAGESIZE);
+    return n>=4096 && n<=65536 && !(n&(n-1)) ? (size_t)n : 4096u;
+}
+static inline int ua_resident(const uint8_t *ptr, size_t n, size_t page) {
+#if defined(__linux__)
+    unsigned char bits[1024];
+    size_t missing=0, skip=(uintptr_t)ptr%page;
+    uintptr_t pos=(uintptr_t)ptr-skip;
+    size_t pages=(n+skip+page-1)/page;
+    while (pages) {
+        size_t k=pages>sizeof(bits) ? sizeof(bits) : pages;
+        if (mincore((void *)pos,k*page,bits)) return -1;
+        for (size_t j=0;j<k;j++)
+            if (!(bits[j]&1) && (missing+=page)>(64u<<10)) return 0;
+        pages-=k;
+        pos+=k*page;
+    }
+#else
+    (void)ptr; (void)n; (void)page;
+    return -1;
+#endif
+    return 1;
+}
+typedef int (*ua_probe_fn)(const uint8_t *,size_t,size_t);
+static inline unsigned ua_hot_prefix(const up_async_slot *s, unsigned layers,
+                                     size_t page, ua_probe_fn probe, int *unknown) {
+    // Only independent single-level layers can be split here. Unavailable
+    // platform telemetry retains the original path and all byte checks.
+    size_t in=s->span/s->layers, out=s->total/s->layers;
+    for (unsigned y=0;y<layers;y+=2) {
+        unsigned k=layers-y>=2 ? 2 : 1;
+        int live=probe(s->data+in*y,in*k,page);
+        if (live>0) live=probe(s->data+s->capacity+out*y,out*k,page);
+        if (live<0) { *unknown=1; break; }
+        if (!live) return y;
+    }
+    return layers;
+}
+static inline uint64_t ua_now_us(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    return (uint64_t)t.tv_sec*1000000u+(unsigned)t.tv_nsec/1000u;
+}
+
+// Called with mu held. After a busy scene gives way to a quiet stretch,
+// revisit just one already used array on the existing file reader. Prefer
+// the older of the two. No persistent pins or new allocations.
+static inline void ua_idle_tick(up_async *a, uint64_t frame, int quiet) {
+    if (frame<=a->idle_tick) return;
+    a->idle_tick=frame;
+    if (!quiet || !a->stats.stream_on || a->pressure || a->purge || a->trim ||
+        !a->high_end || a->saver || a->stream_mib<2176) {
+        a->idle_count=0;
+        a->warm_serial=0;
+        return;
+    }
+    if (a->idle_count<6) ++a->idle_count;
+    if (a->idle_count<6) return;
+    if (!a->warm_serial && frame>=a->warm_after) {
+        up_async_slot *pick=NULL;
+        for (unsigned i=UA_PAIR;i<UA_TEMP;++i) {
+            up_async_slot *s=&a->slots[i];
+            if (s->state!=UA_DONE || s->credit!=1 || !s->priority || s->cancelled || frame<s->warm_after ||
+                s->layers<4 || s->d.levels!=1 || frame<s->frame || frame-s->frame<120 ||
+                ua_pair_trim(a,s) || !s->data || !s->total || s->total>s->span ||
+                s->span>s->capacity || s->capacity>UA_DEEP_MAX) continue;
+            if (!pick || s->frame<pick->frame) pick=s;
+        }
+        if (!pick) return;
+        a->warm_serial=pick->serial;
+        pick->warm_after=frame+240;
+        a->warm_after=frame+48;
+        a->warm_cursor=0;
+        ++a->stats.warm_starts;
+    }
+    if (a->warm_serial) pthread_cond_signal(&a->cv);
+}
+
+// One bounded slice per quiet present. Only this worker owns the backing
+// allocations of the dedicated slots. Cancellation and reuse can change
+// metadata while unlocked, but neither frees nor writes to them until the
+// worker returns. Concurrent replay only reads the published bytes.
+static inline int ua_warm_slice(up_async *a) {
+    if (!a->warm_serial || a->warm_tick==a->idle_tick || a->upload.live ||
+        a->stop || a->pressure || a->trim || a->purge || a->saver ||
+        a->stream_mib<2176 || a->idle_count<6) return 0;
+    up_async_slot *s=NULL;
+    for (unsigned i=UA_PAIR;i<UA_TEMP;++i)
+        if (a->slots[i].state==UA_DONE && a->slots[i].serial==a->warm_serial) s=&a->slots[i];
+    if (!s || s->cancelled || !s->priority || s->credit!=1 || ua_pair_trim(a,s) ||
+        !s->data || !s->total || s->total>s->span || s->span>s->capacity ||
+        s->capacity>UA_DEEP_MAX || a->warm_cursor>=s->span+s->total) {
+        a->warm_serial=0;
+        return 0;
+    }
+    a->warm_tick=a->idle_tick;
+    uint64_t serial=s->serial;
+    size_t off=a->warm_cursor, combined=s->span+s->total;
+    size_t n=(off<s->span ? s->span : combined)-off;
+    if (n>(2u<<20)) n=2u<<20;
+    const uint8_t *p=s->data+(off<s->span ? off : s->capacity+off-s->span);
+    pthread_mutex_unlock(&a->mu);
+    size_t page=ua_page_bytes();
+    uint64_t start=ua_now_us();
+    size_t used=0;
+    while (used<n) {
+        // One read per page, even across a non-aligned first/last page.
+        (void)*(volatile const uint8_t *)(p+used);
+        size_t step=page-(uintptr_t)(p+used)%page;
+        used+=step<n-used ? step : n-used;
+        if (used<n && ((uintptr_t)(p+used)%(page*32)==0) &&
+            (a->pressure || ua_now_us()-start>=1800)) break;
+    }
+    pthread_mutex_lock(&a->mu);
+    a->stats.warm_kib+=(unsigned)(used>>10);
+    if (a->warm_serial==serial && a->warm_cursor==off) {
+        a->warm_cursor+=used;
+        if (a->warm_cursor==combined) {
+            ++a->stats.warm_done;
+            a->warm_serial=0;
+        }
+    }
+    return 1;
+}
 static void *ua_run(void *arg) {
     up_async *a = arg;
 #ifdef __ANDROID__
@@ -1464,6 +1604,8 @@ static void *ua_run(void *arg) {
             }
         } else if (!a->stop && !a->pressure && (ua_read_chunk(a) || ua_read_tiny(a))) {
             continue;
+        } else if (ua_warm_slice(a)) {
+            continue;
         } else if (a->dirty && (a->stop || a->last_frame>=a->history_next_save)) {
             snapshot = a->history;
             a->dirty = 0;
@@ -1537,8 +1679,8 @@ static inline void ua_loading(up_async *a, unsigned enabled) {
         }
     }
 }
-static inline void up_async_window(up_async *a, uint64_t frame, uint64_t available_mib,
-                                   int high_end, int busy_loading) {
+static inline void ua_scene_window(up_async *a, uint64_t frame, uint64_t available_mib,
+                                   int high_end, int busy_loading, int quiet) {
     if (!a->ready || pthread_mutex_trylock(&a->mu)) return;
     if (a->last_frame<=frame) {
         size_t previous=ua_lead_limit(a), small=ua_tiny_limit(a), mid=ua_mid_limit(a);
@@ -1556,6 +1698,7 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
         !a->purge && !a->trim && frame>=a->base &&
         available_mib>=(a->stats.loading ? 2560u : 2816u);
     ua_loading(a,enabled);
+    if (frame>=a->last_frame) ua_idle_tick(a,frame,quiet);
     if (frame>a->wave_frame) {
         a->wave_frame=frame;
         for (unsigned i=0;i<UA_TEMP;++i) {
@@ -1569,6 +1712,10 @@ static inline void up_async_window(up_async *a, uint64_t frame, uint64_t availab
         }
     }
     pthread_mutex_unlock(&a->mu);
+}
+static inline void up_async_window(up_async *a, uint64_t frame, uint64_t available_mib,
+                                   int high_end, int busy_loading) {
+    ua_scene_window(a,frame,available_mib,high_end,busy_loading,0);
 }
 static inline void up_async_demand(up_async *a, const nvn_texdesc *d, size_t bytes,
                                    uint64_t layer_size, uint64_t frame) {
@@ -1800,6 +1947,7 @@ static inline int ua_pair_admit(up_async *a, const nvn_texdesc *d, size_t bytes,
     ++a->stats.queued;
     ++a->stats.predicted;
 admitted:
+    s->warm_after=0;
     s->wave=0; s->priority=1; s->streaming=1; s->rank=256+trace->score;
     s->yield_key=sk;
     a->pair_next=frame+30;
@@ -2412,9 +2560,10 @@ typedef struct {
     unsigned count;
     struct { uint8_t *dst; size_t bytes; } piece[UA_GROUPS];
 } ua_flat_groups;
-static inline unsigned ua_take_into(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
+static inline unsigned ua_take_checked(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
                                     uint64_t frame, const void *src, void *dst, size_t total,
-                                    unsigned group_layers, int partial, const ua_flat_groups *flat) {
+                                    unsigned group_layers, int partial, const ua_flat_groups *flat,
+                                    ua_probe_fn resident) {
     if (flat) {
         if (!partial || !d || d->levels!=1 || !total || !group_layers ||
             group_layers!=d->depth || total%group_layers || !flat->count || flat->count>UA_GROUPS)
@@ -2475,9 +2624,32 @@ static inline unsigned ua_take_into(up_async *a, const nvn_texdesc *d, size_t by
         s->state=UA_BORROWED;
         pthread_mutex_unlock(&a->mu);
         unsigned taken=0;
+        int probe=retain && s->credit==1 && s->d.levels==1;
+        if (probe) {
+            uint64_t start=ua_now_us();
+            int unknown=0;
+            unsigned hot=ua_hot_prefix(s,layers,ua_page_bytes(),resident,&unknown);
+            atomic_fetch_add(&a->probes,1);
+            atomic_fetch_add(&a->probe_us,ua_now_us()-start);
+            if (unknown) atomic_fetch_add(&a->probe_errors,1);
+            if (hot<layers) {
+                // Never bring both cold snapshots back on the replay thread.
+                // All unclaimed layers use the ordinary live-source decoder.
+                layers=partial ? hot : 0;
+                if (layers) atomic_fetch_add(&a->cold_prefix,1);
+                else atomic_fetch_add(&a->cold_skip,1);
+            }
+        }
         size_t verified=(s->span/s->layers)*layers;
         size_t copied=(s->total/s->layers)*layers;
-        if (!memcmp(src,s->data,verified)) {
+        uint64_t before=probe ? ua_now_us() : 0;
+        int match=layers && !memcmp(src,s->data,verified);
+        if (probe) {
+            uint64_t after=ua_now_us();
+            atomic_fetch_add(&a->compare_us,after-before);
+            before=after;
+        }
+        if (match) {
             const uint8_t *from=s->data+s->capacity;
             if (flat) {
                 size_t left=copied;
@@ -2510,6 +2682,7 @@ static inline unsigned ua_take_into(up_async *a, const nvn_texdesc *d, size_t by
                     to+=s->stride[l]*group_layers;
                 }
             }
+            if (probe) atomic_fetch_add(&a->copy_us,ua_now_us()-before);
             taken=layers;
             if (!s->priority && s->wave==2 && layers>s->disk_step) {
                 atomic_fetch_add(&a->wave_used,1);
@@ -2531,7 +2704,7 @@ static inline unsigned ua_take_into(up_async *a, const nvn_texdesc *d, size_t by
                 if (s->credit==1) atomic_fetch_add(&a->repeat,1);
             }
             ua_transfer(a,s,frame,copied);
-        } else {
+        } else if (layers) {
             ua_file_feedback(a,s,0);
             atomic_fetch_add(&a->changed,1);
         }
@@ -2554,6 +2727,11 @@ static inline unsigned ua_take_into(up_async *a, const nvn_texdesc *d, size_t by
     }
     pthread_mutex_unlock(&a->mu);
     return 0;
+}
+static inline unsigned ua_take_into(up_async *a, const nvn_texdesc *d, size_t bytes, uint64_t serial,
+                                    uint64_t frame, const void *src, void *dst, size_t total,
+                                    unsigned group_layers, int partial, const ua_flat_groups *flat) {
+    return ua_take_checked(a,d,bytes,serial,frame,src,dst,total,group_layers,partial,flat,ua_resident);
 }
 // A preview, or one TOP slice, can leave additional prepared pixels useful
 // for subsequent presents. Restore the existing slot only under mu. If the

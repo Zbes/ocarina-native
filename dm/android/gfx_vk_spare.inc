@@ -78,8 +78,9 @@ static void ia_stage_first(void) {
         il_mid_finish(&g_large_spare,&g_spare_bytes,m,mt,stop);
     pthread_mutex_unlock(&g_spare_mu);
     if (!kept && m) vkFreeMemory(g_vk.dev, m, NULL);
-    LOG("[perf] image_stage frame=%llu kib=%llu type=%u ready=%d result=%d alloc_ms=%.3f",
-        (unsigned long long)now, (unsigned long long)(bytes >> 10), mt, kept, (int)r, dt * 1e-6);
+    LOG("[perf] image_stage frame=%llu kib=%llu type=%u ready=%d result=%d alloc_ms=%.3f available_mib=%llu",
+        (unsigned long long)now, (unsigned long long)(bytes >> 10), mt, kept, (int)r, dt * 1e-6,
+        (unsigned long long)avail);
 }
 // Only replay takes an unbound allocation, and only after checking the
 // actual driver's requirements. Fall back through vt_create_ on bind failure.
@@ -213,8 +214,8 @@ static void spare_sweep_(uint64_t now) {   // under g_bk, at a present: spares u
     uint64_t cap = spare_cap();
     const uint64_t base = il_budget(spare_on() && image_ahead_on(), scene_high_end(ram_level(), ram_total_bytes()),
                                      ram_level(), g_mp_level, g_mp_avail, g_spare_explicit);
-    const uint64_t limit=il_scene_limit(base,g_spare_explicit,g_mid_stage_on,now,g_mp_avail);
     pthread_mutex_lock(&g_spare_mu);
+    const uint64_t limit=il_scene_held_limit(&g_large_spare,base,g_spare_explicit,g_mid_stage_on,now,g_mp_avail);
     VkDeviceMemory gone = il_tick(&g_large_spare, &g_spare_bytes, limit, now);
     if (gone) mem_free_later(gone);
     ia_trim_mid(now);
@@ -233,14 +234,16 @@ static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
     uint64_t b = g_spare_bytes, tk = g_spare_taken, tb = g_spare_taken_bytes, ex = g_spare_expired;
     pthread_mutex_unlock(&g_spare_mu);
     LOG("[perf] image_large limit_mib=%llu held_kib=%llu requests=%llu kept=%llu hits=%llu hit_kib=%llu excluded=%llu rejected=%llu mismatch=%llu expired=%llu trimmed=%llu cumulative=1 staged_hits=%u pending_kib=%llu "
-        "mid_stage=%d mid_pending_kib=%llu mid_held_kib=%llu mid_kept=%u mid_requests=%u mid_65792=%u mid_66048=%u mid_excluded=%u mid_mismatch=%u mid_trim=%u mid_failed=%u mid_bind_failed=%u",
+        "mid_stage=%d mid_pending_kib=%llu mid_held_kib=%llu mid_kept=%u mid_requests=%u mid_65792=%u mid_66048=%u mid_excluded=%u mid_mismatch=%u mid_trim=%u mid_failed=%u mid_bind_failed=%u "
+        "mid_resumed=%u mid_cap_skips=%u mid_low_skips=%u",
         (unsigned long long)(ls.limit >> 20), (unsigned long long)(ls.bytes >> 10),
         (unsigned long long)ls.requests, (unsigned long long)ls.kept, (unsigned long long)ls.hits,
         (unsigned long long)(ls.hit_bytes >> 10), (unsigned long long)ls.excluded, (unsigned long long)ls.rejected,
         (unsigned long long)ls.mismatch, (unsigned long long)ls.expired, (unsigned long long)ls.trimmed,
         ls.staged_hits, (unsigned long long)(ls.pending >> 10),g_mid_stage_on,(unsigned long long)(ls.mid.pending>>10),
         (unsigned long long)(ls.mid.held>>10),ls.mid.kept,ls.mid.requests,ls.mid.hits_a,ls.mid.hits_b,
-        ls.mid.excluded,ls.mid.mismatch,ls.mid.trimmed,ls.mid.failed,g_mid_bind_failed);
+        ls.mid.excluded,ls.mid.mismatch,ls.mid.trimmed,ls.mid.failed,g_mid_bind_failed,
+        ls.mid.resumed,ls.mid.cap_skips,ls.mid.low_skips);
     LOG("[perf] image_reuse fast=%d combined=%llu existing_block=%llu exact=%llu blocks_skipped=%llu spare_hits=%llu cumulative=1",
         ih_reuse_on(), (unsigned long long)g_ih_combined, (unsigned long long)g_ih_reused, (unsigned long long)g_ih_exact,
         (unsigned long long)g_ih_skipped, (unsigned long long)tk);

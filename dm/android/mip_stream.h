@@ -81,12 +81,16 @@ static inline int mip_whole_view(unsigned levels, unsigned base, unsigned count,
     return !base && (!count || count == levels) && !first_layer && layers <= 1;
 }
 
-static inline size_t mip_base_bytes(unsigned w, unsigned h, unsigned levels,
-                                    int bw, int bh, int bpb) {
-    if (w < 384 || h < 384 || w > 2048 || h > 2048 || levels < 4 || levels > 12 ||
+static inline size_t mip_block_bytes(unsigned w, unsigned h, unsigned levels,
+                                     int bw, int bh, int bpb, unsigned min_side) {
+    if (w < min_side || h < min_side || w > 2048 || h > 2048 || levels < 4 || levels > 12 ||
         bw < 2 || bh < 2 || bw > 16 || bh > 16 || (bpb != 8 && bpb != 16)) return 0;
     size_t n = (size_t)((w + bw - 1) / bw) * ((h + bh - 1) / bh) * bpb;
     return n >= (64u << 10) && n <= (4u << 20) ? n : 0;
+}
+static inline size_t mip_base_bytes(unsigned w, unsigned h, unsigned levels,
+                                    int bw, int bh, int bpb) {
+    return mip_block_bytes(w,h,levels,bw,bh,bpb,384);
 }
 
 // This path is reached only after classification as CPU-sourced content.
@@ -104,10 +108,18 @@ static inline int mip_source_ok(size_t bytes, int tracked, int storage) {
 typedef struct {
     uint64_t frame, bytes, ns, crowded, held, grace;
     uint64_t bursts, blocked, throttled, drained;
+    uint64_t surges, surge_holds, narrow_count, narrow_bytes, offer_skips;
+    uint64_t narrow_frame;
+    unsigned narrow_jobs, narrow_now, offers, prior_surge;
     unsigned count, spill, recovery;
 } mip_traffic;
 static inline int mip_burst(const mip_traffic *q) {
     return q->bytes >= (64u << 20) || q->ns >= 16000000 || q->count >= 128;
+}
+// Reserve the first very expensive present for mandatory uploads. A
+// consecutive burst can still make progress on an older waiting serial.
+static inline int mip_surge(const mip_traffic *q) {
+    return q->bytes >= (128u << 20) || q->ns >= 32000000 || q->count >= 192;
 }
 static inline void mip_turn(mip_traffic *q, uint64_t frame) {
     if (q->frame == frame) return;
@@ -115,6 +127,8 @@ static inline void mip_turn(mip_traffic *q, uint64_t frame) {
     q->recovery = elapsed < q->recovery ? q->recovery - (unsigned)elapsed : 0;
     q->spill = elapsed == 1 &&
         (q->bytes >= (16u << 20) || q->ns >= 8000000 || q->count >= 96);
+    q->prior_surge = elapsed == 1 && mip_surge(q);
+    q->narrow_jobs = q->narrow_now = q->offers = 0;
     q->frame = frame;
     q->bytes = q->ns = 0;
     q->count = 0;
@@ -125,14 +139,43 @@ static inline int mip_crowded(const mip_traffic *q) {
 static inline void mip_charge(mip_traffic *q, uint64_t frame, uint64_t bytes, uint64_t ns) {
     mip_turn(q, frame);
     int was = mip_crowded(q);
+    int huge = mip_surge(q);
     q->bytes += bytes;
     q->ns += ns;
     ++q->count;
     if (!was && mip_crowded(q)) ++q->crowded;
+    if (!huge && mip_surge(q)) ++q->surges;
     if (q->recovery != 4 && mip_burst(q)) {
         ++q->bursts;
         q->recovery = 4;
     }
+}
+// Only directly sampled, single-layer block textures that passed the
+// regular preview guards. Move at most one MiB per eight presents off
+// this cold upload. Count bytes only after a valid tail is bound.
+static inline size_t mip_narrow_base(const mip_traffic *q, uint64_t frame,
+        unsigned w, unsigned h, unsigned levels, int bw, int bh, int bpb) {
+    if (q->frame != frame || !mip_burst(q) || (w >= 384 && h >= 384) ||
+        q->narrow_jobs >= 8 || (q->narrow_count && frame != q->narrow_frame &&
+        frame - q->narrow_frame < 8)) return 0;
+    size_t n = mip_block_bytes(w,h,levels,bw,bh,bpb,256);
+    return n <= (256u << 10) && n + q->narrow_now <= (1u << 20) ? n : 0;
+}
+static inline void mip_narrow_note(mip_traffic *q, unsigned bytes) {
+    q->narrow_frame = q->frame;
+    ++q->narrow_jobs;
+    q->narrow_now += bytes;
+    ++q->narrow_count;
+    q->narrow_bytes += bytes;
+}
+// Bound extra, speculative TOP requests to the worker while the replay
+// is already moving a scene. Resident cache hits and all required reads
+// bypass this gate. No request or guest address is held across presents.
+static inline int mip_offer_top(mip_traffic *q, uint64_t frame) {
+    if (q->frame != frame || !mip_burst(q)) return 1;
+    if (q->offers < 4) { ++q->offers; return 1; }
+    ++q->offer_skips;
+    return 0;
 }
 static inline int mip_hold(mip_traffic *q, uint64_t frame, uint64_t born) {
     mip_turn(q, frame);
@@ -302,6 +345,12 @@ static inline unsigned mip_plan_restore(mip_traffic *traffic, mip_ledger *q, uin
     // A large scene upload can make even a previously aged preview
     // expensive. Extend grace by at most three frames under heavy load.
     if (mip_burst(traffic) && now - born < 6) {
+        ++traffic->blocked;
+        return 0;
+    }
+    if (now - born < 12 && !traffic->prior_surge && mip_surge(traffic)) {
+        if (!q->next || q->reserved == serial) q->next = serial;
+        ++traffic->surge_holds;
         ++traffic->blocked;
         return 0;
     }

@@ -1408,8 +1408,10 @@ static int fg_begin(vkb_frame *fr) {
             fg_state.clock=(fg_clock){0}; fg.valid=0;
         }
         if (l->reason)
-            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d trial_gpu_ms=%.2f near_windows=%u gpu_samples=%u",
-                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows,l->gpu_samples);
+            LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d trial_gpu_ms=%.2f near_windows=%u gpu_samples=%u "
+                "gpu_over30=%u source_over24=%u relief_windows=%u",
+                hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows,l->gpu_samples,
+                l->gpu_over30,l->source_over24,l->relief_windows);
         if (hold) return 0;
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
