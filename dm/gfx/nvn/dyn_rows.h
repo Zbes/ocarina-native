@@ -20,7 +20,7 @@
 #include <string.h>
 
 #define DR_MAX 16           // levels
-#define DR_WIN 60           // frames a window (2 s at 30 fps)
+#define DR_WIN 30           // frames a window (1 s at 30 fps; 1.9.6: 60 made a heavy scene wait ~3.5 s a step at 17 fps)
 #define DR_SETTLE 12        // frames left out after a change, a load or a hitch
 #define DR_DOWN 1.0         // a window over this much of the hold (its 90th percentile GPU time at the top clock): a level down
 #define DR_FIT 0.9          // a window at most this much of the hold fits, and the level above is tried once its time grown by the rows' ratio fits too
@@ -80,7 +80,7 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
         if (s->at >= s->n - 1 || now < s->duntil[s->at]) return s->at;
         s->until[s->at] = now + (uint64_t)(s->back[s->at] * 1e9); s->back[s->at] = dr_twice(s->back[s->at]);
         s->from = s->at;
-        s->at += p > 1.25f * down && s->at + 2 < s->n ? 2 : 1;
+        s->at += p > 1.15f * down && s->at + 2 < s->n ? 2 : 1;   // 1.9.6: two levels sooner in a heavy scene
         s->settle = DR_SETTLE; s->changes++;
         return s->at;
     }
