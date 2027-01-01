@@ -30,6 +30,7 @@
 #include "nvn_fmt_mtl.h"
 #include "gfx_vk.h"
 #include "scene_lab.h"
+#include "texture_retention.h"
 #include "dmsh_chain.h"   // the translated shaders' chain (DMSH_CHAIN): the driver's cache file is named for it (gfx_vk_draw.inc pc_stamp)
 #include "spv_readonly.h"
 #include "spv_alpha.h"
@@ -2152,6 +2153,7 @@ typedef struct {
     int refs, shared, mutable_, fixed_fmt; uint64_t used;   // mutable_: views in another format of the same texel size (a texture view's format); fixed_fmt: only its format and its sRGB twin (vt_create)   // texture objects (serials) resolving to it; in the sharing table; g_fence at its last lookup
     uint64_t mem_bytes, last_present, last_w; uint8_t gpu_w, filled, pool_read, evict;   // eviction (gfx_vk_evict.inc): its memory's size, the presents of its last lookup and its last write by the GPU, written by the GPU since it was made, filled from its storage, read through the texture pool by ID, chosen
     uint8_t taken;   // an uncompressed 2D texture taken from its storage at its first use (storage_first_use): the GPU's first write into it makes it a GPU texture (vt_get_w)
+    uint8_t reuse_kind, reuse_held;  // gfx_vk_evict.inc: initial upload cost and a deferred age eviction, never a content-validity test
     gs_rec gs;   // the GPU's last write into it that a CPU write may follow (gpu_store.h; ws_note)
     uint32_t mem_type;   // v->mem's memory type (gfx_vk_spare.inc: a freed image's memory kept as a spare)
     uint64_t mem_off; struct ih_blk *mem_blk;   // where in v->mem the image is bound, and the heap block that is (NULL: memory of its own; gfx_vk_iheap.inc)
@@ -2251,8 +2253,10 @@ static int image_ahead_on(void) {
 // vt_destroy's images held for one views_drop_many (vt_destroy_flush): vt_evict lets a scan's images go together (gfx_vk_evict.inc)
 static vtex **g_vd; static uint32_t g_vd_n, g_vd_cap; static int g_vd_on;
 static void vt_destroy_end(vtex *v) { dead_add(3, (uint64_t)v->img); vt_mem_drop(v); free(v->edge[0]); free(v->edge[1]); free(v); }
+static void ev_reuse_event(const vtex *v, const char *event);
 static void vt_destroy(vtex *v) {   // with the replay's lock held; the front end may be drawing the image: it is taken off the presented frame first (vkb_frame_forget waits for that)
     if (!v) return;
+    if (v->reuse_kind && !v->evict) ev_reuse_event(v, "release");
     if (mg_holds(v)) mg_flush(1);   // a pending mesh group's pass names it: the group recorded while it exists (gfx_vk_meshemu.inc)
     g_vt_gen++;
     vkb_frame_forget(v->serial);
@@ -3189,6 +3193,11 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
         mip_charge(&g_mip_traffic, atomic_load_explicit(&g_presents, memory_order_relaxed),
                    g_up_bytes - prior_bytes, dt);
     if (r) {
+        if (track && !v->refs && mode == MIP_ALL && t->has_layout && v->span &&
+            v->mem_bytes > (8u << 20) && g_async.lab_v2) {
+            v->reuse_kind = vt_long_class(v->mem_bytes, dt,
+                lab_surface(t->d.target, v->levels, v->layers, t->L.size), 0);
+        }
         if (t->has_layout && t->L.size > UP_SMALL_MAX && t->L.size <= UP_MEDIUM_MAX &&
             atomic_load_explicit(&g_feedback_enabled, memory_order_relaxed) &&
             up_medium_used(&g_medium_feedback, atomic_load_explicit(&g_presents, memory_order_relaxed), t->serial))
@@ -4152,10 +4161,24 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
             if (!v->mip_born) edges_take(v, t);
             return v;
         }
-        if (clean) return v;
-        if (!v->sparse && edges_clean(v, t)) return v;
+        if (clean || (!v->sparse && v->span && edges_clean(v, t))) {
+            if (v->reuse_held) {
+                ev_reuse_event(v, "hit");
+                v->reuse_held = 0;
+            }
+            return v;
+        }
         { uint64_t t0 = v->sparse ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0; int sp0 = v->sparse;
-          if (vt_upload(v, t, 1)) { g_pkg_reuploads++; if (!v->sparse) edges_take(v, t); }
+          int uploaded = vt_upload(v, t, 1);
+          if (v->reuse_kind) {
+              ev_reuse_event(v, uploaded ? "dirty" : "dirty_failed");
+              v->reuse_held = 0;
+              // Upload may have advanced the stamp before failing. Keep
+              // retrying in full, never compare edges under a stale stamp.
+              if (!uploaded) { v->span = NULL; return NULL; }
+              v->reuse_kind = 0;  // edited images lose their extension
+          }
+          if (uploaded) { g_pkg_reuploads++; if (!v->sparse) edges_take(v, t); }
           if (sp0) { g_sp_reup++; g_sp_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; } }
         return v;
     }
@@ -4174,6 +4197,7 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
         // Preserve the first-use ownership handoff. A later GPU write must
         // detach an uncompressed initial upload from CPU storage tracking.
         v->taken = took == 2;
+        v->reuse_kind = vt_long_class(v->mem_bytes, 0, 1, 1);
         v->used=atomic_load(&g_fence);
         ev_made(v);
         ++g_pkg_uploads;

@@ -23,6 +23,9 @@ public final class RunLogTest {
         String frame = prefix + "[fg] source_fps=30.00 present_fps=60.00 generated=30 skipped=0 unpaired=0 size=1280x720";
         require(RunLog.event(prefix + "[perf] serial=12345") == null);
         for (String diagnostic : new String[] {
+                "[perf] tex_reuse event=hit frame=3227 tex_ref=19 size=1775x1175 layers=8 levels=1 allocation_kib=32768 kind=3 held=1 last=765 reason=none available_mib=2353 pressure=0",
+                "[perf] tex_retain frame=3300 long_now=1 long_kib=32768 long_hits_total=1 long_dirty_total=0 long_drops_total=2 long_remade_total=1",
+                "[perf] draw_phases frame=776 set_ubo_ms=2.250 set_ssbo_ms=0.020 set_image_ms=3.125 set_write_ms=0.120 set_runs=4 set_saved=7",
                 "[perf] tex_pair_offer tex_ref=19 frame=537 size=1775x1175 reg=1 file_only=1 mapped=8 score=5 balance=0 reason=compare_only selected=2 retry=0",
                 "[perf] tex_pair reserved=3 promoted=1 deferred=2 full=2 partial=1 failed=0 ready4=3 ready8=1 used4=1 used8=2 repeat=1 displaced=0 trimmed=0 ahead_kib=8123 advice_error=0",
                 "[perf] tex_slow=1775x1175 cached_layers=2 tex_ref=19",

@@ -281,6 +281,8 @@ typedef struct { int binding, slot, cb_slot, cb_off, flags; uint32_t ofw, ofk; }
 enum { TEX_ARR_MAX = 1024 };
 typedef struct { int binding, type, cbuf_slot, handle, array, separate, flags; VkFormat fmt; int samp_slot; uint8_t f1d; } rb_tex;   // fmt: an image's declared format (0: Unknown); cbuf_slot / samp_slot: the banks of the texture and sampler handles (rb_tex_read); f1d: res.json's fetch1d names its slot (tex_rows_slot)
 #include "draw_layout.h"
+#include "set_runs.h"
+_Static_assert(TEX_ARR_MAX >= UINT8_MAX, "a planned binding must be written in full");
 enum { SH_VS, SH_PS, SH_GS, SH_TS, SH_CS, SH_MS, SH_TK };   // SH_TS tessellation; SH_MS / SH_TK NVN2's mesh and task shaders (gfx_vk_mesh.inc)
 // constant buffers a shader may bind: up to 18 of banks 0 to 17, plus NVN2's push constants (c24, DMSH_PUSH_BANK) and the uniform slots' size table (c25,
 // DMSH_CBSIZE_BANK), which the translator adds to every shader that reads a uniform slot: a binding past the cap would be dropped without a word
@@ -294,6 +296,7 @@ typedef struct {
     uint32_t tf_stride[4]; VkDescriptorSetLayout dsl_tf;
     int ncb, nsb, ntx, nim; rb_cbuf cb[CB_MAX]; rb_sbuf sb[16]; rb_tex tx[64], im[16];
     draw_layout slots;   // immutable after pool extraction and array capping
+    set_run_plan runs;   // adjacent writes in the ordinary stage layout after binding 0
     VkDescriptorSetLayout dsl;
     char vin[16];   // vertex inputs' types: 'f' float, 'u' uint, 's' int (res.json "vin")
     int vid;   // a vertex shader reading gl_VertexIndex: its draws keep their vertex numbers (bind_vbufs lo 0)
@@ -1382,6 +1385,8 @@ static vshader *sh_make(vshader *s) {   // sh_get: s new in the map, under g_shm
     if (vkCreateDescriptorSetLayout(g_vk.dev, &lc, NULL, &s->dsl) != VK_SUCCESS) { LOG("[RED] [vk] descriptor layout of shader %s failed", s->key); return NULL; }
     for (uint32_t i = 0; i < nb; i++) s->ndesc += b[i].descriptorCount > TEX_ARR_MAX ? TEX_ARR_MAX : b[i].descriptorCount;
     ds_count(b, nb, s->dcnt[0]);
+    if ((s->stage == SH_VS || s->stage == SH_PS) && !s->ndyn && !s->tgs)
+        s->runs = set_runs_make(b + 1, nb - 1);
     if (!ds_fits(b, nb)) { s->dsbig |= 1; g_ds_toobig++;
         uint32_t big = 0; for (uint32_t i = 0; i < nb; i++) if (b[i].descriptorCount > big) big = b[i].descriptorCount;
         static int n; if (n++ < 4) LOG("[RED] [vk] shader %s: one descriptor set of its layout is larger than a whole pool (an array of %u elements): its draws are dropped", s->key, big); }
@@ -5485,23 +5490,35 @@ typedef struct { uint64_t seq; uint32_t base, binst; size_t n; uint64_t sb[16][2
 static c0m_t g_c0m[5]; static uint64_t g_c0m_hit, g_c0m_miss, g_c0m_checked, g_c0m_bad;
 // DM_VK_C0_CHECK=1 (env.txt; a diagnostic): a bank bound again is built anyway and compared with the bytes of the copy it binds; one that differs is counted, logged (the first 8) and copied
 static int c0_check(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_C0_CHECK"); v = e && *e == '1'; if (v) LOG("[vk] DM_VK_C0_CHECK=1: c0 banks bound again are built and compared too"); } return v; }
+static int set_runs_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_SET_RUNS"); on = lab_render_v2() && !vk_safe() && !(e && *e == '0'); }
+    return on;
+}
 static int c0m_same(const c0m_t *m, int nst, uint32_t base_inst, size_t n) {
     if (!C || m->seq != C->seq || m->n != n || m->base != c_bases[nst] || m->binst != base_inst) return 0;
-    for (int r = 0; r < 16; r++) if (m->sb[r][0] != D.ssbo[nst][r].addr || m->sb[r][1] != D.ssbo[nst][r].size) return 0;
+    unsigned rows = set_runs_on() ? set_c0_rows(m->base, n) : 16;
+    for (unsigned r = 0; r < rows; r++) if (m->sb[r][0] != D.ssbo[nst][r].addr || m->sb[r][1] != D.ssbo[nst][r].size) return 0;
     return 1;
 }
 static void c0m_note(c0m_t *m, int nst, uint32_t base_inst, size_t n, VkBuffer b, VkDeviceSize off, const uint8_t *bank) {
     if (c0_check()) memcpy(m->shadow, bank, n);
     m->seq = C ? C->seq : 0; m->base = c_bases[nst]; m->binst = base_inst; m->n = n; m->b = b; m->off = off;
-    for (int r = 0; r < 16; r++) { m->sb[r][0] = D.ssbo[nst][r].addr; m->sb[r][1] = D.ssbo[nst][r].size; }
+    unsigned rows = set_runs_on() ? set_c0_rows(m->base, n) : 16;
+    for (unsigned r = 0; r < rows; r++) { m->sb[r][0] = D.ssbo[nst][r].addr; m->sb[r][1] = D.ssbo[nst][r].size; }
 }
 #include "gfx_vk_dsfeed.inc"   // the depth attachment sampled in its own pass: a copy, or the pass ended first (dsf_tex)
-static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, const prog_t *pr, int prog_stage, uint32_t base_inst, uint64_t dseq) {
+static uint64_t g_set_runs, g_set_saved;   // successful stage writes and write records avoided, replay thread only
+static set_phase g_set_phase;
+static int stage_set_timed(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, const prog_t *pr, int prog_stage, uint32_t base_inst, uint64_t dseq, set_phase *time) {
     g_alias_key = s->key;
     int bcs = s->stage == SH_CS && bc_on(); if (bcs) { g_bc_dn = 0; g_bc_desc[0] = 0; }   // the bindings text of a dispatch's breadcrumb (gfx_vk_bc.inc)
     int nst = nvn_stage_of(s->stage);
     VkDescriptorSet set = VK_NULL_HANDLE; *pset = VK_NULL_HANDLE;   // the writes name their set once it is known (below)
-    // one write per binding; every element of an array is written (an unwritten descriptor is undefined)
+    // All elements are resolved on every draw. Only write headers are
+    // grouped, after the last possible upload and chunk change. The optional
+    // support buffer always has its own header. Captures have another layout.
+    const set_run_plan *runs = !tf && s->runs.n && set_runs_on() ? &s->runs : NULL;
     // As for the image scratch below, the replay thread owns these writes
     // only until vkUpdateDescriptorSets returns. Rebuild every resource and
     // still run the full descriptor/sequence comparison on each draw.
@@ -5542,7 +5559,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             if (same) { b = g_c0m[nst].b; off = g_c0m[nst].off; g_c0m_hit++;
                 int dy = s->cbdyn[i] != 0xff; if (dy) dyn[s->cbdyn[i]] = (uint32_t)off;
                 bi[nbi] = (VkDescriptorBufferInfo){b, dy ? 0 : off, (n0 + 15) & ~(size_t)15};
-                repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)s->cb[i].binding, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
+                if (runs) ++nbi; else repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)s->cb[i].binding, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
                 continue; } }
         if (slot == 0) { bank_c0(nst, bank, base_inst); src = bank; n = 0x800; }
         else if (slot == 2) { if (!c2) bank_c2(nst, bank); src = c2 ? c2 : bank; n = C2_SIZE; }
@@ -5592,15 +5609,16 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         if (c0m) { c0m_note(&g_c0m[nst], nst, base_inst, n, b, off, bank); g_c0m_miss++; }
         int dy = s->cbdyn[i] != 0xff; if (dy) dyn[s->cbdyn[i]] = (uint32_t)off;   // a dynamic one's offset goes to the bind, its descriptor at 0
         bi[nbi] = (VkDescriptorBufferInfo){b, dy ? 0 : off, al};
-        repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)s->cb[i].binding, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
+        if (runs) ++nbi; else repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)s->cb[i].binding, dy ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, keep);
     }
+    if (time) set_phase_step(time, &time->ubo, clock_gettime_nsec_np(CLOCK_MONOTONIC));
     for (int i = 0; i < s->nsb; i++) {   // the address in c0 at the translator's offset names one of the bound storage buffers
         // where the address is (dmsh_build.py reflect): c0's storage buffer table of the stage, compute's uniform buffer table (c0 + 0x210 + 16 r: a uniform buffer read through
         // global memory), or the game's own uniform buffer (c3 + slot: {address, size} at the offset); cb_offset counts words
         const rb_sbuf *sb = &s->sb[i]; uint32_t off = 4u * (uint32_t)sb->cb_off, base = (uint32_t)c_bases[nst] << 4;
         if (sb->cb_slot == DMSH_GMEM_MAP_CB_SLOT && gm_on()) {   // not a game buffer: the raw pool table or the stores' write log (gfx_vk_gmem.inc); off, 16 zero bytes as below
             VkDeviceSize ao, rng; if (!gm_bind(sb->cb_off, &b, &ao, &rng)) return 0;
-            bi[nbi] = (VkDescriptorBufferInfo){b, ao, rng}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
+            bi[nbi] = (VkDescriptorBufferInfo){b, ao, rng}; if (runs) ++nbi; else repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
             continue; }
         p_bind_buf tmp = {0}; const p_bind_buf *u = NULL;
         if (sb->cb_slot == 0 && nst == 5 && off >= 0x210 && off < 0x310 && !((off - 0x210) % 16)) u = &D.ubo[5][(off - 0x210) / 16];
@@ -5631,14 +5649,14 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         else if (u && u->addr && !wr_ && gm_inplace(u->addr, n, &b, &ao, &ipr) && !(cpc = cpw_copy(u->addr, n, s->key))) {   // read only, in a placed pool: bound there, unless the CPU writes it (gfx_vk_gmem_inplace.inc)
             if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "read in place, in its pool");
             if (sb_inpl_check()) ubk_note_(u->addr, n, 1, s->key);   // DM_VK_SB_INPLACE_CHECK (gfx_vk_gmem_inplace.inc)
-            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
+            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; if (runs) ++nbi; else repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
             continue; }
         else if (u && u->addr && own_alias(s->key, u->addr, n, g_vk.props.limits.minStorageBufferOffsetAlignment, &b, &ao)) { if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "another binding's copy (own_alias)"); }   // a range another binding of this shader wrote
         else if (u && u->addr && !wr_ && cpc == 2) { if (!sbs_copy(u->addr, n, &b, &ao)) return 0; if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "a copy of guest memory as it is now, unstamped (sbs_copy)"); }   // small, written by the CPU (DM_VK_SB_CPU_SMALL)
         else if (u && u->addr && !wr_) { if (!sb_keep(u->addr, n, &b, &ao) && !sb_copy((const void *)(uintptr_t)u->addr, n, (n + 15) & ~(size_t)15, &b, &ao)) return 0; if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "a copy of guest memory as it is now (sb_keep / sb_copy)"); }   // read only: kept between frames (sb_keep), or shared as uniforms are
         else if (u && u->addr && gm_inplace_w(u->addr, n, disp_like(s), &b, &ao, &ipr)) {   // written, in a placed pool: bound there, its write-back only a note (gfx_vk_gmem_inplace.inc)
             if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "written in place, in its pool");
-            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
+            bi[nbi] = (VkDescriptorBufferInfo){b, ao, ipr}; if (runs) ++nbi; else repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
             continue; }
         else if (u && u->addr && ofw_ok(sb, g_rd_cs, u->addr, n)) { if (!ofw_bind(sb, u->addr, n, &b, &ao)) return 0; if (dump_on()) LOG("[dump]   %s storage b%d bound: %s", s->key, sb->binding, "an order-free write's copy (ofw_bind)"); }   // written in an order-free way: on its chunk's copy, or a new one that starts as the identity (draw_view made no sync for it: never a copy of guest memory)
         else if (u && u->addr && wr_ && !disp_like(s) && g_wl_draw && wl_wbind(u->addr, n, &b, &ao)) {}   // a draw's write on a copy holding the range's bytes (wl_wplan: draw_view made no sync for it)
@@ -5651,7 +5669,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
                 if (w) { *w = (wb_t){-1 - C->ar_last, (size_t)ao, n, 1, n, n, (uint8_t *)(uintptr_t)u->addr, snap}; w->fwd = disp_like(s); w->vd = g_vdisp; if (w->fwd) C->nfwd++;
                          w->wlok = w->fwd || (g_wl_draw && wl_later(C->nwb - 1, WL_PLAIN)); } } }   // later draws may write it in place: a dispatch's, or a plain draw's noted as written (wb_live.h)
         else if (!ucopy(NULL, 16, 16, &b, &ao)) return 0;
-        bi[nbi] = (VkDescriptorBufferInfo){b, ao, (n + 15) & ~(size_t)15}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
+        bi[nbi] = (VkDescriptorBufferInfo){b, ao, (n + 15) & ~(size_t)15}; if (runs) ++nbi; else repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], (uint32_t)sb->binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep);
     }
     if (s->tgs) {   // the dispatch's shared memory (spv_tgspill): a region of the arena for each workgroup of it (g_cdim: indirect counts already read)
         VkDeviceSize sz = (VkDeviceSize)s->tgs * g_cdim[0] * g_cdim[1] * g_cdim[2];
@@ -5661,6 +5679,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             else if (!ar_alloc(sz, &b, &to)) return 0;
             bi[nbi] = (VkDescriptorBufferInfo){b, to, sz}; repeated += stage_buffer_header(&wr[nw++], &bi[nbi++], SPV_TGS_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, keep); }
     }
+    if (time && (s->nsb || s->tgs)) set_phase_step(time, &time->ssbo, clock_gettime_nsec_np(CLOCK_MONOTONIC));
     size_t nel = (size_t)s->slots.all;
     // the texture and image descriptors' infos in a scratch kept from call to call, grown to nel + 1 here, before any pointer into it is in wr[], and never in the middle: a malloc
     // and a free of each per stage cost Breath of the Wild 1.6 ms a frame on the Odin 2 (30,000 calls, mostly scudo's lock atomics). One scratch serves because stage_set is
@@ -5747,7 +5766,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             else smp = samp_get(sp, shd);
             ii[nii + e] = (VkDescriptorImageInfo){smp, iv, VK_IMAGE_LAYOUT_GENERAL};
         }
-        wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[nii], NULL, NULL};
+        if (!runs) wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[nii], NULL, NULL};
         nii += cnt;
     }
     for (int i = 0; i < s->nim; i++) {   // images (load / store / atomics): the handle names a texture pool entry, as a texture's does (hle_nvn.c BindImages)
@@ -5778,18 +5797,24 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             ii[nii + e] = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL};
         }
         if (tbuf) { wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &bvs[nbv]}; nbv += cnt; }
-        else { wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[nii], NULL, NULL}; nii += cnt; }
+        else { if (!runs) wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[nii], NULL, NULL}; nii += cnt; }
     }
     if (lock_slots) pthread_mutex_unlock(&g_reg_mu);
+    if (time && nel) set_phase_step(time, &time->image, clock_gettime_nsec_np(CLOCK_MONOTONIC));
     // a vt_get above synced and closed the draw's chunk (ds_moved): the sets of its earlier stages came from that chunk, whose completion may have handed them out again or
     // reset its pools (past g_ds_cap: the sets freed), so nothing is taken or written; the caller takes every stage's again from the chunk recorded now. Nothing past here
     // closes a chunk (ds_get only takes cur(), the chunk dseq names)
     if (ds_moved(dseq)) { if (own) { free(ii); free(bvs); } return 0; }
+    if (keep) { g_header_hits += repeated; g_header_writes += runs ? nw : nbi; }
+    if (runs) {
+        // nw is 0 or 1, the number of support descriptors before these arrays.
+        set_runs_write(runs, wr + nw, bi + nw, ii);
+        nw += runs->n;
+    }
     if (g_ds_stats) {   // every descriptor of the layout written (binding 0 only where it is used): a set handed out again (ds_get) must keep none of an earlier draw's
         uint32_t nd = 0; for (uint32_t i = 0; i < nw; i++) nd += wr[i].descriptorCount;
         g_ds_checked++; if (nd + (s->b0 || !support_skip() ? 0u : 1u) != s->ndesc && g_ds_short++ < 16) LOG("[RED] [vk] shader %s: its descriptor set written with %u of its layout's %u descriptors", s->key, nd, s->ndesc); }
     // the chunk dseq names, still recorded: with DM_VK_SET_RECYCLE=0 ds_moved is always 0, and a sync inside stage_set may have closed it (C NULL, or another chunk)
-    if (keep) { g_header_hits += repeated; g_header_writes += nbi; }
     int reuse = set_reuse(), hit = 0;
     sr_ent *e = !tf && reuse && C && C->seq == dseq ? sr_find(s->dsl, wr, nw, &hit) : NULL;
     if (hit) { *pset = e->set; g_sr_hit++; if (own) { free(ii); free(bvs); } return 1; }
@@ -5798,11 +5823,16 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
     if (!(set = ds_get(s, tf))) { if (own) { free(ii); free(bvs); } return 0; }
     for (uint32_t i = 0; i < nw; i++) wr[i].dstSet = set;
     vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
+    if (runs) { ++g_set_runs; g_set_saved += s->ncb + s->nsb + s->ntx + s->nim - runs->n; }
     if (own) { free(ii); free(bvs); }
     if (e) { sr_put(e, s->dsl, set); g_sr_miss++; }
     if (recent) recent->set = set;
     *pset = set;
     return 1;
+}
+
+static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, const prog_t *pr, int prog_stage, uint32_t base_inst, uint64_t dseq) {
+    return stage_set_timed(s, tf, pset, dyn, pr, prog_stage, base_inst, dseq, NULL);
 }
 
 // Data a compute dispatch of the current chunk wrote to a storage buffer, read by a later draw as a vertex stream (Super Mario Bros. Wonder: a few hundred bytes of
@@ -6333,7 +6363,8 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
             "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f "
             "index_lookup_ms=%.3f gc_requests=%llu gc_scans=%llu gc_ranges=%llu gc_reuse=%llu gc_skip=%llu gc_exact=%llu "
             "vr_on=%d vr_fills=%llu vr_partial=%llu vr_kib=%llu vr_avoid_kib=%llu vr_defer=%llu vr_arena_kib=%llu vr_hits=%llu "
-            "vr_whole_hits=%llu vr_rounded_hits=%llu",
+            "vr_whole_hits=%llu vr_rounded_hits=%llu "
+            "set_ubo_ms=%.3f set_ssbo_ms=%.3f set_image_ms=%.3f set_write_ms=%.3f set_runs=%llu set_saved=%llu",
             (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
             s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6,
             s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6,
@@ -6343,10 +6374,14 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
             vertex_range_on(), (unsigned long long)g_vr.fills, (unsigned long long)g_vr.partial,
             (unsigned long long)(g_vr.bytes >> 10), (unsigned long long)(g_vr.avoid >> 10),
             (unsigned long long)g_vr.deferred, (unsigned long long)(g_vr.arena >> 10), (unsigned long long)g_vr.hits,
-            (unsigned long long)g_vr.shared, (unsigned long long)g_vr.rounded_hits);
+            (unsigned long long)g_vr.shared, (unsigned long long)g_vr.rounded_hits,
+            g_set_phase.ubo*1e-6, g_set_phase.ssbo*1e-6, g_set_phase.image*1e-6, g_set_phase.write*1e-6,
+            (unsigned long long)g_set_runs, (unsigned long long)g_set_saved);
         slow = frame;
     }
     *s = (draw_phase_stats){0};
+    g_set_phase = (set_phase){0};
+    g_set_runs = g_set_saved = 0;
     g_gc_index_ns = 0;
     g_gc_search = (gc_fit_counts){0};
     memset(&g_vr, 0, sizeof g_vr);
@@ -6869,18 +6904,32 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *stamp) {
         if (!rd) { if (pp->p) pso_memo_note(&k, prim, pp, pm); else g_pso_m.pp = NULL; } }   // (the memo keeps the targets' pass's made pipelines)
     uint32_t base_inst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     draw_phase_mark(stamp, &g_draw_phase.pipeline);
+    set_phase times;
+    if (stamp) times = (set_phase){.last = *stamp};
     dsf_begin(!rd);   // its textures may name the pass's depth attachment (gfx_vk_dsfeed.inc)
     VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][18];   // dyn: each stage's dynamic offsets (stage_set)
     for (int t = 0;; t++) {   // t 1: every stage again from the chunk recorded now when a sync inside stage_set closed the one the sets came from (ds_moved)
         int i = 0; g_bind_bad = 0;
         if (!cur()) { g_drop[3]++; return 0; }
         uint64_t dseq = C->seq;   // the chunk the sets come from (one: only a sync inside stage_set closes a chunk, and that stage_set then fails)
-        for (; i < 4; i++) if (k.sh[i] && !stage_set(k.sh[i], 0, &sets[i], dyn[i], pprog[i], pst[i], base_inst, dseq)) break;
+        for (; i < 4; i++) if (k.sh[i]) {
+            int got = stage_set_timed(k.sh[i], 0, &sets[i], dyn[i], pprog[i], pst[i], base_inst, dseq, stamp ? &times : NULL);
+            if (stamp) set_phase_step(&times, &times.write, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+            if (!got) break;
+        }
         if (i == 4) break;
         if (!ds_moved(dseq) || ds_again(t, 0)) { g_drop[3]++; return 0; }
     }
     if (g_bind_bad) { g_drop[4]++; static int nb; if (nb < 10) { nb++; LOG("[RED] [vk] draw skipped: a binding has no valid descriptor (shaders %s %s)", k.sh[0]->key, k.sh[1] ? k.sh[1]->key : "-"); } return 0; }
-    draw_phase_mark(stamp, &g_draw_phase.sets);
+    if (stamp) {
+        // The final stage has just read the clock. Use that same boundary
+        // for the total, leaving failed draws in tail as before.
+        draw_phase_add(&g_draw_phase.sets, stamp, times.last);
+        g_set_phase.ubo += times.ubo;
+        g_set_phase.ssbo += times.ssbo;
+        g_set_phase.image += times.image;
+        g_set_phase.write += times.write;
+    }
     if (!rd) dsf_start();
     if (rd ? !rd_open(rd == 2) : !rp_start()) { g_drop[5]++; return 0; }   // after the textures: their uploads end a pass begun before (it is begun again on the same targets); it only takes cur(), so the sets' chunk is the one they are bound in below
     if (g_wl_draw) wl_apply();   // its accesses noted at the epoch it runs in

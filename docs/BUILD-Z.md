@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.2 GPU image lifetime and descriptor updates
+
+- Pair Android 1.90.2 (code 64) with launcher 1.9.2. Verify an upgrade from signed 1.90.1 and compare the preparation stamp, tools and pack library.
+- D/E can defer normal age eviction on at most two tracked packaged images, each over 8 MiB and up to 48 MiB of allocated memory, for up to 3,600 idle presents. Prepared images rank above large single-level arrays and other uploads taking at least 8 ms. Automatic policy requires at least 14 GiB total RAM, 2,304 MiB available on entry and 2,176 MiB to keep a hold. Pressure, RAM saving, explicit budgets, alias checks and heap drains still take precedence.
+- Match `tex_reuse` by `tex_ref` and dimensions within one run. Only a subsequent `hit` confirms a held image was used. Inspect `dirty`, `release`, `evict` and its reason. The bounded recent eviction index can miss a `remake` on collision. Check `tex_retain` for totals. No image content is saved by this policy.
+- C/E group compatible adjacent static vertex and pixel bindings and compare only storage rows visible to graphics c0. Set `DM_VK_SET_RUNS=0` to disable both. Keep support bindings separate. Capture, dynamic, texel-buffer and unsupported layouts use the original writes. Check packed replay with `t_set_runs` and run `CHECK_ARM64=1 CHECK_VULKAN=1 bash dm/android/tests/run_render_checks.sh`.
+- Compare the same route, cache state, power mode, resolution and frame generation settings. Record first and repeat entries separately. In slow `draw_phases` frames, `set_runs` counts grouped stage updates and `set_saved` counts eliminated write records across the frame. The four `set_*_ms` fields are wall times for sampled draws and include resource preparation, retries and waits. Compare source frame intervals over 50 ms and maxima before attributing any change to the driver.
+
 ### 1.9.1 Scene loading
 
 - Keep Android 1.90.1, code 63 and the launcher's 1.9.1 label together. Compare the preparation tools and signing certificate with the public 1.90 APK.

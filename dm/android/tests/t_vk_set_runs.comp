@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(std140, binding = 0) uniform Support { uint bias; };
+layout(std140, binding = 1) uniform First { uint x; };
+layout(std140, binding = 2) uniform Second { uint y; };
+layout(std430, binding = 4) readonly buffer Third { uint z; };
+layout(std430, binding = 5) writeonly buffer Output { uint result; };
+void main() {
+    result = bias + 3u * x + 7u * y + 17u * z;
+}

@@ -1,6 +1,39 @@
 #pragma once
 #include <stdint.h>
 
+// Large packaged uploads compete for two independent slots on each sweep.
+// Charge the actual Vulkan allocation, with room for alignment on a 40 MiB
+// source. The two slots together cannot exceed 96 MiB. Images never leave
+// the normal serial table, and only a real lookup renews the idle period.
+enum { VT_LONG_SLOTS = 2, VT_LONG_LIMIT = 48u << 20, VT_LONG_IDLE = 3600 };
+enum { VT_LONG_NONE, VT_LONG_SLOW, VT_LONG_ARRAY, VT_LONG_PREPARED };
+typedef struct { unsigned priority[VT_LONG_SLOTS]; uint64_t bytes; } vt_long_selection;
+
+static inline unsigned vt_long_class(uint64_t bytes, uint64_t ns, int array, int prepared) {
+    if (bytes <= (8u << 20) || bytes > VT_LONG_LIMIT) return VT_LONG_NONE;
+    return prepared ? VT_LONG_PREPARED : array ? VT_LONG_ARRAY :
+           ns >= 8000000 ? VT_LONG_SLOW : VT_LONG_NONE;
+}
+// Admit above the pressure threshold by 256 MiB. In the hysteresis band
+// only existing holds survive. Never override the user's eviction policy.
+static inline int vt_long_enabled(uint64_t total_mib, uint64_t available_mib, int pressure,
+                                  int enabled, int explicit_budget, int held) {
+    return enabled && !pressure && !explicit_budget && total_mib >= 14336 &&
+           available_mib >= (held ? 2176u : 2304u);
+}
+// Return the winning slot or -1. The caller passes any displaced image
+// straight back to normal eviction. Favor existing holds within a class.
+static inline int vt_long_offer(vt_long_selection *s, unsigned kind, int held, uint64_t bytes,
+                                uint64_t last, uint64_t now, uint64_t age) {
+    if (!kind || bytes <= (8u << 20) || bytes > VT_LONG_LIMIT || now < last ||
+        now - last < age || now - last >= VT_LONG_IDLE) return -1;
+    unsigned priority = kind * 2u + !!held;
+    unsigned slot = s->priority[1] < s->priority[0] ? 1 : 0;
+    if (priority <= s->priority[slot]) return -1;
+    s->priority[slot] = priority;
+    return (int)slot;
+}
+
 // Replay owns this bounded evidence table. It contains no image pointers,
 // guest addresses or pixels. A collision only forfeits an age extension.
 enum { VT_KEEP_SLOTS = 1024, VT_KEEP_MAX = 8, VT_KEEP_EXTRA = 300,

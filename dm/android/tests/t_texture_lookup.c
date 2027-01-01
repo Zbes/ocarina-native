@@ -115,6 +115,47 @@ static void adaptive_retention(void) {
     puts("PASS: adaptive texture retention, short same-size trials, hysteresis and pressure cutoff");
 }
 
+static void long_retention(void) {
+    const uint64_t mib = UINT64_C(1) << 20;
+    const uint64_t last = 765, age = 600;
+    assert(vt_long_class(34*mib, 0, 1, 1) == VT_LONG_PREPARED);
+    assert(vt_long_class(40*mib, 0, 1, 0) == VT_LONG_ARRAY);
+    assert(vt_long_class(12*mib, 8000000, 0, 0) == VT_LONG_SLOW);
+    assert(!vt_long_class(12*mib, 7999999, 0, 0));
+    assert(!vt_long_class(8*mib, 8000000, 1, 1));
+    assert(!vt_long_class(48*mib+1, 8000000, 1, 1));
+    assert(!vt_long_enabled(12288, 8192, 0, 1, 0, 0));
+    assert(!vt_long_enabled(15153, 8192, 0, 1, 1, 1));
+    assert(!vt_long_enabled(15153, 8192, 0, 0, 0, 1));
+    assert(!vt_long_enabled(15153, 8192, 1, 1, 0, 1));
+    assert(!vt_long_enabled(15153, 8192, 2, 1, 0, 1));
+    assert(!vt_long_enabled(15153, 0, 0, 1, 0, 1));
+    assert(!vt_long_enabled(15153, 2175, 0, 1, 0, 1));
+    assert(vt_long_enabled(15153, 2176, 0, 1, 0, 1));
+    assert(!vt_long_enabled(15153, 2303, 0, 1, 0, 0));
+    assert(vt_long_enabled(15153, 2304, 0, 1, 0, 0));
+    // Across a long gap the normal cap may be zero, even after a return.
+    // Rebuild the selection each sweep, with no draw to refresh last.
+    const unsigned avail[] = {2838, 2884, 3002, 2313, 2291, 2522, 2353, 2388};
+    int held = 0;
+    for (uint64_t now = last + age; now < 3227; now += 30) {
+        unsigned free_mib = avail[((now - last - age) / 300) % 8];
+        assert(vt_long_enabled(15153, free_mib, 0, 1, 0, held));
+        vt_long_selection s = {0};
+        assert(vt_long_offer(&s, VT_LONG_SLOW, 1, 12*mib, last, now, age) == 0);
+        assert(vt_long_offer(&s, VT_LONG_ARRAY, held, 40*mib, last, now, age) == 1);
+        assert(vt_long_offer(&s, VT_LONG_PREPARED, held, 34*mib, last, now, age) == 0);
+        assert(vt_long_offer(&s, VT_LONG_ARRAY, 0, 38*mib, last, now, age) < 0);
+        held = 1;
+    }
+    vt_long_selection s = {0};
+    assert(vt_long_offer(&s, VT_LONG_PREPARED, 1, 34*mib, last, last-1, age) < 0);
+    assert(vt_long_offer(&s, VT_LONG_PREPARED, 1, 34*mib, last, last+age-1, age) < 0);
+    assert(vt_long_offer(&s, VT_LONG_PREPARED, 1, 34*mib, last, last+VT_LONG_IDLE, age) < 0);
+    assert(vt_long_offer(&s, VT_LONG_PREPARED, 1, 34*mib, last, last+VT_LONG_IDLE-1, age) == 0);
+    puts("PASS: large upload reuse, bounded priority, long idle gap, expiry and pressure release");
+}
+
 static void serial_lookup(void) {
     vt_lookup_cache c = {0};
     int image[3] = {0};
@@ -189,6 +230,7 @@ static void heap_reserve(void) {
 int main(void) {
     texture_retention();
     adaptive_retention();
+    long_retention();
     serial_lookup();
     trace();
     heap_reserve();
