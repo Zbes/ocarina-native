@@ -15,9 +15,9 @@ defaults:
     shell: bash
 
 jobs:
-  host:
+  render:
     if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
-    name: Android host build and packing tests
+    name: Host, ARM64 and Vulkan checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -99,6 +99,26 @@ jobs:
               done
           )
           bash dm/android/tests/run_sgsr.sh .test-reference/ci/base
+  host:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    name: Android host build and packing tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Python modules the packing script imports
+        run: python -m pip install lz4 capstone fonttools zbic
+      - name: SPIRV-Tools newer than the NDK's (the shader post-pass passes spirv-opt --preserve-interface, which the NDK's v2022.4 lacks)
+        run: |
+          opts=(-o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+          sudo timeout 180 apt-get "${opts[@]}" update -qq
+          sudo timeout 240 apt-get "${opts[@]}" install -y -qq --no-install-recommends spirv-tools glslc libvulkan-dev
+          spirv-opt --version
       - name: Check launcher, locale, telemetry and preferences
         run: |
           jar="$ANDROID_HOME/platforms/android-36/android.jar"

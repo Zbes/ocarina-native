@@ -4160,6 +4160,9 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
         if (s) { vt_ref(t->serial, s); s->used = atomic_load(&g_fence); return s; }
     }
     if (pkg && t->d.target==4 && lab_gpu_enabled() && (v=lab_gpu_take(t))) {
+        // Preserve the first-use ownership handoff. A later GPU write must
+        // detach an uncompressed initial upload from CPU storage tracking.
+        v->taken = took == 2;
         v->used=atomic_load(&g_fence);
         ev_made(v);
         ++g_pkg_uploads;

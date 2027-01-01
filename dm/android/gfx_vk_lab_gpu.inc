@@ -147,7 +147,11 @@ static void lab_gpu_tick(uint64_t frame, uint64_t draws) {
         return;
     }
     if (!next && g_mp_avail>=2304) next=lab_gpu_borrow(frame);
-    if (next) lab_gpu_step(next);
+    if (next) {
+        int trace=lab_trace_begin("OCN prepare GPU slice");
+        lab_gpu_step(next);
+        lab_trace_end(trace);
+    }
 }
 
 // Validation runs only at first demand under the same protection as a
@@ -178,7 +182,9 @@ static vtex *lab_gpu_take(const tex_t *t) {
         }
         uint64_t stamp=nvn_dirty_now();
         nvn_dirty_protect_span(span,t->mem,s->span);
+        int trace=lab_trace_begin("OCN verify GPU image");
         int equal=!memcmp(t->mem,s->data,s->span);
+        lab_trace_end(trace);
         int changed=!equal || nvn_dirty_since_span(span,t->mem,s->span,stamp) ||
                     span!=nvn_dirty_span(t->mem,s->span);
         uint64_t ns=clock_gettime_nsec_np(CLOCK_MONOTONIC)-t0;
