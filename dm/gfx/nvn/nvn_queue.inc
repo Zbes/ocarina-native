@@ -330,6 +330,11 @@ static uint64_t nq_single_published;
 static unsigned nq_park_reasons;
 static int nq_multi_parked, nq_multi_submit, nq_multi_added;
 static uint64_t nq_multi_published;
+// Snapshot only the first successful publisher under nq_mu. A later
+// callback, even on another CPU thread, must not replace its history.
+static nq_client_history nq_multi_history_snapshot;
+static int nq_multi_from_gpu;
+static int nq_signal_tuned;
 static nq_wake_state nq_wake;
 static void nq_ready_signal(int progress) {
     unsigned source = progress ? NQ_WAKE_PROGRESS : nq_multi_published ? NQ_WAKE_READY : NQ_WAKE_OTHER;
@@ -606,6 +611,10 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
             n->wait_fence=gpu_fence;
 #if DM_ANDROID
             if (n == nq_single_park) nq_single_published=now_ns();
+            if (nq_multi_parked && !nq_multi_published) {
+                nq_multi_from_gpu=gpu_fence!=0;
+                if (!nq_multi_from_gpu) nq_multi_history_snapshot=*nq_signal_thread();
+            }
             nq_multi_notify(0);
 #endif
         }
@@ -684,6 +693,14 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)s->multi_rechecks, (unsigned long long)s->multi_hits,
         (unsigned long long)s->multi_direct, s->multi_feed_ns*ms, s->multi_latch_ns*ms,
         (unsigned long long)s->multi_notified);
+    const nq_signal_cost *sig=&s->signal;
+    LOG("[perf] lab_sync frame=%llu tuned=%d api=%llu gpu=%llu api_lead_ms=%.3f gpu_lead_ms=%.3f "
+        "publisher_receipt_ms=%.3f publisher_fence_ms=%.3f publisher_acquire_ms=%.3f "
+        "long_parks=%llu long_timeouts=%llu long_scans=%llu",
+        (unsigned long long)frame,nq_signal_tuned,(unsigned long long)sig->api,
+        (unsigned long long)sig->callback,sig->api_ns*ms,sig->callback_ns*ms,
+        sig->receipt*ms,sig->fence*ms,sig->acquire*ms,(unsigned long long)sig->relaxed,
+        (unsigned long long)sig->expired,(unsigned long long)sig->scanned);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -726,6 +743,7 @@ static void *nq_worker(void *unused) {
     int tune_multi = tune_poll && !(multi_setting && *multi_setting == '0') && !getenv("DM_VK_SAFE");
     const char *wake_setting = getenv("DM_NVN_EVENT_WAKE");
     int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
+    nq_signal_tuned=tune_wake && nq_signal_lab(getenv("DM_SCENE_LAB"));
     unsigned notified=0;
 #endif
     for(;;) {
@@ -801,7 +819,8 @@ static void *nq_worker(void *unused) {
             }
             if(q) break;
 #if DM_ANDROID
-            uint64_t prior_park=0;
+            uint64_t prior_park=0, first_park=0;
+            unsigned checked=0;
         repark:;
 #endif
             // NVN events can also be changed by plain stores through mapped pool memory.
@@ -818,10 +837,11 @@ static void *nq_worker(void *unused) {
                 tick.tv_nsec=nq_word_poll_ns(&history,&replay.frame,mapped_head->mapped_word,parked-mapped_since);
             nq_multi_parked=reasons==NQ_WAIT_MAPPED && mapped_count>1;
             if(nq_multi_parked) {
+                if (!checked) first_park=parked;
                 nq_wake=(nq_wake_state){.trained=tune_wake && all_ready};
-                tick.tv_nsec=nq_event_poll_ns(&replay.frame,all_ready,
-                    tune_wake && nq_same_heads(mapped_count,known,nq_test_held,watch_issue,nq_issue),
-                    notified,parked-mapped_since);
+                int safe=tune_wake && nq_same_heads(mapped_count,known,nq_test_held,watch_issue,nq_issue);
+                long base=nq_event_poll_ns(&replay.frame,all_ready,safe,notified,parked-mapped_since);
+                tick.tv_nsec=nq_signal_poll_ns(base,nq_signal_tuned,all_ready,safe,notified,checked);
             }
             nq_park_reasons=reasons;
             nq_single_park=(reasons==NQ_WAIT_MAPPED && mapped_count==1) ? mapped_head : NULL;
@@ -839,6 +859,13 @@ static void *nq_worker(void *unused) {
             int direct=nq_multi_parked && nq_can_dispatch(mapped_count,known,nq_test_held,
                 nq_multi_published,nq_multi_added,watch_issue,nq_issue);
             if(nq_multi_parked) {
+                if (tick.tv_nsec>1000000) {
+                    ++replay.frame.signal.relaxed;
+                    if (rc==ETIMEDOUT) ++replay.frame.signal.expired;
+                }
+                if (nq_multi_published && !nq_multi_submit && nq_multi_published<=resumed)
+                    nq_signal_cost_add(&replay.frame.signal,first_park,nq_multi_published,
+                                       nq_multi_from_gpu ? NULL : &nq_multi_history_snapshot);
                 nq_wake_stats(&replay.frame,&nq_wake);
                 nq_multi_lead(&replay.frame,prior_park,parked,resumed,nq_multi_published,nq_multi_submit);
                 nq_multi_park(&replay.frame,mapped_count,parked,resumed,rc==ETIMEDOUT,
@@ -867,10 +894,11 @@ static void *nq_worker(void *unused) {
                 if (recheck) ++replay.frame.multi_rechecks;
                 unsigned i=nq_watch_ready(watch,mapped_count);
                 if (i==mapped_count) {
-                    if (recheck) { prior_park+=resumed-parked; goto repark; }
+                    if (recheck) { ++checked; prior_park+=resumed-parked; goto repark; }
                     continue;   // unexpected wake, rebuild the full scan
                 }
                 q=watch[i]; j=q->first; n=j->first;
+                if (tick.tv_nsec>1000000 && n->event) ++replay.frame.signal.scanned;
                 if (direct) ++replay.frame.multi_direct;
                 else { ++replay.frame.multi_hits; notified=0; }
                 break;

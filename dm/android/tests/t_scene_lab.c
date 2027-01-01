@@ -7,10 +7,11 @@ int main(int argc, char **argv) {
     assert(argc==2 && strlen(argv[1])==1);
     char m=argv[1][0];
     assert(lab_mode()==m);
-    assert(lab_gpu_enabled()==(m=='C'||m=='E'));
-    assert(lab_pool_enabled()==(m=='D'||m=='E'));
-    assert(lab_direct(m,0)==(m=='B'||m=='E'));
-    assert(lab_direct(m,1)==(m=='B'));
+    assert(lab_prewarm_v2()==(m=='B'||m=='E'));
+    assert(lab_render_v2()==(m=='C'||m=='E'));
+    assert(lab_textures_v2()==(m=='D'||m=='E'));
+    assert(lab_gpu_enabled()==lab_textures_v2());
+    assert(!lab_pool_enabled() && !lab_direct(m,0) && !lab_direct(m,1));
     assert(lab_parse(NULL)=='A' && lab_parse("")=='A' && lab_parse("E1")=='A');
     assert(lab_parse("F")=='A' && lab_parse("d")=='A');
     assert(lab_surface(4,1,8,32u<<20));
@@ -30,6 +31,10 @@ int main(int argc, char **argv) {
     assert(a.windows==2 && a.valid && a.ns==10000000000ull && a.frames==290);
     assert(a.over50==5 && a.peak==500 && a.display_over50==5 && a.display_peak==200);
     assert(lab_append(&a,1,5000000000ull,146,3,30,0,1,1) && !a.valid);
+    for (int i=0;i<3;++i) assert(lab_append(&a,1,5000000000ull,140,1,200,1,0,0));
+    assert(a.sample_frames==856 && a.sample_ns==30000000000ull && a.sample_late==11);
+    assert(lab_append(&a,1,5000000000ull,10,9,800,1,0,0));
+    assert(a.sample_peak==500 && a.peak==800 && a.sample_frames==856 && a.frames==866);
     printf("PASS scene lab %c, eligibility, menu exclusion and measured intervals\n",m);
     return 0;
 }

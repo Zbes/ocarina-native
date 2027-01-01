@@ -122,7 +122,7 @@ final class GameLogs {
         String version = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         try (BufferedWriter out = new BufferedWriter(new OutputStreamWriter(buffer, StandardCharsets.UTF_8))) {
-            out.write("Ocarina Android Lab " + UpdateRelease.label(version) + "\n");
+            out.write("Ocarina Android Lab 2 " + UpdateRelease.label(version) + "\n");
             out.write("Android SDK " + android.os.Build.VERSION.SDK_INT + " | " + android.os.Build.MODEL + "\n");
             out.write("Filtered diagnostics for the current and previous game sessions.\n");
             out.write("source_fps counts game frames. A negative GPU time means no reading.\n");

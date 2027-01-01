@@ -1,4 +1,4 @@
-// Lab C/E. Fully decoded single-mip arrays may spend the gap between
+// Lab D/E. Fully decoded single-mip arrays may spend the gap between
 // registration and first use in a private, unpublished image. Only the
 // replay thread (g_bk) records Vulkan commands. The reader lends its two
 // private snapshots, never an address in the game. No extra worker or queue.
@@ -12,7 +12,11 @@ typedef struct {
     uint64_t born, build_ns, peak_ns;
 } lab_gpu_entry;
 static lab_gpu_entry g_lab_pre[UA_TEMP-UA_PAIR];
-static struct { unsigned starts, ready, hits, discarded, busy; } g_lab_gpu_stats;
+static struct {
+    unsigned starts, ready, hits, discarded, busy;
+    // Count observations on eligible presents, not unique textures.
+    unsigned lock_busy, partial, layout, memory, occupied, header, demand_misses;
+} g_lab_gpu_stats;
 
 static void lab_gpu_report(const lab_gpu_entry *p, const char *event, uint64_t check_ns) {
     const up_async_slot *s=p->src;
@@ -46,23 +50,32 @@ static void lab_gpu_forget(uint64_t serial) {
 // The borrow prevents replacement or trim during recording and validation.
 // Release and pressure can cancel it through the existing atomic flag.
 static lab_gpu_entry *lab_gpu_borrow(uint64_t frame) {
-    if (pthread_mutex_trylock(&g_async.mu)) return NULL;
+    if (pthread_mutex_trylock(&g_async.mu)) { ++g_lab_gpu_stats.lock_busy; return NULL; }
     lab_gpu_entry *pick=NULL;
     if (!g_async.stop && !g_async.purge && !g_async.pressure && !g_async.saver &&
         g_async.high_end && g_async.stats.stream_on) {
         for (unsigned i=UA_PAIR;i<UA_TEMP;++i) {
             up_async_slot *s=&g_async.slots[i];
-            if (s->state!=UA_DONE || !s->priority || s->cancelled || s->credit ||
-                s->extend || !s->serial || !s->data || s->span>s->capacity ||
+            if (s->state!=UA_DONE || !s->priority || s->cancelled || s->credit) continue;
+            if (s->extend || s->layers!=s->d.depth || s->layers!=s->goal) {
+                ++g_lab_gpu_stats.partial;
+                continue;
+            }
+            if (!s->serial || !s->data || s->span>s->capacity ||
                 s->capacity>UA_DEEP_MAX || frame<s->frame || frame-s->frame>UA_KEEP ||
                 s->d.target!=4 || s->d.levels!=1 || s->d.samples>1 ||
-                s->layers!=s->d.depth || s->layers!=s->goal ||
                 (s->d.flags & (NVN_TEXTURE_FLAGS_LINEAR|NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET|
-                               NVN_TEXTURE_FLAGS_COMPRESSIBLE|NVN_TEXTURE_FLAGS_SPARSE)) ||
-                nvn_hm_get(&g_tex,&s->serial)) continue;
+                               NVN_TEXTURE_FLAGS_COMPRESSIBLE|NVN_TEXTURE_FLAGS_SPARSE))) {
+                ++g_lab_gpu_stats.header;
+                continue;
+            }
+            if (nvn_hm_get(&g_tex,&s->serial)) { ++g_lab_gpu_stats.occupied; continue; }
             int bw=0,bh=0,texel=nvn_fmt_bpb(s->d.format,&bw,&bh);
             if (bw!=1 || bh!=1 || !lab_gpu_layout(s->d.width,s->d.height,s->layers,
-                 (unsigned)texel,s->stride[0],s->total,s->span,s->bytes)) continue;
+                 (unsigned)texel,s->stride[0],s->total,s->span,s->bytes)) {
+                ++g_lab_gpu_stats.layout;
+                continue;
+            }
             s->mip_borrow=1;
             s->state=UA_BORROWED;
             pick=&g_lab_pre[i-UA_PAIR];
@@ -91,7 +104,7 @@ static void lab_gpu_step(lab_gpu_entry *p) {
         g_ih_cls=prior;
         ++g_lab_gpu_stats.starts;
         if (!im || im->type!=VK_IMAGE_TYPE_2D || im->aspect!=VK_IMAGE_ASPECT_COLOR_BIT ||
-            im->layers!=s->layers || im->levels!=1 || im->conv || im->rbx ||
+            im->layers!=s->layers || im->levels!=1 || im->conv || (im->rbx && p->texel!=2) ||
             !(im->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT) || im->mem_bytes>(64u<<20)) {
             lab_gpu_discard(p,"image_failed",0);
             return;
@@ -110,6 +123,9 @@ static void lab_gpu_step(lab_gpu_entry *p) {
         stg_sl st=stg_take(r.bytes,(int)p->texel);
         if (!st.p) { lab_gpu_discard(p,"staging_failed",0); return; }
         memcpy(st.p,decoded,r.bytes);
+        // Mirror vt_upload_ for packed RGB formats. Only exchange channels
+        // on the staging copy. The source and reader stay byte-exact.
+        if (p->image->rbx) rb16_rows(st.p,r.bytes,1,r.bytes,p->image->rbx);
         lab_gpu_record(cmd,st.b,st.off,p->image->img,s->d.width,r);
         cb_barrier();
         p->cursor+=r.bytes;
@@ -134,6 +150,17 @@ static void lab_gpu_tick(uint64_t frame, uint64_t draws) {
     prev_bytes=g_up_bytes;
     if (!g_async.ready) return;
     int pressure=g_mp_level || g_async.pressure || g_mp_avail<2048;
+    if (pressure || g_mp_avail<2304) ++g_lab_gpu_stats.memory;
+    if (frame && frame%300==0) {
+        LOG("[perf] lab_gpu_status mode=%c frame=%llu starts=%u ready=%u hits=%u discarded=%u "
+            "busy_frames=%u memory_frames=%u lock_busy=%u partial_obs=%u layout_obs=%u "
+            "header_obs=%u occupied_obs=%u demand_misses=%u disk_skipped=%u",
+            lab_mode(),(unsigned long long)frame,g_lab_gpu_stats.starts,g_lab_gpu_stats.ready,
+            g_lab_gpu_stats.hits,g_lab_gpu_stats.discarded,g_lab_gpu_stats.busy,g_lab_gpu_stats.memory,
+            g_lab_gpu_stats.lock_busy,g_lab_gpu_stats.partial,g_lab_gpu_stats.layout,
+            g_lab_gpu_stats.header,g_lab_gpu_stats.occupied,g_lab_gpu_stats.demand_misses,
+            atomic_load(&g_async.lab_disk_skipped));
+    }
     lab_gpu_entry *next=NULL;
     for (unsigned i=0;i<UA_TEMP-UA_PAIR;++i) {
         lab_gpu_entry *p=&g_lab_pre[i];
@@ -217,5 +244,7 @@ static vtex *lab_gpu_take(const tex_t *t) {
         *p=(lab_gpu_entry){0};
         return im;
     }
+    if (lab_surface(t->d.target,t->d.levels,t->d.depth,t->L.size))
+        ++g_lab_gpu_stats.demand_misses;
     return NULL;
 }

@@ -3,6 +3,7 @@
 // game and GPU. In particular, queue age is NOT another slice to add.
 #pragma once
 #include <stdint.h>
+#include "nvn_signal_lab.h"
 
 // A single sleep can have several blocked queue heads. Charge the interval
 // only once; simultaneous causes go into mixed, never any single category.
@@ -41,6 +42,7 @@ typedef struct {
     uint64_t multi_wakes, multi_submits, multi_wake_ns;
     uint64_t multi_rechecks, multi_hits, multi_direct, multi_notified;
     uint64_t multi_feed_ns, multi_latch_ns;
+    nq_signal_cost signal;
 } nq_replay_frame;
 
 // The worker owns dequeue and GPU issue. Only a mapped-only head set
@@ -109,6 +111,16 @@ static inline long nq_event_poll_ns(nq_replay_frame *f, int all_ready, int safe,
         return 1000000;
     }
     return nq_multi_poll_ns(f, all_ready, elapsed);
+}
+
+// C/E: after two timed rescans of the same trained set, reduce redundant
+// mutex acquisitions. API/GPU signals and new runnable queues still wake
+// replay immediately. Plain mapped stores always get a bounded recheck,
+// and observing one revokes training. Never use this for mixed waits.
+static inline long nq_signal_poll_ns(long base, int enabled, int trained, int safe,
+                                     unsigned streak, unsigned rechecks) {
+    return enabled && trained && safe && streak==NQ_NOTIFY_CONFIRM && rechecks>=2 &&
+        base==1000000 ? 2000000 : base;
 }
 
 // A subset of mapped time, once per actual sleep, never once per queue.
@@ -348,6 +360,7 @@ static inline int nq_replay_finish(nq_replay_stats *s, uint64_t epoch, uint64_t 
         w->sum.multi_notified += f->multi_notified;
         w->sum.multi_feed_ns += f->multi_feed_ns;
         w->sum.multi_latch_ns += f->multi_latch_ns;
+        nq_signal_merge(&w->sum.signal,&f->signal);
     }
     s->end = now;
     s->epoch = epoch;

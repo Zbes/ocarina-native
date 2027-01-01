@@ -24,20 +24,23 @@ static inline char lab_mode(void) {
     }
     return (char)mode;
 }
-static inline int lab_gpu_enabled(void) { return lab_mode()=='C' || lab_mode()=='E'; }
-static inline int lab_pool_enabled(void) { return lab_mode()=='D' || lab_mode()=='E'; }
+// Lab 2 isolates three interventions. The old bypass and speculative pool
+// placement remain off even in the combined test.
+static inline int lab_prewarm_v2(void) { return lab_mode()=='B' || lab_mode()=='E'; }
+static inline int lab_render_v2(void) { return lab_mode()=='C' || lab_mode()=='E'; }
+static inline int lab_textures_v2(void) { return lab_mode()=='D' || lab_mode()=='E'; }
+static inline int lab_gpu_enabled(void) { return lab_textures_v2(); }
+static inline int lab_pool_enabled(void) { return 0; }
 static inline const char *lab_profile(void) {
     const char *p=getenv("DM_LAB_PROFILE");
     return p && strlen(p)==8 && strspn(p,"0123456789abcdefABCDEF")==8 ? p : "0";
 }
-// Compare the same class of large one-level surfaces across scenes. In E
-// keep the worker's snapshot available for the early GPU upload. Only the
-// fallback live upload bypasses the prepared CPU copy.
+// Keep surface eligibility separate from the bypass being tested.
 static inline int lab_surface(unsigned target,unsigned levels,unsigned layers,uint64_t bytes) {
     return target==4 && levels==1 && layers>=8 && bytes>=(24u<<20);
 }
 static inline int lab_direct(char mode,int offer) {
-    return mode=='B' || (mode=='E' && !offer);
+    (void)mode; (void)offer; return 0;
 }
 static inline int lab_trace_begin(const char *name) {
 #ifdef __ANDROID__
@@ -57,6 +60,7 @@ static inline void lab_trace_end(int token) {
 
 typedef struct {
     uint64_t ns,frames,over50,peak,display_over50,display_peak;
+    uint64_t sample_ns,sample_frames,sample_late,sample_peak;
     uint32_t windows,valid,armed;
 } lab_totals;
 
@@ -70,6 +74,12 @@ static inline int lab_append(lab_totals *a,int play,uint64_t ns,uint64_t frames,
     a->windows++;
     a->ns+=ns; a->frames+=frames; a->over50+=late;
     if (peak>a->peak) a->peak=peak;
+    // Freeze the first six complete five-second windows. A longer menu
+    // return or an easy stretch at the end cannot dilute this comparison.
+    if (a->windows==6) {
+        a->sample_ns=a->ns; a->sample_frames=a->frames;
+        a->sample_late=a->over50; a->sample_peak=a->peak;
+    }
     if (!timing) a->valid=0;
     else {
         a->display_over50+=slow;

@@ -2180,34 +2180,52 @@ static nvn_hmap g_rps = {.klen = sizeof(rp_key)}, g_fbs = {.klen = 9 * sizeof(Vk
 // uses the variant. P.rp, the framebuffer and the persisted pipeline keys keep
 // using the ordinary LOAD pass, including when this same target is reopened.
 static nvn_hmap g_clear_rps[LC_BOTH];
-static VkRenderPass rp_variant(const rp_key *k, unsigned kind) {
+typedef struct { rp_key key; uint32_t mask; } lab_rp_key;
+static nvn_hmap g_lab_rps = {.klen = sizeof(lab_rp_key)};
+static int g_lab_rp_failed;   // stop speculative allocations after a driver rejection
+static struct { uint64_t candidates, groups, folded, pixels, fallback; } g_lab_clear;
+static VkRenderPass rp_variant(const rp_key *k, unsigned kind, unsigned group_mask) {
     if (kind > LC_BOTH) return VK_NULL_HANDLE;
     nvn_hmap *cache = kind ? &g_clear_rps[kind - 1] : &g_rps;
     if (kind && !cache->klen) cache->klen = sizeof(rp_key);
-    VkRenderPass rp = nvn_hm_get(cache, k); if (rp) return rp;
+    const void *key = k;
+    lab_rp_key group;
+    if (group_mask) {
+        group = (lab_rp_key){*k, group_mask};
+        cache = &g_lab_rps;
+        key = &group;
+    }
+    VkRenderPass rp = nvn_hm_get(cache, key); if (rp) return rp;
+    if (group_mask && (g_lab_rp_failed || cache->n >= 128)) return VK_NULL_HANDLE;   // bound speculative variants
     VkAttachmentDescription at[9]; VkAttachmentReference cr[8], dr; uint32_t na = 0;
     for (uint32_t i = 0; i < k->ncolor; i++) {
         if (!k->color[i]) { cr[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL}; continue; }
         at[na] = (VkAttachmentDescription){0, k->color[i], (VkSampleCountFlagBits)k->samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
-        if (kind == i + 1) at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        if (group_mask) load_clear_apply_mask(&at[na], group_mask, i);
+        else if (kind == i + 1) at[na].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         cr[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     if (k->depth) {
         at[na] = (VkAttachmentDescription){0, k->depth, (VkSampleCountFlagBits)k->samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_LOAD,
                                            VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
-        load_clear_ds_ops(&at[na], kind);
+        if (group_mask) load_clear_apply_mask(&at[na], group_mask, 8);
+        else load_clear_ds_ops(&at[na], kind);
         dr = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor, .pColorAttachments = cr, .pDepthStencilAttachment = k->depth ? &dr : NULL};
     VkSubpassDependency dep[2] = {{VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0},
                                   {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0}};
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = na, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 2, .pDependencies = dep};
-    if (vkCreateRenderPass(g_vk.dev, &ci, NULL, &rp) != VK_SUCCESS) { RED_ONCE(82, "render pass creation failed"); return VK_NULL_HANDLE; }
-    nvn_hm_put(cache, k, rp);
+    if (vkCreateRenderPass(g_vk.dev, &ci, NULL, &rp) != VK_SUCCESS) {
+        if (group_mask) g_lab_rp_failed = 1;
+        RED_ONCE(82, "render pass creation failed");
+        return VK_NULL_HANDLE;
+    }
+    nvn_hm_put(cache, key, rp);
     return rp;
 }
-static VkRenderPass rp_get(const rp_key *k) { return rp_variant(k, 0); }
+static VkRenderPass rp_get(const rp_key *k) { return rp_variant(k, 0, 0); }
 static struct { int active, layered; VkRenderPass rp; rp_key key; uint32_t w, h, layers; VkFramebuffer fb; vtex *cv[8], *dv; uint32_t clv[8], cly[8], dlv, dly;
                 uint8_t dwrote, dread;   // dlv, dly: the depth attachment's level and layer; dwrote, dread: a draw of the open pass wrote its depth or stencil / sampled it directly (gfx_vk_dsfeed.inc)
                 uint8_t *snap[8]; size_t snap_cap[8], snap_n[8]; uint8_t *snap_dst[8]; VkImage snap_img[8]; } P;   // snap: a linear target's guest bytes at rp_prepare (lsnap_take), until its write-back takes them
@@ -3257,11 +3275,21 @@ static void pk_record(const pipe_key *k) {   // under g_bk
 // Time's list on the Odin 3 held 4,299 pipelines, of which the first 3,000 were kept; the rest were made into the driver's cache and let go, so a scene of the later
 // part made each again at its first draw, on the replay thread (gfx_vk_pheavy.inc: about 2 ms each)
 static FILE *g_pk_met_out;
+static unsigned g_lab_met_pending;
+// A draw burst can discover hundreds of keys while holding g_bk. Batch
+// only the optional ordering hints, never the crash markers or cache keys.
+static void lab_met_flush(void) {
+    if (g_lab_met_pending && g_pk_met_out) {
+        fflush(g_pk_met_out);
+        g_lab_met_pending=0;
+    }
+}
 static FILE *pk_met_open(const char *ext, const char *mode) { const char *c = getenv("DM_PIPELINE_CACHE"); if (!c) return NULL; char p[700]; snprintf(p, sizeof p, "%s.%s", c, ext); return fopen(p, mode); }
 static void pk_met(const pipe_key *k, pipe_t *pp) {   // under g_bk: its first draw this session
     pp->met = 1;
     if (!g_pk_met_out || k->tf) return;
-    uint8_t r[PK_REC]; pk_rec(k, r); fwrite(r, PK_REC, 1, g_pk_met_out); fflush(g_pk_met_out);
+    uint8_t r[PK_REC]; pk_rec(k, r); fwrite(r, PK_REC, 1, g_pk_met_out);
+    if (++g_lab_met_pending>=32 || !lab_prewarm_v2()) lab_met_flush();
 }
 // Whether each shader of a key is the stage of its slot (vk_draw__: vertex 0, fragment 1, geometry 2; slot 3 stays empty, as tessellation draws are skipped there). sh_get makes
 // every stage it does not draw (task, mesh, tessellation) SH_TS with the vertex stage bit, and a draw with one is skipped before it has a key; but the start-up list makes its
@@ -3744,7 +3772,15 @@ static int pw_plan(void) {   // → the workers to make the list on; 0: nothing 
         char a[700], b[700];
         if (c && *c && strlen(c) <= sizeof a - sizeof ".met4.new") {
             FILE *latest = pk_met_open("met4.new", "rb"), *prior = pk_met_open("met4", "rb");
-            pw_history h = pw_recent_rank(all, own, PK_REC, latest, prior, pk_recent_norm);
+            pw_history h = pw_recent_plan(all, own, PK_REC, latest, prior, pk_recent_norm, lab_prewarm_v2());
+            // Reserve room for a long route only when an actual local trace
+            // warrants it, and never override the player's explicit cap.
+            size_t original_limit = lim;
+            if (lab_prewarm_v2() && !getenv("DM_VK_PREWARM") && h.latest > lim &&
+                !ram_level() && ph_avail_mib() >= 5120)
+                lim = h.latest < 4096 ? h.latest : 4096;
+            LOG("[perf] lab_prewarm mode=%c route=%d local=%zu latest=%zu cap=%zu original_cap=%zu",
+                lab_mode(), lab_prewarm_v2() && h.latest!=0, own, h.latest, lim, original_limit);
             if (prior) fclose(prior);
             if (latest) fclose(latest);
             int record = 1;
@@ -7384,10 +7420,11 @@ static int clear_in_pass(const vtex *v, int slot, unsigned level, int depth) {
 // adds its lights into 32x32x32 volumes with additive blending, and in shirai91/nx2android's replay the fog boxes that read them changed every frame on its first road
 // (37c76f613 there). The masked clears below are a draw of layer 0, which a layered pass cannot widen without a layer-writing shader: a red line says when one meets it
 static VkClearRect clear_rect_layers(VkRect2D r) { return (VkClearRect){r, 0, P.layers ? P.layers : 1}; }
+#include "gfx_vk_lab_clear.inc"
 // At the start of a pass, a full clear can replace the tile load. Preserve the
 // usual ordering for copied depth, scratch targets, aliases and layered views.
 static int clear_at_load(const p_clear_color *cc, const p_clear_ds *cd, VkImageAspectFlags aspects,
-                         const vtex *v, const VkImageSubresourceRange *rg, VkRect2D r) {
+                         const vtex *v, const VkImageSubresourceRange *rg, VkRect2D r, lab_clear_tail *tail) {
     const unsigned slot = cc ? (unsigned)cc->index : 0;
     if (slot >= 8 || !rg || rg->levelCount != 1 || rg->layerCount != 1 || g_dup_mask) return 0;
     if (!load_clear_eligible((load_clear_scope){
@@ -7410,7 +7447,9 @@ static int clear_at_load(const p_clear_color *cc, const p_clear_ds *cd, VkImageA
         extended = !vk_safe() && !(ext && *ext == '0');
     }
     if (!enabled || (kind != 1 && !extended) || (failed & (1u << kind))) return 0;
-    VkRenderPass rp = rp_variant(&P.key, kind);
+    if (extended && lab_render_v2() && tail && tail->next &&
+        lab_clear_group(tail, kind, cc, cd)) return 1;
+    VkRenderPass rp = rp_variant(&P.key, kind, 0);
     if (rp) {
         const unsigned idx = load_clear_index(P.key.color, cc ? slot : P.key.ncolor);
         VkClearValue values[9];
@@ -7429,11 +7468,11 @@ static int clear_at_load(const p_clear_color *cc, const p_clear_ds *cd, VkImageA
 }
 // For a whole target clear_in_pass already prepared the pass and verified that
 // its dimensions and layer coverage match. Partial clears still prepare here.
-static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg) {
+static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const VkImageSubresourceRange *rg, lab_clear_tail *tail) {
     bf_reset();   // its pipeline and dynamic state are set behind the bind filter (bf_*)
     uint32_t nl = 1; if (!whole && !clear_rp_prepare(cc->index, (cc->mask & 0xf) == 0xf, &nl)) return;
     VkRect2D r = clear_rect();
-    if (whole && clear_at_load(cc, NULL, 0, whole, rg, r)) return;
+    if (whole && clear_at_load(cc, NULL, 0, whole, rg, r, tail)) return;
     if (!rp_start() || !r.extent.width || !r.extent.height) return;
     int ci = dup_slot(cc->index); VkFormat f = P.key.color[ci];
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "clear of colour slot %d in a pass of %u layers, its view %u: the layers past the pass are not cleared", cc->index, P.layers, nl);
@@ -7452,12 +7491,12 @@ static void clear_color_pass(const p_clear_color *cc, const vtex *whole, const V
 }
 // As above, only a verified whole clear can replace a load. The other
 // aspect keeps its LOAD even on a combined depth/stencil attachment.
-static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a, const vtex *whole, const VkImageSubresourceRange *rg) {
+static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a, const vtex *whole, const VkImageSubresourceRange *rg, lab_clear_tail *tail) {
     bf_reset();   // as clear_color_pass
     uint32_t nl = 1;
     if (!whole && !clear_rp_prepare(-1, !(a & VK_IMAGE_ASPECT_STENCIL_BIT) || (cd->stencil_mask & 0xff) == 0xff, &nl)) return;
     VkRect2D r = clear_rect();
-    if (whole && clear_at_load(NULL, cd, a, whole, rg, r)) return;
+    if (whole && clear_at_load(NULL, cd, a, whole, rg, r, tail)) return;
     if (!rp_start() || !P.key.depth || !r.extent.width || !r.extent.height) return;
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "depth-stencil clear in a pass of %u layers, its view %u: the layers past the pass are not cleared", P.layers, nl);
     uint32_t sm = (uint32_t)cd->stencil_mask & 0xff;

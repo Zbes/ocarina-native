@@ -965,6 +965,7 @@ NVN(nvnCommandBufferSaveZCullData, void, NVNcommandBuffer *c, NVNbufferAddress a
 NVN_NOPROTO(nvnCommandBufferSetStencilCullCriteria, void, NVNcommandBuffer *c, int func, int ref) { (void)c; (void)func; (void)ref; }
 static _Atomic uint64_t g_sync_ns;
 #if DM_ANDROID
+#include "nvn_signal_lab.h"
 static int nq_wait_phases(const sync_t *s, uint64_t timeout, uint64_t *physical_ns);
 // As with sync_ms, time belongs to the window where each call returns.
 // Concurrent callers can overlap and an exchange can straddle a sample.
@@ -1171,6 +1172,7 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
         atomic_fetch_add(&g_sync_ns, elapsed); t_host_wait += elapsed;
         CALLER_END(NC_WAIT);
 #if DM_ANDROID
+        nq_signal_note(nq_signal_thread(),t0,elapsed,physical,3);
         sync_note(elapsed, physical, 3);
 #endif
         return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
@@ -1184,6 +1186,7 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     atomic_fetch_add(&g_sync_ns, elapsed); t_host_wait += elapsed;
     CALLER_END(NC_WAIT);
 #if DM_ANDROID
+    nq_signal_note(nq_signal_thread(),t0,elapsed,0,w == mtl_wait_acq ? 2 : 1);
     sync_note(elapsed, 0, w == mtl_wait_acq ? 2 : 1);
 #endif
     { static _Atomic uint64_t n, ns, acq, lag; uint64_t d = now_ns() - t0, k = atomic_fetch_add(&n, 1) + 1; atomic_fetch_add(&ns, d); if (o->fenced == 2) atomic_fetch_add(&acq, 1);

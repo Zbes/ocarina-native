@@ -44,6 +44,8 @@ final class SceneLab {
         final String mode, profile, input, output;
         final int ms, frames, late, windows, displayLate;
         final double peak, displayPeak;
+        final int sampleMs, sampleFrames, sampleLate;
+        final double samplePeak;
         final boolean display;
         Run(Map<String,String> fields) {
             mode = fields.get("mode");
@@ -58,13 +60,19 @@ final class SceneLab {
             peak = Double.parseDouble(fields.get("peak_ms"));
             displayPeak = Double.parseDouble(fields.get("display_peak_ms"));
             display = "1".equals(fields.get("display_valid"));
+            sampleMs = Integer.parseInt(fields.getOrDefault("sample_ms","0"));
+            sampleFrames = Integer.parseInt(fields.getOrDefault("sample_frames","0"));
+            sampleLate = Integer.parseInt(fields.getOrDefault("sample_late","0"));
+            samplePeak = Double.parseDouble(fields.getOrDefault("sample_peak","0"));
         }
         double fps() { return frames * 1000.0 / ms; }
         double perMinute() { return late * 60000.0 / ms; }
         String record() {
             return String.format(Locale.ROOT, "mode=%s profile=%s ms=%d frames=%d over50=%d peak_ms=%.3f "
                 + "display_valid=%d display_over50=%d display_peak_ms=%.3f windows=%d input=%s output=%s",
-                mode, profile, ms, frames, late, peak, display ? 1 : 0, displayLate, displayPeak, windows, input, output);
+                mode, profile, ms, frames, late, peak, display ? 1 : 0, displayLate, displayPeak, windows, input, output)
+                + String.format(Locale.ROOT, " sample_ms=%d sample_frames=%d sample_late=%d sample_peak=%.3f",
+                                sampleMs, sampleFrames, sampleLate, samplePeak);
         }
     }
 
@@ -80,6 +88,9 @@ final class SceneLab {
         if (index(fields.get("mode")) < 0 || !TAG.matcher(fields.getOrDefault("profile","")).matches()) return null;
         try {
             Run r = new Run(fields);
+            if (r.sampleMs < 0 || r.sampleMs > r.ms || r.sampleFrames < 0 || r.sampleFrames > r.frames ||
+                r.sampleLate < 0 || r.sampleLate > r.late || !(r.samplePeak >= 0 && r.samplePeak <= r.peak) ||
+                (r.sampleMs > 0 && (r.windows < 6 || r.sampleFrames == 0))) return null;
             if (!SIZE.matcher(r.input).matches() || !SIZE.matcher(r.output).matches() ||
                     r.ms < 1 || r.frames < 1 || r.windows < 1 || r.late < 0 || r.displayLate < 0 ||
                     !(r.peak >= 0 && r.peak <= r.ms + 1) || !(r.displayPeak >= 0 && r.displayPeak <= r.ms + 1))
@@ -121,7 +132,7 @@ final class SceneLab {
     // One writer (launcher process), atomic snapshots for the game process
     // exporting diagnostics. No game data or raw log lines enter this file.
     static synchronized Run[] collect(File storage, File logs, boolean save) throws IOException {
-        File file = new File(storage, "lab-results.txt");
+        File file = new File(storage, "lab2-results.txt");
         Run[] runs = new Run[MODES.length];
         String prior = "";
         if (file.isFile() && file.length() < 8192) {
@@ -140,7 +151,7 @@ final class SceneLab {
             StringBuilder next = new StringBuilder();
             for (Run r : runs) if (r != null) next.append(r.record()).append('\n');
             if (!next.toString().equals(prior)) {
-                File tmp = new File(storage, "lab-results.tmp");
+                File tmp = new File(storage, "lab2-results.tmp");
                 Files.write(tmp.toPath(), next.toString().getBytes(StandardCharsets.UTF_8));
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             }

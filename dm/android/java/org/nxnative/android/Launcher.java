@@ -1128,10 +1128,10 @@ public class Launcher extends Activity {
         s.values = SceneLab.MODES;
         s.labels = new String[] {
             t("1.8.8 baseline", "1.8.8 기준"),
-            t("Large arrays from source", "대형 텍스처 직접 변환"),
-            t("Early GPU upload", "GPU 사전 업로드"),
-            t("Early buffer preparation", "메모리 풀 사전 준비"),
-            t("Combined trial", "통합 실험")
+            t("Pipeline warmup in last route order", "이전 경로 순서로 파이프라인 미리 준비"),
+            t("Render passes and event waits", "렌더 패스 통합 · 동기화 대기 개선"),
+            t("Texture staging and cache reuse", "대형 텍스처 사전 준비 · 캐시 재사용"),
+            t("Combined trial · B + C + D", "통합 실험 · B + C + D")
         };
         s.def = "A";
         return s;
@@ -1148,7 +1148,7 @@ public class Launcher extends Activity {
         box.setPadding(0, 0, 0, px(16));
         LinearLayout title = new LinearLayout(this);
         title.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = text(t("Scene test", "장면 전환 테스트"), 16, TEXT, 700);
+        TextView label = text(t("Lab 2 · Scene test", "Lab 2 · 장면 전환 테스트"), 16, TEXT, 700);
         label.setAccessibilityHeading(true);
         title.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
         TextView compare = pill(t("Compare results", "결과 비교"), LIFT, READY);
@@ -1186,8 +1186,8 @@ public class Launcher extends Activity {
         detail.setText(s.values[current] + "  ·  " + s.labels[current]);
         box.addView(detail);
         TextView note = text(locked ? t("Set in env.txt", "env.txt에서 지정됨")
-                : t("Applies at game start. Repeat the same route with the same settings.",
-                    "게임을 새로 시작할 때 적용됩니다. 같은 설정과 경로로 비교하세요."), 12, TEXT2, 400);
+                : t("Applies next launch. Warm up once, then play the same route for 40 seconds in A and E.",
+                    "다음 게임 시작부터 적용돼요. 한 번 예열한 뒤 A와 E에서 같은 경로를 40초씩 플레이하세요."), 12, TEXT2, 400);
         note.setPadding(0, px(4), 0, 0);
         box.addView(note);
         return box;
@@ -1231,6 +1231,12 @@ public class Launcher extends Activity {
                 t("%.1f s   ·   %.2f FPS   ·   %.1f ms peak\nAbove 50 ms   %.1f per min",
                   "%.1f초   ·   %.2f FPS   ·   최대 %.1fms\n50ms 초과   분당 %.1f회"),
                 r.ms * .001, r.fps(), r.peak, r.perMinute());
+            if (r.sampleMs > 0) {
+                String shortRun = String.format(Locale.ROOT,
+                    t("First %.1f s   ·   %.2f FPS   ·   %d above 50 ms", "초반 %.1f초   ·   %.2f FPS   ·   50ms 초과 %d회"),
+                    r.sampleMs * .001, r.sampleFrames * 1000.0 / r.sampleMs, r.sampleLate);
+                rows.addView(text(shortRun, 13, READY, 600));
+            } else rows.addView(text(t("Short run · first 30 s incomplete", "초반 30초 미측정"), 12, BUILD, 500));
             if (r.display) summary += String.format(Locale.ROOT,
                 t("\nLongest display gap   %.1f ms", "\n최대 화면 표시 간격   %.1fms"), r.displayPeak);
             if (!"0x0".equals(r.input) && !"0x0".equals(r.output))

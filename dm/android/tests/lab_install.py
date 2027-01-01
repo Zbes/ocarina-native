@@ -3,7 +3,7 @@ import subprocess as sh
 import os
 import time,re,xml.etree.ElementTree as ET
 import sys
-pkg='dev.ocarinanative.zbes.lab'
+pkg='dev.ocarinanative.zbes'
 component=pkg+'/org.nxnative.android.Launcher'
 apk=sys.argv[1]
 
@@ -56,12 +56,19 @@ stable='dev.ocarinanative.zbes'
 assert 'Success' in adb('install',sys.argv[2])
 before=shell('pm','list','packages','-U',stable).strip()
 assert 'package:'+stable+' uid:' in before
-assert 'Success' in adb('install',apk)
-both=shell('pm','list','packages','-U',stable).splitlines()
-assert before in both and len(both)==2 and len({row.split('uid:')[-1] for row in both})==2,both
-assert 'versionName=1.80.8' in shell('dumpsys','package',stable).split()
+start()
+shell('am','force-stop',pkg)
+root='/sdcard/Android/data/'+pkg+'/files'
+marker=root+'/lab-retention.txt'
+shell('mkdir','-p',root)
+shell('echo','retained','>',marker)
+def replace(path):
+    assert 'Success' in adb('install','-r',path)
+    assert before==shell('pm','list','packages','-U',stable).strip()
+    assert shell('cat',marker)=='retained'
+replace(apk)
 assert 'versionName=1.80.8' in shell('dumpsys','package',pkg).split()
-print('PASS: independent 1.8.8 and Lab Android packages and UIDs')
+print('PASS: 1.8.8 to Lab 2 replacement retained the package UID and file')
 start()
 
 buttons = ['Lab '+mode for mode in 'ABCDE']
@@ -87,3 +94,8 @@ d=selected('E')
 touch(d['Lab A'])
 selected('A')
 print('PASS: five modes, persistent selection, comparison dialog and return to baseline')
+shell('am','force-stop',pkg)
+replace(sys.argv[2])
+start()
+assert not any(k in view() for k in buttons[:1])
+print('PASS: stable 1.8.8 reinstall retained the package UID and file')

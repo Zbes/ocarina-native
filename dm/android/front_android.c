@@ -1648,10 +1648,13 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
                        lab_display.slow,lab_display.longest)) {
             LOG("[perf] lab_summary mode=%c ms=%llu frames=%llu over50=%llu peak_ms=%.3f "
                 "display_over50=%llu display_peak_ms=%.3f windows=%u profile=%s display_valid=%u "
-                "input=%ux%u output=%ux%u",lab_mode(),(unsigned long long)(lab.ns/1000000),
+                "input=%ux%u output=%ux%u sample_ms=%llu sample_frames=%llu sample_late=%llu sample_peak=%.3f",
+                lab_mode(),(unsigned long long)(lab.ns/1000000),
                 (unsigned long long)lab.frames,(unsigned long long)lab.over50,lab.peak*1e-6,
                 (unsigned long long)lab.display_over50,lab.display_peak*1e-6,lab.windows,
-                lab_profile(),lab.valid,dims[0],dims[1],dims[2],dims[3]);
+                lab_profile(),lab.valid,dims[0],dims[1],dims[2],dims[3],
+                (unsigned long long)(lab.sample_ns/1000000),(unsigned long long)lab.sample_frames,
+                (unsigned long long)lab.sample_late,lab.sample_peak*1e-6);
         }
     } else lab.armed=0;
     ps = (struct present_stats){.start=end, .last=queued, .sample_at=queued, .frame_base=frames, .menus=menus};
@@ -2368,6 +2371,8 @@ void android_main(struct android_app *app) {
     // panel.txt: what the in-game menu last chose (n_upscaler), which the launcher's settings screen takes into its own and removes (Launcher.java mergePanel)
     env_file(g_ext, "env.txt", 1); env_file(g_game, "panel.txt", 0); env_file(g_game, "launcher.txt", 0); env_profile(); env_file(g_game, "defaults.txt", 0);
     LOG("[perf] scene_lab mode=%c profile=%s",lab_mode(),lab_profile());
+    LOG("[perf] lab2 mode=%c prewarm=%d render_sync=%d textures=%d",
+        lab_mode(),lab_prewarm_v2(),lab_render_v2(),lab_textures_v2());
     const char *initial_fg=getenv("DM_VK_FG");
     unsigned enabled=initial_fg && !strcmp(initial_fg,"1");
     atomic_store(&g_fg_request,enabled);

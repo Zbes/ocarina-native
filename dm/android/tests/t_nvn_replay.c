@@ -2,6 +2,35 @@
 #include <stdio.h>
 #include "../../gfx/nvn/nvn_replay_stats.h"
 
+static void check_signal_lab(void) {
+    assert(!nq_signal_lab(NULL) && !nq_signal_lab("") && !nq_signal_lab("A"));
+    assert(!nq_signal_lab("B") && !nq_signal_lab("D") && !nq_signal_lab("CE"));
+    assert(nq_signal_lab("C") && nq_signal_lab("E"));
+    unsigned trained=NQ_NOTIFY_CONFIRM;
+    assert(nq_signal_poll_ns(1000000,1,1,1,trained,2)==2000000);
+    assert(nq_signal_poll_ns(1000000,0,1,1,trained,2)==1000000);
+    assert(nq_signal_poll_ns(1000000,1,0,1,trained,2)==1000000);
+    assert(nq_signal_poll_ns(1000000,1,1,0,trained,2)==1000000);
+    assert(nq_signal_poll_ns(1000000,1,1,1,trained,1)==1000000);
+    assert(nq_signal_poll_ns(1000000,1,1,1,nq_event_sample(trained,0,0),3)==1000000);
+    nq_client_history h={0};
+    nq_signal_note(&h,10,30,10,3);  // [20,30) receipt and [30,40) physical
+    nq_signal_note(&h,45,10,0,1);   // direct
+    nq_signal_note(&h,60,25,0,2);   // acquire clipped at publication
+    nq_signal_cost s={0};
+    nq_signal_cost_add(&s,20,70,&h);
+    assert(s.api==1 && s.api_ns==50 && s.receipt==10 && s.fence==20 && s.acquire==10);
+    nq_signal_cost_add(&s,10,30,NULL);
+    assert(s.api_ns==50 && s.callback==1 && s.callback_ns==20);
+    nq_signal_note(&h,80,15,18,3);
+    nq_signal_note(&h,90,10,0,2);  // clips an overlap, oldest span evicted
+    nq_signal_cost w={0};
+    nq_signal_cost_add(&w,10,100,&h);
+    assert(!w.receipt && w.fence==20 && w.acquire==30);
+    nq_signal_cost_add(&w,100,20,&h);
+    assert(w.api==1 && w.api_ns==90);
+}
+
 static void check_word_history(void) {
     nq_replay_frame f = {0};
     nq_poll_history history = {0};
@@ -121,6 +150,7 @@ static void check_command_phases(void) {
 }
 
 int main(void) {
+    check_signal_lab();
     check_command_phases();
     check_word_history();
     check_multi_history();
@@ -166,6 +196,7 @@ int main(void) {
         nq_multi_park(&s.frame, 2, 80, 90, 0, 85, 1);
         nq_multi_park(&s.frame, 3, 90, 110, 1, 0, 0);
         s.frame.multi_rechecks=3; s.frame.multi_hits=1; s.frame.multi_direct=1;
+        s.frame.signal=(nq_signal_cost){.relaxed=3,.expired=2,.scanned=1,.api_ns=7};
         assert(nq_multi_poll_ns(&s.frame, 1, 0)==500000);
         nq_replay_park(&s.frame, NQ_WAIT_GPU_EVENT, 8, 0);
         nq_replay_park(&s.frame, NQ_WAIT_RECEIPT, 6, 0);
@@ -198,6 +229,9 @@ int main(void) {
     assert(report.sum.multi_ns == 296 * 30 && report.sum.multi_parks == 296 * 2);
     assert(report.sum.multi_heads == 296 * 5 && report.sum.multi_timeouts == 296);
     assert(report.sum.multi_rechecks == 296 * 3 && report.sum.multi_hits == 296);
+    assert(report.sum.signal.relaxed==296*3 && report.sum.signal.expired==296*2);
+    assert(report.sum.signal.scanned==296 && report.sum.signal.api_ns==296*7);
+    assert(!s.frame.signal.relaxed && !s.window.sum.signal.api_ns);
     assert(report.sum.multi_direct == 296 && !s.window.sum.multi_direct);
     assert(report.sum.multi_wakes == 296 && report.sum.multi_submits == 296);
     assert(report.sum.multi_wake_ns == 296 * 5 && report.sum.multi_relaxed == 296);
