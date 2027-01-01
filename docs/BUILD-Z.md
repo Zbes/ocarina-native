@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.5 Frame-generation evenness, odd-slot grid and smoothness preset
+
+- Pair Android 1.90.5 (code 67) with launcher 1.9.5. Verify an upgrade from signed 1.90.4 and compare the preparation stamp, tools and pack library.
+- Scanouts and even gaps are diagnostics: `fg_cadence`/`swap_images` gain `scanout`, `even`, `even_n`, `even_pct` (a gap strictly within half a refresh of the cap-with-generation interval; at 40 fps with generation at 120 Hz every gap sits exactly half a refresh away, so `even_pct` reads near zero there by construction). The HUD adds OUT/출력 (scanout rate) and EVEN/균일 beside SENT/제출. `scripts/analyze-log.py` summarises them.
+- `DM_VK_FG_ODD_GRID=1` (off by default, `DM_VK_SAFE` disables) snaps an odd hold's midpoint (3/5/7 refreshes) half a refresh earlier onto the grid phase and puts the original `(slots+1)/2` refreshes after it; `DM_VK_FG_REBASE=1` also rebases a late pair forward. `DM_VK_FG_QUALITY=1` (off by default) pauses generation 3 s when under 35 % of 240 scanout gaps were even. Phase/spacing controllers stay four-slot only. On a device, A/B 40 fps generation with the switches off/on and read `odd_snapped`/`odd_rebased`, `mid_late`, `fg_timing` slack and the gap pattern; do not judge the odd hold by `even_pct`.
+- A new player's defaults are the smoothness preset (630p, Snapdragon GSR, generation and Prioritize 30 on, low shadows, 30 fps cap, fast cores on, GPU floor off; `android_defaults.txt`). Saved launcher/panel choices still win. Verify a fresh install shows the preset and an upgrade keeps its settings.
+- `npu_split` gains `in_us`/`out_us` (five timestamps; the split decision is unchanged) and `stage_pairs` gains `cap_slow`, `cap_neither`, `chain_only`, `borrow_shadow`, `borrow_ms` beside its existing fields. The launcher NPU note says GSR is usually faster for speed. On-device effects are unmeasured; see `docs/smoothness-review.md` for the verification protocol.
+
 ### 1.9.4 Retention grace and host-stage diagnostics
 
 - Pair Android 1.90.4 (code 66) with launcher 1.9.4. Verify an upgrade from signed 1.90.3 and compare the preparation stamp, tools and pack library.

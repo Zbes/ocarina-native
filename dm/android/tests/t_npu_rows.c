@@ -17,14 +17,14 @@ int main(void) {
         uint32_t base = npu_parallel_rows(total, -1);
         for (uint32_t k = base - 2; k <= base + 2; k++) {
             npu_balance gpu = {0}, dsp = {0}, mixed = {0};
-            assert(!npu_balance_sample(&gpu, 0, 0, 0));
-            assert(!npu_balance_sample(&gpu, 12000, 800, 1500));
-            assert(!npu_balance_sample(&gpu, 1700, 18000, 1900));
+            assert(!npu_balance_sample(&gpu, 0, 0, 0, 300, 200));
+            assert(!npu_balance_sample(&gpu, 12000, 800, 1500, 300, 200));
+            assert(!npu_balance_sample(&gpu, 1700, 18000, 1900, 300, 200));
             for (int i = 1; i <= NPU_BALANCE_WINDOW; i++) {
                 assert(npu_balance_next(&gpu, total, k) == k);
-                assert(npu_balance_sample(&gpu, 950, 700, 1750) == (i == NPU_BALANCE_WINDOW));
-                npu_balance_sample(&dsp, 2400, 50, 1300);
-                npu_balance_sample(&mixed, 2400, i % 2 ? 50 : 800, 1300);
+                assert(npu_balance_sample(&gpu, 950, 700, 1750, 300, 200) == (i == NPU_BALANCE_WINDOW));
+                npu_balance_sample(&dsp, 2400, 50, 1300, 300, 200);
+                npu_balance_sample(&mixed, 2400, i % 2 ? 50 : 800, 1300, 300, 200);
             }
             assert(npu_balance_next(&gpu, total, k) == (k == base - 2 ? k : k - 1));
             assert(npu_balance_next(&dsp, total, k) == (k == base + 2 ? k : k + 1));

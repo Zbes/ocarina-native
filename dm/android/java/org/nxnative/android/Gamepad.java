@@ -55,6 +55,19 @@ public final class Gamepad extends View {
         try { return nativePresented(); }
         catch (UnsatisfiedLinkError olderHost) { noOutputCount = true; return -1; }
     }
+    static native long nativeScanout();       // scanouts the compositor reported with FG, -1 while disabled (front_android.c)
+    static native int nativeEvenPermille();   // even scanout gaps, permille of those counted, -1 until enough
+    private static boolean noScanout;
+    static long scanoutCount() {
+        if (noScanout) return -1;
+        try { return nativeScanout(); }
+        catch (UnsatisfiedLinkError olderHost) { noScanout = true; return -1; }
+    }
+    static int evenPermille() {
+        if (noScanout) return -1;
+        try { return nativeEvenPermille(); }
+        catch (UnsatisfiedLinkError olderHost) { noScanout = true; return -1; }
+    }
     private static native long nativeHudWidths();
     private static boolean noHudWidths;
     static long hudWidths() {

@@ -95,33 +95,40 @@ static void npu_status_present(int mode, int base_missing) {
     npu_report_send(state, success);
 }
 
-// Timestamp one split in 16. Read only on reuse of a completed ring slot,
-// with no WAIT flag, no extra queue submission and no new GPU dependency.
+// Timestamp one split in 16: before the in-part, after it, after the
+// GPU's rows, after the event wait, after the out-part, so in_us and
+// out_us sit beside gpu_us/wait_us in the log. Read only on reuse of a
+// completed ring slot, with no WAIT flag, no extra queue submission
+// and no new GPU dependency. The split decision reads gpu/wait/htp
+// exactly as before; in/out are diagnostics.
 static VkQueryPool g_npu_timing;
 static void npu_sample_init(void) {
     if (!g_tsq || !(g_vk.props.limits.timestampPeriod > 0)) return;
     VkQueryPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
-                                .queryCount = 3 * NPU_RING};
+                                .queryCount = 5 * NPU_RING};
     if (vkCreateQueryPool(g_vk.dev, &ci, NULL, &g_npu_timing) != VK_SUCCESS) g_npu_timing = VK_NULL_HANDLE;
 }
 static void npu_sample_finish(npu_slot *sl) {
     if (!sl->sampled) return;
     sl->sampled = 0;
-    uint64_t t[3];
+    uint64_t t[5];
     uint32_t htp = atomic_load(&sl->htp_us);
-    if (!htp || vkGetQueryPoolResults(g_vk.dev, g_npu_timing, (uint32_t)(sl - g_npu_slot) * 3, 3,
-            sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || t[1] <= t[0] || t[2] < t[1]) return;
+    if (!htp || vkGetQueryPoolResults(g_vk.dev, g_npu_timing, (uint32_t)(sl - g_npu_slot) * 5, 5,
+            sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
+        t[1] < t[0] || t[2] <= t[1] || t[3] < t[2] || t[4] < t[3]) return;
     double us = g_vk.props.limits.timestampPeriod * 0.001;
-    if ((double)(t[2] - t[0]) * us > 20000) return;
+    if ((double)(t[4] - t[0]) * us > 20000) return;
     static npu_balance b; static npu_profile shape;
     static uint32_t candidate; static int saved;
     if (sl->profile.total != shape.total || sl->profile.rows != shape.rows || strcmp(shape.key, sl->profile.key)) {
         shape = sl->profile; b = (npu_balance){0}; candidate = 0;
     }
-    if (!npu_balance_sample(&b, (uint32_t)((t[1]-t[0])*us + 0.5), (uint32_t)((t[2]-t[1])*us + 0.5), htp)) return;
+    if (!npu_balance_sample(&b, (uint32_t)((t[2]-t[1])*us + 0.5), (uint32_t)((t[3]-t[2])*us + 0.5), htp,
+                            (uint32_t)((t[1]-t[0])*us + 0.5), (uint32_t)((t[4]-t[3])*us + 0.5))) return;
     uint32_t next = npu_balance_next(&b, shape.total, shape.rows);
-    LOG("[perf] npu_split samples=%u npu_rows=%u gpu_rows=%u gpu_us=%u wait_us=%u htp_us=%u proposed=%u",
-        b.count, shape.rows, shape.total - shape.rows, b.gpu_us/b.count, b.wait_us/b.count, b.inference_us/b.count, next);
+    LOG("[perf] npu_split samples=%u npu_rows=%u gpu_rows=%u gpu_us=%u wait_us=%u htp_us=%u proposed=%u in_us=%u out_us=%u",
+        b.count, shape.rows, shape.total - shape.rows, b.gpu_us/b.count, b.wait_us/b.count, b.inference_us/b.count, next,
+        b.in_us/b.count, b.out_us/b.count);
     // Two independent windows must agree. Only the following run reads the new
     // split, and only with the same device, driver, network and workgroup count.
     if (!saved && candidate == next && next != shape.rows && !getenv("DM_VK_NPU_ROWS")) {

@@ -1,10 +1,10 @@
-# Ocarina Android · 1.9.4
+# Ocarina Android · 1.9.5
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.4/ocarina-native-z-1.90.4.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.4) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.5/ocarina-native-z-1.90.5.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.5) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.4**, 런처 표시는 **1.9.4**입니다.
+앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.5**, 런처 표시는 **1.9.5**입니다.
 
-**기존 0.1~1.9.3에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.9.4에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -12,9 +12,9 @@
 
 한국어·영어 런처에서 게임 언어, 해상도와 컨트롤러를 설정할 수 있습니다. 바로 실행, 게임 중 사이드 메뉴, 성능 HUD, 로그 내보내기와 앱 내 업데이트를 지원합니다.
 
-**Y700 4세대 권장 시작 설정**은 퀄컴 시스템 드라이버, 720p, 그림자 낮음, Snapdragon GSR, 30 FPS 제한입니다. 먼저 프레임 생성을 끈 상태로 확인하세요. 120Hz에서는 실험 기능인 2배 프레임 생성과 원본 30 FPS 우선 모드를 함께 시도할 수 있습니다.
+**Y700 4세대(Snapdragon 8 Elite) 권장 설정**은 120Hz, 퀄컴 시스템 드라이버, 휴대 모드, 630p, 그림자 낮음, Snapdragon GSR(선명도 2.0, GSR 직접 출력 켜기), 안티앨리어싱 기본, 30 FPS 제한, 2배 프레임 생성 켜기, 원본 30 FPS 우선 켜기, 고성능 CPU 코어 활용 켜기, GPU 클럭 유지 끄기입니다. 신규 설치 기본값에 이 조합이 들어 있으며, 기존에 저장한 설정은 그대로 유지됩니다. 40 FPS 제한은 120Hz에서 프레임 간격을 균등하게 나눌 수 없어 프레임 생성과 함께 쓰지 않는 편이 부드럽습니다. NPU 업스케일러는 속도만 보면 Snapdragon GSR보다 대체로 느립니다. 이 조합 전체의 실기 효과는 아직 측정하지 않았습니다.
 
-1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.4의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.5의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -23,6 +23,18 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.9.5 변경 사항
+
+- **프레임 생성 표시 진단** — 컴포지터가 보고한 스캔아웃 수와, 표시 간격이 상한(프레임 생성 포함)이 약속한 간격의 반 리프레시 안에 든 비율(`even_pct`)을 로그와 HUD(`OUT`/`출력`, `EVEN`/`균일`, 기존 `SENT`/`제출` 옆)에 표시합니다. 제출 속도가 아니라 실제 표시를 봅니다.
+- **홀수 슬롯 격자 스냅(선택)** — 40 FPS·120Hz처럼 한 원본이 홀수 리프레시를 차지하면 중간 프레임을 균등하게 놓을 수 없습니다. `DM_VK_FG_ODD_GRID=1`이면 중간 프레임을 표시 격자에 맞춰 놓고 원본을 명목 슬롯에 두며, `DM_VK_FG_REBASE=1`이면 늦은 쌍도 다음 격자로 재배치합니다. 기본값은 꺼짐이고 실기 효과는 아직 측정하지 않았습니다.
+- **간격 품질 후퇴(선택)** — `DM_VK_FG_QUALITY=1`이면 표시 간격이 계속 불균등할 때 프레임 생성을 3초 쉬고 원본만 표시한 뒤 다시 시도합니다. 기본값은 꺼짐입니다.
+- **신규 설치 기본값** — 위 권장 조합(630p, Snapdragon GSR, 프레임 생성·원본 30 FPS 우선 켜기, 그림자 낮음)이 새 플레이어 기본값입니다. 기존 저장 설정은 덮지 않습니다.
+- **NPU·느린 프레임 계측** — `npu_split` 로그에 GPU 입력·출력 파트 시간(`in_us`/`out_us`)이 추가되고, `stage_pairs`가 상한 상대 버킷과 직렬 체인·pace 차용 shadow 카운터를 함께 셉니다. 기존 필드와 동작은 그대로입니다. 런처 NPU 안내에 속도 기준 문구를 추가했습니다.
+
+기존 해상도와 화질 설정, 게임 준비 데이터는 그대로 사용합니다. 이번 변경의 실기 효과는 아직 측정하지 않았습니다. 자세한 근거와 검증 방법은 [부드러움 리뷰](docs/smoothness-review.md)에 있습니다.
+
+Version **1.9.5** counts compositor-reported scanouts and how many display gaps land within half a refresh of the interval the cap (with frame generation) promises (`even_pct` in the log; OUT and EVEN beside SENT on the HUD), so generation is judged by what was shown, not by submissions. `DM_VK_FG_ODD_GRID=1` snaps an odd hold's midpoint (40 fps at 120 Hz) onto the display grid with its original on the nominal slot, and `DM_VK_FG_REBASE=1` also rebases late pairs; `DM_VK_FG_QUALITY=1` pauses generation while gaps stay uneven. All three default off. A new player's defaults are now the smoothness preset above (630p, Snapdragon GSR, generation and Prioritize 30 on, low shadows); saved choices are kept. `npu_split` gains `in_us`/`out_us`, `stage_pairs` gains cap-relative, serial-chain and pace-borrow shadow buckets beside its existing fields, and the launcher's NPU note says GSR is usually faster for speed. On-device effects have not been measured yet; see the [smoothness review](docs/smoothness-review.md).
 
 ## 1.9.4 변경 사항
 
@@ -664,11 +676,11 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.9.4](https://github.com/Zbes/ocarina-native/releases/download/1.90.4/ocarina-native-z-1.90.4.apk). Install over versions 0.1 through 1.9.3 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. Compare 30 FPS with frame generation off first. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.9.5](https://github.com/Zbes/ocarina-native/releases/download/1.90.5/ocarina-native-z-1.90.5.apk). Install over versions 0.1 through 1.9.4 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. The system driver, 630p, low shadows, Snapdragon GSR, a 30 FPS cap and 2x frame generation with Prioritize 30 are the recommended smoothness preset on a 120 Hz display; a new player's defaults carry it and saved choices are kept. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-The launcher shows **1.9.4**. The Android version and GitHub tag are **1.90.4** for compatibility with the in-app updater.
+The launcher shows **1.9.5**. The Android version and GitHub tag are **1.90.5** for compatibility with the in-app updater.
 
-Builds through 1.9.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Versions 1.9.2 through 1.9.4 still need on-device gameplay testing. A full playthrough and other devices remain unverified. Try 720p, low shadows, Snapdragon GSR and a 30 FPS cap on the system driver. Heavy scenes may drop below 30 FPS or briefly stall.
+Builds through 1.9.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Versions 1.9.2 through 1.9.5 still need on-device gameplay testing. A full playthrough and other devices remain unverified. On the Y700 Gen 4 at 120 Hz, try the preset above: system driver, handheld, 630p, low shadows, Snapdragon GSR, a 30 FPS cap, 2x frame generation and Prioritize 30 on, fast CPU cores on, GPU clock floor off. A 40 FPS cap cannot split evenly at 120 Hz with generation; the NPU upscaler measured slower than GSR for speed. The preset as a whole has not been measured on a device yet. Heavy scenes may drop below 30 FPS or briefly stall.
 
 Version **1.9** adds **Scene transition optimization** to the launcher. It starts restoring known pipelines earlier in the order used on the last route, combines compatible attachment clears, and reduces repeated checks while waiting for event publishers. With progressive textures on, eligible large arrays can be staged before use, and small low-value disk lookups are reduced. The renderer checks the original data before reuse. Turn off scene optimization and restart the game to restore the prior behavior. The separate progressive texture option keeps its existing value. No change to game preparation tools is required.
 

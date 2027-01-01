@@ -6,6 +6,7 @@
 
 typedef struct {
     uint64_t last_real, refresh;
+    int odd;   // slots of an odd pair snapped by fg_odd_grid_mid (DM_VK_FG_ODD_GRID), else 0
 } fg_grid;
 
 // Mirror nvn_fstep_cap_refreshes in integer nanoseconds, including the
@@ -57,6 +58,59 @@ static inline uint64_t fg_grid_mid(fg_grid *g, uint64_t at, uint64_t now,
     return fg_grid_forward(at, floor, r);
 }
 
+// An odd hold (40 fps on a 120 Hz screen: three refreshes a source)
+// cannot split evenly: half a source period is 1.5 refreshes, so an
+// unsnapped midpoint target lands on a vsync and the compositor picks
+// the latch, pair by pair. DM_VK_FG_ODD_GRID=1 (off by default; it
+// changes presentation timing and has not been measured on a device)
+// snaps the midpoint to the same half-refresh-before-latch phase the
+// four-slot grid uses and puts the original two refreshes after it:
+// gaps of one then two refreshes, the original on its nominal slot,
+// instead of a 1/2 or 2/1 split chosen by jitter. A pair whose
+// midpoint target is already past keeps the old behaviour unless
+// DM_VK_FG_REBASE=1 also snaps it forward to the next grid phase
+// (never more than the stall bound below), so a late pair is rebased
+// onto the grid instead of asking for a time in the past.
+static inline int fg_odd_eligible(int cap, uint64_t r, uint64_t half) {
+    unsigned slots = fg_source_slots(cap,r);
+    return slots >= 3 && slots <= 7 && (slots & 1u) && fg_four_period(r) &&
+           half >= (slots*r)/2 - r/8 && half <= (slots*r)/2 + r/8;
+}
+// Refreshes from the snapped midpoint to its original: (slots+1)/2,
+// so the original keeps its nominal slot and the gaps are
+// (slots-1)/2 then (slots+1)/2 refreshes (1/2 at three slots, 2/3
+// at five). Even holds need no snap: half a source period is a whole
+// number of refreshes and the midpoint already sits on the grid phase.
+static inline unsigned fg_odd_real_slots(const fg_grid *g) {
+    return g->odd ? (unsigned)(g->odd + 1) / 2u : 2u;
+}
+static inline uint64_t fg_odd_grid_mid(fg_grid *g, uint64_t at, uint64_t now,
+                                       uint64_t r, uint64_t half, int cap,
+                                       int rebase) {
+    if (!at || !fg_odd_eligible(cap,r,half) ||
+        (at > now && at-now >= 40000000) || (now > at && now-at > 4*r) ||
+        (now > at + r/2 && !rebase)) {
+        *g = (fg_grid){0};
+        return at;
+    }
+    uint64_t floor = now + r/2;
+    if (g->last_real && g->refresh && g->refresh+r/64 >= r && r+r/64 >= g->refresh &&
+        g->last_real+r > floor && g->last_real+r <= now+3*r)
+        floor = g->last_real+r;
+    // The midpoint target sits on a vsync, half a refresh after the
+    // grid phase; snapping it half a refresh earlier puts the
+    // original (two refreshes after it) on its nominal slot. When
+    // that moment is already too near, the snapped midpoint moves
+    // whole refreshes later instead: for a pair that is not late, or
+    // a late pair under DM_VK_FG_REBASE (the gate above).
+    uint64_t snapped = at - r/2;
+    if (snapped < floor && now > at && !rebase) { *g = (fg_grid){0}; return at; }
+    g->refresh = r;
+    g->last_real = 0;
+    g->odd = (int)fg_source_slots(cap,r);
+    return fg_grid_forward(snapped, floor, r);
+}
+
 // This runs only once the GPU has finished writing the intermediate.
 // A late completion could otherwise make both outputs eligible together.
 // A newer source, if available and overdue, was already checked by the caller.
@@ -98,6 +152,7 @@ typedef struct {
     uint64_t wake_ns, prep_ns;
     unsigned timed, original_late, final_late, moved, tight_late, trimmed;
     unsigned gaps[4];
+    unsigned scanout, even, even_n, odd_snapped, odd_rebased, quality_holds;
     unsigned preroll_trials, preroll_used, preroll_seen, preroll_even, preroll_backoff;
     unsigned alternating_trials, alternating_seen, alternating_even;
     unsigned phase_13, phase_22, phase_31, phase_other, phase_mid, phase_real;
@@ -254,6 +309,35 @@ static inline void fg_count_gap(fg_counts *c, uint64_t gap, uint64_t period) {
     if (!period || !gap) return;
     uint64_t n = (gap + period/2) / period;
     ++c->gaps[n < 2 ? 0 : n < 4 ? n-1 : 3];
+}
+
+// Evenness of one scanout gap against the interval the chosen cap (and
+// frame generation, when on) promises: within half a refresh of it,
+// strictly. The strict bound is what makes an odd hold read as uneven:
+// at 40 fps with generation on a 120 Hz screen the promised interval
+// is 12.5 ms and every real gap (one or two refreshes) sits exactly
+// half a refresh away from it, so even_n grows and even does not,
+// while a 30 fps cap's two-refresh gaps land on the promise. An
+// unlocked cap promises nothing and is not counted.
+static inline void fg_count_even(fg_counts *c, uint64_t gap, uint64_t period,
+                                 int cap, int generated) {
+    if (!period || !gap || cap < 1 || cap > 120) return;
+    uint64_t want = 1000000000ull / ((uint64_t)cap * (generated ? 2u : 1u));
+    uint64_t off = gap > want ? gap - want : want - gap;
+    ++c->even_n;
+    c->even += off < period/2;
+}
+
+// DM_VK_FG_QUALITY=1 (off by default): when the scanout gaps stay
+// uneven against the cap's promise over a full window, generation
+// pauses for a few seconds and the originals present alone, then it
+// retries and measures afresh. A quality fallback for a source too
+// late to place midpoints evenly, not a default: at an odd hold
+// without the grid snap every gap is uneven by construction, so this
+// would mostly keep generation off there, which is why it is opt-in
+// and the odd-grid snap is the first thing to try.
+static inline int fg_quality_hold(unsigned even, unsigned even_n) {
+    return even_n >= 240 && even * 1000u < even_n * 350u;
 }
 
 // The midpoint's desired timestamp can be advanced independently of

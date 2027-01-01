@@ -19,6 +19,11 @@ public final class FrameStats {
         return (current - initial) * 1000f / elapsedMs;
     }
 
+    /** Even scanout gaps as a whole percent, from the host's permille; -1 when the host has no reading yet */
+    public static int evenPct(int permille) {
+        return permille < 0 ? -1 : Math.min(100, (permille + 5) / 10);
+    }
+
     /** Reuse the HUD's sorting buffer without changing the graph's time order. */
     public static final class Window {
         private final float[] sorted;

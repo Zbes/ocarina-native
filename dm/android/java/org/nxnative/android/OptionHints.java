@@ -36,7 +36,7 @@ final class OptionHints {
                 switch (v) {
                     case "game": return t("NPU compatible", "NPU 연동");
                     case "bicubic": return t("Soft", "부드럽게");
-                    case "sgsr": return t("Balanced pick", "균형 권장");
+                    case "sgsr": return t("Recommended for speed", "성능 권장");
                     case "fsr": return t("Sharp", "선명하게");
                 }
                 return null;
@@ -63,8 +63,8 @@ final class OptionHints {
             case "DM_SHADOW_TIER": return t("Low for performance", "성능 우선이면 낮음 권장");
             case "DM_VK_DRIVER": return t("Try the system driver first", "기기 기본 드라이버 권장");
             case "DM_VK_SGSR_DIRECT": return t("Recommended with GSR", "GSR 사용 시 켜기 권장");
-            case "DM_VK_FG": return t("Optional for smoother motion", "부드러운 움직임을 원할 때");
-            case "DM_VK_FG_ADAPTIVE": return t("Optional with 2×", "프레임 생성 2배 전용");
+            case "DM_VK_FG": return t("On with a 30 FPS cap at 120 Hz", "30 FPS 제한·120Hz에서 켜기 권장");
+            case "DM_VK_FG_ADAPTIVE": return t("On with 2×", "프레임 생성 2배와 함께 켜기 권장");
             case "DM_VK_GPU_FLOOR": return t("Off for lower heat", "발열을 줄이려면 끄기 권장");
             case "DM_FAST_CORES": return t("On for performance", "성능 우선이면 켜기 권장");
             case UpscaleChoice.NPU: return t("Game’s own only", "게임 기본 전용");

@@ -687,7 +687,7 @@ public class Launcher extends Activity {
             s = new Setting("DM_SHADOW_TIER", "choice", "Game", t("Shadow quality", "그림자 품질"),
                 UiLang.ko() ? "그림자 해상도를 낮음 1000px, 보통 1600px, 높음 3072px 중에서 선택합니다. 해상도를 높이면 얇은 그림자의 흔들림이 줄어듭니다." :
                 "Low uses 1000 px shadow maps, Medium 1600 px, and High 3072 px. Higher settings reduce shimmer on thin shadows.");
-            s.values = new String[] {"0", "1", "2"}; s.labels = new String[] {t("Low", "낮음"), t("Medium (Default)", "보통 (기본)"), t("High", "높음")};
+            s.values = new String[] {"0", "1", "2"}; s.labels = new String[] {t("Low (Default)", "낮음 (기본)"), t("Medium", "보통"), t("High", "높음")};
             s.def = defaults.containsKey("DM_SHADOW_TIER") ? defaults.get("DM_SHADOW_TIER") : "0"; settings.add(s);
         }
         if (defaults.containsKey("DM_VK_UPSCALER")) {   // a game whose upscaler network the host can replace (its android_defaults.txt carries the key; gfx_vk_upsq.inc)

@@ -532,29 +532,31 @@ static int npu_run_npu(npu_net *e, const vshader *s, VkDescriptorSet set, const 
     atomic_store(&sl->busy, 1); sl->seq = C->seq;
     if (!npu_push(j)) { atomic_store(&sl->busy, 0); atomic_fetch_add(&g_npu_whole, 1); return 0; }
     g_npu_next++;
-    uint32_t q0 = (uint32_t)j.slot * 3;
+    uint32_t q0 = (uint32_t)j.slot * 5;
     if (g_npu_timing && k < g[1] && g_npu_next % 16 == 0) {
         sl->sampled = 1;
         memcpy(sl->profile.key, e->key, sizeof sl->profile.key);
         sl->profile.total = g[1]; sl->profile.rows = k;
-        vkCmdResetQueryPool(c, g_npu_timing, q0, 3);
+        vkCmdResetQueryPool(c, g_npu_timing, q0, 5);
     }
     static uint32_t prev_k, prev_rows;
     if (k != prev_k || g[1] != prev_rows) {
         LOG("[npu] row_split npu_rows=%u gpu_rows=%u total_rows=%u", k, g[1] - k, g[1]);
         prev_k = k; prev_rows = g[1];
     }
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0);
     npu_disp(c, e->p[0], e->pl, 2, sets, s, dyn, gk, k_npu_part[0]);
     VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
     vkCmdSetEvent(c, sl->a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0);
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 1);
     if (k < g[1]) npu_disp_base(c, whole, wpl, set, s, dyn, g[0], k, g[1] - k);   // the GPU's rows, while the NPU runs (no barrier: its writes are other texels than the out-part's)
     VkMemoryBarrier wb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
-    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 1);
-    vkCmdWaitEvents(c, 1, &sl->b, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &wb, 0, NULL, 0, NULL);
     if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 2);
+    vkCmdWaitEvents(c, 1, &sl->b, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &wb, 0, NULL, 0, NULL);
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 3);
     npu_disp(c, e->p[2], e->pl, 2, sets, s, dyn, gk, k_npu_part[2]);
+    if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 4);
     vkCmdResetEvent(c, sl->a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); vkCmdResetEvent(c, sl->b, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);   // after the out-part: its wait has passed
     return 1;
 }

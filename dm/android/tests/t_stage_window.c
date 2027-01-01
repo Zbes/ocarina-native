@@ -28,12 +28,12 @@ static void window(int over, int missing, unsigned stages, const char *expected)
 int main(void) {
     sw_pending pending={0};
     sw_pair_counts pairs={0};
-    sw_remember(&pending,0,50,46,40);
-    sw_remember(&pending,1,50,46,40);
-    sw_remember(&pending,2,50,18,40);
-    sw_remember(&pending,3,55,36,40);
-    sw_remember(&pending,4,42,18,40);
-    sw_remember(&pending,5,33,17,10);
+    sw_remember(&pending,0,50,46,40,1000.0/30);
+    sw_remember(&pending,1,50,46,40,1000.0/30);
+    sw_remember(&pending,2,50,18,40,1000.0/30);
+    sw_remember(&pending,3,55,36,40,1000.0/30);
+    sw_remember(&pending,4,42,18,40,1000.0/30);
+    sw_remember(&pending,5,33,17,10,1000.0/30);
     sw_pair(&pending,&pairs,1,41);
     sw_pair(&pending,&pairs,0,20);
     sw_pair(&pending,&pairs,3,24);
@@ -45,22 +45,22 @@ int main(void) {
     assert(pairs.game_host==1 && pairs.gpu_host==1 && pairs.all_three==1);
     assert(pairs.host_only==1 && !pairs.neither_host && !pairs.host_unknown);
     sw_pair(&pending,&pairs,1,35);
-    sw_remember(&pending,6,51,45,10);
+    sw_remember(&pending,6,51,45,10,1000.0/30);
     sw_pair(&pending,&pairs,5,-1);
-    sw_remember(&pending,7,49,44,10);
-    sw_remember(&pending,7+SW_MATCH_N,52,19,10);
+    sw_remember(&pending,7,49,44,10,1000.0/30);
+    sw_remember(&pending,7+SW_MATCH_N,52,19,10,1000.0/30);
     sw_pair(&pending,&pairs,6,19);
     sw_pair(&pending,&pairs,6+SW_MATCH_N,41);
     assert(pairs.missing==3 && pairs.matched==6 && pairs.gpu==2 && pairs.game==1);
     assert(pairs.gpu_noh==1);
     // Host at/under budget and a missing host reading stay separate.
-    sw_remember(&pending,100,50,18,10);
+    sw_remember(&pending,100,50,18,10,1000.0/30);
     sw_pair(&pending,&pairs,99,20);
-    sw_remember(&pending,101,50,46,0);
+    sw_remember(&pending,101,50,46,0,1000.0/30);
     sw_pair(&pending,&pairs,100,20);
-    sw_remember(&pending,102,50,46,10);
+    sw_remember(&pending,102,50,46,10,1000.0/30);
     sw_pair(&pending,&pairs,101,41);
-    sw_remember(&pending,103,50,46,10);
+    sw_remember(&pending,103,50,46,10,1000.0/30);
     sw_pair(&pending,&pairs,102,20);
     assert(pairs.neither_host==1 && pairs.host_unknown==1);
     assert(pairs.both_noh==1 && pairs.game_noh==1);
@@ -68,6 +68,20 @@ int main(void) {
                    pairs.both_noh+pairs.game_host+pairs.gpu_host+pairs.all_three+
                    pairs.host_unknown;
     assert(split==pairs.slow);
+    // Cap-relative buckets: at a 40 fps hold (25 ms) a 40 ms frame with
+    // every stage under the hold but summing past it is chain_only and
+    // borrow_shadow, and cap_slow; a stage over the hold is neither.
+    {
+        sw_pending p2={0}; sw_pair_counts c2={0};
+        sw_remember(&p2,1,40,14,13,25);
+        sw_pair(&p2,&c2,0,15);
+        sw_remember(&p2,2,40,26,13,25);
+        sw_pair(&p2,&c2,1,15);
+        sw_remember(&p2,3,26,10,9,25);
+        sw_pair(&p2,&c2,2,8);
+        assert(c2.cap_slow==2 && c2.cap_neither==2 && c2.chain_only==2);
+        assert(c2.borrow_shadow==2 && c2.borrow_ms==16.0);
+    }
     memset(&pending,0,sizeof pending);
     sw_pair(&pending,&pairs,8,50);
     assert(pairs.missing==4 && pairs.slow==9);

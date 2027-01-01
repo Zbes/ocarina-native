@@ -883,7 +883,60 @@ static void check_late_sources(void) {
     }
 }
 
+
+// DM_VK_FG_ODD_GRID: a three-slot pair (40 fps at 120 Hz) snapped to
+// the grid, its original two refreshes after the midpoint; a late
+// pair only with DM_VK_FG_REBASE. Evenness reads the same split as
+// uneven against the promised 12.5 ms, and 30 fps generation as even.
+static void check_odd_grid(void) {
+    const uint64_t r=8333333, t=1000000000, half=12500000;
+    fg_grid g={0};
+    assert(fg_odd_eligible(40,r,half) && !fg_odd_eligible(30,r,2*r));
+    assert(!fg_odd_eligible(40,r,2*r) && !fg_odd_eligible(40,16666667,half));
+    // Midpoint target on a vsync (t+r/2 is the grid phase): snapped
+    // forward to the next grid phase, original two refreshes later.
+    uint64_t at=t+r, mid=fg_odd_grid_mid(&g,at,t,r,half,40,0);
+    assert(g.odd && g.refresh==r && mid==at-r/2);
+    assert(fg_grid_real(&g,mid+2*r,mid)==mid+2*r && g.last_real==mid+2*r);
+    // The next pair keeps the same phase, one source period on.
+    g=(fg_grid){0};
+    assert(fg_odd_grid_mid(&g,t+4*r,t+3*r,r,half,40,0)==t+4*r-r/2 && g.odd);
+    // A late pair (target in the past) is left alone without rebase,
+    // and rebased to the next grid phase with it; a stall never is.
+    g=(fg_grid){0};
+    assert(fg_odd_grid_mid(&g,t,t+6000000,r,half,40,0)==t && !g.odd && !g.refresh);
+    g=(fg_grid){0};
+    uint64_t rebased=fg_odd_grid_mid(&g,t,t+6000000,r,half,40,1);
+    assert(g.odd && rebased>t+6000000 && (rebased-(t-r/2))%r==0);
+    g=(fg_grid){0};
+    assert(fg_odd_grid_mid(&g,t,t+5*r,r,half,40,1)==t && !g.odd);
+    // The four-slot grid still refuses three-slot pairs, and vice versa.
+    g=(fg_grid){0};
+    assert(fg_grid_mid(&g,t+r,t,r,half,40)==t+r && !g.refresh);
+    fg_counts c={0};
+    fg_count_even(&c,r,r,40,1); fg_count_even(&c,2*r,r,40,1);
+    assert(c.even_n==2 && !c.even);
+    fg_count_even(&c,2*r,r,30,1); fg_count_even(&c,4*r,r,30,0);
+    assert(c.even_n==4 && c.even==2);
+    fg_count_even(&c,2*r,r,0,1); fg_count_even(&c,0,r,30,1);
+    assert(c.even_n==4);
+    // Five slots (30 fps at 144 Hz, 24 at 120): same snap, original
+    // three refreshes after the midpoint, gaps of two then three.
+    const uint64_t r5=6944444;
+    g=(fg_grid){0};
+    assert(fg_odd_eligible(30,r5,5*r5/2));
+    uint64_t mid5=fg_odd_grid_mid(&g,t+2*r5,t,r5,5*r5/2,30,0);
+    assert(g.odd==5 && fg_odd_real_slots(&g)==3 && mid5==t+2*r5-r5/2);
+    assert(fg_grid_real(&g,mid5+3*r5,mid5)==mid5+3*r5);
+    // Quality fallback gate: a full window, under 35% even.
+    assert(!fg_quality_hold(0,239) && fg_quality_hold(0,240));
+    assert(fg_quality_hold(83,240) && !fg_quality_hold(84,240));
+    assert(!fg_quality_hold(240,240));
+    puts("PASS: odd-slot grid snap, late-pair rebase gate and even-gap counting");
+}
+
 int main(void) {
+    check_odd_grid();
     check_late_sources();
     check_refresh_modes();
     check_refresh_train();

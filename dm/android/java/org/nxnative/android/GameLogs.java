@@ -127,6 +127,7 @@ final class GameLogs {
             out.write("Filtered diagnostics for the current and previous game sessions.\n");
             out.write("source_fps counts game frames. A negative GPU time means no reading.\n");
             out.write("present_fps counts accepted Vulkan presents, including generated frames. It does not measure scanout.\n");
+            out.write("scanout counts compositor-reported display times; even_pct is the share of their gaps within half a refresh of the cap interval.\n");
             out.write("upscaler_id 0 game, 1 bicubic, 2 SGSR, 3 FSR1, 4 bilinear. npu_setting reports the switch only.\n");
             if (RunLog.write(dir, out) == 0) return null;
         }

@@ -22,7 +22,7 @@
 enum { SW_MATCH_N = 32 };
 typedef struct {
     uint64_t id;
-    double shown, game, host;
+    double shown, game, host, hold;
     int valid;
 } sw_interval;
 typedef struct { sw_interval slot[SW_MATCH_N]; } sw_pending;
@@ -36,12 +36,26 @@ typedef struct {
     // slow.
     unsigned neither_host, host_only, game_noh, gpu_noh, both_noh;
     unsigned game_host, gpu_host, all_three, host_unknown;
+    // Diagnostics beside the fixed 33.3 ms classification above, which
+    // cannot tell a 40 fps cap's 25 ms budget from a 30 fps cap's, and
+    // counts CPU time only, so a serial game->host->GPU chain under
+    // every single budget lands in neither. cap_* classifies every
+    // matched interval against its own hold (the cap's
+    // period at a fixed rate): cap_slow shown over 9/8 of the hold,
+    // cap_neither no stage over the hold. chain_only: no stage over
+    // the hold but their sum over the time shown, the serial-chain
+    // signature. borrow_shadow: every stage fits the hold yet the
+    // frame was shown longer, so pacing slack borrowed from the next
+    // frame could in principle have covered it; borrow_ms sums the
+    // excess, capped at one hold each. Log only; nothing paces by it.
+    unsigned cap_slow, cap_neither, chain_only, borrow_shadow;
+    double borrow_ms;
 } sw_pair_counts;
 
-static inline void sw_remember(sw_pending *p, uint64_t producer, double shown, double game, double host) {
+static inline void sw_remember(sw_pending *p, uint64_t producer, double shown, double game, double host, double hold) {
     if (!producer) return;
     uint64_t id=producer-1;
-    p->slot[id%SW_MATCH_N]=(sw_interval){id,shown,game,host,1};
+    p->slot[id%SW_MATCH_N]=(sw_interval){id,shown,game,host,hold,1};
 }
 
 // Preserve independent stage histograms. Only compare complete observations
@@ -54,6 +68,20 @@ static inline void sw_pair(sw_pending *p, sw_pair_counts *c, uint64_t id, double
     if (!(gpu>0 && isfinite(gpu) && s->game>0 && isfinite(s->game) &&
           s->shown>0 && isfinite(s->shown))) { ++c->missing; return; }
     ++c->matched;
+    if (s->host>0 && isfinite(s->host) && s->hold>0 && isfinite(s->hold)) {
+        double hold=s->hold;
+        if (s->shown>hold*9.0/8.0) ++c->cap_slow;
+        int over=s->game>hold || gpu>hold || s->host>hold;
+        if (!over) {
+            ++c->cap_neither;
+            if (s->game+s->host+gpu>s->shown) ++c->chain_only;
+            if (s->shown>hold) {
+                ++c->borrow_shadow;
+                double excess=s->shown-hold;
+                c->borrow_ms+=excess<hold ? excess : hold;
+            }
+        }
+    }
     if (s->shown<=SW_SLOW_MS) return;
     ++c->slow;
     int g=s->game>1000.0/30, v=gpu>1000.0/30;

@@ -103,7 +103,9 @@ final class LauncherNpu {
     Launcher.Setting setting() {
         Launcher.Setting s = new Launcher.Setting("DM_VK_NPU", "toggle", "NPU", UiLang.t("Game's upscaler on the NPU", "게임 업스케일러에 NPU 사용"),
             UpscaleChoice.note() + UiLang.t(" The GPU handles the work until the NPU is ready or if it is unavailable.",
-                " NPU가 준비 중이거나 사용할 수 없으면 GPU가 처리합니다."));
+                " NPU가 준비 중이거나 사용할 수 없으면 GPU가 처리합니다.")
+            + UiLang.t(" For speed, Snapdragon GSR is usually faster than the game's upscaler on the NPU.",
+                " 속도만 보면 Snapdragon GSR이 NPU로 돌리는 게임 기본 업스케일러보다 대체로 빠릅니다."));
         s.on = "npu"; s.def = "0"; return s;
     }
 

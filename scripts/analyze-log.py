@@ -267,7 +267,7 @@ def npu_split_lines(records):
     splits = Counter((f.get("npu_rows"), f.get("gpu_rows")) for f in rows)
     out.append("  rows npu/gpu: " + ", ".join(
         f"{n}/{g} x{c}" for (n, g), c in splits.most_common()))
-    for key in ("gpu_us", "wait_us", "htp_us"):
+    for key in ("gpu_us", "wait_us", "htp_us", "in_us", "out_us"):
         weighted = sum(f[key] * f.get("samples", 0) for f in rows
                        if isinstance(f.get(key), (int, float)))
         mean = weighted / samples if samples else math.nan
@@ -289,6 +289,16 @@ def fg_lines(records):
         out.append(f"fg_cadence ({len(cadence)} windows, display gaps={whole:.0f}):")
         for key, value in gaps.items():
             out.append(f"  {key:<28} {value:<8.0f} ({share(value, whole):.1f}% of gaps)")
+        even_n = total(cadence, "even_n")
+        if even_n:
+            out.append(f"  scanout={total(cadence, 'scanout'):.0f}  "
+                       f"even={total(cadence, 'even'):.0f}/{even_n:.0f} "
+                       f"({share(total(cadence, 'even'), even_n):.1f}% even)  "
+                       f"odd_grid={cadence[-1].get('odd_grid')} "
+                       f"rebase={cadence[-1].get('rebase')} "
+                       f"odd_snapped={total(cadence, 'odd_snapped'):.0f} "
+                       f"odd_rebased={total(cadence, 'odd_rebased'):.0f} "
+                       f"quality_holds={total(cadence, 'quality_holds'):.0f}")
         out.append(f"  tight_late={total(cadence, 'tight_late'):.0f}  "
                    f"trimmed={total(cadence, 'trimmed'):.0f}  "
                    f"reserve_ms last={cadence[-1].get('reserve_ms')} "
@@ -343,6 +353,11 @@ def display_lines(records):
                    f"({share(total(rows, 'display_over50'), gaps):.2f}% of gaps)")
     out.append(describe("display_gap_max_ms",
                         series(records, "swap_images", "display_gap_max_ms"), "ms"))
+    even_n = total(rows, "even_n")
+    if even_n:
+        out.append(f"  scanout={total(rows, 'scanout'):.0f}  "
+                   f"even={total(rows, 'even'):.0f}/{even_n:.0f} "
+                   f"({share(total(rows, 'even'), even_n):.1f}% even)")
     out.append(f"  fg_acquire_retries={total(rows, 'fg_acquire_retries'):.0f}  "
                f"async_fence_timeouts={total(rows, 'async_fence_timeouts'):.0f}")
     return out
@@ -436,6 +451,18 @@ def report_session(name, records, top):
         else:
             out.append("  no host split in these lines: neither includes "
                        "host-bound slow frames")
+        cap_keys = ("cap_slow", "cap_neither", "chain_only",
+                    "borrow_shadow")
+        if any(k in f for f in pairs for k in cap_keys):
+            cap_total = {k: sum(f.get(k, 0) for f in pairs)
+                         for k in cap_keys}
+            out.append("  cap-relative (all matched intervals, against "
+                       "each interval's own hold):")
+            for key in cap_keys:
+                out.append(f"  {key:<28} {cap_total[key]:<6} "
+                           f"({share(cap_total[key], total['matched']):.1f}% of matched)")
+            out.append(f"  borrow_ms total="
+                       f"{sum(f.get('borrow_ms', 0) for f in pairs):.1f}")
     sources = Counter(f.get("hitch_source") for _, t, f in records if t == "nvn_hitch")
     longest = Counter(f.get("longest") for _, t, f in records if t == "caller_wait")
     if sources:

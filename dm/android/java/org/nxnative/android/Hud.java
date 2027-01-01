@@ -60,7 +60,7 @@ final class Hud {
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG), label = new Paint(Paint.ANTI_ALIAS_FLAG), big = new Paint(Paint.ANTI_ALIAS_FLAG), fill = new Paint();
     private final float[] ft = new float[512], npu = new float[2];   // npu: the NPU's row (Gamepad.nativeNpu)
     private final FrameStats.Window window = new FrameStats.Window(ft.length);
-    private long frames0 = -1, output0 = -1, at0;
+    private long frames0 = -1, output0 = -1, scanout0 = -1, at0;
     private float fps = Float.NaN;
     private Bitmap bm; private Canvas canvas; private ByteBuffer px;
     private final HudScale scale = new HudScale();
@@ -155,7 +155,7 @@ final class Hud {
     // The launcher and Android document picker suspend this game. Start both
     // counters afresh on return so the gap is not counted as slow gameplay.
     void resetWindow() {
-        at0 = 0; frames0 = output0 = -1; slowAt = 0; fps = Float.NaN; lastKey = null;
+        at0 = 0; frames0 = output0 = scanout0 = -1; slowAt = 0; fps = Float.NaN; lastKey = null;
     }
 
     /** Twice a second (Gamepad's counter tick): the readings, the table, and the block handed to the present when it changed; false: the preparing row alone is done */
@@ -171,18 +171,26 @@ final class Hud {
         }
         if (kind == FULL) askSlow();
         long n = Gamepad.nativeFrames(), presented = Gamepad.outputCount(), t = SystemClock.elapsedRealtime();
+        long scanout = Gamepad.scanoutCount();
         fps = FrameStats.rate(frames0, n, t - at0);
         float output = FrameStats.rate(output0, presented, t - at0);
-        frames0 = n; output0 = presented; at0 = t;
+        float outRate = FrameStats.rate(scanout0, scanout, t - at0);
+        frames0 = n; output0 = presented; scanout0 = scanout; at0 = t;
         List<Row> rows = new ArrayList<>();
         rows.add(new Row("FPS", Float.isNaN(fps) ? "--" : String.format(Locale.ROOT, "%.0f", fps), FrameStats.LABEL_FPS, true, null, 0));
         // A successful queue present may still miss a physical display refresh,
-        // so this counts accepted submissions, not scanouts: the label says
-        // SENT, not OUT. The scanout rate (display_fps) is only a 5 s window
-        // aggregate in the log, with no cumulative counter to read here.
-        // Count only the real submissions, never infer output from the multiplier.
+        // so SENT counts accepted submissions and OUT the scanouts the
+        // compositor reported; EVEN is the share of scanout gaps within half
+        // a refresh of the interval the cap (with generation) promises
+        // (front_android.c fg_count_even). Count only the real submissions
+        // and scanouts, never infer output from the multiplier.
         if (presented >= 0) rows.add(new Row(UiLang.t("SENT", "제출"),
             Float.isNaN(output) ? "--" : String.format(Locale.ROOT, "%.0f", output), 0xFF40E0D2, true, null, 0));
+        if (scanout >= 0) rows.add(new Row(UiLang.t("OUT", "출력"),
+            Float.isNaN(outRate) ? "--" : String.format(Locale.ROOT, "%.0f", outRate), 0xFF40E0D2, true, null, 0));
+        int even = Gamepad.evenPermille();
+        if (even >= 0) rows.add(new Row(UiLang.t("EVEN", "균일"),
+            String.format(Locale.ROOT, "%d%%", FrameStats.evenPct(even)), 0xFF40E0D2, true, null, 0));
         if (kind == FPS) { Row prep = prepRow(); if (prep != null) rows.add(prep); return show(rows); }
         int nf = Gamepad.nativeFrameTimes(ft);
         float gpu = Gamepad.nativeGpuMs();

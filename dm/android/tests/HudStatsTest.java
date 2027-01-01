@@ -33,6 +33,10 @@ public final class HudStatsTest {
         require(Float.isNaN(FrameStats.rate(-1, 10, 500)));
         require(Float.isNaN(FrameStats.rate(20, 10, 500)));
         require(Float.isNaN(FrameStats.rate(20, 25, 0)));
+        // EVEN row: permille from the host, rounded, -1 stays hidden.
+        require(FrameStats.evenPct(-1) == -1 && FrameStats.evenPct(0) == 0);
+        require(FrameStats.evenPct(754) == 75 && FrameStats.evenPct(755) == 76);
+        require(FrameStats.evenPct(1000) == 100 && FrameStats.evenPct(1200) == 100);
 
         float[] frames = new float[512];
         Random cases = new Random(320);

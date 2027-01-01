@@ -7,7 +7,7 @@ enum { NPU_BALANCE_WINDOW = 24 };
 typedef struct { char key[17]; uint32_t total, rows; } npu_profile;
 typedef struct {
     unsigned count, to_npu, to_gpu;
-    uint32_t gpu_us, wait_us, inference_us;
+    uint32_t gpu_us, wait_us, inference_us, in_us, out_us;
 } npu_balance;
 
 static inline int npu_balance_valid(uint32_t total, uint32_t rows) {
@@ -17,11 +17,17 @@ static inline int npu_balance_valid(uint32_t total, uint32_t rows) {
 }
 
 // The GPU-side gap spans the event wait, not the delay until GPU input is ready.
+// in/out are the GPU in-part and out-part around it, counted for the log
+// only: the split decision below does not read them, so a sample with
+// implausible in/out still balances on gpu/gap/htp as before.
 // Ignore tiny intervals, long stalls and mixed outcomes rather than chase a spike.
-static inline int npu_balance_sample(npu_balance *b, uint32_t gpu, uint32_t gap, uint32_t htp) {
+static inline int npu_balance_sample(npu_balance *b, uint32_t gpu, uint32_t gap, uint32_t htp,
+                                     uint32_t in, uint32_t out) {
     if (!gpu || !htp || gpu > 10000 || gap > 10000 || htp > 10000 || b->count >= NPU_BALANCE_WINDOW)
         return 0;
     b->gpu_us += gpu; b->wait_us += gap; b->inference_us += htp;
+    if (in <= 10000) b->in_us += in;
+    if (out <= 10000) b->out_us += out;
     if (gap > 400 && gap * 4 > htp) b->to_gpu++;
     else if (gap < 150 && gpu > htp + 500) b->to_npu++;
     return ++b->count == NPU_BALANCE_WINDOW;

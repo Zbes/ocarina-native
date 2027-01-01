@@ -108,12 +108,15 @@ static void sw_window_end(uint64_t now) {
         LOG("[perf] %s", line);
         LOG("[perf] stage_pairs matched=%u missing=%u slow=%u game_only=%u gpu_only=%u both=%u neither=%u "
             "neither_host=%u host_only=%u game_noh=%u gpu_noh=%u both_noh=%u "
-            "game_host=%u gpu_host=%u all_three=%u host_unknown=%u",
+            "game_host=%u gpu_host=%u all_three=%u host_unknown=%u "
+            "cap_slow=%u cap_neither=%u chain_only=%u borrow_shadow=%u borrow_ms=%.1f",
             g_sw_pairs.matched, g_sw_pairs.missing, g_sw_pairs.slow, g_sw_pairs.game,
             g_sw_pairs.gpu, g_sw_pairs.both, g_sw_pairs.neither,
             g_sw_pairs.neither_host, g_sw_pairs.host_only, g_sw_pairs.game_noh,
             g_sw_pairs.gpu_noh, g_sw_pairs.both_noh, g_sw_pairs.game_host,
-            g_sw_pairs.gpu_host, g_sw_pairs.all_three, g_sw_pairs.host_unknown);
+            g_sw_pairs.gpu_host, g_sw_pairs.all_three, g_sw_pairs.host_unknown,
+            g_sw_pairs.cap_slow,g_sw_pairs.cap_neither,g_sw_pairs.chain_only,
+            g_sw_pairs.borrow_shadow,g_sw_pairs.borrow_ms);
         sw_merge(&g_sw_vis, w);
         if (slow) {
             if (!g_sw_open) { g_sw_open = 1; memset(&g_sw_str, 0, sizeof g_sw_str); g_sw_str_t0 = now - (uint64_t)(w->ms * 1e6);
@@ -180,7 +183,7 @@ static void sw_frame(double shown_ms, double hold_ms, double game_ms, double rep
     int due=sw_sample_due(&g_sw_cursor,frame);
     gpu_ms = due ? mtl_gpu_ms(frame - SW_GPU_LAG) : -1.0;
     if (due) sw_pair(&g_sw_pending,&g_sw_pairs,frame-SW_GPU_LAG,gpu_ms);
-    sw_remember(&g_sw_pending,dm_nvn_frame_count(),shown_ms,game_ms,replay_ms);
+    sw_remember(&g_sw_pending,dm_nvn_frame_count(),shown_ms,game_ms,replay_ms,hold_ms);
     double st[4] = {game_ms, replay_ms, gpu_ms, hold_ms};
     g_sw_frame[(unsigned)(shown_ms * 4)]++;   // 0 < shown_ms < SW_GAP_MS
     sw_add(&g_sw_win, shown_ms, st);

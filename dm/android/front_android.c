@@ -860,6 +860,16 @@ static struct display_samples {
 static fg_tracker reports;
 static uint64_t fg_epoch;
 static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
+static int g_fg_odd_grid, g_fg_rebase, g_fg_quality;   // DM_VK_FG_ODD_GRID / DM_VK_FG_REBASE, off unless asked (fg_present.h)
+// Scanouts the compositor reported, and how many of their gaps were
+// even against the cap's promise (fg_count_even), cumulative for the
+// overlay's OUT rate and EVEN share; the even counters restart when
+// generation is toggled or the display changes, so the share is the
+// current mode's. Written on the window thread, read by the overlay.
+static _Atomic int64_t g_scanouts;
+static _Atomic unsigned g_even_ok, g_even_n;
+static _Atomic unsigned g_fg_request, g_fg_active;   // JNI owns the selection; the window thread owns all GPU resources
+int dm_fps_fixed(void);
 static int g_fg_trial, g_fg_match, g_fg_credit, g_fg_headroom;
 static void fg_display_change(uint64_t now);
 static void vs_prepare(uint64_t now) {
@@ -916,9 +926,16 @@ static void vs_read(void) {   // the main thread, before a present
         if (at<=scan.since || at<=scan.last) continue;
         if (at > newest) newest = at;
         again |= vs_fit(at);
+        ++reports.count.scanout;
+        atomic_fetch_add(&g_scanouts,1);
         if (scan.last) {
             uint64_t gap=at-scan.last;
             fg_count_gap(&reports.count,gap,period);
+            unsigned before_n=reports.count.even_n, before_ok=reports.count.even;
+            fg_count_even(&reports.count,gap,period,dm_fps_fixed(),
+                          (atomic_load(&g_fg_active)&1u)!=0);
+            atomic_fetch_add(&g_even_n,reports.count.even_n-before_n);
+            atomic_fetch_add(&g_even_ok,reports.count.even-before_ok);
             scan.total+=gap;
             if (gap>scan.longest) scan.longest=gap;
             scan.slow+=gap>50000000ull; scan.gaps++;
@@ -1266,13 +1283,21 @@ static int hud_draw(uint32_t idx, VkImageView image, VkSampler sampler, VkRect2D
 // Number of successful queue presents since process launch, distinct from
 // simulated frames and from the compositor's actual scanouts.
 static _Atomic int64_t g_submissions;
-// JNI owns the selection. The window thread owns all GPU resources.
-static _Atomic unsigned g_fg_request, g_fg_active;
 static int g_fg_recover;
 static int g_fg_adaptive; // opt-in, set once by android_main on the window thread
 static jlong JNICALL n_submissions(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     return (jlong)atomic_load(&g_submissions);
+}
+static jlong JNICALL n_scanout(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    return (atomic_load(&g_fg_active)&1u) ? (jlong)atomic_load(&g_scanouts) : -1;
+}
+static jint JNICALL n_even_permille(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    unsigned n=atomic_load(&g_even_n);
+    if (!(atomic_load(&g_fg_active)&1u) || n<30) return -1;
+    return (jint)(atomic_load(&g_even_ok)*1000u/n);
 }
 static jboolean JNICALL n_preparing(JNIEnv *e, jclass c) {
     (void)e; (void)c;
@@ -1339,6 +1364,7 @@ static void fg_apply_request(void) {
     fg_reset();
     fg_state.bad=0;
     if (!(request&1u)) fg_gpu_down();
+    atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);
     atomic_store(&g_fg_active,request);
     LOG("[fg] enabled=%u mode=motion2x live=1",request&1u);
 }
@@ -1377,6 +1403,7 @@ static void fg_display_change(uint64_t now) {
     fg_state.load=(fg_load){0};
     fg_state.spacing_mid=fg_state.mid_done=0;
     reports=(fg_tracker){0};
+    atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);
     scan=(struct display_samples){.since=now};
 }
 static int fg_recovery_enabled(void) {
@@ -1416,7 +1443,17 @@ static int fg_begin(vkb_frame *fr) {
         if (hold) return 0;
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
-    if (now<fg_state.resume_at) return 0;
+    if (g_fg_quality && now>=fg_state.resume_at &&
+        fg_quality_hold(atomic_load(&g_even_ok),atomic_load(&g_even_n))) {
+        ++reports.count.quality_holds;
+        atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);
+        fg_state.resume_at=now+3000000000ull;
+        LOG("[fg] quality_hold=1: scanout gaps stayed uneven, originals alone for 3 s, then generation retries");
+    }
+    if (now<fg_state.resume_at) {
+        if (g_fg_quality) { fg.valid=0; fg_state.clock=(fg_clock){0}; }
+        return 0;
+    }
     // Submit originals during clock acquisition. A driver without feedback
     // must not disable interpolation indefinitely.
     if (fg_epoch && vkb()->has_display_timing && !reports.latest &&
@@ -1482,11 +1519,11 @@ static void fg_schedule(vkb_frame fr, uint64_t now) {
     int timed=fg_state.slot.acquire==now;
     uint64_t expired=!timed && fg_recovery_enabled() ?
         fg_late_acquire(&reports,&fg_state.slot,now,fr.show_at,fg_state.grid.refresh,half) : 0;
-    if (g_fg_guard && fg_state.grid.refresh && timed)
+    if (g_fg_guard && fg_state.grid.refresh && !fg_state.grid.odd && timed)
         fg_state.slot.acquire=fg_guard_acquire(&reports,now,fr.show_at,fg_state.grid.refresh);
     // An explicit presentation lead uses shifted targets. Leave it to
     // the existing scheduler rather than mix two timing adjustments.
-    fg_state.spacing_mid=g_fg_spacing && timed && fg_state.grid.refresh &&
+    fg_state.spacing_mid=g_fg_spacing && timed && fg_state.grid.refresh && !fg_state.grid.odd &&
                          !atomic_load(&g_vs_lead) ? fr.show_at : 0;
     fg_state.mid_done=0;
     reports.wake_at=0;
@@ -1563,9 +1600,12 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         ps.fence*to_ms, ps.acquire*to_ms, ps.record*to_ms, ps.queue*to_ms, ps.present*to_ms, ps.finish*to_ms);
     LOG("[perf] composed_outputs=%u split_copies=%u",ps.composed,ps.split);
     LOG("[perf] swap_images=%u timing=%d display_gaps=%u display_fps=%.2f display_gap_max_ms=%.1f "
-        "display_over50=%u fg_acquire_retries=%u async_fence_timeouts=%u",
+        "display_over50=%u fg_acquire_retries=%u async_fence_timeouts=%u "
+        "scanout=%u even=%u even_n=%u even_pct=%.1f",
         g_nimg, (int)vkb()->has_display_timing, scan.gaps, scan.total ? scan.gaps*1e9/scan.total : 0.0,
-        scan.longest*1e-6, scan.slow, ps.retries, ps.fence_busy);
+        scan.longest*1e-6, scan.slow, ps.retries, ps.fence_busy,
+        reports.count.scanout,reports.count.even,reports.count.even_n,
+        reports.count.even_n ? 100.0*reports.count.even/reports.count.even_n : -1.0);
     unsigned jobs=mid_stats.complete+mid_stats.timed_out;
     if (jobs || mid_stats.instant || mid_stats.fallback) {
         double scale=jobs ? 1e-6/jobs : 0;
@@ -1607,10 +1647,14 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
                 c->final_slack_ns*ms,c->to_display_ns*ms);
         }
         LOG("[perf] fg_cadence gap_1=%u gap_2=%u gap_3=%u gap_4plus=%u "
+            "scanout=%u even=%u even_n=%u even_pct=%.1f odd_grid=%d rebase=%d "
+            "odd_snapped=%u odd_rebased=%u quality=%d quality_holds=%u "
             "adaptive=%d tight_late=%u trimmed=%u reserve_ms=%.3f "
             "preroll_trials=%u preroll_used=%u preroll_seen=%u preroll_even=%u preroll_backoff=%u "
             "alternating_trials=%u alternating_seen=%u alternating_even=%u",
-            c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],g_fg_slack,
+            c->gaps[0],c->gaps[1],c->gaps[2],c->gaps[3],
+            c->scanout,c->even,c->even_n,c->even_n ? 100.0*c->even/c->even_n : -1.0,
+            g_fg_odd_grid,g_fg_rebase,c->odd_snapped,c->odd_rebased,g_fg_quality,c->quality_holds,g_fg_slack,
             c->tight_late,c->trimmed,reports.reserve_ns*1e-6,
             c->preroll_trials,c->preroll_used,c->preroll_seen,c->preroll_even,c->preroll_backoff,
             c->alternating_trials,c->alternating_seen,c->alternating_even);
@@ -1823,9 +1867,19 @@ static int frame_draw(void) {
         uint64_t now=mono_ns();
         fr.show_at=fg_grid_mid(&fg_state.grid,requested,now,atomic_load(&g_vs_r),
                                fg_state.half,dm_fps_fixed());
-        if (fg_state.grid.refresh) fg_state.half=2*fg_state.grid.refresh;
+        if (!fg_state.grid.refresh && g_fg_odd_grid) {
+            fr.show_at=fg_odd_grid_mid(&fg_state.grid,requested,now,atomic_load(&g_vs_r),
+                                       fg_state.half,dm_fps_fixed(),g_fg_rebase);
+            if (fg_state.grid.odd) {
+                ++reports.count.odd_snapped;
+                reports.count.odd_rebased+=requested<now && fr.show_at!=requested;
+            }
+        }
+        if (fg_state.grid.refresh) fg_state.half=fg_odd_real_slots(&fg_state.grid)*fg_state.grid.refresh;
         reports.count.rebased+=requested!=fr.show_at;
-        reports.phase_on=g_fg_phase && fg_state.grid.refresh && vs_lead_fixed()==0;
+        // The phase/spacing controllers are four-slot machinery; an
+        // odd pair snapped to the grid does not train or use them.
+        reports.phase_on=g_fg_phase && fg_state.grid.refresh && !fg_state.grid.odd && vs_lead_fixed()==0;
         reports.trial_on=g_fg_trial;
         reports.match_on=g_fg_match;
         reports.headroom_on=g_fg_headroom && !atomic_load(&g_vs_lead);
@@ -2146,6 +2200,7 @@ static void gamepad_start(void) {
         {"nativeUsbPad", "(ZJIIII)V", (void *)n_usbpad},
         {"nativeShake", "(Z)V", (void *)n_shake}, {"nativeOpMode", "()I", (void *)n_opmode}, {"nativeDefaultLayout", "()I", (void *)n_layout}, {"nativeLog", "(Ljava/lang/String;)V", (void *)n_log}, {"nativeEnv", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_env}, {"nativeFrames", "()J", (void *)n_frames},
         {"nativePresented", "()J", (void *)n_presented}, {"nativeSubmissions", "()J", (void *)n_submissions},
+        {"nativeScanout", "()J", (void *)n_scanout}, {"nativeEvenPermille", "()I", (void *)n_even_permille},
         {"nativeFrameGeneration", "(I)I", (void *)n_frame_generation},
         {"nativePreparing", "()Z", (void *)n_preparing},
         {"nativeHudWidths", "()J", (void *)n_hud_widths},
@@ -2402,6 +2457,14 @@ void android_main(struct android_app *app) {
     g_fg_credit=g_fg_match && g_fg_recover && (!credit_fg || strcmp(credit_fg,"0"));
     const char *headroom_fg=getenv("DM_VK_FG_HEADROOM");
     g_fg_headroom=g_fg_match && (!headroom_fg || strcmp(headroom_fg,"0"));
+    const char *odd_fg=getenv("DM_VK_FG_ODD_GRID"), *rebase_fg=getenv("DM_VK_FG_REBASE");
+    g_fg_odd_grid=!getenv("DM_VK_SAFE") && odd_fg && !strcmp(odd_fg,"1");
+    g_fg_rebase=g_fg_odd_grid && rebase_fg && !strcmp(rebase_fg,"1");
+    const char *quality_fg=getenv("DM_VK_FG_QUALITY");
+    g_fg_quality=!getenv("DM_VK_SAFE") && quality_fg && !strcmp(quality_fg,"1");
+    if (g_fg_quality) LOG("[fg] DM_VK_FG_QUALITY=1: generation pauses while scanout gaps stay uneven (not measured on a device yet)");
+    if (g_fg_odd_grid) LOG("[fg] DM_VK_FG_ODD_GRID=1: an odd-slot pair's midpoint is snapped to the display grid, its original two refreshes after it%s (not measured on a device yet)",
+                           g_fg_rebase ? ", late pairs rebased forward (DM_VK_FG_REBASE=1)" : "");
     LOG("[fg] enabled=%u mode=motion2x adaptive=%d",enabled,g_fg_adaptive);
     {   // and its dumps, before the host opens them: the frame table, and each audio output's PCM (<file>, <file>.<N>)
         kept += keep_prev(getenv("DM_NVN_TSV")); const char *ad = getenv("DM_AUDIO_DUMP");
