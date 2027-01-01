@@ -122,12 +122,19 @@ final class GameLogs {
         String version = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         try (BufferedWriter out = new BufferedWriter(new OutputStreamWriter(buffer, StandardCharsets.UTF_8))) {
-            out.write("Ocarina Android " + UpdateRelease.label(version) + "\n");
+            out.write("Ocarina Android Lab " + UpdateRelease.label(version) + "\n");
             out.write("Android SDK " + android.os.Build.VERSION.SDK_INT + " | " + android.os.Build.MODEL + "\n");
             out.write("Filtered diagnostics for the current and previous game sessions.\n");
             out.write("source_fps counts game frames. A negative GPU time means no reading.\n");
             out.write("present_fps counts accepted Vulkan presents, including generated frames. It does not measure scanout.\n");
             out.write("upscaler_id 0 game, 1 bicubic, 2 SGSR, 3 FSR1, 4 bilinear. npu_setting reports the switch only.\n");
+            try {
+                out.write("Most recent measured run per mode. Profile covers launch settings only.\n");
+                for (SceneLab.Run r : SceneLab.collect(c.getNoBackupFilesDir(), dir, false))
+                    if (r != null) out.write("[perf] lab_result " + r.record() + "\n");
+            } catch (IOException | SecurityException ignored) {
+                out.write("Lab history unavailable.\n");
+            }
             if (RunLog.write(dir, out) == 0) return null;
         }
         return buffer.toByteArray();

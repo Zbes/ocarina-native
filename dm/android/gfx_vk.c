@@ -29,6 +29,7 @@
 #include "nvn_deswizzle.h"
 #include "nvn_fmt_mtl.h"
 #include "gfx_vk.h"
+#include "scene_lab.h"
 #include "dmsh_chain.h"   // the translated shaders' chain (DMSH_CHAIN): the driver's cache file is named for it (gfx_vk_draw.inc pc_stamp)
 #include "spv_readonly.h"
 #include "spv_alpha.h"
@@ -2652,6 +2653,7 @@ typedef struct {
     uint64_t view_end, staging, copy_start, copy_end, record, upload_ticket;
     uint64_t cache_check_ns;
     unsigned cached_layers, from_disk;
+    int lab_direct;
     sp_trace stage;
     uint32_t regions, calls;
     int small_chain, pooled, sampled;
@@ -3147,9 +3149,24 @@ static int vt_upload_range(vtex *v, const tex_t *t, int track, enum mip_mode mod
     struct rusage ru0, ru1; int fl = up_faults_on() && !getrusage(RUSAGE_THREAD, &ru0);
     up_timing times = {0};
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int lab_large=t->has_layout && t->L.size>=(8u<<20) && v->layers>1;
+    int trace=lab_large ? lab_trace_begin("OCN array upload") : 0;
+    struct rusage lab_start;
+    int lab_sample=lab_large && !getrusage(RUSAGE_THREAD,&lab_start);
     int r = vt_upload_(v, t, track, &times, mode);
+    lab_trace_end(trace);
     up_async_upload_end(&g_async,times.upload_ticket);
     uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC), dt = end - t0;
+    if (lab_sample) {
+        struct rusage ru;
+        if (!getrusage(RUSAGE_THREAD,&ru)) {
+            LOG("[perf] lab_array mode=%c frame=%llu tex_ref=%u size=%ux%u layers=%u levels=%u "
+                "direct=%d prepared=%u elapsed_us=%llu majflt=%ld nvcsw=%ld ok=%d",
+                lab_mode(),(unsigned long long)atomic_load(&g_presents),(unsigned)(t->serial&0xffffffu),
+                v->w,v->h,v->layers,v->levels,times.lab_direct,times.cached_layers,
+                (unsigned long long)(dt/1000),ru.ru_majflt-lab_start.ru_majflt,ru.ru_nvcsw-lab_start.ru_nvcsw,r);
+        }
+    }
     atomic_fetch_add(&g_up_ns, dt);
     t_replay_cost.upload += dt;
     if (mip_stream_enabled())
@@ -3630,7 +3647,13 @@ static int vt_upload_(vtex *v, const tex_t *t, int track, up_timing *times, enum
         up_async_demand(&g_async,&t->d,t->L.size,t->L.layer_size,atomic_load(&g_presents));
     // Separate live source validation and staging copy from deswizzle work.
     // Only the replay thread consumes a prepared result. No I/O here.
-    int measure_cache=times->sampled && candidate && t->L.size>=32768;
+    if (candidate && mode==MIP_ALL && lab_surface(t->d.target,v->levels,v->layers,t->L.size)
+            && lab_direct(lab_mode(),0)) {
+        times->lab_direct=1;
+        candidate=0;
+    }
+    int measure_cache=(times->sampled || lab_surface(t->d.target,v->levels,v->layers,t->L.size))
+                      && candidate && t->L.size>=32768;
     uint64_t disk_before=measure_cache ? atomic_load(&tdc.stats.delivered) : 0;
     uint64_t check_start=measure_cache ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     if (grouped) {
@@ -4061,6 +4084,7 @@ static uint32_t mip_candidate(vtex *v, const tex_t *t, int pool) {
     if (!file_backed) g_mips.tracked_only++;
     return (uint32_t)bytes;
 }
+#include "gfx_vk_lab_gpu.inc"
 static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial || !vkb_up()) return NULL;
@@ -4134,6 +4158,14 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
     if (!pkg && t->pool) {   // another object over the same storage, the same description: the same texture
         vtex *s = nvn_hm_get(&g_share, &k);
         if (s) { vt_ref(t->serial, s); s->used = atomic_load(&g_fence); return s; }
+    }
+    if (pkg && t->d.target==4 && lab_gpu_enabled() && (v=lab_gpu_take(t))) {
+        v->used=atomic_load(&g_fence);
+        ev_made(v);
+        ++g_pkg_uploads;
+        edges_take(v,t);
+        vt_ref(t->serial,v);
+        return v;
     }
     if (pkg && !sparse_tex(t)) tex_willneed(t);   // (a sparse pool's storage is read through its page table)
     g_ih_cls = !pkg && t->pool;   // (a shared GPU texture's memory beside the others of its kind: gfx_vk_iheap.inc)
@@ -4745,7 +4777,9 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     // decoded slot or look at any bytes of the texture's guest address.
     if (!r->page_only && r->desc.levels==1) atomic_fetch_add(&g_early.flat_offers,1);
     ua_pair_trace pair={0};
-    int ok=!r->page_only && ua_offer_traced(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
+    int direct=lab_surface(r->desc.target,r->desc.levels,r->desc.depth,r->bytes) &&
+               lab_direct(lab_mode(),1);
+    int ok=!direct && !r->page_only && ua_offer_traced(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame,
                                fd,off,registered,span,NULL,!r->file_only,remaining,&pair);
     if (pair.reason) {
         static _Atomic unsigned logged;
@@ -4771,7 +4805,7 @@ static int up_try_piece(const tex_retry *r, uint64_t frame, int registered) {
     // A valid one-layer offer may still need a second live extent probe.
     // Every retry resolves the file again and expires on demand/unregister.
     if (large && pair.retry) return -1;
-    if (large && registered && !ok && !r->page_only &&
+    if (large && registered && !ok && !direct && !r->page_only &&
         ua_demand_retry(&g_async,&r->desc,r->bytes,r->layer,r->serial,frame)) return -1;
     return ok;
 }
@@ -5183,7 +5217,9 @@ void mtl_sub_begin(void) {
     hint_note();
     { extern uint64_t nq_idle_ns; extern int nq_idle_kind; g_tl_cont_t = tl_now(); g_tl_cont++; g_tl_idle = nq_idle_ns; g_tl_ik = nq_idle_kind; nq_idle_ns = 0; nq_idle_kind = 0; }   // (the timeline)
     uint64_t before_pool = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int pool_trace=lab_trace_begin("OCN pool placement");
     gm_lazy_tick();   // chunks of large pools placed between submissions (gfx_vk_gmem_lazy.inc)
+    lab_trace_end(pool_trace);
     uint64_t after_pool = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     if (after_pool - before_lock >= 4000000)
         LOG("[perf] vk_begin frame=%llu lock_ms=%.3f hint_ms=%.3f pool_ms=%.3f",
@@ -5800,7 +5836,9 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     pc_retry_lists();
     pcache_made_n(0);   // the driver's cache file, when a request for it came inside the gap after the last write (gfx_vk_draw.inc)
     const uint64_t pipelines = replay_clock_ns();
-    vtex *v = vt_get(t); flush();
+    vtex *v = vt_get(t);
+    if (lab_gpu_enabled()) lab_gpu_tick(atomic_load(&g_presents),g_draws);
+    flush();
     const uint64_t flushed = replay_clock_ns();
     rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
     const uint64_t drained = replay_clock_ns();
@@ -6335,6 +6373,7 @@ static void tex_drop(uint64_t serial) {   // g_bk held
         nvn_hm_del(&g_cpuw, &serial);
     }
     pthread_mutex_unlock(&g_pin_mu);
+    if (detached && lab_gpu_enabled()) lab_gpu_forget(serial);
     if (detached) up_async_cancel(&g_async,serial);
     if (v) { g_vt_gen++; vt_unref(v); }
 }

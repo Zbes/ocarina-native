@@ -120,3 +120,36 @@ static inline int pool_budget_defer_merge(int busy, int wanted, uint64_t *since,
     if (!*since) *since = now;
     return 1;
 }
+
+// A raw pointer marks only a few mandatory chunks at first. Look for a
+// separate, adjacent run before that pool is drained at the next tick.
+// Samples authorize storage preparation only, never a live placement.
+// Never split a larger run just to fit an available scratch allocation.
+typedef struct { unsigned begin, end; size_t bytes; } pool_lab_run;
+enum { POOL_LAB_MIN = 32u << 20, POOL_LAB_MAX = 256u << 20, POOL_LAB_CHUNKS = 512 };
+
+static inline size_t pool_lab_limit(uint64_t available_mib, int pressure, int high_end,
+                                    uint64_t piece, uint64_t placed, uint64_t cap) {
+    if (pressure || !high_end || available_mib < 2304 || (cap && placed >= cap)) return 0;
+    uint64_t n = piece < POOL_LAB_MAX ? piece : POOL_LAB_MAX;
+    // Leave room for normal placement even if a prediction is late.
+    if (cap && n > (cap - placed) / 2) n = (cap - placed) / 2;
+    return n >= POOL_LAB_MIN ? (size_t)n : 0;
+}
+static inline pool_lab_run pool_lab_largest(const uint8_t *state, unsigned chunks, size_t bytes,
+                                              size_t chunk, size_t limit) {
+    pool_lab_run best = {0};
+    if (!state || !chunks || chunks > POOL_LAB_CHUNKS || !bytes || !chunk ||
+        (bytes - 1) / chunk != chunks - 1 || limit < POOL_LAB_MIN) return best;
+    unsigned i = 0;
+    while (i < chunks) {
+        if (state[i]) { ++i; continue; }
+        unsigned start = i;
+        while (i < chunks && !state[i]) ++i;
+        size_t end = i == chunks ? bytes : i * chunk;
+        size_t n = end - start * chunk;
+        if (n >= POOL_LAB_MIN && n <= limit && n > best.bytes)
+            best = (pool_lab_run){start, i, n};
+    }
+    return best;
+}

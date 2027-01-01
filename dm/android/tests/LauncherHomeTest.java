@@ -37,6 +37,12 @@ public class LauncherHomeTest {
         check(ControllerRumble.testLevel("1", "3") == 1 && ControllerRumble.testLevel("1", "NaN") == .6f, "test clamp");
         boolean ko = "ko".equals(Locale.getDefault().getLanguage());
         check(UiLang.ko() == ko && UiLang.t("en", "ko").equals(ko ? "ko" : "en"), "system locale");
+        Launcher.Setting lab = Launcher.labSetting();
+        check("1".equals(Launcher.progressiveSetting().def), "lab progressive loading default");
+        check("A".equals(lab.def) && lab.values.length == 5 && lab.labels.length == 5, "lab modes");
+        check("A".equals(Launcher.nearest(lab, "F")), "unknown mode defaults to control");
+        check(Launcher.indexOf(LiveSettings.LIVE, lab.key) < 0, "mode changes require restart");
+        for (String mode : lab.values) check(mode.equals(Launcher.nearest(lab, mode)), "lab setting roundtrip");
         checkUpscaling(ko);
         checkNpuStatus(ko);
         checkTextures(ko);

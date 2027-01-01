@@ -4,6 +4,7 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 #include "../mip_stream.h"
+#include "../lab_gpu_vk.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s failed\n",__LINE__,#x); exit(1); } } while (0)
 #define VK(x) CHECK((x)==VK_SUCCESS)
@@ -22,6 +23,79 @@ static VkDeviceMemory allocate(VkDevice dev, VkPhysicalDevice gpu, VkMemoryRequi
     VkDeviceMemory m;
     VK(vkAllocateMemory(dev,&ai,NULL,&m));
     return m;
+}
+
+// Run the production row-copy commands on an odd-width R16 array. Every
+// slice gets its own aligned staging offset. Read back the entire image.
+static void lab_roundtrip(VkDevice dev,VkPhysicalDevice gpu,VkQueue queue,VkCommandBuffer cmd) {
+    enum { W=1775, H=1175, N=8 };
+    const size_t pitch=W*2, stride=pitch*H, bytes=N*stride;
+    const size_t read_offset=(bytes+65535)&~(size_t)65535;
+    VkImageCreateInfo ii={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType=VK_IMAGE_TYPE_2D,.format=VK_FORMAT_R16_UNORM,.extent={W,H,1},
+        .mipLevels=1,.arrayLayers=N,.samples=VK_SAMPLE_COUNT_1_BIT,
+        .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VkImage img;
+    VK(vkCreateImage(dev,&ii,NULL,&img));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(dev,img,&req);
+    VkDeviceMemory im=allocate(dev,gpu,req,0);
+    VK(vkBindImageMemory(dev,img,im,0));
+    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size=read_offset+bytes,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer buf;
+    VK(vkCreateBuffer(dev,&bi,NULL,&buf));
+    vkGetBufferMemoryRequirements(dev,buf,&req);
+    VkDeviceMemory bm=allocate(dev,gpu,req,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VK(vkBindBufferMemory(dev,buf,bm,0));
+    void *ptr;
+    VK(vkMapMemory(dev,bm,0,VK_WHOLE_SIZE,0,&ptr));
+    uint8_t *data=ptr;
+    VK(vkResetCommandBuffer(cmd,0));
+    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(vkBeginCommandBuffer(cmd,&begin));
+    VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+        .image=img,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,N},
+        .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_GENERAL,
+        .dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT};
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,0,NULL,0,NULL,1,&b);
+    size_t cursor=0,off=0;
+    lab_gpu_rows r;
+    while (lab_gpu_next(cursor,bytes,stride,pitch,&r)) {
+        off=(off+63)&~(size_t)63;
+        CHECK(off+r.bytes<=read_offset);
+        for (size_t j=0;j<r.bytes;++j)
+            data[off+j]=(uint8_t)((cursor+j)^((cursor+j)>>15)^((cursor+j)>>22));
+        lab_gpu_record(cmd,buf,off,img,W,r);
+        cursor+=r.bytes;
+        off+=r.bytes;
+    }
+    CHECK(cursor==bytes);
+    b.oldLayout=VK_IMAGE_LAYOUT_GENERAL;
+    b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,0,NULL,0,NULL,1,&b);
+    VkBufferImageCopy read={.bufferOffset=read_offset,.imageExtent={W,H,1},
+        .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,N}};
+    vkCmdCopyImageToBuffer(cmd,img,VK_IMAGE_LAYOUT_GENERAL,buf,1,&read);
+    VkMemoryBarrier host={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                         0,1,&host,0,NULL,0,NULL);
+    VK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
+    VK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
+    VK(vkQueueWaitIdle(queue));
+    for (size_t i=0;i<bytes;++i) CHECK(data[read_offset+i]==(uint8_t)(i^(i>>15)^(i>>22)));
+    vkUnmapMemory(dev,bm);
+    vkDestroyBuffer(dev,buf,NULL);
+    vkFreeMemory(dev,bm,NULL);
+    vkDestroyImage(dev,img,NULL);
+    vkFreeMemory(dev,im,NULL);
+    puts("PASS: preupload Vulkan R16, all 8 layers and every byte");
 }
 
 static unsigned value(unsigned layer,unsigned mip,unsigned right) {
@@ -108,6 +182,7 @@ int main(int argc,char **argv) {
     VkCommandBufferAllocateInfo cai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool=pool,.commandBufferCount=1,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY};
     VK(vkAllocateCommandBuffers(dev,&cai,&cmd));
+    if (!subset) lab_roundtrip(dev,gpu,queue,cmd);
 
     // R8_UINT has the same base payload as 4x4 16-byte blocks. It avoids
     // requiring a compressed texture extension on the software device.

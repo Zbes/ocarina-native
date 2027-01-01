@@ -311,8 +311,53 @@ static AHardwareBuffer *gm_reserve_get(size_t n) {
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
+// An unpublished AHB has no guest mapping, queue work or descriptor.
+// Importing it does not require the replay or the pool lock. Publish only
+// a complete, successfully bound pair. The original synchronous path also
+// uses this function when prediction or the speculative import fails.
+static int gm_import_blob(AHardwareBuffer *ahb, size_t n, VkBuffer *out,
+                          VkDeviceMemory *mem, VkResult *result) {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    // imported first: a failure leaves the guest's pages as they are
+    VkAndroidHardwareBufferPropertiesANDROID hp = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = n, .usage = GM_USAGE};
+    int ok = (*result = g_gm_ahbp(g_vk.dev, ahb, &hp)) == VK_SUCCESS && hp.memoryTypeBits && vkCreateBuffer(g_vk.dev, &bc, NULL, &buffer) == VK_SUCCESS;
+    if (ok) {
+        VkMemoryRequirements br; vkGetBufferMemoryRequirements(g_vk.dev, buffer, &br); uint32_t bits = hp.memoryTypeBits & br.memoryTypeBits;   // a type the buffer takes too
+        uint32_t mt = bits ? vkb_mem_type(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : UINT32_MAX; if (mt == UINT32_MAX && bits) mt = (uint32_t)__builtin_ctz(bits);
+        VkImportAndroidHardwareBufferInfoANDROID ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .buffer = ahb};
+        VkMemoryDedicatedAllocateInfo di = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .pNext = &ii, .buffer = buffer};
+        VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &di, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR};
+        VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fi, .allocationSize = hp.allocationSize, .memoryTypeIndex = mt};
+        ok = mt != UINT32_MAX && (*result = vkAllocateMemory(g_vk.dev, &ma, NULL, &memory)) == VK_SUCCESS;
+        if (ok && (*result = vkBindBufferMemory(g_vk.dev, buffer, memory, 0)) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, memory, NULL); ok = 0; }
+        if (!ok) vkDestroyBuffer(g_vk.dev, buffer, NULL);
+    }
+    if (ok) { *out = buffer; *mem = memory; }
+    return ok;
+}
 #define GM_PREP_WAIT_NS 1000000000ull
-typedef struct { gm_prep_key key; AHardwareBuffer *ahb; int fd; void *p; uint64_t asked, ns; size_t warm; unsigned retries; } gm_prep_t;
+typedef struct {
+    gm_prep_key key;
+    AHardwareBuffer *ahb;
+    int fd;
+    void *p;
+    uint64_t asked, ns;
+    size_t warm;
+    unsigned retries;
+    int lab;
+    VkBuffer imported;
+    VkDeviceMemory memory;
+    uint64_t import_ns;
+} gm_prep_t;
+// Under g_gm_pl, except the worker import counters.
+static struct {
+    unsigned hints, attempts, late, changed, cancelled, used, bound;
+    uint64_t probes, probe_ns, used_bytes, import_ns, storage_ns;
+    _Atomic unsigned ready, import_failed;
+} g_pool_lab;
 static gm_prep_t g_prep = {.fd = -1}; static _Atomic int g_prep_st;
 // Owned by the same state machine as g_prep, never separately published.
 // Only storage is staged. Guest bytes are copied under the original freeze.
@@ -329,6 +374,10 @@ static int g_prep_backoff, g_prep_split;
 static uint64_t g_prep_used, g_prep_late, g_prep_failed, g_prep_took_ns, g_prep_off_ns;   // merges given a buffer made ahead; made in the frame after GM_PREP_WAIT_NS; not made; the last one's
 static int gm_prep_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_RAW_GMEM_PREP"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_RAW_GMEM_PREP=0: a pool merge makes its AHardwareBuffer in the frame"); } return v; }
 static void gm_prep_free_piece(gm_prep_t *b) {
+    if (b->imported) vkDestroyBuffer(g_vk.dev, b->imported, NULL);
+    if (b->memory) vkFreeMemory(g_vk.dev, b->memory, NULL);
+    b->imported = VK_NULL_HANDLE;
+    b->memory = VK_NULL_HANDLE;
     if (b->p) munmap(b->p, b->key.n);
     if (b->fd >= 0) close(b->fd);
     if (b->ahb) AHardwareBuffer_release(b->ahb);
@@ -391,12 +440,22 @@ static void *gm_prep_thread(void *arg) {
         g_prep.warm = 0; g_prep.retries = 0;
         if (gm_prep_storage(&g_prep)) {
             ok = 1;
+            // The lab worker only touches the private backing. Faulting
+            // in a predicted guest region would alter the next raw scan.
+            if (g_prep.lab && atomic_load(&g_prep_st) == GM_BUILDING) {
+                VkResult result = VK_SUCCESS;
+                uint64_t ti = gm_now();
+                if (gm_import_blob(g_prep.ahb, n, &g_prep.imported, &g_prep.memory, &result))
+                    atomic_fetch_add(&g_pool_lab.ready, 1);
+                else atomic_fetch_add(&g_pool_lab.import_failed, 1);
+                g_prep.import_ns = gm_now() - ti;
+            }
             // and the pool's own pages for reading, 2 MiB at a time: a placed piece (a dma-buf mapping) fails the call, and one call over the whole pool stopped at the first
             // one. A file-backed pool (gfx_vk_fileback.inc) is mostly blocks reserved and never written, each read a new zeroed page of the file's cache: that was most of the
             // copy's 41-48 ms in the merge. A part that can't be is faulted in by the copy itself, as before
             // Never touch guest memory after cancellation or during a
             // remap. For a tail the replay already holds the freeze.
-            for (size_t o = 0; !g_prep.key.offset && o < n;) {
+            for (size_t o = 0; !g_prep.lab && !g_prep.key.offset && o < n;) {
                 if (pthread_mutex_trylock(&g_gm_pl)) {
                     if (!gm_warm_retry(atomic_load(&g_prep_st), g_prep.retries)) break;
                     ++g_prep.retries;
@@ -428,7 +487,7 @@ static void *gm_prep_thread(void *arg) {
 // Only g_gm_pl's owner starts a build. Publish immutable metadata before
 // waking the worker. Preparation itself neither reads nor copies guest
 // bytes. A later, separate copy offer requires a successful freeze.
-static int gm_prep_start(gm_prep_key k) {
+static int gm_prep_start_mode(gm_prep_key k, int lab) {
     if (!k.n || atomic_load(&g_prep_st) != GM_EMPTY) return 0;
     static int started, failed; if (failed) return 0;
     if (!started) {
@@ -437,7 +496,7 @@ static int gm_prep_start(gm_prep_key k) {
         pthread_t t; if (pthread_create(&t, NULL, gm_prep_thread, NULL)) { failed = 1; g_prep_split = 0; return 0; } pthread_detach(t); started = 1;
     }
     pthread_mutex_lock(&g_prep_mu);
-    g_prep.key = k; g_prep.asked = gm_now();
+    g_prep = (gm_prep_t){.key=k, .asked=gm_now(), .fd=-1, .lab=lab};
     g_prep.ahb = gm_reserve_get(k.n);
     g_prep_tail=(gm_prep_t){.fd=-1};
     if (!k.offset && k.n<k.total && !vk_safe()) {
@@ -456,6 +515,7 @@ static int gm_prep_start(gm_prep_key k) {
     pthread_mutex_unlock(&g_prep_mu);
     return 1;
 }
+static int gm_prep_start(gm_prep_key k) { return gm_prep_start_mode(k, 0); }
 static size_t gm_prep_size(size_t total, size_t offset) {
     return gm_prep_bytes(total, offset, g_gm_piece, g_gm_bytes, g_gm_cap, g_mp_level);
 }
@@ -484,6 +544,17 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s, gm_prep_key piece, i
     int fd, split = 0, cold = 0; void *p; uint64_t t0;
     if (piece.owner && atomic_load(&g_prep_st) == GM_READY && gm_same_piece(g_prep.key, piece)) {
         s->ahb = g_prep.ahb; fd = g_prep.fd; p = g_prep.p; g_prep.ahb = NULL; g_prep.fd = -1; g_prep.p = NULL;
+        if (g_prep.lab) {
+            ++g_pool_lab.used;
+            g_pool_lab.used_bytes += n;
+            g_pool_lab.storage_ns += g_prep.ns - g_prep.import_ns;
+            if (g_prep.imported) {
+                s->b = g_prep.imported; s->m = g_prep.memory;
+                g_prep.imported = VK_NULL_HANDLE; g_prep.memory = VK_NULL_HANDLE;
+                ++g_pool_lab.bound;
+                g_pool_lab.import_ns += g_prep.import_ns;
+            }
+        }
         if (g_prep_split && gm_stripes_ok(piece, 1, frozen, g_mp_level)) {
             if (g_prep_backoff) --g_prep_backoff;
             else split = 1;
@@ -550,22 +621,9 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s, gm_prep_key piece, i
         g_gp_majflt += ru1.ru_majflt - ru0.ru_majflt;
         g_gp_minflt += ru1.ru_minflt - ru0.ru_minflt;
     }
-    // imported first: a failure leaves the guest's pages as they are
-    VkAndroidHardwareBufferPropertiesANDROID hp = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
-    VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
-    VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = n, .usage = GM_USAGE};
-    int ok = (t_gn.r = g_gm_ahbp(g_vk.dev, s->ahb, &hp)) == VK_SUCCESS && hp.memoryTypeBits && vkCreateBuffer(g_vk.dev, &bc, NULL, &s->b) == VK_SUCCESS;
-    if (ok) {
-        VkMemoryRequirements br; vkGetBufferMemoryRequirements(g_vk.dev, s->b, &br); uint32_t bits = hp.memoryTypeBits & br.memoryTypeBits;   // a type the buffer takes too
-        uint32_t mt = bits ? vkb_mem_type(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : UINT32_MAX; if (mt == UINT32_MAX && bits) mt = (uint32_t)__builtin_ctz(bits);
-        VkImportAndroidHardwareBufferInfoANDROID ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .buffer = s->ahb};
-        VkMemoryDedicatedAllocateInfo di = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .pNext = &ii, .buffer = s->b};
-        VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &di, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR};
-        VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fi, .allocationSize = hp.allocationSize, .memoryTypeIndex = mt};
-        ok = mt != UINT32_MAX && (t_gn.r = vkAllocateMemory(g_vk.dev, &ma, NULL, &s->m)) == VK_SUCCESS;
-        if (ok && (t_gn.r = vkBindBufferMemory(g_vk.dev, s->b, s->m, 0)) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, s->m, NULL); ok = 0; }
-        if (!ok) vkDestroyBuffer(g_vk.dev, s->b, NULL);
-    }
+    // A worker import belongs to this exact AHB. No guest mapping
+    // is published before the frozen range has been copied in full.
+    int ok = s->b || gm_import_blob(s->ahb, n, &s->b, &s->m, &t_gn.r);
     if (!ok) { t_gn.what = 10; munmap(p, n); close(fd); AHardwareBuffer_release(s->ahb); s->ahb = NULL; return 0; }
     uint64_t ti = gm_now(); g_gp_ns[2] += ti - tc;
     void *q = mmap((void *)lo, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);

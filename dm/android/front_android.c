@@ -30,6 +30,7 @@
 #include "hle_haptics.h"
 #include "app_version.h"
 #include "front_hitch.h"
+#include "scene_lab.h"
 #include "fg_present.h"
 #include "fg_fence_wait.h"
 
@@ -1629,6 +1630,8 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             c->sparse_try,c->sparse_stale,c->sparse_tight,c->sparse_hint,c->sparse_seen,c->sparse_even);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
+    static lab_totals lab;
+    struct display_samples lab_display=scan;
     scan=(struct display_samples){.since=scan.since, .last=scan.last};
     uint64_t frames=atomic_load_explicit(&g_frames,memory_order_relaxed);
     unsigned menus=atomic_load(&menu_changes);
@@ -1637,7 +1640,20 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
         // Keep source-frame timing after a live setting change. Omit the window containing the menu.
         LOG("[perf] game_window ms=%.3f frames=%llu intervals=%u over37=%u over50=%u peak_ms=%.3f",
             (queued-ps.sample_at)*1e-6,(unsigned long long)(frames-ps.frame_base),ps.count,ps.late,ps.slow,ps.gap*1e-6);
-    }
+        void vk_upscaler_info(uint32_t v[4]);
+        uint32_t dims[4];
+        vk_upscaler_info(dims);
+        if (lab_append(&lab,dims[0] && dims[1],queued-ps.sample_at,frames-ps.frame_base,
+                       ps.slow,ps.gap,vkb()->has_display_timing && lab_display.gaps,
+                       lab_display.slow,lab_display.longest)) {
+            LOG("[perf] lab_summary mode=%c ms=%llu frames=%llu over50=%llu peak_ms=%.3f "
+                "display_over50=%llu display_peak_ms=%.3f windows=%u profile=%s display_valid=%u "
+                "input=%ux%u output=%ux%u",lab_mode(),(unsigned long long)(lab.ns/1000000),
+                (unsigned long long)lab.frames,(unsigned long long)lab.over50,lab.peak*1e-6,
+                (unsigned long long)lab.display_over50,lab.display_peak*1e-6,lab.windows,
+                lab_profile(),lab.valid,dims[0],dims[1],dims[2],dims[3]);
+        }
+    } else lab.armed=0;
     ps = (struct present_stats){.start=end, .last=queued, .sample_at=queued, .frame_base=frames, .menus=menus};
 }
 
@@ -2351,6 +2367,7 @@ void android_main(struct android_app *app) {
     LOG("Ocarina Android: %s (%s), files %s, internal %s", DM_GAME_NAME, DM_GAME_ID, g_game, g_int);   // a log's first line
     // panel.txt: what the in-game menu last chose (n_upscaler), which the launcher's settings screen takes into its own and removes (Launcher.java mergePanel)
     env_file(g_ext, "env.txt", 1); env_file(g_game, "panel.txt", 0); env_file(g_game, "launcher.txt", 0); env_profile(); env_file(g_game, "defaults.txt", 0);
+    LOG("[perf] scene_lab mode=%c profile=%s",lab_mode(),lab_profile());
     const char *initial_fg=getenv("DM_VK_FG");
     unsigned enabled=initial_fg && !strcmp(initial_fg,"1");
     atomic_store(&g_fg_request,enabled);

@@ -2643,7 +2643,24 @@ static inline unsigned ua_take_checked(up_async *a, const nvn_texdesc *d, size_t
         size_t verified=(s->span/s->layers)*layers;
         size_t copied=(s->total/s->layers)*layers;
         uint64_t before=probe ? ua_now_us() : 0;
+#if defined(__ANDROID__) && defined(OCN_SCENE_LAB)
+        // Time both first deliveries and repeats. A cache lookup includes
+        // separate reads of the live texture and the prepared staging data.
+        struct rusage lab_r0,lab_r1,lab_r2;
+        int lab_record=layers && lab_surface(d->target,d->levels,d->depth,bytes) &&
+                       !getrusage(RUSAGE_THREAD,&lab_r0);
+        int lab_event=lab_record ? lab_trace_begin("OCN compare source") : 0;
+        uint64_t lab_t0=lab_record ? ua_now_us() : 0, lab_t1=0;
+#endif
         int match=layers && !memcmp(src,s->data,verified);
+#if defined(__ANDROID__) && defined(OCN_SCENE_LAB)
+        if (lab_record) {
+            lab_t1=ua_now_us();
+            lab_trace_end(lab_event);
+            lab_record=!getrusage(RUSAGE_THREAD,&lab_r1);
+            lab_event=match && lab_record ? lab_trace_begin("OCN copy snapshot") : 0;
+        }
+#endif
         if (probe) {
             uint64_t after=ua_now_us();
             atomic_fetch_add(&a->compare_us,after-before);
@@ -2682,6 +2699,18 @@ static inline unsigned ua_take_checked(up_async *a, const nvn_texdesc *d, size_t
                     to+=s->stride[l]*group_layers;
                 }
             }
+#if defined(__ANDROID__) && defined(OCN_SCENE_LAB)
+            if (lab_record) {
+                uint64_t lab_end=ua_now_us();
+                lab_trace_end(lab_event);
+                if (!getrusage(RUSAGE_THREAD,&lab_r2))
+                    LOG("[perf] lab_cpu mode=%c frame=%llu tex_ref=%u layers=%u compare_us=%llu copy_us=%llu "
+                        "compare_majflt=%ld copy_majflt=%ld repeat=%d",
+                        lab_mode(),(unsigned long long)frame,(unsigned)(serial&0xffffffu),layers,
+                        (unsigned long long)(lab_t1-lab_t0),(unsigned long long)(lab_end-lab_t1),
+                        lab_r1.ru_majflt-lab_r0.ru_majflt,lab_r2.ru_majflt-lab_r1.ru_majflt,(int)probe);
+            }
+#endif
             if (probe) atomic_fetch_add(&a->copy_us,ua_now_us()-before);
             taken=layers;
             if (!s->priority && s->wave==2 && layers>s->disk_step) {

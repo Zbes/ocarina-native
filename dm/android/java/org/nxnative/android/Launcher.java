@@ -235,6 +235,7 @@ public class Launcher extends Activity {
         saves.incoming();
         quickPlay();
         if (!launchQueued) measureTextures();
+        if (!launchQueued) collectLabResults(false);
         updates.foreground();
     }
     @Override protected void onPause() {
@@ -348,7 +349,7 @@ public class Launcher extends Activity {
         word.setMaxWidth(px(Math.max(110, widthDp() - 532)));
         if (widthDp() >= 620) bar.addView(word, label);
         if (version != null && !version.isEmpty()) {
-            TextView badge = text("v" + UpdateRelease.label(version), 11, READY, 700);
+            TextView badge = text("LAB · " + UpdateRelease.label(version), 11, READY, 700);
             badge.setBackground(round(INK, 4, LINE));
             badge.setPadding(px(5), px(4), px(5), px(4));
             LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(-2, -2); vp.leftMargin = px(6); bar.addView(badge, vp);
@@ -407,6 +408,7 @@ public class Launcher extends Activity {
         int side = widthDp() < 740 ? 20 : 36;
         col.setPadding(px(side), px(small ? 12 : 24), px(side), px(small ? 12 : 24));
         body.addView(col);
+        col.addView(labPanel());
         if (gs.isEmpty()) {
             LinearLayout layout = new LinearLayout(this); layout.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout intro = new LinearLayout(this); intro.setOrientation(LinearLayout.VERTICAL);
@@ -527,7 +529,8 @@ public class Launcher extends Activity {
         define(g.nacp);
         mergePanel(g);
         for (Setting s : settings) {
-            String saved = prefs.getString(preferenceKey(s.key), s.def);
+            String saved = SceneLab.KEY.equals(s.key) ? app.getString(s.key, s.def)
+                                                    : prefs.getString(preferenceKey(s.key), s.def);
             String kept = LauncherDriver.kept(s, nearest(s, saved));
             // Resolve old fixed rows after merging the side menu and before quick play. Keep higher
             // choices saved if this game's current rewrite only supports downscaling.
@@ -557,6 +560,7 @@ public class Launcher extends Activity {
     // file goes: from here on the screen's choice is the one the next start takes (Play writes launcher.txt). Only keys this screen has are taken
     // A choice of numbers whose kept value is not one of them (a render scale from the earlier slider, 0.75) reads as the nearest one
     static String nearest(Setting s, String v) {
+        if (SceneLab.KEY.equals(s.key)) return SceneLab.index(v) < 0 ? "A" : v;
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
         if (s.key.equals(TextureCache.KEY)) {
@@ -664,10 +668,7 @@ public class Launcher extends Activity {
         s.values = new String[]{"0","720","900","1080","1440"};
         s.labels = new String[]{t("Native","기기 기본"),"720p","900p","1080p","1440p"};
         s.def = "0"; settings.add(s);
-        s = new Setting("DM_VK_MIP_STREAM", "toggle", "Game", t("Progressive textures (test)", "점진적 텍스처 로딩 (실험)"),
-            t("Draw eligible textures at lower detail first, then restore detail over subsequent frames. Some surfaces may briefly look soft. Restart to apply.",
-              "지원하는 텍스처를 먼저 낮은 해상도로 표시하고 이후 프레임에서 선명하게 복원합니다. 잠시 흐리게 보일 수 있습니다. 재시작하면 적용됩니다."));
-        s.def = "0"; settings.add(s);
+        settings.add(progressiveSetting());
         if (capabilities.contains("# FPS_UNLOCK\t1")) {   // a build whose frame step stub takes it (patch_nso.py capability FPS_UNLOCK; loader.c DM_FPS_UNLOCK)
             settings.add(frameRateSetting(screenHz(), defaults.get("DM_FPS_CAP")));
         }
@@ -778,6 +779,7 @@ public class Launcher extends Activity {
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
         for (Setting t : settings) if (defaults.containsKey(t.key)) t.def = defaults.get(t.key);
+        settings.add(labSetting());
     }
 
     static Setting textureCacheSetting() {
@@ -1113,15 +1115,147 @@ public class Launcher extends Activity {
         return sw;
     }
 
+    static Setting progressiveSetting() {
+        Setting s = new Setting("DM_VK_MIP_STREAM", "toggle", "Game", t("Progressive textures (test)", "점진적 텍스처 로딩 (실험)"),
+            t("Enabled by default in Lab. Eligible surfaces may briefly look soft as detail loads. Restart to apply.",
+              "테스트 앱의 기본값은 켜기입니다. 지원하는 텍스처가 처음에는 흐리게 보일 수 있습니다. 다시 시작하면 적용됩니다."));
+        s.def = "1";
+        return s;
+    }
+
+    static Setting labSetting() {
+        Setting s = new Setting(SceneLab.KEY, "choice", "Game", t("Lab mode", "실험 모드"), null);
+        s.values = SceneLab.MODES;
+        s.labels = new String[] {
+            t("1.8.8 baseline", "1.8.8 기준"),
+            t("Large arrays from source", "대형 텍스처 직접 변환"),
+            t("Early GPU upload", "GPU 사전 업로드"),
+            t("Early buffer preparation", "메모리 풀 사전 준비"),
+            t("Combined trial", "통합 실험")
+        };
+        s.def = "A";
+        return s;
+    }
+
+    // Available even before importing the game. The selection is app-wide and
+    // participates in the normal non-live restart warning after installation.
+    private View labPanel() {
+        Setting s = labSetting();
+        boolean locked = envFile.containsKey(s.key);
+        int current = SceneLab.index(locked ? envFile.get(s.key) : app.getString(s.key, s.def));
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, 0, 0, px(16));
+        LinearLayout title = new LinearLayout(this);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        TextView label = text(t("Scene test", "장면 전환 테스트"), 16, TEXT, 700);
+        label.setAccessibilityHeading(true);
+        title.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView compare = pill(t("Compare results", "결과 비교"), LIFT, READY);
+        compare.setMinHeight(px(44));
+        compare.setOnClickListener(v -> collectLabResults(true));
+        title.addView(compare);
+        box.addView(title);
+        LinearLayout seg = new LinearLayout(this);
+        seg.setPadding(px(3), px(3), px(3), px(3));
+        seg.setBackground(round(INK, 5, LINE));
+        LinearLayout.LayoutParams pad = new LinearLayout.LayoutParams(-1, -2);
+        pad.topMargin = pad.bottomMargin = px(7);
+        box.addView(seg, pad);
+        TextView detail = text("", 13, READY, 500);
+        detail.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        for (int i = 0; i < s.values.length; i++) {
+            final int k = i;
+            final String mode = s.values[i];
+            TextView item = text(mode, 16, TEXT, 700);
+            item.setContentDescription("Lab " + mode);
+            item.setGravity(Gravity.CENTER);
+            item.setMinHeight(px(46));
+            focus(item, 5);
+            item.setEnabled(!locked);
+            item.setOnClickListener(v -> {
+                app.edit().putString(s.key, mode).apply();
+                if (game != null) chosen.put(s.key, mode);
+                highlight(seg, k);
+                detail.setText(mode + "  ·  " + s.labels[k]);
+            });
+            seg.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        current = Math.max(0, current);
+        highlight(seg, current);
+        detail.setText(s.values[current] + "  ·  " + s.labels[current]);
+        box.addView(detail);
+        TextView note = text(locked ? t("Set in env.txt", "env.txt에서 지정됨")
+                : t("Applies at game start. Repeat the same route with the same settings.",
+                    "게임을 새로 시작할 때 적용됩니다. 같은 설정과 경로로 비교하세요."), 12, TEXT2, 400);
+        note.setPadding(0, px(4), 0, 0);
+        box.addView(note);
+        return box;
+    }
+
+    private void collectLabResults(boolean show) {
+        new Thread(() -> {
+            try {
+                SceneLab.Run[] runs = SceneLab.collect(getNoBackupFilesDir(), ext, true);
+                if (show) ui.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) labReport(runs);
+                });
+            } catch (IOException | SecurityException e) {
+                Log.w(TAG, "Lab measurements unavailable", e);
+                if (show) ui.post(() -> toast(t("Could not read the results.", "측정 결과를 읽지 못했어요.")));
+            }
+        }, "lab-results").start();
+    }
+
+    private void labReport(SceneLab.Run[] runs) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(px(18), px(14), px(18), px(14));
+        rows.setBackground(new Parchment(dp, Parchment.PAGE));
+        scroll.addView(rows);
+        TextView guide = text(t("Latest measured run per mode. Compare the same route, power mode and launch settings. FPS excludes generated frames.",
+            "모드별 최근 측정 결과입니다. 같은 경로와 전력 모드, 시작 설정으로 비교하세요. FPS는 생성 프레임을 제외합니다."), 13, TEXT2, 400);
+        rows.addView(guide);
+        Setting s = labSetting();
+        for (int i = 0; i < runs.length; ++i) {
+            SceneLab.Run r = runs[i];
+            TextView name = text(s.values[i] + "  ·  " + s.labels[i], 14, READY, 700);
+            name.setPadding(0, px(14), 0, px(4));
+            rows.addView(name);
+            if (r == null) {
+                rows.addView(text(t("No measured run yet", "측정 전"), 13, TEXT2, 400));
+                continue;
+            }
+            String summary = String.format(Locale.ROOT,
+                t("%.1f s   ·   %.2f FPS   ·   %.1f ms peak\nAbove 50 ms   %.1f per min",
+                  "%.1f초   ·   %.2f FPS   ·   최대 %.1fms\n50ms 초과   분당 %.1f회"),
+                r.ms * .001, r.fps(), r.peak, r.perMinute());
+            if (r.display) summary += String.format(Locale.ROOT,
+                t("\nLongest display gap   %.1f ms", "\n최대 화면 표시 간격   %.1fms"), r.displayPeak);
+            if (!"0x0".equals(r.input) && !"0x0".equals(r.output))
+                summary += t("\nLast resolution   ", "\n마지막 해상도   ") + r.input + " → " + r.output;
+            rows.addView(text(summary, 13, TEXT, 500));
+            if (r.profile.equals("0") || (i != 0 && runs[0] != null && !runs[0].profile.equals(r.profile)))
+                rows.addView(text(t("Launch settings differ from A or are unknown.", "시작 설정이 A와 다르거나 확인되지 않았습니다."), 12, BUILD, 500));
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(t("Compare results", "결과 비교"))
+            .setView(scroll)
+            .setNegativeButton(t("Close", "닫기"), null).show();
+    }
+
     void fill() {
         upscalerValue = null;
         npuSwitch = null;
         npu.lastRun = null;
         list.removeAllViews();
+        list.addView(labPanel());
         list.addView(quickRow());
         String section = null;
         boolean drv = LauncherDriver.forPhone(), drvDone = false;   // the GPU driver section's rows go after its choice, or alone with their label before the NPU's
         for (Setting s : settings) {
+            if (SceneLab.KEY.equals(s.key)) continue;
             if (!s.section.equals(section)) {
                 if (LauncherDriver.SECTION.equals(section) || (drv && !drvDone && s.section.equals("NPU"))) { list.addView(driver.rows(game, !LauncherDriver.SECTION.equals(section))); drvDone = true; }
                 section = s.section; TextView h = caps(section); h.setPadding(0, list.getChildCount() == 0 ? px(4) : px(18), 0, px(6)); list.addView(h);
@@ -1138,6 +1272,7 @@ public class Launcher extends Activity {
         TextView reset = text(t("Restore default settings", "설정 초기화"), 14, READY, 500); reset.setGravity(Gravity.CENTER_VERTICAL); focus(reset, 12);
         reset.setOnClickListener(v -> {
             prefs.edit().clear().apply();
+            app.edit().remove(SceneLab.KEY).apply();
             showSettings(game);
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, px(44)); lp.topMargin = px(12);
@@ -1311,7 +1446,13 @@ public class Launcher extends Activity {
         StringBuilder sb = new StringBuilder("# written by the settings screen (Launcher.java); env.txt wins over these\n");
         for (Setting s : settings) if (fixedBy(s) == null) sb.append(s.key).append('=').append(chosen.get(s.key)).append('\n');
         for (Setting s : settings) if (s.key.equals("DM_FPS_CAP")) sb.append("DM_FPS_UNLOCK=1\n");   // the frame rate's choices all run on the unlocked frame step (hle_nvn.c ul_fixed_hold)
-        try (FileOutputStream o = new FileOutputStream(new File(g.dir, "launcher.txt"))) { o.write(sb.toString().getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { Log.w(TAG, "launcher.txt: " + e); }
+        sb.append("DM_LAB_PROFILE=").append(SceneLab.profile(chosen, envFile, launcherVersion)).append('\n');
+        try (FileOutputStream o = new FileOutputStream(new File(g.dir, "launcher.txt"))) { o.write(sb.toString().getBytes(StandardCharsets.UTF_8)); }
+        catch (IOException e) {
+            Log.w(TAG, "launcher.txt: " + e);
+            toast(t("Could not save test settings. Check free space and try again.", "테스트 설정을 저장하지 못했어요. 여유 공간을 확인하고 다시 시도하세요."));
+            return;
+        }
         final String running = runningGame();
         if (running != null && running.equals(g.id)) { resumeOrRestart(g); return; }
         String gone = prepare.playable(g);   // a game read from its .nup: that file still opens (LauncherPrepare)

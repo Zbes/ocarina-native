@@ -20,7 +20,7 @@
 // host write in gm_frz_prep (a system call writing a read-only page fails rather than faults). This is the design of nx2android's lazy pool backing and its freeze window
 // (vk_pool_of, nvn_dirty_freeze), written anew; it backs a chunk at its first GPU use as well, and backs every addressed pool once a shader uses raw memory, where this
 // places what a binding or a pointer reaches. DM_VK_RAW_GMEM_LAZY=0 (env.txt): whole pools at their first buffer address, as before
-typedef struct { uintptr_t lo, hi; const void *pool; uint8_t *st; uint32_t nch; int merge, want, raw, retry; uint64_t failed_ns, merge_since; } gm_lz;   // st: each chunk's state (LZ_*); merge: a binding crossed two of its pieces; raw: a scanned pointer reached it (its written chunks placed too); want: a chunk of it is LZ_WANT (gm_lazy_tick visits only those)
+typedef struct { uintptr_t lo, hi; const void *pool; uint8_t *st; uint32_t nch; int merge, want, raw, retry; unsigned lab_seen; uint64_t failed_ns, merge_since; } gm_lz;   // st: each chunk's state (LZ_*); merge: a binding crossed two of its pieces; raw: a scanned pointer reached it (its written chunks placed too); want: a chunk of it is LZ_WANT (gm_lazy_tick visits only those)
 enum { LZ_NO, LZ_WANT, LZ_PLACED, LZ_REFUSED };
 static gm_lz *g_lz; static int g_nlz, g_clz;   // under g_gm_pl
 static int g_lz_pend;   // under g_gm_pl: a pool may have a wanted chunk or a merge asked (gm_lazy_tick visits the pools only then, or at its 200 ms scan)
@@ -46,6 +46,7 @@ static int gm_pool_budget_enabled(void) {
 }
 static void gm_pool_budget_cancel(void) {
     if (!g_gm_pool_budget_key.owner) return;
+    if (g_prep.lab) ++g_pool_lab.cancelled;
     gm_prep_discard(g_gm_pool_budget_key.owner, g_gm_pool_budget_key.lo, g_gm_pool_budget_key.total);
     g_gm_pool_budget_key = (gm_prep_key){0};
     ++g_gm_pool_budget.missed;
@@ -109,6 +110,48 @@ static void gm_lz_scan(gm_lz *L) {   // the chunks not placed with a page writte
     for (uint32_t c = 0; c < L->nch; c++) if (L->st[c] == LZ_NO && gm_lz_touched(L->lo + (uintptr_t)c * GM_CHUNK, gm_lz_end(L, c))) { L->st[c] = LZ_WANT; L->want = 1; g_lz_res++; }
     g_lz_scans++; g_lz_scan_ns += gm_now() - t0;
 }
+// Lab D: trigger at the first live binding or pointer, while the game
+// continues toward the next raw scan. In a busy pool g_lz_pend often
+// stays set right up to the deadline, leaving no idle prediction tick.
+// The pointer scan already marked the exact two mandatory chunks. No
+// delayed placement and no speculative reads or writes of guest bytes.
+static int gm_lab_predict(gm_lz *L, unsigned trigger) {
+    if (!lab_pool_enabled() || L->merge || (L->lab_seen & trigger) ||
+        g_gm_mode != 2 || !gm_pool_budget_enabled() || !gm_prep_on() ||
+        g_gm_pool_budget_key.owner || atomic_load(&g_prep_st) != GM_EMPTY ||
+        L->hi - L->lo < POOL_LAB_MIN || !gm_lz_reached()) return 0;
+    L->lab_seen |= trigger;
+    ++g_pool_lab.hints;
+    size_t limit = pool_lab_limit(atomic_load(&g_sp_avail),
+        g_mp_level || atomic_load(&g_reload_pressure), scene_high_end(ram_level(), ram_total_bytes()),
+        g_gm_piece, g_gm_bytes + g_gm_reserve.bytes, g_gm_cap);
+    if (!limit) return 0;
+    pool_lab_run r = pool_lab_largest(L->st, L->nch, L->hi - L->lo, GM_CHUNK, limit);
+    if (!r.bytes || gm_prep_size(r.bytes, 0) != r.bytes) return 0;
+    // A bounded presence test on each end and the middle keeps a sparse
+    // virtual reservation from routinely launching large allocations.
+    uint64_t start = gm_now();
+    uint32_t sample[] = {r.begin, r.end - 1, r.begin + (r.end - r.begin) / 2};
+    for (unsigned j = 0; j < 3; ++j) {
+        uint32_t k = sample[j];
+        ++g_pool_lab.probes;
+        if (!gm_lz_touched(L->lo + (uintptr_t)k * GM_CHUNK, gm_lz_end(L, k))) {
+            g_pool_lab.probe_ns += gm_now() - start;
+            return 0;
+        }
+    }
+    g_pool_lab.probe_ns += gm_now() - start;
+    uintptr_t a = L->lo + (uintptr_t)r.begin * GM_CHUNK;
+    gm_prep_key key = {(uintptr_t)L->pool, a, r.bytes, 0, r.bytes};
+    if (!gm_prep_start_mode(key, 1)) return 0;
+    g_gm_pool_budget_key = key;
+    ++g_gm_pool_budget.offered;
+    ++g_pool_lab.attempts;
+    LOG("[perf] lab_pool_offer mode=%c frame=%llu trigger=%s kib=%llu",
+        lab_mode(), (unsigned long long)atomic_load(&g_cur_frame),
+        trigger == 1 ? "binding" : "pointer", (unsigned long long)(r.bytes >> 10));
+    return 1;
+}
 // chunks [c, e), all wanted, as one swap. may_wait 0 (inside stage_set): when a pending write overlaps them they stay wanted, -1. → chunks placed
 static int gm_lz_run(gm_lz *L, uint32_t c, uint32_t e, int live, int may_wait) {
     uintptr_t a = L->lo + (uintptr_t)c * GM_CHUNK; size_t n = gm_lz_end(L, e - 1) - a; int got = 0;
@@ -127,6 +170,22 @@ static int gm_lz_run(gm_lz *L, uint32_t c, uint32_t e, int live, int may_wait) {
     // A predicted buffer is only storage. The normal pending-write check,
     // freeze, copy from live pages, import and commit still run in gm_swap.
     // Exactly one complete piece, so no speculative tail can be queued.
+    // Cold or stale predictions never change live chunk boundaries. A
+    // pending GPU write can still defer a ready placement to pass two.
+    if (g_gm_pool_budget_key.owner == (uintptr_t)L->pool && g_prep.lab) {
+        gm_prep_key k = g_gm_pool_budget_key;
+        int exact = gm_same_pool(k, (uintptr_t)L->pool, a, n);
+        int overlap = k.lo < a+n && a < k.lo+k.n;
+        if (g_mp_level || atomic_load(&g_reload_pressure) || atomic_load(&g_sp_avail)<2048)
+            gm_pool_budget_cancel();
+        else if (overlap && !exact) {
+            ++g_pool_lab.changed;
+            gm_pool_budget_cancel();
+        } else if (exact && atomic_load(&g_prep_st) != GM_READY) {
+            ++g_pool_lab.late;
+            gm_pool_budget_cancel();
+        }
+    }
     int warm = live && g_gm_pool_budget_key.owner && !g_mp_level &&
         gm_same_pool(g_gm_pool_budget_key, (uintptr_t)L->pool, a, n) &&
         atomic_load(&g_prep_st) == GM_READY && gm_same_piece(g_prep.key, g_gm_pool_budget_key);
@@ -203,7 +262,9 @@ static int gm_lazy_bind(uint64_t addr, size_t n) {
         else { for (uint32_t k = c0; k <= c1; k++) L->st[k] = LZ_WANT; L->want = 1;
                int r = gm_lz_run(L, c0, c1 + 1, 1, 0); got = r > 0 ? r : 0;   // this run alone now: the pool's other wanted chunks wait for the tick
                g_lz_pend = 1;   // (the tick looks at the pool's wanted chunks again)
-               g_lz_bind += (uint64_t)got; }
+               g_lz_bind += (uint64_t)got;
+               if (got && !L->raw) (void)gm_lab_predict(L, 1);
+        }
     }
     pthread_mutex_unlock(&g_gm_pl);
     return got > 0;
@@ -211,13 +272,18 @@ static int gm_lazy_bind(uint64_t addr, size_t n) {
 // stage_set, the replay's thread under g_bk: a storage buffer [addr, addr + n) that a shader binding the raw pool table reads. Its first 4 KiB, and the first 4 KiB at each word
 // in them pointing into a chunked pool, are read for such words; the chunk each lands in and the next (a record or an array may run on) are wanted and placed now, before the
 // draw records its table. Each buffer is scanned again at most every 100 ms: in Kokiri Forest every binding scanned in every chunk cost the replay about 3-5 ms of CPU a frame
-static void gm_lz_ptr_scan(uintptr_t addr, size_t n, int depth, gm_lz **hit, int *nhit) {   // g_gm_pl held
+static void gm_lz_ptr_scan(uintptr_t addr, size_t n, int depth, gm_lz **hit, int *nhit, gm_lz **fresh) {   // g_gm_pl held
     const uint64_t *w = (const uint64_t *)(addr & ~(uintptr_t)7); size_t nw = (n < 4096 ? n : 4096) / 8; g_lz_ptr_scans++;
     for (size_t k = 0; k < nw; k++) {
         uint64_t v = w[k]; gm_lz *L = v >> 40 ? NULL : gm_lz_of((uintptr_t)v); if (!L) continue;
         g_lz_ptr_hits++; uint32_t c = (uint32_t)(((uintptr_t)v - L->lo) / GM_CHUNK); int got = 0;
         if (!L->raw) {
             L->raw = 1; g_lz_raw_pools++; L->want = 1; g_lz_pend = 1;
+            // A first pointer can land in a previously bound chunk.
+            // Such a pool is absent from hit[] but its remaining chunks
+            // still become eligible on the next raw scan.
+            if (lab_pool_enabled() && L->hi-L->lo >= POOL_LAB_MIN &&
+                (!*fresh || L->hi-L->lo > (*fresh)->hi-(*fresh)->lo)) *fresh = L;
             // Hint only. Immediate pointer chunks still go through
             // gm_lz_place. Probe the rest before the next 200 ms scan.
             if (L->hi-L->lo>=GM_POOL_BUDGET_MIN && gm_pool_budget_enabled() &&
@@ -227,7 +293,7 @@ static void gm_lz_ptr_scan(uintptr_t addr, size_t n, int depth, gm_lz **hit, int
         }
         for (uint32_t x = c; x < L->nch && x <= c + 1; x++) if (L->st[x] == LZ_NO) { L->st[x] = LZ_WANT; L->want = 1; g_lz_ptr++; got = 1; g_lz_pend = 1; }
         if (got) { int dup = 0; for (int i = 0; i < *nhit && !dup; i++) dup = hit[i] == L; if (!dup && *nhit < 8) hit[(*nhit)++] = L; }
-        if (!depth) gm_lz_ptr_scan((uintptr_t)v, L->hi - (uintptr_t)v, 1, hit, nhit);
+        if (!depth) gm_lz_ptr_scan((uintptr_t)v, L->hi - (uintptr_t)v, 1, hit, nhit, fresh);
     }
 }
 static void gm_lazy_ptrs(uint64_t addr, size_t n) {
@@ -236,7 +302,10 @@ static void gm_lazy_ptrs(uint64_t addr, size_t n) {
     if (memo[h].a == addr && now - memo[h].t < 100000000ull) return;
     if (pthread_mutex_trylock(&g_gm_pl)) { g_lz_busy++; return; }   // (lock order g_gm_pl before g_bk, as gm_lazy_bind)
     memo[h].a = addr; memo[h].t = now;
-    gm_lz *hit[8]; int nhit = 0; gm_lz_ptr_scan((uintptr_t)addr, n, 0, hit, &nhit);
+    gm_lz *hit[8], *fresh = NULL;
+    int nhit = 0;
+    gm_lz_ptr_scan((uintptr_t)addr, n, 0, hit, &nhit, &fresh);
+    if (fresh) (void)gm_lab_predict(fresh, 2);
     for (int i = 0; i < nhit; i++) gm_lz_place(hit[i], 1, 0);   // a pending write over one keeps it wanted for the tick
     g_lz_ptr_ns += gm_now() - now;   // the scans and their placements, on the replay's thread
     pthread_mutex_unlock(&g_gm_pl);
@@ -469,6 +538,8 @@ static void gm_lazy_tick(void) {
     uint64_t scans = g_lz_scan_ns, merges = g_lz_merge_ns, waits = g_gm_waits;
     uint64_t place = 0, alloc = 0, copy = 0, peak = 0, placed = 0;
     uint64_t cold0=g_prep_cold_kib;
+    uint64_t import_ns = 0, map_ns = 0, populate_ns = 0;
+    unsigned ready0 = g_pool_lab.bound;
     for (int pass = 0; pass == 0 || (pass == 1 && retry); ++pass) {
         for (int i = 0; i < g_nlz; i++) {
             gm_lz *L = &g_lz[i];
@@ -490,7 +561,11 @@ static void gm_lazy_tick(void) {
             uint64_t start = gm_now(), a0 = g_gp_ns[0], c0 = g_gp_ns[1], w0 = g_gm_waits;
             // Retain original cap allocation order when a cap is set.
             int wait = pass || !budget || g_gm_cap;
+            uint64_t i0 = g_gp_ns[2], m0 = g_gp_ns[3], p0 = g_gp_ns[4];
             int got = gm_lz_place(L, 1, wait);
+            import_ns += g_gp_ns[2] - i0;
+            map_ns += g_gp_ns[3] - m0;
+            populate_ns += g_gp_ns[4] - p0;
             uint64_t cost = gm_now()-start;
             place += cost; if (cost > peak) peak = cost;
             alloc += g_gp_ns[0]-a0; copy += g_gp_ns[1]-c0; placed += (unsigned)got;
@@ -517,6 +592,10 @@ static void gm_lazy_tick(void) {
             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)placed,
             place*1e-6, peak*1e-6, alloc*1e-6, copy*1e-6, retry, (unsigned long long)(g_gm_waits-waits),
             (unsigned long long)(g_prep_cold_kib-cold0));
+        if (lab_pool_enabled())
+            LOG("[perf] lab_pool_work mode=%c frame=%llu import_ms=%.3f map_ms=%.3f populate_ms=%.3f bound=%u",
+                lab_mode(), (unsigned long long)atomic_load(&g_cur_frame), import_ns*1e-6,
+                map_ns*1e-6, populate_ns*1e-6, g_pool_lab.bound-ready0);
     }
     pthread_mutex_unlock(&g_gm_pl);
 }
@@ -534,6 +613,13 @@ static void gm_lazy_stat(void) {
         (unsigned long long)g_gm_pool_budget.ticks, (unsigned long long)g_gm_pool_budget.tried, (unsigned long long)g_gm_pool_budget.probes,
         (unsigned long long)g_gm_pool_budget.offered, (unsigned long long)g_gm_pool_budget.used, (unsigned long long)g_gm_pool_budget.missed,
         (unsigned long long)g_gm_pool_budget.retry, (unsigned long long)g_gm_pool_budget.spared, (unsigned long long)g_gm_pool_budget.delayed, g_gm_pool_budget.peak*1e-6);
+    if (lab_pool_enabled())
+        LOG("[perf] lab_pool mode=%c route=%d hints=%u probes=%llu probe_ms=%.3f offers=%u imports=%u "
+            "import_failed=%u used=%u bound=%u late=%u changed=%u cancelled=%u used_kib=%llu storage_ms=%.3f import_ms=%.3f",
+            lab_mode(), g_gm_mode, g_pool_lab.hints, (unsigned long long)g_pool_lab.probes, g_pool_lab.probe_ns*1e-6,
+            g_pool_lab.attempts, atomic_load(&g_pool_lab.ready), atomic_load(&g_pool_lab.import_failed),
+            g_pool_lab.used, g_pool_lab.bound, g_pool_lab.late, g_pool_lab.changed, g_pool_lab.cancelled,
+            (unsigned long long)(g_pool_lab.used_bytes>>10), g_pool_lab.storage_ns*1e-6, g_pool_lab.import_ns*1e-6);
     int n = g_nlz; pthread_mutex_unlock(&g_gm_pl);
     LOG("[vk] raw global memory in chunks: %d pools of %.1f MiB, %.1f MiB of them placed; chunks placed for a binding %llu, wanted for pointers %llu (%llu buffers scanned in %.0f ms with the placements they made, %llu words pointing into chunked pools, %llu pools reached), wanted for written pages %llu, kept back by a pending write %llu, "
         "refused %llu (%llu runs over another pool's placed piece), pools merged for a binding across two pieces %llu (%.1f MiB, %.0f ms), bindings across a placed chunk %llu, placements put off (lock busy) %llu; %llu scans (%.2f ms in all); writes that waited for a swap %llu, host writes %llu, faults run again after their swap ended %llu; raw stores into chunks not placed "
