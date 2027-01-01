@@ -128,13 +128,14 @@ if previous:
     start('org.nxnative.android.RETURN_TO_LAUNCHER')
     wait('바로 실행','게임 시작')
     d=locate('4 GB')
-    assert d['8 GB'].get('selected')=='true'
-    touch(d['4 GB'])
-    assert wait('4 GB')['4 GB'].get('selected')=='true'
+    assert d['4 GB'].get('selected')=='true' and d['8 GB'].get('selected')=='false'
+    print('PASS: previous 1.80.7 defaults to 4 GB')
+    touch(d['8 GB'])
+    assert wait('8 GB')['8 GB'].get('selected')=='true'
     time.sleep(1)
     shell('am','force-stop',pkg)
     shell('rm',base+'/code/main.fixups.tsv')
-    print('PASS: set a 4 GB cache limit in the old signed launcher on the test AVD')
+    print('PASS: set an 8 GB cache limit in the old signed launcher on the test AVD')
 panel(648)
 shell('wm','user-rotation','lock','1')
 assert 'Success' in adb('install','-r',apk)
@@ -473,10 +474,11 @@ def cache_segments(selected):
     for k in ('4 GB','8 GB'):
         assert d[k].get('selected')==('true' if k==selected else 'false'),(k,selected,d[k].attrib)
     return d
-d=cache_segments('4 GB')
-print('PASS: 1.80.7 4 GB limit retained after upgrade' if previous else 'PASS: default 4 GB')
-touch(d['8 GB'])
-d=cache_segments('8 GB')
+d=cache_segments('8 GB' if previous else '4 GB')
+print('PASS: 1.80.7 8 GB limit retained after upgrade' if previous else 'PASS: default 4 GB')
+if not previous:
+    touch(d['8 GB'])
+    d=cache_segments('8 GB')
 touch(d['4 GB'])
 cache_segments('4 GB')
 time.sleep(.6)
