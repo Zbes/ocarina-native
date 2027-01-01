@@ -1,0 +1,108 @@
+name: Verify the signed 1.8.8 Lab 2 update
+on:
+  push:
+    branches: [lab-1.8.8]
+    paths: [ci/lab2-verified.json, ci/lab2-rehearsal.json]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  install:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Retrieve the tested build and verify its update identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          setup=ci/lab2-verified.json
+          if ! test -f "$setup"; then setup=ci/lab2-rehearsal.json; fi
+          run=$(jq -er '.run | numbers' "$setup")
+          sha=$(jq -er '.sha256 | strings' "$setup")
+          [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.head_branch=="lab-1.8.8" and .conclusion=="success" and .path==".github/workflows/scene-lab.yml"'
+          gh run download "$run" -n lab2-aligned -D out
+          echo "$sha  out/port.bin" | sha256sum -c -
+          mkdir -p delivery
+          apk=delivery/ocarina-lab2-1.8.8-update.apk
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.80.8/ocarina-native-z-1.80.8.apk' -o /tmp/stable.apk
+          echo 'a682cc124560efb269fe46529c83298a6e981b99e6228747a3334e7670a789bb  /tmp/stable.apk' | sha256sum -c -
+          if [[ "$setup" == ci/lab2-rehearsal.json ]]; then
+            # No APK leaves this job. A disposable pair checks the replacement
+            # path without access to the developer's signing credential.
+            keytool -genkeypair -keystore "$RUNNER_TEMP/avd.jks" -alias avd -keyalg RSA -keysize 2048 -validity 90 -storepass android -keypass android -dname "CN=Local emulator only"
+            sign=("$bt/apksigner" sign --ks "$RUNNER_TEMP/avd.jks" --ks-pass pass:android --ks-key-alias avd)
+            "${sign[@]}" --out /tmp/avd.apk /tmp/stable.apk
+            cp /tmp/avd.apk /tmp/stable.apk
+            "${sign[@]}" --out "$apk" out/port.bin
+            "$bt/apksigner" verify "$apk"
+            echo 'Emulator rehearsal only. No release identity or distributable output.'
+          else
+          jq -er '.public_signature' ci/lab2-verified.json > /tmp/port.sig
+          javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
+          java -cp "$bt/lib/apksigner.jar:/tmp/offline" OfflineApk /tmp/stable.apk out/port.bin "$apk" /tmp/port.sig
+          "$bt/zipalign" -P 16 -c 4 "$apk"
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          fi
+          "$bt/aapt" dump badging "$apk" > /tmp/appid
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='61' versionName='1.80.8'" /tmp/appid
+          (cd delivery && sha256sum *.apk | tee SHA256SUMS)
+      - name: Exercise stable to trial and back on Android 14
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          if ! test -w /dev/kvm; then sudo -n setfacl -m "u:$USER:rw" /dev/kvm; fi
+          image="system-images;android-34;google_apis;x86_64"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          timeout 260 sdkmanager --install "$image" emulator platform-tools > /dev/null
+          echo 'Android 14 system image installed'
+          echo no | avdmanager create avd -f -n test -k "$image" --device pixel_5
+          cfg="$ANDROID_AVD_HOME/test.avd/config.ini"
+          sed -i -E '/^hw.lcd.(width|height|density)[[:space:]]*=/d' "$cfg"
+          printf '\nhw.lcd.width=800\nhw.lcd.height=1280\nhw.lcd.density=175\n' >> "$cfg"
+          emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu off -feature -Vulkan -no-metrics -memory 6144 >/tmp/avd.log 2>&1 &
+          pid=$!
+          # Fail promptly when the emulator exits instead of waiting on adb.
+          (while kill -0 "$pid" 2>/dev/null; do sleep 5; done; echo 'emulator process ended') &
+          trap 'tail -12 /tmp/avd.log; timeout 7 adb emu kill || true' EXIT
+          for i in {1..100}; do
+            kill -0 "$pid"
+            if adb devices | grep -q '^emulator-'; then break; fi
+            sleep 2
+          done
+          timeout 30 adb wait-for-device
+          for i in {1..120}; do
+            if [[ "$(timeout 6 adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          timeout 25 adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 900000
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell settings put system accelerometer_rotation 0
+          adb shell wm user-rotation lock 0
+          timeout 240 python3 -u dm/android/tests/lab_install.py delivery/ocarina-lab2-1.8.8-update.apk /tmp/stable.apk || { timeout 8 adb logcat -b crash -d; timeout 8 adb shell dumpsys window | grep mCurrentFocus; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('ci/lab2-verified.json') != ''
+        with:
+          name: ocarina-lab2-1.8.8-update
+          path: |
+            delivery/ocarina-lab2-1.8.8-update.apk
+            delivery/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

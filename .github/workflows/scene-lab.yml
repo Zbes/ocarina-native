@@ -2,7 +2,7 @@ name: Ocarina 1.8.8 Lab 2 checks
 on:
   push:
     branches: [lab-1.8.8]
-    paths-ignore: ['ci/lab2-verified.json']
+    paths-ignore: ['ci/lab2-verified.json', 'ci/lab2-rehearsal.json', '.github/workflows/verify-lab2.yml', '.github/workflows/scene-lab.yml']
   workflow_dispatch:
 permissions:
   contents: read
