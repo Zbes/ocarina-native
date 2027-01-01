@@ -1,0 +1,93 @@
+name: Publish Ocarina Android 1.9.4
+on:
+  push:
+    branches: [build-1.9.4]
+    paths: ['.github/workflows/port.yml']
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'Zbes/ocarina-native' && github.actor == 'Zbes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-ocarina-1.9.4
+          run-id: 53162154376
+          github-token: ${{ github.token }}
+          path: delivery
+      - name: Confirm the tested APK and signer
+        run: |
+          set -euo pipefail
+          cd delivery
+          echo '922bf5231bfd8fb63d206cc940fbe91fa91b81a4ac9b7ce7c14645b07eeff558  ocarina-native-z-1.90.4.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/apksigner" verify --verbose --print-certs ocarina-native-z-1.90.4.apk | tee /tmp/cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/cert
+          "$bt/aapt" dump badging ocarina-native-z-1.90.4.apk > /tmp/info
+          grep -F "package: name='dev.ocarinanative.zbes' versionCode='66' versionName='1.90.4'" /tmp/info
+      - name: Publish a new release at the exact tested source revision
+        env:
+          GH_REPO: Zbes/ocarina-native
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GH_REPO"
+          test "$(gh api "$base/git/ref/heads/main" --jq .object.sha)" = 'ffc69eac40bd07be5f13ba4caf7e04e5f8c10f2e'
+          test "$(gh api "$base/git/ref/heads/release/1.9.4" --jq .object.sha)" = 'ffc69eac40bd07be5f13ba4caf7e04e5f8c10f2e'
+          test "$(gh api "$base/actions/runs/53161137345" --jq .head_sha)" = 'ffc69eac40bd07be5f13ba4caf7e04e5f8c10f2e'
+          test "$(gh api "$base/actions/runs/53161137345" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/53161280474" --jq .head_sha)" = '33c39c4c8126923c2c0480ff8f82d87250ea37b6'
+          test "$(gh api "$base/actions/runs/53161280474" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/runs/53162154376" --jq .head_sha)" = '26d54cd236eea8de95fcda223741f410624d20b3'
+          test "$(gh api "$base/actions/runs/53162154376" --jq .conclusion)" = success
+          test "$(gh api "$base/actions/artifacts/18411402240" --jq .digest)" = 'sha256:b4b71e62c7f05fc7b3c6ac0dc598336496148045b0913351c3d440bae225a386'
+          test "$(gh api "$base/releases/latest" --jq .tag_name)" = '1.90.3'
+          if gh release view 1.90.4 >/dev/null 2>&1; then exit 1; fi
+          gh api "$base/tags?per_page=100" | jq -e 'all(.[]; .name != "1.90.4")'
+          cat > /tmp/notes.md <<'NOTES'
+          ## Ocarina Android 1.9.4
+
+          기존 앱을 삭제하지 말고 게임을 저장하고 종료한 뒤 업데이트하세요. 기존 해상도와 화질 설정, 게임 준비 데이터는 그대로 사용합니다. 캐시 삭제나 게임 재준비는 필요하지 않습니다. 앱 내 업데이트 호환을 위해 Android와 GitHub에는 1.90.4, 런처에는 1.9.4로 표시됩니다.
+
+          ### 바뀐 점
+
+          - **대형 텍스처 보관 유예** — 장기 보관 후보가 가용 메모리 기준(진입 2,304MiB·유지 2,176MiB)만으로 탈락하면, 가용 메모리가 2,048MiB 이상이고 치명적 압박이 아닌 동안 축출을 최대 300프레임 연기하고 다시 평가합니다. 유예는 보관 한 번당 한 번만 적용되고, 유예 중인 바이트도 최대 2개·합계 96MiB 한도에 포함됩니다. 가용 메모리가 2,048MiB 미만이거나 치명적 압박이면 즉시 축출합니다. `DM_VK_IMAGE_RETAIN_GRACE=0`으로 끌 수 있고, 축출 로그에 탈락 사유(`drop=`)가 남습니다.
+          - **느린 프레임 분류** — `stage_pairs` 로그가 게임·GPU뿐 아니라 호스트(재생·기록) CPU 기준으로도 느린 프레임을 나눠 셉니다. 기존 필드는 그대로입니다.
+          - **로그 분석 도구** — `scripts/analyze-log.py`가 업스케일러·NPU 활동 델타, `npu_split`, 프레임 생성 케이던스·위상, 화면 표시 지표를 함께 요약합니다.
+          - **HUD 라벨** — 성공한 제출 속도를 표시하던 `OUT`/`출력` 라벨을 `SENT`/`제출`로 바꿨습니다. 패널 스캔아웃 속도가 아닙니다.
+
+          해상도와 화질 기본값은 유지했습니다. 게임 데이터는 포함되어 있지 않습니다.
+
+          ### 검증 범위
+
+          [ARM64·Vulkan 검사](https://github.com/Zbes/ocarina-native/actions/runs/53161280474)와 [Android 14 덮어 설치 검사](https://github.com/Zbes/ocarina-native/actions/runs/53162154376)를 통과했습니다. 1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했고, 1.9.2~1.9.4의 실기 프레임과 끊김 개선 폭은 아직 측정하지 않았습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+
+          ### English
+
+          Install over 1.9.3 without uninstalling. Existing graphics settings and game preparation are kept; no cache clear or re-preparation is needed. The launcher displays 1.9.4 and Android reports 1.90.4. No game data is included.
+
+          A long-retention candidate that fails only the available-memory entry/keep test (2,304/2,176 MiB) defers eviction for up to 300 presents, once per hold, while available memory stays at or above 2,048 MiB and pressure is not critical. Deferred bytes still count toward the two-image, 96 MiB total, and below the floor eviction is immediate. Set `DM_VK_IMAGE_RETAIN_GRACE=0` to restore the old thresholds, and eviction events now name the drop reason. `stage_pairs` also partitions slow frames by the host (replay/recorder) CPU stage, `scripts/analyze-log.py` summarises upscaler/NPU activity deltas, `npu_split`, frame-generation cadence/phase and display metrics, and the HUD's accepted-submission rate is labelled SENT instead of OUT. ARM64 checks, Vulkan tests and the Android 14 upgrade test passed. On-device gameplay performance of 1.9.2 through 1.9.4 is still unmeasured.
+          NOTES
+          gh release create 1.90.4 delivery/ocarina-native-z-1.90.4.apk --target ffc69eac40bd07be5f13ba4caf7e04e5f8c10f2e --title 'Ocarina Android 1.9.4' --notes-file /tmp/notes.md --latest
+      - name: Check public release metadata, anonymous download and embedded icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in {1..15}; do
+            if gh api repos/Zbes/ocarina-native/releases/latest >/tmp/info.json && jq -e '.tag_name=="1.90.4" and .draft==false and .prerelease==false and (.assets|length==1) and .assets[0].digest=="sha256:922bf5231bfd8fb63d206cc940fbe91fa91b81a4ac9b7ce7c14645b07eeff558" and .assets[0].state=="uploaded"' /tmp/info.json; then break; fi
+            sleep 4
+          done
+          jq -e '.tag_name=="1.90.4" and .draft==false and .prerelease==false and .assets[0].digest=="sha256:922bf5231bfd8fb63d206cc940fbe91fa91b81a4ac9b7ce7c14645b07eeff558" and .assets[0].state=="uploaded"' /tmp/info.json
+          test "$(gh api repos/Zbes/ocarina-native/git/ref/tags/1.90.4 --jq .object.sha)" = 'ffc69eac40bd07be5f13ba4caf7e04e5f8c10f2e'
+          test "$(jq -r '.assets[0].browser_download_url' /tmp/info.json)" = 'https://github.com/Zbes/ocarina-native/releases/download/1.90.4/ocarina-native-z-1.90.4.apk'
+          curl -fLsS --max-time 200 --retry 4 --retry-all-errors 'https://github.com/Zbes/ocarina-native/releases/download/1.90.4/ocarina-native-z-1.90.4.apk' -o /tmp/public.apk
+          echo '922bf5231bfd8fb63d206cc940fbe91fa91b81a4ac9b7ce7c14645b07eeff558  /tmp/public.apk' | sha256sum -c -
+          unzip -p /tmp/public.apk res/drawable/icon.webp > /tmp/icon.webp
+          echo '269ce9326cca735623b5f739afe96fa62a3617cd2291b217170581b8483c8fcc  /tmp/icon.webp' | sha256sum -c -
+          echo 'PASS: verified public Android APK and exact supplied WebP'
