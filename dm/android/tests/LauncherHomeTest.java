@@ -74,9 +74,21 @@ public class LauncherHomeTest {
         check(Launcher.renderScaleMax("value\t1\n  # RENDER_SCALE\t2\r\n".getBytes(StandardCharsets.UTF_8)) == 2, "scale marker");
         check(Launcher.scaleFromText("ignore # RENDER_SCALE\t2\n") == 0, "inline value");
         check(Launcher.scaleFromText("# RENDER_SCALE\t1") == 1, "no newline");
-        String[][] sizes = Launcher.withDynamic(
-            Launcher.renderSizes("1440x810:1,1280x720:0.88889,1120x630:0.77778", 1080, 1), "810,768,720,672,630,576,540,480");
-        check("810".equals(sizes[0][0]) && "dynamic".equals(sizes[0][3]), "preserve render choices");
+        String[][] sizes = Launcher.renderSizes("1440x810:1,1280x720:0.88889,1120x630:0.77778", 1080, 1);
+        check("810".equals(sizes[0][0]) && sizes[0].length == 3, "render choices carry no Dynamic (1.9.7)");
+        int[] levels = Launcher.renderLevels("810,768,720,672,630,576,540,480");
+        check(levels != null && levels[0] == 810 && levels[7] == 480, "variable-resolution levels");
+        check(Launcher.renderLevels("810") == null && Launcher.renderLevels("810,x") == null
+            && Launcher.renderLevels("480,810") == null && Launcher.renderLevels(null) == null, "no levels, no toggle");
+        Launcher.Setting variable = Launcher.variableSetting(levels);
+        check("DM_RENDER_FALLBACK".equals(variable.key) && "toggle".equals(variable.kind) && "1".equals(variable.def),
+            "variable resolution is a toggle, on by default");
+        check(variable.label.equals(ko ? "가변 해상도" : "Variable resolution"), "variable-resolution label");
+        String[] mig = Launcher.legacyDynamic("dynamic", "810,768,720,672,630,576,540,480");
+        check(mig != null && "810".equals(mig[0]) && "1".equals(mig[1]), "saved Dynamic migrates to the 810 ceiling, toggle on");
+        check(Launcher.legacyDynamic("630", "810,480") == null && Launcher.legacyDynamic("dynamic", "810") == null,
+            "only a saved Dynamic with levels migrates");
+        check(java.util.Arrays.asList(LiveSettings.LIVE).contains("DM_RENDER_FALLBACK"), "the toggle is a live setting");
         check("1120 × 630 (58 %)".equals(sizes[1][2]) && "630".equals(sizes[0][2]), "630p label and rows");
         Launcher.Setting rows = new Launcher.Setting("DM_RENDER_ROWS", "choice", "Game", "", "");
         rows.values = sizes[0];
@@ -87,7 +99,6 @@ public class LauncherHomeTest {
         check("630".equals(Launcher.rowsOfScale(sizes, "0.66667")), "legacy 540p scale");
         check("630".equals(Launcher.rowsOfScale(sizes, "0.8")), "legacy 648p scale");
         check("720".equals(Launcher.rowsOfScale(sizes, "0.88889")), "keep 720p scale");
-        check("dynamic".equals(Launcher.nearest(rows, "dynamic")), "keep dynamic");
         check(sizes[1][0].endsWith(ko ? "기본)" : "Original)"), "localized resolution");
         // Docked mode keeps its own 864p default: the handheld preset's
         // 630p must not overwrite it, and every other default applies.

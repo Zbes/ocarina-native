@@ -2,6 +2,12 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.7 Variable-resolution toggle and rule fixes
+
+- Pair Android 1.90.7 (code 69) with launcher 1.9.7. Verify an upgrade from signed 1.90.6 and compare the preparation stamp, tools and pack library.
+- Dynamic left the 3D resolution choices: `DM_RENDER_FALLBACK` is a toggle of its own in the launcher and the side menu (on by default, handheld with the profile's levels only; docked hides it and the host quietly ignores a carried-over 1). A saved `dynamic` migrates in `showSettings` after `mergePanel` to the largest level's ceiling (810p) with the toggle on; the legacy `DM_RENDER_ROWS=dynamic` still reads that way in the host. Live reads answer the ceiling, `panel.txt` writes the rows and toggle as a pair, a ceiling that is not a level (960p) is inserted into the walk, and `LiveSettings` carries the toggle. Verify the migration, the docked screen (no toggle, 864p default), and a menu toggle off restoring the ceiling at once.
+- The rule (`dyn_rows.h`) judges shown p90 beside GPU p90 (down where shown is over 1.05 of the hold and GPU over 0.85, so the 90-100 % dead band steps down and a CPU-bound slip does not), keeps or pushes further down a step that freed under 3 % of the hold while severe instead of returning, bans a useless down-step for 5 s doubling to 20 s (was 20 to 160) with blocked windows logged, drops only a hitch's sample, judges a window early once 12 frames span 0.6 s, and leaves the skipped level of a two-level jump waiting. On a device, run the heavy scene at 630p with the toggle on and read the fallback lines: steps, shown p90, guard-held lines, source fps at the floor. On-device effects are unmeasured.
+
 ### 1.9.6 Docked default, generation guard, resolution fallback and clock reading
 
 - Pair Android 1.90.6 (code 68) with launcher 1.9.6. Verify an upgrade from signed 1.90.5 and compare the preparation stamp, tools and pack library.

@@ -40,7 +40,7 @@ shape).
 | # | Lever | Expected effect | Evidence | Risk | Difficulty |
 |---|---|---|---|---|---|
 | 1 | Measure the clock first (`gpu_mhz`, `fps_cap` settings line) | Decides whether this is a clock problem or a work problem; every lever below is priced differently under each | 42 ms vs 26 ms at similar draw/pass counts | None | Done in 1.9.6; needs one heavy-scene log |
-| 2 | Dynamic resolution, or the opt-in fallback under a fixed ceiling (`DM_RENDER_FALLBACK=1`: 630 → 576/540 → 480 floor, back up when it fits) | Pixel-bound work scales with area: 630 → 540 rows is 26 % fewer pixels, 630 → 480 is 42 % fewer. If half the 42 ms is pixel work, that is 5–9 ms — enough alone at the floor, not at 540 | But size freed only ~1 ms of a 33 ms p90 at Zora's Fountain (810 → 576, Odin 3): mesh and compute dominate in places. The rule undoes a step that frees under 3 % of the hold, so a useless step costs one window of softer picture | Softer picture in heavy scenes; size changes can hitch while render targets are remade (settle frames cover the judgement, not the hitch) | Done in 1.9.6 as opt-in; default-on needs device evidence and a way to tell the preset's 630p from an explicit choice |
+| 2 | Dynamic resolution, or the opt-in fallback under a fixed ceiling (`DM_RENDER_FALLBACK=1`: 630 → 576/540 → 480 floor, back up when it fits) | Pixel-bound work scales with area: 630 → 540 rows is 26 % fewer pixels, 630 → 480 is 42 % fewer. If half the 42 ms is pixel work, that is 5–9 ms — enough alone at the floor, not at 540 | But size freed only ~1 ms of a 33 ms p90 at Zora's Fountain (810 → 576, Odin 3): mesh and compute dominate in places. The rule undoes a step that frees under 3 % of the hold, so a useless step costs one window of softer picture | Softer picture in heavy scenes; size changes can hitch while render targets are remade (settle frames cover the judgement, not the hitch) | Done in 1.9.6 as the preset's fallback; 1.9.7 makes it the Variable resolution toggle (on by default) and fixes the rule's dead band, mesh-bound guard, hitch and reaction time; device evidence still needed |
 | 3 | GPU clock floor (`DM_VK_GPU_FLOOR`, off in the preset) | If DVFS is the cause, potentially the whole 42 → 26 ms gap; if the clock was already high, nothing | Odin 3 Portal: held clock took a scene from 37.5 to 34.8 ms GPU time; the governor sizes the clock to a busy share the replay never shows | Heat and battery; a warm phone then limits harder and can end slower. The preset turned it off for that reason | Already a setting; A/B it in the heavy scene with `gpu_mhz` reading |
 | 4 | Frame-generation retreat (Prioritize 30 adaptive hold; `DM_VK_FG_QUALITY=1`) | Generation's own GPU work and the midpoint's contention leave the source frame more room; display smoothness falls back to even 30 | Adaptive already pauses generation under sustained load at a 30 cap; the 1.9.5 logs showed generation off changed nothing in the heavy scene, so this is not where that scene's 42 ms lives | Judder while paused; quality gate is opt-in and unmeasured | Exists; verify `adaptive_hold` lines fire in the heavy scene before tuning |
 | 5 | Shadow tier (low in the preset; medium/high above it) | Small: 1600 px maps cost the same GPU time as 1000 px in Hyrule Field and Kokiri Forest on the Odin 3, 3072 px about 0.5 ms more at the castle | Profile measurements, 2026-12-08/09. The preset is already at low, so there is nothing left to buy here unless a scene's shadow pass is measured large | Lower than low is not offered; the game's own maps are the floor | None left; log the tier beside the cap (1.9.6) so a log proves which tier ran |
@@ -58,9 +58,10 @@ kept apart, reading `stage_window` (GPU p95, `gpu_mhz`), the
 
 1. Preset as-is. This is the baseline and the first log with a real
    `gpu_mhz` and the shadow tier named.
-2. `DM_RENDER_FALLBACK=1` in `env.txt`. Watch the fallback log lines:
-   how far down it steps, whether steps are undone for freeing
-   nothing, and whether source fps holds 30 at the floor.
+2. The Variable resolution toggle on (the preset's default). Watch
+   the fallback log lines: how far down it steps, the shown p90
+   beside the GPU's, guard-held windows, and whether source fps
+   holds 30 at the floor.
 3. GPU clock floor on, fallback off. If `gpu_mhz` was low in run 1
    and this run holds 30, the problem was DVFS and the preset's
    floor-off default needs re-pricing against heat.

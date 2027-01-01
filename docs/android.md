@@ -49,13 +49,15 @@ The settings screen says what each setting does and what it costs. The defaults 
 a later app has other defaults, and **Reset to tested defaults** goes back to them. The in-game menu changes most of them while the game runs ([In the game](#in-the-game)).
 
 **Changing settings while the game runs:** **Launcher** in the in-game menu leaves the game running behind the launcher. A setting changed there reaches the game
-when you go back to it (Play or Resume), as the in-game menu would set it: the 3D resolution, the frame rate, the upscaler, anti-aliasing, the performance
+when you go back to it (Play or Resume), as the in-game menu would set it: the 3D resolution and its variable-resolution toggle, the frame rate, the upscaler, anti-aliasing, the performance
 overlay, the NPU, the GPU clock, the fast CPU cores and the face buttons. The game reads the shadow resolution, the language, the GPU driver and the rumble only at
 its start: when one of those changed, Play asks whether to restart the game (progress since the last save is lost) or go back to it without them.
 
 - **3D resolution:** the size the 3D scene is drawn at, before the game's upscaler takes it to the screen's 1080 rows. **1440 x 810** is the game's own handheld
-  size (Original, the default). 1707 x 960 is sharper and slower. 1280 x 720 and 1120 x 630 are faster and softer. **Dynamic** walks the game's own eight
-  handheld sizes, 810 down to 480 rows, frame by frame, to hold the frame rate.
+  size (Original). 1707 x 960 is sharper and slower. 1280 x 720 and 1120 x 630 are faster and softer.
+- **Variable resolution** (handheld only, on by default): the 3D resolution is a ceiling, and the scene steps below it through the game's own handheld
+  sizes, down to 480 rows, while the frame stays over the chosen rate's hold, and back up when it fits. Off holds the chosen size. Docked mode has no
+  toggle. A saved Dynamic choice from before 1.9.7 becomes an 810-row ceiling with the toggle on.
 - **Frame rate:** **30 fps** by default: every frame shown for the same time. The other fixed rates are those the screen's refresh shows evenly (60, 40, 30, 24 and
   20 on a 120 Hz screen); a screen that shows 30 unevenly (144 Hz) starts at the nearest rate it lists. **Unlocked** shows each frame as soon as it is ready.
 - **Shadow quality:** the size of the sun's shadow maps. **Medium**, the default, draws them 1600 px a side, as a docked Switch 2; **Low** 1000 px, its handheld
@@ -86,7 +88,8 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 
 | Setting | Variable | Values |
 |---|---|---|
-| 3D resolution | `DM_RENDER_ROWS` | `960`, `810` (original), `720`, `630`, or `dynamic` for all eight levels. The game rounds intermediate requests to a supported level. |
+| 3D resolution | `DM_RENDER_ROWS` | `960`, `810` (original), `720`, `630`. The game rounds intermediate requests to a supported level. The legacy `dynamic` reads as an 810-row ceiling with the variable resolution on. |
+| Variable resolution | `DM_RENDER_FALLBACK` | `1` on (the default): the 3D resolution is a ceiling the scene steps below under sustained load. `0` holds it. Handheld only; docked mode ignores it. |
 | Frame rate | `DM_FPS_CAP` | a rate in fps (`60`, `40`, `30`, `24`, `20`), `0` unlocked; both on the unlocked frame step, `DM_FPS_UNLOCK=1`, which the game's defaults set |
 | Shadow quality | `DM_SHADOW_TIER` | `0` Low, `1` Medium, `2` High |
 | Upscaler | `DM_VK_UPSCALER` | `game`, `bicubic`, `sgsr`, `fsr` |

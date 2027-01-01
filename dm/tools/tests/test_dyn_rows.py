@@ -23,6 +23,9 @@ X int r_frame(double g, double shown, int hold, unsigned long long now) { return
 X int r_changes(void) { return s.changes; }
 X int r_undone(void) { return s.undone; }
 X int r_level_of(int rows) { return dr_level_of(&s, rows); }
+X int r_blocked(void) { return s.blocked; }
+X int r_forced(void) { return s.forced; }
+X int r_levels_under(const int *levels, int n, int ceil, int *out) { return dr_levels_under(levels, n, ceil, out); }
 '''
 
 
@@ -40,7 +43,7 @@ class DynRows(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): cls.tmp.cleanup()
 
-    def run_scene(self, cost, seconds, at=0, t0=0.0, fps=30, hitch_every=0):
+    def run_scene(self, cost, seconds, at=0, t0=0.0, fps=30, hitch_every=0, shown_of=None):
         """cost(rows) -> the GPU's time a frame at the top clock, refreshes; frames at fps for seconds -> (the levels' rows each frame, the time after)"""
         lib, rng, out, t = self.lib, random.Random(7), [], t0
         if at is not None: lib.r_init((ctypes.c_int * len(LEVELS))(*LEVELS), len(LEVELS), at)
@@ -49,7 +52,7 @@ class DynRows(unittest.TestCase):
         for i in range(int(seconds * fps)):
             t += 1.0 / fps
             g = cost(LEVELS[at_now]) * (1 + rng.uniform(-0.04, 0.04))
-            shown = HOLD * 4.0 if hitch_every and i % hitch_every == hitch_every - 1 else HOLD
+            shown = HOLD * 4.0 if hitch_every and i % hitch_every == hitch_every - 1 else shown_of(LEVELS[at_now], g) if shown_of else HOLD
             at_now = lib.r_frame(g, shown, HOLD, int(t * 1e9))
             out.append(LEVELS[at_now])
         return out, t
@@ -87,19 +90,20 @@ class DynRows(unittest.TestCase):
         self.assertGreater(rows.count(720) / len(rows), 0.9)
 
     def test_a_size_that_frees_nothing_is_undone(self):
-        # over the hold at every level by the same time (what holds the frame is not the size): one step down, back up after a window, and down again only after
-        # a wait that doubles; nearly all the time at 810
+        # over the hold at every level by the same time (what holds the frame is not the size), but not severe: one step down, back up after a window, and
+        # down again only after a wait that doubles from 5 s to 20 s (1.9.7: was 20 to 160, which trapped a heavy scene at the ceiling); the windows the
+        # guard blocks are counted for the log, and most of the time is at 810
         rows, _ = self.run_scene(lambda r: 4.3 + 0.05 * (r / 810), 400)
         downs = sum(1 for a, b in zip(rows, rows[1:]) if b < a)
-        self.assertGreaterEqual(downs, 2)
-        self.assertLessEqual(downs, 5)
+        self.assertGreaterEqual(downs, 5)
+        self.assertGreater(self.lib.r_blocked(), 0)
         self.assertEqual(min(rows), 768)
-        self.assertGreater(rows.count(810) / len(rows), 0.9)
+        self.assertGreater(rows.count(810) / len(rows), 0.8)
 
-    def test_hitches_restart_the_window(self):
-        # a slow frame every 20 (a load's hitch) never lets a window fill: nothing is decided on such frames
+    def test_a_hitch_loses_only_its_sample(self):
+        # a slow frame every 20 (a load's hitch) is left out of the window, not the window discarded (1.9.7): the heavy scene still steps down
         rows, _ = self.run_scene(lambda r: 4.5, 60, hitch_every=20)
-        self.assertEqual(set(rows), {810})
+        self.assertLess(min(rows), 810)
 
     def test_fallback_walks_below_its_ceiling_only(self):
         # DM_RENDER_FALLBACK=1 at a fixed 630p: dyn_tick hands the rule
@@ -120,6 +124,50 @@ class DynRows(unittest.TestCase):
         self.assertEqual(max(seen), 630)
         self.assertEqual(seen[-1], 630)
         self.assertGreaterEqual(min(seen), 480)
+
+    def test_shown_slip_steps_down_in_the_gpu_dead_band(self):
+        # GPU p90 at 92 % of the hold never stepped down before 1.9.7, though every frame slipped a refresh (shown 5 of 4): now the shown time decides
+        # with the GPU, where the GPU is most of the hold. A slip the GPU is not most of (3.0 of 4: the CPU holds the frame) steps nothing down.
+        rows, _ = self.run_scene(lambda r: 3.7 if r >= 810 else 3.4, 30,
+                                 shown_of=lambda r, g: 5.0 if r >= 810 else HOLD)
+        self.assertLess(rows[-1], 810)
+        rows, _ = self.run_scene(lambda r: 3.0, 30, shown_of=lambda r, g: 5.0)
+        self.assertEqual(set(rows), {810})
+
+    def test_severe_mesh_bound_scene_keeps_stepping_down(self):
+        # over the hold by a quarter at every level by the same time (mesh-bound): a step that frees nothing is not undone while severe (1.9.7), it
+        # steps further down to the floor and stays there, where before it returned to the ceiling and waited out the guard
+        rows, _ = self.run_scene(lambda r: 5.0, 120, shown_of=lambda r, g: 5.0)
+        self.assertEqual(rows[-1], 480)
+        self.assertEqual(self.lib.r_undone(), 0)
+        self.assertGreater(self.lib.r_forced(), 0)
+
+    def test_a_step_that_reaches_the_hold_stays(self):
+        # a step freeing under 3 % of the hold that lands inside it (about 4.05 to 3.96 of 4 with the noise) is kept (1.9.7): undoing it put the frame back over
+        rows, _ = self.run_scene(lambda r: 3.92 if r >= 810 else 3.84, 60)
+        self.assertEqual(rows[-1], 768)
+        self.assertEqual(self.lib.r_undone(), 0)
+
+    def test_early_judgement_at_a_low_frame_rate(self):
+        # at 15 fps a window is judged once 12 frames span 0.6 s (1.9.7), so the first step down lands in about 1.3 s with the settle frames, not 2.8 s
+        rows, _ = self.run_scene(lambda r: 4.5, 10, fps=15)
+        first = next(i for i, r in enumerate(rows) if r < 810)
+        self.assertLess(first / 15, 1.6)
+
+    def test_a_two_level_jump_leaves_the_skipped_level_waiting(self):
+        # severe at 810, fitting at 720 and 768: the jump to 720 leaves 768 waiting too (1.9.7), so the climb back does not try it at once
+        rows, t = self.run_scene(lambda r: 5.0 if r >= 810 else 2.5, 10)
+        self.assertEqual(rows[-1], 720)
+        rows, _ = self.run_scene(lambda r: 5.0 if r >= 810 else 2.5, 25, at=None, t0=t)
+        self.assertIn(768, rows)   # tried again once its wait is out
+
+    def test_levels_under_a_ceiling(self):
+        # a ceiling that is not a level is walked from and climbed back to (960 over the game's levels, a size between two); below every level, alone
+        out = (ctypes.c_int * 17)()
+        for ceil, want in ((960, [960] + LEVELS), (700, [700, 672, 630, 576, 540, 480]),
+                           (630, [630, 576, 540, 480]), (450, [450]), (0, LEVELS)):
+            m = self.lib.r_levels_under((ctypes.c_int * len(LEVELS))(*LEVELS), len(LEVELS), ceil, out)
+            self.assertEqual(list(out[:m]), want, ceil)
 
     def test_level_of(self):
         self.lib.r_init((ctypes.c_int * len(LEVELS))(*LEVELS), len(LEVELS), 0)

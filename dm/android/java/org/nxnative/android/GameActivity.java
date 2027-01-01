@@ -101,7 +101,7 @@ public class GameActivity extends NativeActivity {
                     long prewarm = Gamepad.nativePrewarm();
                     // The settings a frame-time reading is judged by, beside the cap: the shadow tier and
                     // Prioritize 30 as the host's environment has them (nativeEnv), the live fast-cores
-                    // and GPU clock floor switches and the 3D rows in effect (0: Dynamic) from the menu's
+                    // and GPU clock floor switches, the 3D ceiling and the variable-resolution toggle from the menu's
                     // own reads. "-" / -1 where a value is not known, never a guessed default.
                     Gamepad.nativeLog("[perf] fps_cap=" + Gamepad.nativeFrameRate(-1)
                         + " upscaler_id=" + Gamepad.nativeUpscaler(-1)
@@ -112,6 +112,7 @@ public class GameActivity extends NativeActivity {
                         + " fast_cores=" + Gamepad.nativeLive(GameMenu.LV_FAST_CORES, -1)
                         + " gpu_floor=" + Gamepad.nativeLive(GameMenu.LV_GPU_FLOOR, -1)
                         + " render_rows=" + Gamepad.nativeLive(GameMenu.LV_ROWS, -1)
+                        + " render_fallback=" + Gamepad.nativeLive(GameMenu.LV_FALLBACK, -1)
                         + " fg_enabled=" + (Gamepad.outputCount() >= 0 ? 1 : 0)
                         + " warm_done=" + (prewarm < 0 ? prewarm : prewarm >>> 32)
                         + " warm_total=" + (prewarm < 0 ? 0 : prewarm & 0xffffffffL));

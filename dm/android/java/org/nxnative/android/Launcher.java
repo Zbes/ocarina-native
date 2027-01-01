@@ -526,6 +526,18 @@ public class Launcher extends Activity {
         settings.clear(); chosen.clear();
         define(g.nacp);
         mergePanel(g);
+        // The 3D resolution's Dynamic is gone as a choice (1.9.7): a saved "dynamic" -- the preference, or an old panel.txt mergePanel just took in --
+        // becomes the largest level as ceiling with the variable resolution on, the same walk it always was. After mergePanel, so both sources land
+        // here; the docked rows keep their own default if an old panel's dynamic reached them
+        String[] mig = legacyDynamic(prefs.getString("DM_RENDER_ROWS", null), defaults.get("DM_RENDER_LEVELS"));
+        if (mig != null) {
+            prefs.edit().putString("DM_RENDER_ROWS", mig[0]).putString("DM_RENDER_FALLBACK", mig[1]).apply();
+            Log.i(TAG, "3D resolution Dynamic taken as " + mig[0] + " rows with the variable resolution on");
+        } else if ("dynamic".equals(prefs.getString("DM_RENDER_ROWS", null)) && !dockedProfile()) {
+            for (Setting s : settings) if ("DM_RENDER_ROWS".equals(s.key)) prefs.edit().putString(s.key, s.def).apply();
+        }
+        if ("dynamic".equals(prefs.getString("dock_render_rows", null)))
+            prefs.edit().putString("dock_render_rows", dockSizes()[3][0]).apply();
         for (Setting s : settings) {
             String saved = prefs.getString(preferenceKey(s.key), s.def);
             String kept = LauncherDriver.kept(s, nearest(s, saved));
@@ -573,7 +585,7 @@ public class Launcher extends Activity {
         if (s.key.equals("DM_LANG") || s.key.equals("DM_VK_RAM_SAVER")) return s.def;
         float x; try { x = Float.parseFloat(v); } catch (NumberFormatException e) { return v; }
         String best = null; float bd = Float.MAX_VALUE;
-        for (String c : s.values) {   // (a choice that is not a number, as the 3D resolution's Dynamic, is never the nearest)
+        for (String c : s.values) {   // (a choice that is not a number is never the nearest)
             float d; try { d = Math.abs(Float.parseFloat(c) - x); } catch (NumberFormatException e) { continue; }
             if (d < bd) { bd = d; best = c; } }
         return best != null ? best : v;
@@ -636,19 +648,20 @@ public class Launcher extends Activity {
         String capabilities = fx == null ? "" : new String(fx, StandardCharsets.UTF_8);
         int scaleMax = scaleFromText(capabilities);
         int out = (int) parse(defaults.get("DM_OUTPUT_HEIGHT"), 1080);
-        String[][] sz = scaleMax >= 1 && defaults.containsKey("DM_RENDER_SIZES") ? withDynamic(renderSizes(defaults.get("DM_RENDER_SIZES"), out, scaleMax), defaults.get("DM_RENDER_LEVELS")) : null;
+        String[][] sz = scaleMax >= 1 && defaults.containsKey("DM_RENDER_SIZES") ? renderSizes(defaults.get("DM_RENDER_SIZES"), out, scaleMax) : null;
         if (dock && sz != null) sz = dockSizes();
+        int[] levels = dock ? null : renderLevels(defaults.get("DM_RENDER_LEVELS"));
         if (sz != null) {
             // The game's 3D sizes at its output, from its android_defaults.txt (renderSizes): each in pixels and as a share of the output's rows, the game's own marked
-            // Original and the default. The choice is the size's rows (DM_RENDER_ROWS; loader.c takes it over the game's own rows).
+            // Original and the default. The choice is the size's rows (DM_RENDER_ROWS; loader.c takes it over the game's own rows), a ceiling while the
+            // variable resolution below is on.
             // Ocarina of Time on the Odin 3: 1707 x 960 (89 %), 1440 x 810 (75 %) the Original, 1280 x 720 and 1120 x 630 (not 1920 x 1080: its android_defaults.txt says why)
-            boolean dyn = indexOf(sz[0], "dynamic") >= 0;
             s = new Setting("DM_RENDER_ROWS", "choice", "Game", t("3D resolution", "3D 해상도"),
                 UiLang.ko() ? "게임 화면을 " + out + "p로 확대하기 전의 해상도입니다. 낮추면 성능이 좋아지지만 화면이 흐려질 수 있습니다. HUD 해상도는 유지됩니다."
-                + (dyn ? " 가변 모드에서는 목표 프레임에 맞춰 " + sz[4][1] + "p에서 " + sz[4][0] + "p까지 조정합니다." : "") :
+                + (levels != null ? " 가변 해상도를 켜면 이 크기가 상한이 됩니다." : "") :
                 "The size the 3D scene is drawn at before the upscaler takes it to the " + out + "-row output (the HUD is always drawn at the output's own size). Smaller is faster and softer"
                 + (scaleMax >= 2 ? "; above the Original the game draws more than it was made to: sharper, slower." : ".")
-                + (dyn ? " Dynamic: the game's own sizes, " + sz[4][1] + " to " + sz[4][0] + " rows, the largest the frame rate you chose holds at, moment to moment (30 fps's while Unlocked)." : ""));
+                + (levels != null ? " With variable resolution on, this size is a ceiling." : ""));
             if (dock) s = new Setting("DM_RENDER_ROWS", "choice", "Game", t("3D resolution", "3D 해상도"),
                 t("Docked mode uses its own levels. The game selects the closest supported size. Check the log for the actual size.",
                   "독 모드에서 요청할 크기입니다. 게임이 지원하는 단계로 조정되며 실제 해상도는 로그에서 확인할 수 있습니다."));
@@ -659,6 +672,10 @@ public class Launcher extends Activity {
                 if (!prefs.contains("DM_RENDER_ROWS")) ed.putString("DM_RENDER_ROWS", rowsOfScale(sz, was));
                 ed.apply();
             }
+            // The variable resolution (DM_RENDER_FALLBACK, dyn_rows.h): its own toggle since 1.9.7, where Dynamic was a resolution choice of its own
+            // and the fallback an env.txt switch. Handheld with the profile's levels only: docked mode's levels are its own, so no toggle there and a
+            // value carried over is quietly ignored (loader.c). On by default, the smoothness preset's; the chosen size is the ceiling it steps below
+            if (levels != null) settings.add(variableSetting(levels));
         }
         s = new Setting("DM_OPMODE", "choice", "Game", t("Console mode", "구동 모드"),
             t("Handheld is recommended. Docked uses the game's own graphics profile and shadows and may increase load. Restart to apply.",
@@ -1812,24 +1829,35 @@ public class Launcher extends Activity {
         if (rows.isEmpty()) return null;
         return new String[][] {rows.toArray(new String[0]), labels.toArray(new String[0]), scales.toArray(new String[0]), {own != null ? own : rows.get(0)}};
     }
-    // The 3D resolution's Dynamic (loader.c DM_RENDER_ROWS=dynamic; hle_nvn.c dyn_tick): appended to renderSizes' choices where the game's profile lists the levels it walks
-    // (DM_RENDER_LEVELS, rows largest first: Ocarina of Time's eight handheld levels, 810 to 480), with its value "dynamic" and a fifth array, {the largest, the smallest}
-    // level's rows. renderSizes' result as it is without two levels or more
-    static String[][] withDynamic(String[][] sz, String levels) {
-        if (sz == null || levels == null) return sz;
-        int hi = 0, lo = Integer.MAX_VALUE, n = 0;
-        for (String e : levels.split(",")) { try { int r = Integer.parseInt(e.trim()); if (r > 0) { hi = Math.max(hi, r); lo = Math.min(lo, r); n++; } } catch (NumberFormatException x) { return sz; } }
-        if (n < 2) return sz;
-        String[][] o = new String[5][];
-        for (int k = 0; k < 3; k++) { o[k] = java.util.Arrays.copyOf(sz[k], sz[k].length + 1); }
-        o[0][sz[0].length] = "dynamic"; o[1][sz[0].length] = t("Dynamic (" + lo + " to " + hi + " rows)", "가변 (" + lo + "~" + hi + "p)"); o[2][sz[0].length] = "";
-        o[3] = sz[3]; o[4] = new String[] {Integer.toString(hi), Integer.toString(lo)};
-        return o;
+    // The variable resolution's levels (DM_RENDER_LEVELS, rows largest first: Ocarina of Time's eight handheld levels, 810 to 480), or null without
+    // two of them or with one that is not a number: then there is no toggle to offer
+    static int[] renderLevels(String levels) {
+        if (levels == null) return null;
+        String[] parts = levels.split(","); int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            try { out[i] = Integer.parseInt(parts[i].trim()); } catch (NumberFormatException x) { return null; }
+            if (out[i] <= 0 || i > 0 && out[i] >= out[i - 1]) return null;
+        }
+        return out.length >= 2 ? out : null;
+    }
+    // A saved Dynamic choice as the pair that replaced it (1.9.7): {the largest level's rows, the variable resolution on}; null for anything else
+    static String[] legacyDynamic(String saved, String levels) {
+        int[] lv = "dynamic".equals(saved) ? renderLevels(levels) : null;
+        return lv == null ? null : new String[] {Integer.toString(lv[0]), "1"};
+    }
+    static Setting variableSetting(int[] levels) {
+        Setting s = new Setting("DM_RENDER_FALLBACK", "toggle", "Game", t("Variable resolution", "가변 해상도"),
+            t("The 3D resolution above is a ceiling: under sustained load the scene steps down towards " + levels[levels.length - 1]
+                + "p to hold the frame rate, and back up when it fits. Also in the side menu.",
+              "위 3D 해상도가 상한이 됩니다. 부하가 계속 높으면 목표 프레임에 맞춰 최소 " + levels[levels.length - 1]
+                + "p까지 낮추고, 여유가 생기면 다시 올립니다. 사이드 메뉴에서도 바꿀 수 있습니다."));
+        s.def = "1";
+        return s;
     }
     static String rowsOfScale(String[][] sz, String scale) {   // the rows of the listed size whose scale is nearest (a choice kept as a DM_RENDER_SCALE); the default's for no number
         float x; try { x = Float.parseFloat(scale); } catch (NumberFormatException e) { return sz[3][0]; }
         int best = -1; float bd = Float.MAX_VALUE;
-        for (int i = 0; i < sz[2].length; i++) { float d; try { d = Math.abs(Float.parseFloat(sz[2][i]) - x); } catch (NumberFormatException e) { continue; } if (d < bd) { bd = d; best = i; } }   // (Dynamic has no scale)
+        for (int i = 0; i < sz[2].length; i++) { float d; try { d = Math.abs(Float.parseFloat(sz[2][i]) - x); } catch (NumberFormatException e) { continue; } if (d < bd) { bd = d; best = i; } }   // (a choice that is not a number has no scale)
         return best >= 0 ? sz[0][best] : sz[3][0];
     }
     // The largest scale a build's render-scale stub takes: the number of "# RENDER_SCALE<tab>n" in its main's fixups table (1: it only lowers the size); 0 without the line

@@ -102,20 +102,28 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
                                            '0 true true 720', ''])   # no fixups table; an entry without its scale; nothing left for a build that only lowers; no game's own marked: the first
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
-    def test_launcher_lists_dynamic_after_the_sizes(self):
-        # The 3D resolution's Dynamic (Launcher.withDynamic over the profile's DM_RENDER_LEVELS): the last choice, value "dynamic", labelled with the levels' range; the sizes
-        # before it unchanged; a kept scale never moved to it (rowsOfScale, nearest pass over it); none without two levels or with a level that is not a number
+    def test_launcher_variable_resolution_is_a_toggle_not_a_size(self):
+        # 1.9.7: Dynamic left the 3D resolution choices; the variable resolution is its own toggle (Launcher.variableSetting over
+        # DM_RENDER_LEVELS, on by default), and a saved "dynamic" migrates to the largest level's ceiling with the toggle on
+        # (Launcher.legacyDynamic, applied in showSettings after mergePanel)
         prof = (REPO / 'dm/games/0400486024DEC000/android_defaults.txt').read_text(encoding='utf-8').splitlines()
         sizes, levels = (next(ln.split('=', 1)[1] for ln in prof if ln.startswith(k + '=')) for k in ('DM_RENDER_SIZES', 'DM_RENDER_LEVELS'))
         out = self.jvm('DynCheck', r"""public class DynCheck { public static void main(String[] a) {
-    String[][] s = Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), a[1]);
+    String[][] s = Launcher.renderSizes(a[0], 1080, 2);
     for (int i = 0; i < s[0].length; i++) System.out.println(s[0][i] + "|" + s[1][i].replace('×', 'x'));
-    System.out.println("default " + s[3][0] + ", range " + s[4][0] + "-" + s[4][1] + ", kept 0.5: " + Launcher.rowsOfScale(s, "0.5") + ", dynamic: " + Launcher.rowsOfScale(s, "dynamic"));
-    System.out.println(Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), "810").length + " " + Launcher.withDynamic(Launcher.renderSizes(a[0], 1080, 2), "810,x").length + " " + (Launcher.withDynamic(null, a[1]) == null));
+    int[] lv = Launcher.renderLevels(a[1]);
+    Launcher.Setting v = Launcher.variableSetting(lv);
+    String[] mig = Launcher.legacyDynamic("dynamic", a[1]);
+    System.out.println("default " + s[3][0] + ", levels " + lv[0] + "-" + lv[lv.length - 1] + ", kept 0.5: " + Launcher.rowsOfScale(s, "0.5"));
+    System.out.println(v.key + " " + v.kind + " " + v.def + " " + v.label);
+    System.out.println("migrates " + mig[0] + " " + mig[1] + ", fixed " + (Launcher.legacyDynamic("630", a[1]) == null)
+        + ", no levels " + (Launcher.renderLevels("810") == null) + " " + (Launcher.renderLevels("810,x") == null));
 } }
 """, sizes, levels)
         self.assertEqual(out.split('\n'), ['960|1707 x 960 (89 %)', '810|1440 x 810 (75 %, Original)', '720|1280 x 720 (67 %)', '630|1120 x 630 (58 %)',
-                                           'dynamic|Dynamic (480 to 810 rows)', 'default 810, range 810-480, kept 0.5: 630, dynamic: 810', '4 4 true', ''])
+                                           'default 810, levels 810-480, kept 0.5: 630',
+                                           'DM_RENDER_FALLBACK toggle 1 Variable resolution',
+                                           'migrates 810 1, fixed true, no levels true true', ''])
 
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_frame_rate_starts_at_the_profiles_rate(self):

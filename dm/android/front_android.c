@@ -2080,7 +2080,7 @@ static void JNICALL n_side(JNIEnv *e, jclass c, jboolean on) {   // the in-game 
 // on and writes both choices to the game folder's panel.txt, which the next start reads over launcher.txt and the launcher's settings screen takes in; -1 only reads.
 // Returns the choice in effect
 static const char *const k_upscalers[] = {"game", "bicubic", "sgsr", "fsr", "bilinear"}, *const k_antialias[] = {"game", "fxaa", "fxaa_light"};
-int vk_sgsr_sharp_live(int value), vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void), dm_render_rows_ceiling(void);
+int vk_sgsr_sharp_live(int value), vk_npu_live(int v), vk_gpu_floor_live(int v), vk_gpu_floor_pct(void), dm_android_fast_cores_live(int v), dm_render_rows_live(int rows), dm_render_rows_hi(void), dm_render_fallback_live(int v);
 static int abxy_live(int v);   // the controller's face buttons by position (0) or by label (1): DM_PAD_ABXY, below
 static int g_hud_mode = -1;   // the menu's performance overlay (n_live LV_HUD: 0 off, 1 the frame rate, 2 all of it, 3 horizontal), for panel.txt; -1 not chosen there
 static const char *const k_hud[] = {"0", "fps", "1", "wide"};   // DM_HUD's values in that order
@@ -2097,10 +2097,11 @@ static void panel_write(void) {   // every choice the menu has here, as it stand
     if (sharp > 0) fprintf(f, "DM_VK_UPSCALER_SGSR_SHARP=%d.%d\n", sharp/10, sharp%10);
     fprintf(f, "DM_FPS_CAP=%d\n", dm_fps_fixed());
     fprintf(f, "DM_VK_FG=%u\n", atomic_load(&g_fg_request)&1u);
-    // The fallback's ceiling is the chosen size; the rows in effect
-    // may be a step below it and must not become the saved choice.
-    if ((v = dm_render_rows_ceiling()) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v);
-    else if ((v = dm_render_rows_live(-1)) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v); else if (v == 0) fprintf(f, "DM_RENDER_ROWS=dynamic\n");   // (0: Dynamic)
+    // The ceiling and the variable-resolution toggle are one choice, written as a pair (1.9.7): the rows in effect may be a step below the
+    // ceiling and must not become the saved choice, and the toggle must not be lost beside it. No toggle where there are no levels (docked mode):
+    // the rows alone, and the launcher quietly keeps its handheld toggle
+    if ((v = dm_render_rows_live(-1)) > 0) fprintf(f, "DM_RENDER_ROWS=%d\n", v);
+    if ((v = dm_render_fallback_live(-1)) >= 0) fprintf(f, "DM_RENDER_FALLBACK=%d\n", v);
     if ((v = vk_npu_live(-1)) >= 0) fprintf(f, "DM_VK_NPU=%s\n", v ? "npu" : "0");
     if ((v = vk_gpu_floor_live(-1)) >= 0) fprintf(f, "DM_VK_GPU_FLOOR=%d\n", v ? vk_gpu_floor_pct() : 0);
     if ((v = dm_android_fast_cores_live(-1)) >= 0) fprintf(f, "DM_FAST_CORES=%d\n", v);
@@ -2110,8 +2111,9 @@ static void panel_write(void) {   // every choice the menu has here, as it stand
     fclose(f);
 }
 // The menu's other live choices (GameMenu.java LV_*): what 0 the NPU, 1 the GPU clock floor, 2 the fast CPU cores (each 1 on, 0 off; 3 was Fewer plants, taken out on 2026-12-16), 4 the 3D views'
-// rows (0: Dynamic, loader.c dm_render_rows_live), 5 the most rows taken (read only), 6 the performance overlay (0 off, 1 the frame rate, 2 all of it, 3 horizontal: Gamepad.hudSet draws it, this keeps it for panel.txt),
-// 7 the controller's face buttons (0 by position, 1 by label: DM_PAD_ABXY), 8 the overlay's transparency (0 a solid background to 100 none: Hud.java draws it, this keeps it).
+// rows (the ceiling, loader.c dm_render_rows_live; 0: the legacy Dynamic), 5 the most rows taken (read only), 6 the performance overlay (0 off, 1 the frame rate, 2 all of it, 3 horizontal: Gamepad.hudSet draws it, this keeps it for panel.txt),
+// 7 the controller's face buttons (0 by position, 1 by label: DM_PAD_ABXY), 8 the overlay's transparency (0 a solid background to 100 none: Hud.java draws it, this keeps it),
+// 11 the variable 3D resolution (DM_RENDER_FALLBACK: loader.c dm_render_fallback_live; -1 where there are no levels, as in docked mode).
 // v < 0 only reads. -> the choice in effect, or -1 where there is none to make; a choice taken is written to panel.txt with the others
 static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
     (void)e; (void)c; int m;
@@ -2120,6 +2122,7 @@ static jint JNICALL n_live(JNIEnv *e, jclass c, jint what, jint v) {
     case 1: m = vk_gpu_floor_live(v); break;
     case 2: m = dm_android_fast_cores_live(v); break;
     case 4: m = dm_render_rows_live(v); break;
+    case 11: m = dm_render_fallback_live(v); break;
     case 5: return dm_render_rows_hi();
     case 6: if (v >= 0 && v <= 3) g_hud_mode = v; m = g_hud_mode; break;
     case 7: m = abxy_live(v); break;

@@ -72,22 +72,43 @@ int main(void) {
     snprintf(s, sizeof s, "%d", dk); assert(is(start(2, 1, 1, s, NULL), 1.0f, 1.0f));
     snprintf(s, sizeof s, "%d", dk * 5 / 6); f = start(2, 1, 1, s, NULL); assert(f.view == 1.0f && f.level == (float)(dk * 5 / 6) / (float)dk);
     snprintf(s, sizeof s, "%d", dk * 5 / 4); assert(is(start(2, 1, 1, s, NULL), 1.0f, 1.0f));
-    // DM_RENDER_FALLBACK=1: the fixed size is a ceiling for the Dynamic
-    // rule (hle_nvn.c dyn_tick); off, the rule sees no levels at all.
+    // DM_RENDER_FALLBACK (the variable-resolution toggle): the chosen
+    // size is a ceiling for the rule (hle_nvn.c dyn_tick); off, the
+    // rule sees no levels. A live read answers the ceiling, the
+    // toggle flips live, and the legacy Dynamic is the largest
+    // level's ceiling with the toggle on. Docked mode quietly
+    // ignores the toggle: no levels, no toggle to make.
     if (hh == 810) {
     setenv("DM_RENDER_LEVELS", "810,768,720,672,630,576,540,480", 1);
     start(2, 1, 0, "630", NULL);
     { const int *lv; int now, busy; assert(dm_render_rows_dyn(&lv, &now, &busy) == 0 && dm_render_rows_ceiling() == 0); }
+    assert(dm_render_fallback_live(-1) == 0);
     setenv("DM_RENDER_FALLBACK", "1", 1);
-    start(2, 1, 0, "630", NULL);
+    start(2, 1, 0, "960", NULL);
     { const int *lv; int now, busy;
-      assert(dm_render_rows_ceiling() == 630);
-      assert(dm_render_rows_dyn(&lv, &now, &busy) == 8 && now == 630 && lv[7] == 480);
+      assert(dm_render_rows_ceiling() == 960);          // a ceiling that is not a level: dyn_tick inserts it
+      assert(dm_render_rows_dyn(&lv, &now, &busy) == 8 && now == 960 && lv[7] == 480);
       assert(dm_render_rows_auto(540) == 540);          // the rule steps below the ceiling
+      assert(dm_render_rows_live(-1) == 960);           // a live read answers the ceiling, not the step
       assert(dm_render_rows_live(720) == 720);          // a menu pick is the new ceiling
       assert(dm_render_rows_ceiling() == 720);
-      assert(dm_render_rows_live(0) == 0);              // Dynamic itself: no ceiling
-      assert(dm_render_rows_ceiling() == 0); }
+      assert(dm_render_rows_auto(576) == 576);
+      assert(dm_render_fallback_live(0) == 0);          // toggle off: back up to the ceiling at once
+      assert(dm_render_rows_live(-1) == 720 && dm_render_rows_ceiling() == 0);
+      assert(dm_render_rows_dyn(&lv, &now, &busy) == 0);
+      assert(dm_render_fallback_live(1) == 1);          // and on again, at the same ceiling
+      assert(dm_render_rows_ceiling() == 720);
+      assert(dm_render_rows_live(0) == 810);            // the legacy Dynamic: the largest level's ceiling, toggle on
+      assert(dm_render_rows_ceiling() == 810 && dm_render_fallback_live(-1) == 1); }
+    start(2, 1, 0, "dynamic", NULL);                    // ... and from the start, whatever the toggle says
+    assert(dm_render_rows_live(-1) == 810 && dm_render_rows_ceiling() == 810 && dm_render_fallback_live(-1) == 1);
+    setenv("DM_RENDER_FALLBACK", "0", 1);
+    start(2, 1, 0, "dynamic", NULL);
+    assert(dm_render_rows_ceiling() == 810 && dm_render_fallback_live(-1) == 1);
+    setenv("DM_RENDER_FALLBACK", "1", 1);
+    start(2, 1, 1, "720", NULL);                        // docked: the toggle is quietly ignored
+    assert(dm_render_fallback_live(-1) == -1 && dm_render_fallback_live(1) == -1);
+    assert(dm_render_rows_ceiling() == 0 && dm_render_rows_live(-1) == 720);
     unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
     }
     printf("t_render_rows: PASS (own rows %d handheld, %d console)\n", hh, dk);

@@ -83,7 +83,7 @@ as the game runs, each where the game and the phone have it:
 
 | Row | Switch | Changed as the game runs by |
 |---|---|---|
-| 3D resolution | `DM_RENDER_ROWS` | the state page the render-scale stubs read every frame (`loader.c` `dm_render_rows_live`): Ocarina of Time's level stub walks its dynamic resolution to the size, its view-size stubs compute the sizes again above the game's own. Dynamic (`dynamic`, where the profile lists the game's levels, `DM_RENDER_LEVELS`): the host picks one of them every frame for the frame rate chosen (`dm/gfx/nvn/dyn_rows.h`, `hle_nvn.c` `dyn_tick`) |
+| 3D resolution | `DM_RENDER_ROWS` | the state page the render-scale stubs read every frame (`loader.c` `dm_render_rows_live`): Ocarina of Time's level stub walks its dynamic resolution to the size, its view-size stubs compute the sizes again above the game's own. With the variable resolution on (`DM_RENDER_FALLBACK=1`, where the profile lists the game's levels, `DM_RENDER_LEVELS`; the legacy `dynamic` is the largest level's ceiling with it on): the size is a ceiling and the host picks a level at or below it every frame for the frame rate chosen (`dm/gfx/nvn/dyn_rows.h`, `hle_nvn.c` `dyn_tick`); a live read answers the ceiling |
 | Upscaler, Anti-aliasing | `DM_VK_UPSCALER`, `DM_ANTIALIAS` | `gfx_vk_upsq.inc` `vk_upscaler`, `vk_antialias` |
 | Performance overlay | `DM_HUD` | `Gamepad.hudSet`: off, the frame rate alone, or all of it |
 | Overlay transparency | `DM_HUD_TRANSPARENCY` | `Hud.transparency`: the background's alpha at the overlay's next drawing (a slider, 5 % steps); the host keeps it for panel.txt (`n_live` 8) |

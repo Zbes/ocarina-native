@@ -10,7 +10,7 @@
 // The game is not held: it goes on drawing, so a choice shows at the next frame and can be compared as it runs (the performance overlay sits at the top left, beside the
 // sheet). It takes no input while the menu is open, and the menu's window taking the focus is not the game losing it (front_android.c g_side). Every choice here applies
 // at once and is the next start's too (front_android.c panel.txt, which the launcher's settings screen takes in). Of the settings screen's choices those that can change as
-// the game runs are here: the 3D resolution, the upscaler, the anti-aliasing, the frame
+// the game runs are here: the 3D resolution and its variable-resolution toggle, the upscaler, the anti-aliasing, the frame
 // rate, the NPU, the GPU clock floor, the fast CPU cores, the performance overlay and the controller's face buttons. The launcher's changes to these reach a game that
 // runs when it comes back to the front (LiveSettings.java). Not here: the shadow resolution (the game reads it in its graphics mode setup, at its start and a change of
 // mode), the language, the GPU driver and the rumble, which the launcher offers to restart the game for (Launcher.resumeOrRestart)
@@ -70,7 +70,7 @@ final class GameMenu {
     static final String[] HUD_NAME = {"Off", "Frame rate", "Full", "Horizontal"};
     static final String[] HUD_NOTE = {"Nothing over the picture", "The frame rate alone, top left", "Frames, GPU, CPU, heat, battery, memory", "One row along the top"};
     // front_android.c n_live's choices (Gamepad.nativeLive)
-    static final int LV_NPU = 0, LV_GPU_FLOOR = 1, LV_FAST_CORES = 2, LV_ROWS = 4, LV_ROWS_HI = 5, LV_HUD = 6, LV_ABXY = 7, LV_HUD_SEE = 8, LV_GSR_SHARP = 9;
+    static final int LV_NPU = 0, LV_GPU_FLOOR = 1, LV_FAST_CORES = 2, LV_ROWS = 4, LV_ROWS_HI = 5, LV_HUD = 6, LV_ABXY = 7, LV_HUD_SEE = 8, LV_GSR_SHARP = 9, LV_FALLBACK = 11;
     static final int LV_NPU_PAIR = 10;  // front_android.c: 0 = Game's own with NPU, 1..4 = GPU replacement
     static final String[] ABXY_NAME = {"By position", "By label"};
     static final String[] ABXY_NOTE = {"For an Xbox-style controller: the right-hand button is A", "For a controller that gives its buttons Nintendo's letters"};
@@ -297,15 +297,23 @@ final class GameMenu {
         String[][] sz = rows >= 0 ? sizes(rows) : null;
         if (sz != null || u >= 0 && u < UPS_NAME.length || a >= 0 && a < AA_NAME.length) list.addView(section(t("Picture", "화면")));
         if (sz != null) {
-            // the launcher's sizes (Launcher.renderSizes from the profile's DM_RENDER_SIZES), as many as the host takes (front_android.c n_live LV_ROWS_HI), and Dynamic
-            // (Launcher.withDynamic, rows 0) where the profile lists the game's levels; the game walks to the size through its own dynamic resolution, a frame or two later
-            // (loader.c dm_render_rows_live)
-            final int[] rv = new int[sz[0].length]; for (int i = 0; i < rv.length; i++) rv[i] = sz[0][i].equals("dynamic") ? 0 : Integer.parseInt(sz[0][i]);
+            // the launcher's sizes (Launcher.renderSizes from the profile's DM_RENDER_SIZES), as many as the host takes (front_android.c n_live LV_ROWS_HI);
+            // the read answers the ceiling while the variable resolution is on (loader.c dm_render_rows_live), and the game walks to a picked size
+            // through its own dynamic resolution, a frame or two later
+            final int[] rv = new int[sz[0].length]; for (int i = 0; i < rv.length; i++) rv[i] = Integer.parseInt(sz[0][i]);
             int at = 0; for (int i = 0; i < rv.length; i++) if (rv[i] == rows) at = i;
             list.addView(choice(t("3D resolution", "3D 해상도"), OptionHints.labels("DM_RENDER_ROWS", sz[0], sz[1]), sz[2], sz[3], at, new Pick() { public boolean pick(int i) {
                 int m = live(LV_ROWS, rv[i]);
                 if (m != rv[i]) { Gamepad.nativeLog("[RED] menu: 3D views at " + rv[i] + " rows not taken (the host has " + m + ")"); return false; }
-                Gamepad.nativeLog("gamepad: menu: 3D resolution " + (rv[i] == 0 ? "Dynamic" : rv[i] + " rows")); return true; } }));
+                Gamepad.nativeLog("gamepad: menu: 3D resolution " + rv[i] + " rows"); return true; } }));
+            // The variable resolution's own toggle (1.9.7, DM_RENDER_FALLBACK): shown only where the host has levels for it -- handheld; in docked
+            // mode the read answers -1 and there is no row
+            int var = live(LV_FALLBACK, -1);
+            int[] levels = Launcher.renderLevels(Gamepad.nativeEnv("DM_RENDER_LEVELS"));
+            if (var >= 0 && levels != null) list.addView(liveToggle(t("Variable resolution", "가변 해상도"),
+                t("Steps below the size above, towards " + levels[levels.length - 1] + "p, under sustained load",
+                  "부하가 계속 높으면 위 해상도에서 최소 " + levels[levels.length - 1] + "p까지 낮춥니다"),
+                LV_FALLBACK, var, "variable resolution"));
         }
         PairControls pair = new PairControls();
         int npu = live(LV_NPU, -1);
@@ -418,19 +426,17 @@ final class GameMenu {
         }
         String env = Gamepad.nativeEnv("DM_RENDER_SIZES"), oh = Gamepad.nativeEnv("DM_OUTPUT_HEIGHT"); if (env == null) return null;
         int out = 1080; try { if (oh != null) out = Integer.parseInt(oh.trim()); } catch (NumberFormatException e) {}
-        String[][] sz = Launcher.withDynamic(Launcher.renderSizes(env, out, 2), Gamepad.nativeEnv("DM_RENDER_LEVELS")); if (sz == null) return null;
+        String[][] sz = Launcher.renderSizes(env, out, 2); if (sz == null) return null;
         int hi = live(LV_ROWS_HI, -1);
         java.util.List<String[]> keep = new java.util.ArrayList<>();
-        for (int i = 0; i < sz[0].length; i++) { int r = sz[0][i].equals("dynamic") ? 0 : Integer.parseInt(sz[0][i]); if (r <= hi || r == now) keep.add(new String[] {sz[0][i], sz[1][i]}); }
+        for (int i = 0; i < sz[0].length; i++) { int r = Integer.parseInt(sz[0][i]); if (r <= hi || r == now) keep.add(new String[] {sz[0][i], sz[1][i]}); }
         if (keep.isEmpty()) return null;
         String[][] o = new String[4][keep.size()];
         for (int i = 0; i < keep.size(); i++) {
             String l = keep.get(i)[1]; int p = l.indexOf(" (");
             o[0][i] = keep.get(i)[0]; o[1][i] = l; o[2][i] = p > 0 ? l.substring(0, p) : l;   // "1440 × 810 (75 %, Original)": the box "1440 × 810"
             String in = p > 0 && l.endsWith(")") ? l.substring(p + 2, l.length() - 1) : null;   // the note "75 % of the output · Original"
-            if ("dynamic".equals(o[0][i])) {
-                o[3][i] = t(in + ", for the frame rate chosen", "목표 FPS에 따라 " + sz[4][1] + "~" + sz[4][0] + "p로 조절합니다.");
-            } else if (in != null) {
+            if (in != null) {
                 String percent = in.split(",")[0].trim();
                 o[3][i] = t(percent + " of the output", "출력 해상도의 " + percent)
                         + (o[0][i].equals(sz[3][0]) ? t(" · Original", " · 기본") : "");
