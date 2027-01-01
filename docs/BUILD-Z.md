@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.3 Large retained images and hitch histogram
+
+- Pair Android 1.90.3 (code 65) with launcher 1.9.3. Verify an upgrade from signed 1.90.2 and compare the preparation stamp, tools and pack library.
+- Long retention keeps at most two images and 96 MiB combined, but one image may now allocate up to 64 MiB (was 48 MiB); slot byte accounting enforces the combined cap, so a 64 MiB hold leaves at most 32 MiB for the other slot. The 14 GiB total RAM, 2,304/2,176 MiB available-memory hysteresis and pressure cutoffs are unchanged. Set `DM_VK_IMAGE_RETAIN_BIG=0` to restore the 48 MiB per-image cap, or `DM_VK_IMAGE_RETAIN=0` to disable long retention. On a device, check `tex_reuse event=hold` for a 56 MiB-class allocation at scene transitions and `tex_retain` `long_now`/`long_kib`.
+- `[perf] hitch_hist` counts source frame intervals of 40-50, 50-66.7, 66.7-83.3 and 83.3-100 ms plus over-100 ms and the in-range peak, every 900 samples. The existing over-100 ms hitch gate is unchanged. Set `DM_HITCH_HIST=0` to stop counting. Summarise exported logs with `scripts/analyze-log.py`.
+- Measure on a device with the [1.9.3 A/B test plan](ab-testing-1.9.3.md): same route, cold and warm runs kept separate, frame generation off and on, 630p and 720p. Do not claim a performance gain from host or synthetic tests.
+
 ### 1.9.2 GPU image lifetime and descriptor updates
 
 - Pair Android 1.90.2 (code 64) with launcher 1.9.2. Verify an upgrade from signed 1.90.1 and compare the preparation stamp, tools and pack library.

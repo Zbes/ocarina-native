@@ -123,7 +123,8 @@ static void long_retention(void) {
     assert(vt_long_class(12*mib, 8000000, 0, 0) == VT_LONG_SLOW);
     assert(!vt_long_class(12*mib, 7999999, 0, 0));
     assert(!vt_long_class(8*mib, 8000000, 1, 1));
-    assert(!vt_long_class(48*mib+1, 8000000, 1, 1));
+    assert(vt_long_limit() == 48*mib || vt_long_class(56*mib, 8000000, 1, 1) == VT_LONG_PREPARED);
+    assert(!vt_long_class(vt_long_limit()+1, 8000000, 1, 1));
     assert(!vt_long_enabled(12288, 8192, 0, 1, 0, 0));
     assert(!vt_long_enabled(15153, 8192, 0, 1, 1, 1));
     assert(!vt_long_enabled(15153, 8192, 0, 0, 0, 1));
