@@ -176,9 +176,12 @@ final class Hud {
         frames0 = n; output0 = presented; at0 = t;
         List<Row> rows = new ArrayList<>();
         rows.add(new Row("FPS", Float.isNaN(fps) ? "--" : String.format(Locale.ROOT, "%.0f", fps), FrameStats.LABEL_FPS, true, null, 0));
-        // A successful queue present may still miss a physical display refresh.
+        // A successful queue present may still miss a physical display refresh,
+        // so this counts accepted submissions, not scanouts: the label says
+        // SENT, not OUT. The scanout rate (display_fps) is only a 5 s window
+        // aggregate in the log, with no cumulative counter to read here.
         // Count only the real submissions, never infer output from the multiplier.
-        if (presented >= 0) rows.add(new Row(UiLang.t("OUT", "출력"),
+        if (presented >= 0) rows.add(new Row(UiLang.t("SENT", "제출"),
             Float.isNaN(output) ? "--" : String.format(Locale.ROOT, "%.0f", output), 0xFF40E0D2, true, null, 0));
         if (kind == FPS) { Row prep = prepRow(); if (prep != null) rows.add(prep); return show(rows); }
         int nf = Gamepad.nativeFrameTimes(ft);

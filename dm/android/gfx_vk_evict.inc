@@ -44,6 +44,7 @@ static vt_keep_state g_ev_keep;
 // Diagnostic only. Matching an evicted serial never supplies a Vulkan
 // handle or authorizes use of its former contents.
 static uint64_t g_long_evicted[64], g_long_hits, g_long_dirty, g_long_remade, g_long_drops;
+static uint64_t g_long_grace_starts, g_long_grace_expired;   // available-memory grace deferrals begun and run out (texture_retention.h)
 static void ev_reuse_event(const vtex *v, const char *event) {
     uint64_t now = atomic_load_explicit(&g_presents, memory_order_relaxed);
     const char *reason = v->evict == 1 ? "age" : v->evict == 3 ? "alias" :
@@ -55,10 +56,12 @@ static void ev_reuse_event(const vtex *v, const char *event) {
     } else if (!strcmp(event, "hit")) ++g_long_hits;
     else if (!strcmp(event, "dirty")) ++g_long_dirty;
     LOG("[perf] tex_reuse event=%s frame=%llu tex_ref=%u size=%ux%u layers=%u levels=%u "
-        "allocation_kib=%llu kind=%u held=%u last=%llu reason=%s available_mib=%llu pressure=%d",
+        "allocation_kib=%llu kind=%u held=%u last=%llu reason=%s drop=%s grace_until=%llu "
+        "available_mib=%llu pressure=%d",
         event, (unsigned long long)now, (unsigned)(v->serial & 0xffffffu), v->w, v->h,
         v->layers, v->levels, (unsigned long long)(v->mem_bytes >> 10), v->reuse_kind,
         v->reuse_held, (unsigned long long)v->last_present, reason,
+        vt_long_drop_name(v->reuse_drop), (unsigned long long)v->reuse_grace_until,
         (unsigned long long)g_mp_avail, g_mp_level);
 }
 static void ev_made(vtex *v) {
@@ -206,6 +209,8 @@ static void vt_evict(void) {   // under g_bk, at a present
     // references, mappings or views are kept across a release.
     vt_long_selection picks = {0};
     vtex *held[VT_LONG_SLOTS] = {0};
+    int held_grace[VT_LONG_SLOTS] = {0}, held_event[VT_LONG_SLOTS] = {0};   // per slot: in grace; event to log if it survives the sweep (1 hold, 2 grace)
+    int grace_on = vt_long_grace_on();
     for (uint32_t i = 0; i < g_share.cap; i++) {
         vtex *v = g_share.vals[i];
         if (v && !v->evict && ev_clean(v, now, age) && rb_admit(&remaining,&delayed))
@@ -216,17 +221,49 @@ static void vt_evict(void) {   // under g_bk, at a present
         if (!v || v->evict || !ev_clean(v, now, age)) continue;
         // Only the normal age rule can yield. A later heap drain can
         // still choose this image. All lookup/dirty checks remain live.
-        if (v->reuse_kind && ev_keep_tracked(v) && !v->mip_born &&
-            vt_long_enabled(ram_total_bytes() >> 20, g_mp_avail, g_mp_level,
-                            auto_keep, ev_budget() != 0, v->reuse_held)) {
-            int slot = vt_long_offer(&picks, v->reuse_kind, v->reuse_held, v->mem_bytes,
-                                     v->last_present, now, age);
-            if (slot >= 0) {
-                vtex *loser = held[slot];
-                held[slot] = v;
-                if (!loser) continue;
-                v = loser;
+        // A candidate failing only the available-memory entry/keep test
+        // above the hard floor defers eviction once per hold (grace);
+        // grace bytes compete for the same slots and 96 MiB total, so
+        // losing the slot competition evicts now, grace or not.
+        if (v->reuse_kind && ev_keep_tracked(v) && !v->mip_born) {
+            unsigned drop = VT_LONG_DROP_NONE;
+            int elig = vt_long_eligibility(ram_total_bytes() >> 20, g_mp_avail, g_mp_level,
+                                           auto_keep, ev_budget() != 0, v->reuse_held,
+                                           grace_on, &drop);
+            int grace = 0, started = 0, recovered = 0;
+            if (elig == 0) {
+                uint64_t until = v->reuse_grace_until;
+                int used = v->reuse_grace_used;
+                if (vt_long_grace_defer(&until, &used, now, &drop)) {
+                    started = !v->reuse_grace_until;
+                    v->reuse_grace_until = until;
+                    v->reuse_grace_used = (uint8_t)used;
+                    grace = 1;
+                    elig = 1;
+                } else {
+                    v->reuse_grace_until = until;
+                    if (drop == VT_LONG_DROP_GRACE_EXPIRED) ++g_long_grace_expired;
+                }
+            } else if (elig == 1 && v->reuse_grace_until) {
+                recovered = 1;   // available recovered inside the grace
+                v->reuse_grace_until = 0;
             }
+            if (elig == 1) {
+                int slot = vt_long_offer_drop(&picks, v->reuse_kind, v->reuse_held, v->mem_bytes,
+                                              v->last_present, now, age, &drop);
+                if (slot >= 0) {
+                    vtex *loser = held[slot];
+                    held[slot] = v;
+                    held_grace[slot] = grace;
+                    held_event[slot] = grace ? (started ? 2 : 0)
+                                             : (recovered || !v->reuse_held) ? 1 : 0;
+                    if (started) ++g_long_grace_starts;
+                    v->reuse_drop = VT_LONG_DROP_NONE;
+                    if (!loser) continue;
+                    loser->reuse_drop = VT_LONG_DROP_PRIORITY;
+                    v = loser;
+                } else v->reuse_drop = (uint8_t)drop;
+            } else v->reuse_drop = (uint8_t)drop;
         }
         if (g_ev_keep.cap && ev_keep_candidate(v) &&
             vt_keep_defer(&g_ev_keep, v->serial, v->mem_bytes, v->last_present, v->stamp, now, age))
@@ -243,16 +280,16 @@ static void vt_evict(void) {   // under g_bk, at a present
     ev_overwritten(now, ev_alias_age(), 3);
     if (target != UINT64_MAX) ev_over_budget(now, target);
     ev_drain(now);   // a packaged textures' block whose few images go, so that it empties (gfx_vk_iheap.inc)
-    unsigned long_count = 0;
+    unsigned long_count = 0, grace_count = 0;
+    uint64_t grace_bytes = 0;
     for (unsigned i = 0; i < VT_LONG_SLOTS; ++i) {
         vtex *v = held[i];
         if (!v || v->evict) continue;
         ++long_count;
         picks.bytes += v->mem_bytes;
-        if (!v->reuse_held) {
-            v->reuse_held = 1;
-            ev_reuse_event(v, "hold");
-        }
+        if (held_grace[i]) { ++grace_count; grace_bytes += v->mem_bytes; }
+        v->reuse_held = 1;
+        if (held_event[i]) ev_reuse_event(v, held_event[i] == 2 ? "grace" : "hold");
     }
     static uint64_t reported;
     if (now - reported >= 300) {
@@ -260,7 +297,8 @@ static void vt_evict(void) {   // under g_bk, at a present
         LOG("[perf] tex_retain frame=%llu available_mib=%llu pressure=%d cap_mib=%llu deferred_now=%u deferred_kib=%llu "
             "age_drops_total=%llu returns_total=%llu near_total=%llu deferrals_total=%llu revisits_total=%llu storage_returns_total=%llu "
             "adaptive=%d trial_now=%u trial_deferrals_total=%llu trial_revisits_total=%llu "
-            "long_now=%u long_kib=%llu long_hits_total=%llu long_dirty_total=%llu long_drops_total=%llu long_remade_total=%llu",
+            "long_now=%u long_kib=%llu long_hits_total=%llu long_dirty_total=%llu long_drops_total=%llu long_remade_total=%llu "
+            "grace_now=%u grace_kib=%llu grace_starts_total=%llu grace_expired_total=%llu",
             (unsigned long long)now, (unsigned long long)g_mp_avail, g_mp_level,
             (unsigned long long)(g_ev_keep.cap >> 20), g_ev_keep.n, (unsigned long long)(g_ev_keep.bytes >> 10),
             (unsigned long long)g_ev_keep.drops, (unsigned long long)g_ev_keep.returns,
@@ -269,7 +307,9 @@ static void vt_evict(void) {   // under g_bk, at a present
             g_ev_keep.adaptive, g_ev_keep.trials, (unsigned long long)g_ev_keep.trial_deferrals,
             (unsigned long long)g_ev_keep.trial_revisits, long_count, (unsigned long long)(picks.bytes >> 10),
             (unsigned long long)g_long_hits, (unsigned long long)g_long_dirty,
-            (unsigned long long)g_long_drops, (unsigned long long)g_long_remade);
+            (unsigned long long)g_long_drops, (unsigned long long)g_long_remade,
+            grace_count, (unsigned long long)(grace_bytes >> 10),
+            (unsigned long long)g_long_grace_starts, (unsigned long long)g_long_grace_expired);
     }
     size_t nt = 0, ns = 0;
     for (uint32_t i = 0; i < g_tex.cap; i++) { vtex *v = g_tex.vals[i]; if (v && v->evict) nt++; }

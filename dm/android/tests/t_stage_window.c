@@ -28,12 +28,12 @@ static void window(int over, int missing, unsigned stages, const char *expected)
 int main(void) {
     sw_pending pending={0};
     sw_pair_counts pairs={0};
-    sw_remember(&pending,0,50,46);
-    sw_remember(&pending,1,50,46);
-    sw_remember(&pending,2,50,18);
-    sw_remember(&pending,3,55,36);
-    sw_remember(&pending,4,42,18);
-    sw_remember(&pending,5,33,17);
+    sw_remember(&pending,0,50,46,40);
+    sw_remember(&pending,1,50,46,40);
+    sw_remember(&pending,2,50,18,40);
+    sw_remember(&pending,3,55,36,40);
+    sw_remember(&pending,4,42,18,40);
+    sw_remember(&pending,5,33,17,10);
     sw_pair(&pending,&pairs,1,41);
     sw_pair(&pending,&pairs,0,20);
     sw_pair(&pending,&pairs,3,24);
@@ -41,17 +41,36 @@ int main(void) {
     sw_pair(&pending,&pairs,4,23);
     assert(pairs.matched==5 && pairs.slow==4 && pairs.game==1 && pairs.gpu==1);
     assert(pairs.both==1 && pairs.neither==1 && !pairs.missing);
+    // The host split reclassifies the old neither as host_only here.
+    assert(pairs.game_host==1 && pairs.gpu_host==1 && pairs.all_three==1);
+    assert(pairs.host_only==1 && !pairs.neither_host && !pairs.host_unknown);
     sw_pair(&pending,&pairs,1,35);
-    sw_remember(&pending,6,51,45);
+    sw_remember(&pending,6,51,45,10);
     sw_pair(&pending,&pairs,5,-1);
-    sw_remember(&pending,7,49,44);
-    sw_remember(&pending,7+SW_MATCH_N,52,19);
+    sw_remember(&pending,7,49,44,10);
+    sw_remember(&pending,7+SW_MATCH_N,52,19,10);
     sw_pair(&pending,&pairs,6,19);
     sw_pair(&pending,&pairs,6+SW_MATCH_N,41);
     assert(pairs.missing==3 && pairs.matched==6 && pairs.gpu==2 && pairs.game==1);
+    assert(pairs.gpu_noh==1);
+    // Host at/under budget and a missing host reading stay separate.
+    sw_remember(&pending,100,50,18,10);
+    sw_pair(&pending,&pairs,99,20);
+    sw_remember(&pending,101,50,46,0);
+    sw_pair(&pending,&pairs,100,20);
+    sw_remember(&pending,102,50,46,10);
+    sw_pair(&pending,&pairs,101,41);
+    sw_remember(&pending,103,50,46,10);
+    sw_pair(&pending,&pairs,102,20);
+    assert(pairs.neither_host==1 && pairs.host_unknown==1);
+    assert(pairs.both_noh==1 && pairs.game_noh==1);
+    unsigned split=pairs.neither_host+pairs.host_only+pairs.game_noh+pairs.gpu_noh+
+                   pairs.both_noh+pairs.game_host+pairs.gpu_host+pairs.all_three+
+                   pairs.host_unknown;
+    assert(split==pairs.slow);
     memset(&pending,0,sizeof pending);
     sw_pair(&pending,&pairs,8,50);
-    assert(pairs.missing==4 && pairs.slow==5);
+    assert(pairs.missing==4 && pairs.slow==9);
     puts("PASS: matched NVN producer and GPU frame IDs, late, overwritten and missing samples");
     sw_cursor c = {0};
     assert(!sw_sample_due(&c, 25) && !sw_sample_due(&c, 32));

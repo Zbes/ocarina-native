@@ -13,23 +13,35 @@
 
 // A producer interval runs from acquire(f) to acquire(f+1). Its GPU
 // timestamps arrive on a different thread, usually several frames later.
-// Retain only the observed interval and the pacer's game-time estimate.
-// The recorder CPU clock covers concurrent work and has no per-frame ID.
+// Retain the observed interval, the pacer's game-time estimate and the
+// host CPU time (the larger of the replay and recorder clocks, as the
+// stage histograms take it). The recorder clock covers concurrent work
+// and has no per-frame ID, so the host split is a lead, not causation:
+// it exists because classifying slow intervals by game and GPU alone
+// put every host-bound frame in "neither".
 enum { SW_MATCH_N = 32 };
 typedef struct {
     uint64_t id;
-    double shown, game;
+    double shown, game, host;
     int valid;
 } sw_interval;
 typedef struct { sw_interval slot[SW_MATCH_N]; } sw_pending;
 typedef struct {
     unsigned matched, slow, game, gpu, both, neither, missing;
+    // The same slow intervals partitioned with the host stage counted
+    // too (noh: host at or under the budget). The fields above keep
+    // their game/GPU-only meaning for older logs and parsers;
+    // neither_host is the residue no stage explains, and host_unknown
+    // keeps a missing host reading out of it. The nine fields sum to
+    // slow.
+    unsigned neither_host, host_only, game_noh, gpu_noh, both_noh;
+    unsigned game_host, gpu_host, all_three, host_unknown;
 } sw_pair_counts;
 
-static inline void sw_remember(sw_pending *p, uint64_t producer, double shown, double game) {
+static inline void sw_remember(sw_pending *p, uint64_t producer, double shown, double game, double host) {
     if (!producer) return;
     uint64_t id=producer-1;
-    p->slot[id%SW_MATCH_N]=(sw_interval){id,shown,game,1};
+    p->slot[id%SW_MATCH_N]=(sw_interval){id,shown,game,host,1};
 }
 
 // Preserve independent stage histograms. Only compare complete observations
@@ -49,6 +61,16 @@ static inline void sw_pair(sw_pending *p, sw_pair_counts *c, uint64_t id, double
     else if (g) ++c->game;
     else if (v) ++c->gpu;
     else ++c->neither;
+    if (!(s->host>0 && isfinite(s->host))) { ++c->host_unknown; return; }
+    int h=s->host>1000.0/30;
+    if (g && v && h) ++c->all_three;
+    else if (g && h) ++c->game_host;
+    else if (v && h) ++c->gpu_host;
+    else if (h) ++c->host_only;
+    else if (g && v) ++c->both_noh;
+    else if (g) ++c->game_noh;
+    else if (v) ++c->gpu_noh;
+    else ++c->neither_host;
 }
 
 typedef struct {

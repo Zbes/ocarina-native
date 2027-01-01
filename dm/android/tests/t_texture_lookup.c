@@ -1,6 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "../texture_lookup.h"
 #include "../texture_retention.h"
 
@@ -157,6 +160,85 @@ static void long_retention(void) {
     puts("PASS: large upload reuse, bounded priority, long idle gap, expiry and pressure release");
 }
 
+static void long_grace(void) {
+    const uint64_t mib = UINT64_C(1) << 20, total = 15153;
+    unsigned drop = VT_LONG_DROP_NONE;
+    // Failing only the available entry/keep test above the floor defers.
+    assert(vt_long_eligibility(total, 2304, 0, 1, 0, 0, 1, &drop) == 1);
+    assert(vt_long_eligibility(total, 2200, 0, 1, 0, 0, 1, &drop) == 0 &&
+           drop == VT_LONG_DROP_AVAIL_ENTRY);
+    assert(vt_long_eligibility(total, 2048, 0, 1, 0, 0, 1, &drop) == 0);
+    assert(vt_long_eligibility(total, 2200, 0, 1, 0, 1, 1, &drop) == 1); // keep line
+    assert(vt_long_eligibility(total, 2100, 0, 1, 0, 1, 1, &drop) == 0 &&
+           drop == VT_LONG_DROP_AVAIL_EXIT);
+    // Hard floor and critical evict at once, grace or not.
+    assert(vt_long_eligibility(total, 2047, 0, 1, 0, 1, 1, &drop) == -1 &&
+           drop == VT_LONG_DROP_HARD_FLOOR);
+    assert(vt_long_eligibility(total, 2047, 1, 1, 0, 0, 1, &drop) == -1 &&
+           drop == VT_LONG_DROP_HARD_FLOOR);
+    assert(vt_long_eligibility(total, 8192, 2, 1, 0, 1, 1, &drop) == -1 &&
+           drop == VT_LONG_DROP_CRITICAL);
+    // Low pressure from hysteresis alone: available at the entry line wins.
+    assert(vt_long_eligibility(total, 2304, 1, 1, 0, 0, 1, &drop) == 1);
+    assert(vt_long_eligibility(total, 2400, 1, 1, 0, 1, 1, &drop) == 1);
+    assert(vt_long_eligibility(total, 2200, 1, 1, 0, 1, 1, &drop) == 0 &&
+           drop == VT_LONG_DROP_AVAIL_EXIT);
+    // Grace off restores the old thresholds exactly.
+    assert(vt_long_eligibility(total, 2200, 0, 1, 0, 0, 0, &drop) == -1 &&
+           drop == VT_LONG_DROP_AVAIL_ENTRY);
+    assert(vt_long_eligibility(total, 2400, 1, 1, 0, 1, 0, &drop) == -1 &&
+           drop == VT_LONG_DROP_PRESSURE);
+    assert(vt_long_eligibility(total, 8192, 0, 0, 0, 1, 1, &drop) == -1 &&
+           drop == VT_LONG_DROP_DISABLED);
+    assert(vt_long_eligibility(total, 8192, 0, 1, 1, 1, 1, &drop) == -1 &&
+           drop == VT_LONG_DROP_DISABLED);
+    assert(vt_long_eligibility(12288, 8192, 0, 1, 0, 1, 1, &drop) == -1 &&
+           drop == VT_LONG_DROP_DISABLED);
+    assert(!strcmp(vt_long_drop_name(VT_LONG_DROP_TOTAL_CAP), "total_cap"));
+    assert(!strcmp(vt_long_drop_name(999), "none"));
+    setenv("DM_VK_IMAGE_RETAIN_GRACE", "0", 1);
+    assert(!vt_long_grace_on());
+    setenv("DM_VK_IMAGE_RETAIN_GRACE", "1", 1);
+    assert(vt_long_grace_on());
+    unsetenv("DM_VK_IMAGE_RETAIN_GRACE");
+    assert(vt_long_grace_on());
+
+    // Once per hold, never renewed: recovery spends it, expiry ends it.
+    uint64_t until = 0;
+    int used = 0;
+    drop = VT_LONG_DROP_AVAIL_ENTRY;
+    assert(vt_long_grace_defer(&until, &used, 1000, &drop) && until == 1300 && used);
+    assert(vt_long_grace_defer(&until, &used, 1299, &drop) && until == 1300);
+    until = 0;   // available recovered: a normal hold, grace spent
+    assert(!vt_long_grace_defer(&until, &used, 1400, &drop) &&
+           drop == VT_LONG_DROP_AVAIL_ENTRY);
+    used = 0;    // a hit ended the hold; the next hold gets its own grace
+    assert(vt_long_grace_defer(&until, &used, 2000, &drop) && until == 2300);
+    assert(!vt_long_grace_defer(&until, &used, 2300, &drop) &&
+           drop == VT_LONG_DROP_GRACE_EXPIRED && !until);
+    assert(!vt_long_grace_defer(&until, &used, 2301, &drop)); // no renewal
+
+    // Grace bytes count toward the same two slots and 96 MiB total.
+    vt_long_selection s = {0};
+    assert(vt_long_offer_drop(&s, VT_LONG_PREPARED, 1, 48*mib, 0, 600, 600, &drop) == 0);
+    assert(vt_long_offer_drop(&s, VT_LONG_ARRAY, 1, 48*mib, 0, 600, 600, &drop) == 1);
+    assert(s.slot_bytes[0] + s.slot_bytes[1] == VT_LONG_TOTAL);
+    assert(vt_long_offer_drop(&s, VT_LONG_SLOW, 1, 12*mib, 0, 600, 600, &drop) < 0 &&
+           drop == VT_LONG_DROP_PRIORITY);
+    vt_long_selection t = {0};
+    assert(vt_long_offer_drop(&t, VT_LONG_PREPARED, 1, 64*mib, 0, 600, 600, &drop) == 0 ||
+           vt_long_limit() == 48*mib);
+    if (vt_long_limit() > 48*mib) {
+        assert(vt_long_offer_drop(&t, VT_LONG_ARRAY, 1, 40*mib, 0, 600, 600, &drop) < 0 &&
+               drop == VT_LONG_DROP_TOTAL_CAP);
+        assert(vt_long_offer_drop(&t, VT_LONG_ARRAY, 1, 32*mib, 0, 600, 600, &drop) == 1);
+    }
+    vt_long_selection u = {0};
+    assert(vt_long_offer_drop(&u, VT_LONG_ARRAY, 1, 40*mib, 0, VT_LONG_IDLE, 600, &drop) < 0 &&
+           drop == VT_LONG_DROP_IDLE);
+    puts("PASS: available-memory grace defers once per hold, hard floor and critical evict, grace bytes share the 96 MiB total");
+}
+
 static void serial_lookup(void) {
     vt_lookup_cache c = {0};
     int image[3] = {0};
@@ -232,6 +314,7 @@ int main(void) {
     texture_retention();
     adaptive_retention();
     long_retention();
+    long_grace();
     serial_lookup();
     trace();
     heap_reserve();

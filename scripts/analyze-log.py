@@ -17,6 +17,13 @@
 #   pool_work    frame=        texture pool placement work (summed)
 # The periodic window (window_ms/source_fps/present_fps/gpu_ms), stage_window
 # and stage_pairs lines are aggregated as distributions and slow-frame causes.
+# upscale_activity counters are cumulative, so they are reported as deltas
+# over the sampled lines of the session; npu_split timings are weighted by
+# their sample counts; fg_cadence/fg_phase gap buckets and the swap_images
+# display counters are summed over their ~5 s windows. stage_pairs lines
+# from newer builds also partition slow intervals by the host (replay /
+# recorder) stage; older lines have no host split, and their "neither"
+# includes host-bound frames.
 #
 # Only hitch events are logged, each stage with its own threshold (front_hitch
 # fires past ~100 ms, nvn_hitch much earlier), so the interval histogram counts
@@ -205,6 +212,172 @@ def series(records, tag, key, where=None):
             and (where is None or where(f))]
 
 
+def fields_of(records, tag):
+    return [f for _, t, f in records if t == tag]
+
+
+def total(rows, key):
+    return sum(f[key] for f in rows if isinstance(f.get(key), (int, float)))
+
+
+def cumulative_delta(rows, key):
+    """Delta of a cumulative counter over sampled lines: the sum of its
+    positive steps, so a counter reset or a cut middle cannot go negative."""
+    values = [f[key] for f in rows if isinstance(f.get(key), (int, float))]
+    return sum(max(0, b - a) for a, b in zip(values, values[1:]))
+
+
+def share(part, whole):
+    return 100.0 * part / whole if whole else 0.0
+
+
+def upscale_lines(records):
+    rows = fields_of(records, "upscale_activity")
+    if not rows:
+        return []
+    frames = cumulative_delta(rows, "frame")
+    keys = ("sgsr_dispatches", "compact_dispatches", "game_dispatches",
+            "npu_submitted", "npu_success", "npu_failure", "npu_no_slot",
+            "npu_skipped", "npu_graph_ok", "npu_graph_fail")
+    deltas = {k: cumulative_delta(rows, k) for k in keys}
+    last = rows[-1]
+    out = [f"upscale_activity ({len(rows)} lines, frame delta {frames:.0f}, "
+           f"requested_id={last.get('requested_id')} "
+           f"npu_requested={last.get('npu_requested')} "
+           f"npu_runtime={last.get('npu_runtime')} "
+           f"watchdog_max={max((f.get('npu_watchdog', 0) for f in rows), default=0)}):"]
+    for key in keys:
+        per = f"  ({1000.0 * deltas[key] / frames:.1f}/1000 frames)" if frames else ""
+        out.append(f"  {key:<28} delta={deltas[key]:<8.0f}{per}")
+    submitted = deltas["npu_submitted"]
+    if submitted:
+        out.append(f"  npu success share of submitted: "
+                   f"{share(deltas['npu_success'], submitted):.1f}%  "
+                   f"failure {share(deltas['npu_failure'], submitted):.1f}%  "
+                   f"skipped {share(deltas['npu_skipped'], submitted):.1f}%")
+    return out
+
+
+def npu_split_lines(records):
+    rows = fields_of(records, "npu_split")
+    if not rows:
+        return []
+    samples = total(rows, "samples")
+    out = [f"npu_split ({len(rows)} windows, samples={samples:.0f}):"]
+    splits = Counter((f.get("npu_rows"), f.get("gpu_rows")) for f in rows)
+    out.append("  rows npu/gpu: " + ", ".join(
+        f"{n}/{g} x{c}" for (n, g), c in splits.most_common()))
+    for key in ("gpu_us", "wait_us", "htp_us"):
+        weighted = sum(f[key] * f.get("samples", 0) for f in rows
+                       if isinstance(f.get(key), (int, float)))
+        mean = weighted / samples if samples else math.nan
+        out.append(describe(f"npu_split {key} (sample-weighted mean {mean:.0f}us)",
+                            series(records, "npu_split", key), "us"))
+    proposed = Counter(f.get("proposed") for f in rows)
+    out.append("  proposed npu_rows: " + ", ".join(
+        f"{k} x{v}" for k, v in proposed.most_common()))
+    return out
+
+
+def fg_lines(records):
+    out = []
+    cadence = fields_of(records, "fg_cadence")
+    if cadence:
+        gaps = {k: total(cadence, k)
+                for k in ("gap_1", "gap_2", "gap_3", "gap_4plus")}
+        whole = sum(gaps.values())
+        out.append(f"fg_cadence ({len(cadence)} windows, display gaps={whole:.0f}):")
+        for key, value in gaps.items():
+            out.append(f"  {key:<28} {value:<8.0f} ({share(value, whole):.1f}% of gaps)")
+        out.append(f"  tight_late={total(cadence, 'tight_late'):.0f}  "
+                   f"trimmed={total(cadence, 'trimmed'):.0f}  "
+                   f"reserve_ms last={cadence[-1].get('reserve_ms')} "
+                   f"max={max((f.get('reserve_ms', 0) for f in cadence), default=0)}  "
+                   f"preroll used/seen/even="
+                   f"{total(cadence, 'preroll_used'):.0f}/"
+                   f"{total(cadence, 'preroll_seen'):.0f}/"
+                   f"{total(cadence, 'preroll_even'):.0f}  "
+                   f"alternating seen/even="
+                   f"{total(cadence, 'alternating_seen'):.0f}/"
+                   f"{total(cadence, 'alternating_even'):.0f}")
+    phase = fields_of(records, "fg_phase")
+    if phase:
+        gaps = {k: total(phase, k)
+                for k in ("gap_13", "gap_22", "gap_31", "other")}
+        whole = sum(gaps.values())
+        enabled = sum(1 for f in phase if f.get("enabled"))
+        out.append(f"fg_phase ({len(phase)} windows, enabled {enabled}, "
+                   f"phase gaps={whole:.0f}):")
+        for key, value in gaps.items():
+            out.append(f"  {key:<28} {value:<8.0f} ({share(value, whole):.1f}% of phase gaps)")
+        out.append(f"  mid_earlier={total(phase, 'mid_earlier'):.0f}  "
+                   f"real_earlier={total(phase, 'real_earlier'):.0f}  "
+                   f"blocked={total(phase, 'blocked'):.0f}  "
+                   f"rollbacks={total(phase, 'rollbacks'):.0f}  "
+                   f"held={total(phase, 'held'):.0f}  "
+                   f"ready_short={total(phase, 'ready_short'):.0f}  "
+                   f"ready_skip={total(phase, 'ready_skip'):.0f}")
+        for name in ("ctrl", "trial"):
+            n = total(phase, f"{name}_n")
+            if n:
+                out.append(f"  {name}: n={n:.0f} even={total(phase, f'{name}_even'):.0f} "
+                           f"({share(total(phase, f'{name}_even'), n):.1f}% even)")
+    return out
+
+
+def display_lines(records):
+    rows = fields_of(records, "swap_images")
+    if not rows:
+        return []
+    gaps = total(rows, "display_gaps")
+    weighted = sum(f["display_fps"] * f.get("display_gaps", 0) for f in rows
+                   if isinstance(f.get("display_fps"), (int, float)))
+    timing = Counter(f.get("timing") for f in rows)
+    out = [f"display (swap_images, {len(rows)} windows, "
+           f"swap_images={rows[-1].get('swap_images')} "
+           f"timing={dict(timing)}, display_gaps={gaps:.0f}):"]
+    out.append(describe("display_fps", series(records, "swap_images", "display_fps")))
+    if gaps:
+        out.append(f"  display_fps gap-weighted mean={weighted / gaps:.2f}  "
+                   f"display_over50={total(rows, 'display_over50'):.0f} "
+                   f"({share(total(rows, 'display_over50'), gaps):.2f}% of gaps)")
+    out.append(describe("display_gap_max_ms",
+                        series(records, "swap_images", "display_gap_max_ms"), "ms"))
+    out.append(f"  fg_acquire_retries={total(rows, 'fg_acquire_retries'):.0f}  "
+               f"async_fence_timeouts={total(rows, 'async_fence_timeouts'):.0f}")
+    return out
+
+
+def tex_reuse_lines(records):
+    rows = fields_of(records, "tex_reuse")
+    retain = fields_of(records, "tex_retain")
+    if not rows and not retain:
+        return []
+    out = []
+    if rows:
+        events = Counter(f.get("event") for f in rows)
+        out.append("tex_reuse events: " + ", ".join(
+            f"{k}={v}" for k, v in events.most_common()))
+        drops = Counter(f.get("drop", "(no drop field)") for f in rows
+                        if f.get("event") == "evict")
+        if drops:
+            out.append("  evict drop reasons: " + ", ".join(
+                f"{k}={v}" for k, v in drops.most_common()))
+    if retain:
+        last = retain[-1]
+        grace = ""
+        if "grace_now" in last:
+            grace = (f"grace_now={last.get('grace_now')} "
+                     f"grace_kib={last.get('grace_kib')} "
+                     f"grace_starts_total={last.get('grace_starts_total')} "
+                     f"grace_expired_total={last.get('grace_expired_total')} ")
+        out.append(f"tex_retain last: long_now={last.get('long_now')} "
+                   f"long_kib={last.get('long_kib')} {grace}"
+                   f"available_mib={last.get('available_mib')} "
+                   f"pressure={last.get('pressure')}")
+    return out
+
+
 def report_session(name, records, top):
     out = []
     counts = Counter(tag for _, tag, _ in records)
@@ -212,7 +385,9 @@ def report_session(name, records, top):
     span = f"{min(stamps):.1f}-{max(stamps):.1f}s" if stamps else "no timestamps"
     out.append(f"== session {name} ({span}, {len(records)} [perf] lines) ==")
     watched = ("window", "stage_window", "stage_pairs", "nvn_hitch", "front_hitch",
-               "replay_peak", "caller_wait", "tex_slow", "pool_work")
+               "replay_peak", "caller_wait", "tex_slow", "pool_work",
+               "upscale_activity", "npu_split", "fg_cadence", "fg_phase",
+               "swap_images", "tex_reuse", "tex_retain")
     out.append("  lines: " + "  ".join(f"{t}={counts.get(t, 0)}" for t in watched))
     if not any(counts.get(t) for t in watched):
         out.append("  no hitch/window diagnostics in this session")
@@ -247,8 +422,20 @@ def report_session(name, records, top):
                    f"matched={total['matched']} missing={total['missing']} "
                    f"slow={total['slow']}):")
         for key in ("game_only", "gpu_only", "both", "neither"):
-            share = 100.0 * total[key] / total["slow"] if total["slow"] else 0.0
-            out.append(f"  {key:<28} {total[key]:<6} ({share:.1f}% of slow)")
+            out.append(f"  {key:<28} {total[key]:<6} "
+                       f"({share(total[key], total['slow']):.1f}% of slow)")
+        host_keys = ("neither_host", "host_only", "game_noh", "gpu_noh",
+                     "both_noh", "game_host", "gpu_host", "all_three",
+                     "host_unknown")
+        if any(k in f for f in pairs for k in host_keys):
+            host_total = {k: sum(f.get(k, 0) for f in pairs) for k in host_keys}
+            out.append("  with host (replay/recorder) counted:")
+            for key in host_keys:
+                out.append(f"  {key:<28} {host_total[key]:<6} "
+                           f"({share(host_total[key], total['slow']):.1f}% of slow)")
+        else:
+            out.append("  no host split in these lines: neither includes "
+                       "host-bound slow frames")
     sources = Counter(f.get("hitch_source") for _, t, f in records if t == "nvn_hitch")
     longest = Counter(f.get("longest") for _, t, f in records if t == "caller_wait")
     if sources:
@@ -257,6 +444,12 @@ def report_session(name, records, top):
     if longest:
         out.append("  caller_wait longest: " +
                    ", ".join(f"{k}={v}" for k, v in longest.most_common()))
+
+    out.extend(upscale_lines(records))
+    out.extend(npu_split_lines(records))
+    out.extend(fg_lines(records))
+    out.extend(display_lines(records))
+    out.extend(tex_reuse_lines(records))
 
     # Logged hitch intervals, pauses aside.
     out.append("logged hitch intervals (events only, each stage's own threshold; "

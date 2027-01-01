@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.4 Retention grace and host-stage diagnostics
+
+- Pair Android 1.90.4 (code 66) with launcher 1.9.4. Verify an upgrade from signed 1.90.3 and compare the preparation stamp, tools and pack library.
+- A long-retention candidate failing only the available-memory entry/keep test (2,304/2,176 MiB) defers eviction for up to 300 presents, once per hold and never renewed, while MemAvailable stays at or above 2,048 MiB and pressure is not critical; below the floor or at critical pressure eviction is immediate. Deferred bytes compete for the same two slots and 96 MiB total. Low pressure held only by its hysteresis band does not block a hold when available memory is back at 2,304 MiB. Set `DM_VK_IMAGE_RETAIN_GRACE=0` to restore the old thresholds. On a device, check `tex_reuse event=grace`, the `drop=` reason on `event=evict` (`avail_entry`, `avail_exit`, `hard_floor`, `critical`, `priority`, `total_cap`, `idle`, `grace_expired`) and `tex_retain` `grace_now`/`grace_kib`/`grace_starts_total`/`grace_expired_total`.
+- `stage_pairs` keeps its game/GPU-only fields and adds a host (replay/recorder) partition of slow intervals (`neither_host`, `host_only`, `game_noh`, `gpu_noh`, `both_noh`, `game_host`, `gpu_host`, `all_three`, `host_unknown`, summing to `slow`). The HUD's accepted-submission rate is labelled SENT/제출, not OUT/출력; it is not a scanout rate.
+- `scripts/analyze-log.py` also summarises `upscale_activity` counter deltas, `npu_split`, `fg_cadence`/`fg_phase` gap buckets and the `swap_images` display metrics. Do not claim a performance gain from host or synthetic tests; on-device effects are unmeasured.
+
 ### 1.9.3 Large retained images and hitch histogram
 
 - Pair Android 1.90.3 (code 65) with launcher 1.9.3. Verify an upgrade from signed 1.90.2 and compare the preparation stamp, tools and pack library.

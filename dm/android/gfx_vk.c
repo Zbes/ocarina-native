@@ -2154,6 +2154,7 @@ typedef struct {
     uint64_t mem_bytes, last_present, last_w; uint8_t gpu_w, filled, pool_read, evict;   // eviction (gfx_vk_evict.inc): its memory's size, the presents of its last lookup and its last write by the GPU, written by the GPU since it was made, filled from its storage, read through the texture pool by ID, chosen
     uint8_t taken;   // an uncompressed 2D texture taken from its storage at its first use (storage_first_use): the GPU's first write into it makes it a GPU texture (vt_get_w)
     uint8_t reuse_kind, reuse_held;  // gfx_vk_evict.inc: initial upload cost and a deferred age eviction, never a content-validity test
+    uint64_t reuse_grace_until; uint8_t reuse_grace_used, reuse_drop;  // the once-per-hold available-memory grace (texture_retention.h) and why a hold was refused, for the eviction event
     gs_rec gs;   // the GPU's last write into it that a CPU write may follow (gpu_store.h; ws_note)
     uint32_t mem_type;   // v->mem's memory type (gfx_vk_spare.inc: a freed image's memory kept as a spare)
     uint64_t mem_off; struct ih_blk *mem_blk;   // where in v->mem the image is bound, and the heap block that is (NULL: memory of its own; gfx_vk_iheap.inc)
@@ -4166,6 +4167,9 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
                 ev_reuse_event(v, "hit");
                 v->reuse_held = 0;
             }
+            v->reuse_grace_until = 0;   // a hit ends the hold; the next one gets its own grace
+            v->reuse_grace_used = 0;
+            v->reuse_drop = 0;
             return v;
         }
         { uint64_t t0 = v->sparse ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0; int sp0 = v->sparse;
@@ -4173,6 +4177,9 @@ static vtex *vt_resolve(const tex_t *ct, int rows, int preview) {
           if (v->reuse_kind) {
               ev_reuse_event(v, uploaded ? "dirty" : "dirty_failed");
               v->reuse_held = 0;
+              v->reuse_grace_until = 0;
+              v->reuse_grace_used = 0;
+              v->reuse_drop = 0;
               // Upload may have advanced the stamp before failing. Keep
               // retrying in full, never compare edges under a stale stamp.
               if (!uploaded) { v->span = NULL; return NULL; }
