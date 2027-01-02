@@ -2420,6 +2420,13 @@ __attribute__((weak)) int dm_tdp_wants_frames(void) { return 0; }   // whether i
 // Android's slow-places journal (gfx_vk_slow.inc): each frame's time on screen, its hold and each stage's busy time, in ms, once the unlocked pacer has decided the
 // hold; the Mac's is nothing
 __attribute__((weak)) void dm_frame_costs(double shown_ms, double hold_ms, double game_ms, double replay_ms, double gpu_ms) { (void)shown_ms; (void)hold_ms; (void)game_ms; (void)replay_ms; (void)gpu_ms; }
+// Android's dynamic GPU clock gate (gfx_vk_floor.inc, DM_VK_GPU_CLOCK_DYN=1, off by default): each
+// frame's GPU time at its top clock, raw GPU time and time on screen as shares of the frame budget, the
+// clock's share of its top (0: not known), and variable resolution below/at its ceiling; the Mac's is
+// nothing. Fed by both pacers below, so the gate judges whichever step the game runs.
+__attribute__((weak)) void dm_gpu_clock_dyn_frame(double top, double raw, double shown, double clock, int below, int at_ceiling) {
+    (void)top; (void)raw; (void)shown; (void)clock; (void)below; (void)at_ceiling;
+}
 // AutoTDP's shortest hold for the unlocked pacer, in refreshes (0: none, the default): ul_tick holds at least that after its kmax clamp (ul_hold_min.h). Set while AutoTDP
 // settles a frame rate that swings between two holds, cleared at each of its put-backs; neither the game's own fixed step nor fstep_tick reads it
 #include "ul_hold_min.h"
@@ -2513,6 +2520,16 @@ static void ul_step(int h, uint64_t r) {
 // size's network, which runs whole on the GPU meanwhile) restarts its window
 #include "dyn_rows.h"
 int dm_render_rows_dyn(const int **levels, int *now, int *busy), dm_render_rows_auto(int rows), dm_render_rows_ceiling(void), dm_render_game_floor(void), dm_shadow_dynamic(int below);
+// The dynamic clock gate's frame (above): gpu and shown in refreshes against the budget hold, sc the
+// clock over its top (0: not known, the GPU time then goes as read, as dyn_tick's fallback does)
+static void clock_dyn_tick(double gpu, double sc, double shown, int hold) {
+    if (!(shown > 0) || hold <= 0) return;
+    const int *lv = NULL; int now = 0, busy = 0, n = dm_render_rows_dyn(&lv, &now, &busy);
+    int ceil = n ? dm_render_rows_ceiling() : 0;
+    int below = n && ceil && now < ceil;
+    dm_gpu_clock_dyn_frame((sc > 0 ? gpu * sc : gpu) / hold, gpu / hold, shown / hold, sc,
+                           below, !below);
+}
 static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, double hz, uint64_t tnow) {
     static dr_state s; static int on, hold_was, ceil_was; static uint64_t nlog, blog;
     const int *lv = NULL; int now = 0, busy = 0, n = dm_render_rows_dyn(&lv, &now, &busy);
@@ -2778,6 +2795,7 @@ static void ul_tick(int c) {
     if (shown > 0 && dm_tdp_wants_frames()) dm_tdp_frame(h * v / 1e6, h > kmin ? (h - 1) * v / 1e6 : 0, cpu * v / 1e6, pipe * v / 1e6, gpu * v / 1e6);
     if (shown > 0) dm_frame_costs(shown * v / 1e6, h * v / 1e6, cpu * v / 1e6, pipe * v / 1e6, gpu * v / 1e6);
     if (shown > 0) dyn_tick(gpu, sc, shown, fix, kmin, 1e9 / v, tnow);   // (the unlocked frame step's alone: the whole-vsync step, fstep_tick, has no Dynamic)
+    if (shown > 0) clock_dyn_tick(gpu, sc, shown, fix ? (fix < kmin ? kmin : fix) : nvn_fstep_cap_refreshes(1e9 / v, 30));
     if (atomic_exchange(&g_ul_h, h) != h && nlog++ < 60)
         LOG("[nvn] unlocked frame rate: each frame held %d refreshes of the %d Hz screen%s (%.1f fps; this frame's cost %.2f refreshes: game %.2f, replay %.2f, GPU %.2f; %llu catch-up refreshes paid in steps, %llu dropped past a quarter second owed, so far)", h, hz, bymin ? " (AutoTDP's minimum)" : "", 1e9 / (v * h), cost, cpu, pipe, gpu, (unsigned long long)g_ul_direct, (unsigned long long)g_ul_dropped);
 }
@@ -3001,7 +3019,8 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.per_vsync = fstep_hz() / 60;
     g_fs.gpu = gpu;   // the soft-late rule and the GPU-fit trial (nvn_fstep.h FSTEP_LATE_SOFT)
 #if DM_ANDROID
-    { double sc = g_fs.tgrace > 0 && gpu > 0 ? fstep_clock_scale() : 0; g_fs.gpu_top = sc > 0 ? gpu * sc : 0; }   // the GPU time at its top clock (nvn_fstep.h tnew, and the long grace under a thermal cap)
+    double sc = 0;
+    { sc = g_fs.tgrace > 0 && gpu > 0 ? fstep_clock_scale() : 0; g_fs.gpu_top = sc > 0 ? gpu * sc : 0; }   // the GPU time at its top clock (nvn_fstep.h tnew, and the long grace under a thermal cap)
 #endif
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
     { static int tr = -1; if (tr < 0) { const char *e = getenv("DM_FSTEP_TRACE"); tr = e && atoi(e) > 0; }   // DM_FSTEP_TRACE=1: the controller's inputs every 15th frame (vsyncs)
@@ -3011,6 +3030,7 @@ static void fstep_tick(const win_t *o, int c) {
     atomic_store(&g_fs_k, g_fs.k);
 #if DM_ANDROID
     if (shown > 0 && dm_tdp_wants_frames()) { int k = g_fs.k ? g_fs.k : kmin; dm_tdp_frame(k * v / 1e6, k > kmin ? (k - 1) * v / 1e6 : 0, cpu * v / 1e6, stage_cpu_ns() / 1e6, gpu * v / 1e6); }
+    if (shown > 0) clock_dyn_tick(gpu, sc, shown, kmin);
 #endif
     held[g_fs.k]++; if (fixed) fixed_sum += (uint64_t)n;   // the stubs count only the host's steps
     static int fixed_was, nfix;

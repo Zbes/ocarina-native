@@ -25,6 +25,35 @@ void vk_gpu_floor_auto(int on) { atomic_store(&g_fl_auto, on ? 1 : 0); }
 // are found with the setting off too, as for AutoTDP (fl_before_device: the floor sent as they are found, then cleared at the first present); g_fl_menu marks that case.
 // Sent by the present thread (fl_poll) when it changes, and again every 30 presents while on
 static _Atomic int g_fl_live = -1; static int g_fl_live_sent = 1, g_fl_menu;
+// The dynamic gate (gpu_floor.h gf_dyn; DM_VK_GPU_CLOCK_DYN=1, off by default, restart to apply): where
+// the player has already turned the floor or the turbo on, they apply only while the frame is GPU-bound
+// (hle_nvn.c feeds each frame's shares through dm_gpu_clock_dyn_frame), instead of for the whole session.
+// The gate starts closed, opens on sustained load and closes on sustained ease, and the thermal guard
+// forces it closed. AutoTDP holds the clocks itself, so with it on the gate is ignored. The gate alone
+// turns nothing on. Sent by the present thread (fl_poll) as the floor and turbo already are.
+static gf_dyn g_dyn; static int g_dyn_on; static _Atomic int g_dyn_gate = 1;
+static pthread_mutex_t g_dyn_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t dyn_now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+// One frame's load shares (hle_nvn.c): the gate's only input. The game thread calls; the present thread
+// reads the gate.
+void dm_gpu_clock_dyn_frame(double top, double raw, double shown, double clock, int below, int at_ceiling) {
+    if (!g_dyn_on) return;
+    pthread_mutex_lock(&g_dyn_mu);
+    int was = g_dyn.on;
+    int on = gf_dyn_frame(&g_dyn, top, raw, shown, clock, below, at_ceiling, dyn_now_ns());
+    if (on != was) {
+        atomic_store(&g_dyn_gate, on);
+        LOG("[vk] GPU clock dynamic gate %s: top-clock GPU %.2f, raw GPU %.2f, shown %.2f of the frame budget, clock %.2f of its top, resolution %s its ceiling (90th percentiles of %d frames; %llu opens, %llu closes)",
+            on ? "open: the floor/turbo the player turned on now apply" : "closed: the governor keeps the clock",
+            g_dyn.p_top, g_dyn.p_raw, g_dyn.p_shown, g_dyn.p_clock,
+            below ? "below" : "at", GF_DYN_WIN,
+            (unsigned long long)g_dyn.opens, (unsigned long long)g_dyn.closes);
+    }
+    pthread_mutex_unlock(&g_dyn_mu);
+}
 static int fl_set(int fd, unsigned id, unsigned type, unsigned level) {
     unsigned lv = level; struct fl_constraint c = {type, id, &lv, sizeof lv}; struct fl_prop p = {FL_PROP_PWR_CONSTRAINT, &c, sizeof c};
     int r; do r = ioctl(fd, FL_IOCTL_SETPROPERTY, &p); while (r < 0 && (errno == EINTR || errno == EAGAIN));
@@ -44,6 +73,15 @@ static void fl_before_device(void) {
     g_fl.pct = gf_pct(getenv("DM_VK_GPU_FLOOR"));
     // the setting off and AutoTDP on: the floor is AutoTDP's alone, off until it wants it (also if AutoTDP stops at its start: the setting stays)
     { const char *a = getenv("DM_AUTOTDP"); g_fl_track = a && (!strcmp(a, "1") || !strcmp(a, "gpu")); if (g_fl_track && !g_fl.pct) { g_fl.pct = 100; atomic_store(&g_fl_auto, 0); } }
+    if (gf_dyn_enabled(getenv("DM_VK_GPU_CLOCK_DYN"))) {
+        if (g_fl_track) LOG("[vk] GPU clock dynamic gate (DM_VK_GPU_CLOCK_DYN=1) ignored: AutoTDP holds the clocks itself");
+        else {
+            g_dyn_on = 1; atomic_store(&g_dyn_gate, 0);
+            const char *t = getenv("DM_VK_GPU_TURBO");
+            LOG("[vk] GPU clock dynamic gate (DM_VK_GPU_CLOCK_DYN=1): the GPU clock floor and turbo apply only under sustained GPU load and clear when it eases, instead of for the whole session; the thermal guard forces them off at serious or the player's own DM_VK_GPU_FLOOR_THERMAL line. Heat and battery use can still rise while the gate is open.%s",
+                !g_fl.pct && !(t && *t == '1') ? " Neither the floor nor the turbo is on, so the gate has nothing to apply yet: turn one of them on too." : "");
+        }
+    }
     if (!g_fl.pct && !access("/dev/kgsl-3d0", F_OK)) { g_fl.pct = 100; g_fl_menu = 1; atomic_store(&g_fl_live, 0); }   // off: found for the in-game menu's switch, cleared at once
     if (!g_fl.pct) return;
     int fd[GF_FDS], n = fl_fds(fd); gf_before(&g_fl, fl_set, fd, n);
@@ -95,10 +133,21 @@ int dm_thermal_now(void);   // plat_android.c: 0 nominal, 1 fair, 2 serious, 3 c
 static gf_thermal g_fl_th; static int g_fl_th_init, g_fl_th_held;
 static int fl_thermal_allow(void) {
     if (!g_fl_th_init) { g_fl_th_init = 1; g_fl_th.at = gf_thermal_at(getenv("DM_VK_GPU_FLOOR_THERMAL"));
-        if (g_fl_th.at) LOG("[vk] GPU clock floor thermal guard (DM_VK_GPU_FLOOR_THERMAL=%d): the floor and the turbo clear at thermal state %d and return after %d cooler presents", g_fl_th.at, g_fl_th.at, GF_THERMAL_COOL); }
+        // The dynamic gate's own heat line is serious; an explicit DM_VK_GPU_FLOOR_THERMAL, stricter or
+        // looser, is the player's and wins over it
+        if (!g_fl_th.at && g_dyn_on) g_fl_th.at = 2;
+        if (g_fl_th.at) LOG("[vk] GPU clock floor thermal guard (%s=%d): the floor and the turbo clear at thermal state %d and return after %d cooler presents",
+                            gf_thermal_at(getenv("DM_VK_GPU_FLOOR_THERMAL")) ? "DM_VK_GPU_FLOOR_THERMAL" : "the dynamic gate's line",
+                            g_fl_th.at, g_fl_th.at, GF_THERMAL_COOL); }
     if (!g_fl_th.at) return 1;
     int state = dm_thermal_now();
     int allow = gf_thermal_allow(&g_fl_th, state);
+    if (g_fl_th.held && g_dyn_on) {   // heat forces the dynamic gate closed, on fresh evidence after
+        pthread_mutex_lock(&g_dyn_mu);
+        if (g_dyn.on) { gf_dyn_force_off(&g_dyn, dyn_now_ns()); atomic_store(&g_dyn_gate, 0);
+            LOG("[vk] GPU clock dynamic gate forced closed by the thermal guard (thermal state %d)", state); }
+        pthread_mutex_unlock(&g_dyn_mu);
+    }
     if (g_fl_th.held != g_fl_th_held) { g_fl_th_held = g_fl_th.held;
         LOG("[vk] GPU clock floor thermal guard: %s (thermal state %d, guard at %d; %llu clears, %llu returns)",
             g_fl_th.held ? "the floor cleared" : "the floor may return", state, g_fl_th.at,
@@ -106,7 +155,7 @@ static int fl_thermal_allow(void) {
     return allow;
 }
 static void fl_poll(uint64_t presents) {
-    int allow = fl_thermal_allow();
+    int allow = fl_thermal_allow() && atomic_load(&g_dyn_gate);
     tb_poll(presents, allow);
     int a = atomic_load(&g_fl_auto);
     if (g_fl.n && a >= 0) {
@@ -129,7 +178,12 @@ int vk_gpu_floor_live(int v) {
     return atomic_load(&g_fl_live) != 0;
 }
 int vk_gpu_floor_pct(void) { return g_fl.pct; }   // panel.txt's DM_VK_GPU_FLOOR while on
-static void fl_stats(void) { if (g_tb_on > 0) LOG("[vk] GPU turbo: %llu sent, %llu refused (last %d)", (unsigned long long)g_tb_sent, (unsigned long long)g_tb_refused, g_tb_last);
+static void fl_stats(void) { if (g_dyn_on) { pthread_mutex_lock(&g_dyn_mu);
+        LOG("[perf] gpu_clock_dyn gate=%d opens=%llu closes=%llu p_top=%.2f p_raw=%.2f p_shown=%.2f p_clock=%.2f (cumulative)",
+            g_dyn.on, (unsigned long long)g_dyn.opens, (unsigned long long)g_dyn.closes,
+            g_dyn.p_top, g_dyn.p_raw, g_dyn.p_shown, g_dyn.p_clock);
+        pthread_mutex_unlock(&g_dyn_mu); }
+    if (g_tb_on > 0) LOG("[vk] GPU turbo: %llu sent, %llu refused (last %d)", (unsigned long long)g_tb_sent, (unsigned long long)g_tb_refused, g_tb_last);
     if (g_fl_th.at) LOG("[perf] gpu_floor_thermal at=%d held=%d clears=%llu restores=%llu", g_fl_th.at, g_fl_th.held,
                         (unsigned long long)g_fl_th.clears, (unsigned long long)g_fl_th.restores);
     if (g_fl.n) LOG("[vk] GPU clock floor (%s%d, now %s): %llu constraints sent, %llu refused (cumulative)", g_fl_menu ? "off at the start; the in-game menu's at " : "DM_VK_GPU_FLOOR=", g_fl.pct,

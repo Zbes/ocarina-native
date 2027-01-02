@@ -238,13 +238,15 @@ public class LauncherHomeTest {
         }
         String[] expected = {"DM_NVN_LATCH_SPEC", "DM_VK_SET_REUSE", "DM_VK_PACE_BORROW",
             "DM_VK_NPU_OUT_DL", "DM_RENDER_FLOOR", "DM_SHADOW_DYNAMIC", "DM_VK_GPU_FLOOR",
-            "DM_VK_GPU_TURBO", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE", "DM_VK_FG_QUALITY",
+            "DM_VK_GPU_TURBO", "DM_VK_GPU_CLOCK_DYN", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE",
+            "DM_VK_FG_QUALITY",
             "DM_VK_MIP_STREAM"};
         check(rows.size() == expected.length, "experiment rows offered handheld");
         for (int i = 0; i < expected.length; i++)
             check(expected[i].equals(rows.get(i).key), "experiment order " + expected[i]);
         for (String key : new String[] {"DM_NVN_LATCH_SPEC", "DM_VK_NPU_OUT_DL",
-                "DM_SHADOW_DYNAMIC", "DM_VK_GPU_TURBO", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE",
+                "DM_SHADOW_DYNAMIC", "DM_VK_GPU_TURBO", "DM_VK_GPU_CLOCK_DYN", "DM_VK_FG_ODD_GRID",
+                "DM_VK_FG_REBASE",
                 "DM_VK_FG_QUALITY", "DM_VK_MIP_STREAM"})
             check("0".equals(byKey.get(key).def), key + " defaults off");
         check("1".equals(byKey.get("DM_VK_PACE_BORROW").def), "pace borrowing keeps its on default");
@@ -262,6 +264,9 @@ public class LauncherHomeTest {
             "mapped latch label localized");
         check(byKey.get("DM_NVN_LATCH_SPEC").note.contains(ko ? "다시 시도" : "retries"),
             "mapped latch note says a soft end cools down and retries");
+        check(byKey.get("DM_VK_GPU_CLOCK_DYN").note.contains(ko ? "발열" : "heat")
+                && byKey.get("DM_VK_GPU_CLOCK_DYN").note.contains(ko ? "재시작" : "Restart"),
+            "dynamic GPU clock note names the heat risk and restart");
         check(byKey.get("DM_VK_NPU_OUT_DL").note.contains(ko ? "느려졌습니다" : "Measured slower"),
             "NPU output copy note says it measured slower");
         check("4".equals(byKey.get("DM_NVN_LATCH_SPEC").on)
@@ -291,6 +296,7 @@ public class LauncherHomeTest {
         java.util.List<Launcher.Setting> plain = ExperimentSettings.define(false, levels, "480", true, false, null, false);
         for (Launcher.Setting s : plain)
             check(!"DM_VK_GPU_FLOOR".equals(s.key) && !"DM_VK_GPU_TURBO".equals(s.key)
+                && !"DM_VK_GPU_CLOCK_DYN".equals(s.key)
                 && !"DM_VK_NPU_OUT_DL".equals(s.key), "unavailable experiment not offered: " + s.key);
         check(ExperimentSettings.renderFloor(null, "480") == null
             && ExperimentSettings.renderFloor(new int[] {810, 480}, "480") == null,

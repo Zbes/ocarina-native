@@ -558,9 +558,10 @@ static nq_node *nq_spec_node;               // the commands node whose slice is 
 static uint64_t nq_spec_since, nq_spec_gen; // the slice's end, and the guest-write generation then
 static uint64_t nq_spec_frame_done;         // one slice a frame at most
 static uint64_t nq_spec_slices, nq_spec_slice_ns, nq_spec_held_ns, nq_spec_refused, nq_spec_early;
-static uint64_t nq_spec_tiny, nq_spec_enqueues;   // tiny continuations skipped; jobs queued (nq_enqueue)
-static nq_node *nq_spec_candidate;                // the continuation whose park is being timed
-static uint64_t nq_spec_candidate_since, nq_spec_candidate_enq, nq_spec_candidate_frame;
+static uint64_t nq_spec_tiny, nq_spec_enqueues;   // tiny continuations skipped; runnable jobs queued (nq_enqueue)
+static uint64_t nq_spec_heads, nq_spec_prefix;     // heads judged at a matured park; slices capped at a refused op
+static unsigned nq_spec_cand_ops_max; static uint64_t nq_spec_cand_bytes_max;   // the largest candidate judged
+static nq_spec_park nq_spec_park_state;            // the park episode's quiet timer (nvn_latch_spec.h)
 static int nq_spec_overran;                       // the held slice overran its budget (noted at its finish)
 static _Atomic uintptr_t nq_spec_word;
 static _Atomic unsigned nq_spec_mode, nq_spec_value;
@@ -573,8 +574,22 @@ int dm_latch_spec_ready(void) {   // the slice's walk: stop as soon as the latch
                         atomic_load_explicit(&nq_spec_value, memory_order_relaxed));
 }
 __attribute__((weak)) void dm_latch_spec_hold(int on) { (void)on; }
+// A backend without the slice hooks (the unit test's): encodes what it is given whole, but still reports
+// where a slice capped at max_ops would resume (NULL when the end is inside the cap), so the queue's
+// prefix resume is exercised there too. The real backend (gfx_vk.c) stops at the cap itself.
 __attribute__((weak)) const uint8_t *dm_latch_spec_exec(const uint8_t *p, uint64_t budget_ns, unsigned max_ops) {
-    (void)budget_ns; (void)max_ops; mtl_exec(p); return NULL;
+    (void)budget_ns;
+    const uint8_t *resume = NULL;
+    const uint8_t *at = p;
+    for (unsigned i = 0; i < max_ops; i++) {
+        op_hdr h; memcpy(&h, at, sizeof h);
+        if (h.op == OP_END) break;
+        at += h.size;
+        if (i + 1 == max_ops) resume = at;
+    }
+    if (resume) { op_hdr h; memcpy(&h, resume, sizeof h); if (h.op == OP_END) resume = NULL; }
+    mtl_exec(p);
+    return resume;
 }
 __attribute__((weak)) void dm_latch_spec_pause(void) {}    // the slice ends: the backend lock goes back
 __attribute__((weak)) void dm_latch_spec_resume(void) {}   // the continuation resumes under it again
@@ -612,7 +627,7 @@ static void nq_spec_finish(int end) {
             nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
             nq_spec_guard_state.long_total, nq_spec_guard_state.overrun_total);
     nq_spec_node = NULL;
-    nq_spec_candidate = NULL;
+    nq_spec_park_reset(&nq_spec_park_state);
     atomic_store_explicit(&nq_spec_word, 0, memory_order_release);
 }
 // Under nq_mu, only after verifying that the saved replay order still
@@ -775,14 +790,17 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         sig->receipt*ms,sig->fence*ms,sig->acquire*ms,(unsigned long long)sig->relaxed,
         (unsigned long long)sig->expired,(unsigned long long)sig->scanned);
     if (nq_spec_ms) LOG("[perf] latch_spec frame=%llu budget_ms=%u off=%d cooldown=%d slices=%llu slice_ms=%.3f held_ms=%.3f "
-        "early=%llu refused=%llu tiny=%llu forced_other=%u forced_present=%u submit_waits=%u hard_commit=%u "
+        "early=%llu refused=%llu tiny=%llu heads=%llu prefix=%llu cand_ops_max=%u cand_bytes_max=%llu "
+        "forced_other=%u forced_present=%u submit_waits=%u hard_commit=%u "
         "hard_external=%u guest_write_parks=%u long=%u overruns=%u clean=%u soft_trips=%u (cumulative)",
         (unsigned long long)frame, nq_spec_ms, nq_spec_guard_state.off,
         !nq_spec_guard_ready(&nq_spec_guard_state, now_ns()) && !nq_spec_guard_state.off,
         (unsigned long long)nq_spec_slices, nq_spec_slices ? nq_spec_slice_ns*1e-6/nq_spec_slices : 0.0,
         nq_spec_slices ? nq_spec_held_ns*1e-6/nq_spec_slices : 0.0,
         (unsigned long long)nq_spec_early, (unsigned long long)nq_spec_refused,
-        (unsigned long long)nq_spec_tiny, nq_spec_guard_state.forced_other,
+        (unsigned long long)nq_spec_tiny, (unsigned long long)nq_spec_heads,
+        (unsigned long long)nq_spec_prefix, nq_spec_cand_ops_max,
+        (unsigned long long)nq_spec_cand_bytes_max, nq_spec_guard_state.forced_other,
         nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
         nq_spec_guard_state.hard_commit, nq_spec_guard_state.hard_external,
         nq_spec_guard_state.guest_writes, nq_spec_guard_state.long_total,
@@ -845,7 +863,7 @@ static void *nq_worker(void *unused) {
     int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
     nq_signal_tuned=tune_wake && nq_signal_lab(getenv("DM_SCENE_LAB"));
     nq_spec_ms = getenv("DM_VK_SAFE") ? 0 : nq_spec_budget_ms(getenv("DM_NVN_LATCH_SPEC"));
-    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the continuation behind a mapped latch is encoded during a sustained park with no new work queued, its chunk held until the latch releases (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
+    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the largest worth continuation behind a mapped latch is encoded during a sustained park with no new runnable work queued, its chunk held until the latch releases (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
     unsigned notified=0;
 #endif
     for(;;) {
@@ -861,7 +879,11 @@ static void *nq_worker(void *unused) {
             unsigned reasons=0;
 #if DM_ANDROID
             nq_node *mapped_head=NULL;
-            nq_queue *spec_q=NULL; nq_job *spec_j=NULL; nq_node *spec_ev=NULL, *spec_cmd=NULL;
+            // Every mapped head whose continuation is in the same job: the speculative slice's
+            // candidates, judged whole at a matured park (the largest worth one is sliced)
+            enum { NQ_SPEC_HEADS = 16 };
+            struct { nq_queue *q; nq_job *j; nq_node *ev, *cmd; } spec_cand[NQ_SPEC_HEADS];
+            unsigned spec_ncand=0;
             unsigned mapped_count=0;
             int all_ready=tune_multi;
             nq_queue *watch[NQ_RECHECK_MAX];
@@ -908,9 +930,11 @@ static void *nq_worker(void *unused) {
                         else watch[mapped_count]=q;
                         ++mapped_count;
                         if(all_ready) all_ready=nq_multi_ready(&q->mapped_history,n->mapped_word);
-                        // The first latch whose continuation is in the same job: the speculative slice's candidate
-                        if(!spec_cmd && n->next && n->next->kind==NQ_COMMANDS && !n->next->spec_state) {
-                            spec_q=q; spec_j=j; spec_ev=n; spec_cmd=n->next;
+                        if(spec_ncand < NQ_SPEC_HEADS && n->next && n->next->kind==NQ_COMMANDS &&
+                           !n->next->spec_state) {
+                            spec_cand[spec_ncand].q=q; spec_cand[spec_ncand].j=j;
+                            spec_cand[spec_ncand].ev=n; spec_cand[spec_ncand].cmd=n->next;
+                            ++spec_ncand;
                         }
 #endif
                         n->waiting=1; reasons|=NQ_WAIT_MAPPED; continue;
@@ -928,61 +952,83 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
             // Every head is parked on a mapped word: encode a bounded slice behind one latch instead of only
             // sleeping (nvn_latch_spec.h). One slice a frame, only while no other slice is held, only once
-            // this park has held for NQ_SPEC_PARK_MIN_NS with no new work queued (a brief park in a light
-            // scene is not the stretch the slice exists for, and other work arriving inside it forced the
-            // 1.9.16 slice out), and only a continuation the scan clears and that is not tiny. The chunk
-            // stays unsubmitted (dm_latch_spec_hold) and no receipt, fence or event is published for it
-            // until the latch releases and the node is reached in order.
-            if (nq_spec_ms && !nq_spec_node && !nq_test_held &&
-                reasons==NQ_WAIT_MAPPED && spec_cmd && spec_j->frame!=nq_spec_frame_done &&
-                nq_spec_guard_ready(&nq_spec_guard_state, now_ns())) {
-                uint64_t spec_now = now_ns();
-                if (nq_spec_candidate != spec_cmd || nq_spec_candidate_frame != spec_j->frame ||
-                    nq_spec_candidate_enq != nq_spec_enqueues) {
-                    nq_spec_candidate = spec_cmd; nq_spec_candidate_frame = spec_j->frame;
-                    nq_spec_candidate_enq = nq_spec_enqueues; nq_spec_candidate_since = spec_now;
-                } else if (spec_now - nq_spec_candidate_since >= NQ_SPEC_PARK_MIN_NS) {
-                unsigned spec_ops; size_t spec_bytes; int spec_ended;
-                if (!nq_spec_scan_ex(spec_cmd->bytes, spec_cmd->length, NQ_SPEC_MAX_OPS,
-                                    &spec_ops, &spec_bytes, &spec_ended)) {
-                    spec_cmd->spec_state=2; ++nq_spec_refused; nq_spec_candidate=NULL;
-                } else if (!nq_spec_worth(spec_ops, spec_bytes, spec_ended)) {
-                    spec_cmd->spec_state=2; ++nq_spec_tiny; nq_spec_candidate=NULL;
-                } else {
-                    nq_spec_candidate=NULL;
-                    spec_cmd->spec_state=1;
-                    nq_spec_node=spec_cmd;
-                    nq_spec_frame_done=spec_j->frame;
-                    atomic_store_explicit(&nq_spec_mode, spec_ev->mode, memory_order_relaxed);
-                    atomic_store_explicit(&nq_spec_value, spec_ev->value, memory_order_relaxed);
-                    atomic_store_explicit(&nq_spec_released, 0, memory_order_relaxed);
-                    atomic_store_explicit(&nq_spec_word, (uintptr_t)spec_ev->event, memory_order_release);
-                    pthread_mutex_unlock(&nq_mu);
-                    dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
-                    dm_host_work++; mtl_prepare(); dm_host_work--;
-                    gfx_enter();
-                    if (frame!=spec_j->frame) { frame=spec_j->frame; mtl_set_frame(frame); }
-                    mtl_queue_activate(spec_q->serial); mtl_set_queue_origin_lower_left(spec_q->origin);
-                    mtl_queue_waited();   // the wait's barrier, as when the latch has released
-                    uint64_t handle=(uintptr_t)spec_cmd->bytes;
-                    mtl_sub_begin();
-                    ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
-                    dm_latch_spec_hold(1);
-                    uint64_t slice0=now_ns();
-                    spec_cmd->spec_at=dm_latch_spec_exec(spec_cmd->bytes, (uint64_t)nq_spec_ms*1000000ull, NQ_SPEC_MAX_OPS);
-                    uint64_t slice_ns=now_ns()-slice0;
-                    dm_latch_spec_pause();
-                    gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
-                    ++nq_spec_slices; nq_spec_slice_ns+=slice_ns;
-                    if (dm_latch_spec_ready()) ++nq_spec_early;
-                    nq_spec_overran = slice_ns > (uint64_t)nq_spec_ms*2000000ull + 1000000ull;
-                    nq_spec_since=now_ns();
-                    nq_spec_gen=nvn_dirty_now();
-                    pthread_mutex_lock(&nq_mu);
-                    goto scan_again;
+            // this park episode has held for NQ_SPEC_PARK_MIN_NS with no new runnable work queued (a brief
+            // park in a light scene is not the stretch the slice exists for, and other work arriving inside
+            // it forced the 1.9.16 slice out), and only a continuation the scan clears and that is not tiny.
+            // Every head is judged then and the largest worth one is sliced (1.9.18: the first head's
+            // segment is the trivial one, so judging it alone starved the slice); a clean prefix before a
+            // refused op is sliced up to that op and resumed there. The chunk stays unsubmitted
+            // (dm_latch_spec_hold) and no receipt, fence or event is published for it until the latch
+            // releases and the node is reached in order.
+            {
+                int spec_eligible = nq_spec_ms && !nq_spec_node && !nq_test_held &&
+                    reasons==NQ_WAIT_MAPPED && spec_ncand &&
+                    nq_spec_guard_ready(&nq_spec_guard_state, now_ns());
+                if (spec_eligible) {   // one slice a frame: some candidate's frame must still be open
+                    spec_eligible = 0;
+                    for (unsigned i = 0; i < spec_ncand; i++)
+                        if (spec_cand[i].j->frame != nq_spec_frame_done) spec_eligible = 1;
                 }
+                if (nq_spec_park_ready(&nq_spec_park_state, spec_eligible, nq_spec_enqueues, now_ns())) {
+                    nq_spec_park_reset(&nq_spec_park_state);
+                    int best = -1, best_prefix = 0;
+                    unsigned best_ops = 0; size_t best_bytes = 0;
+                    for (unsigned i = 0; i < spec_ncand; i++) {
+                        nq_node *cmd = spec_cand[i].cmd;
+                        if (spec_cand[i].j->frame == nq_spec_frame_done) continue;
+                        ++nq_spec_heads;
+                        unsigned ops; size_t bytes; int ended, prefix;
+                        int ok = nq_spec_scan_prefix_ex(cmd->bytes, cmd->length, NQ_SPEC_MAX_OPS,
+                                                        &ops, &bytes, &ended, &prefix);
+                        if (ops > nq_spec_cand_ops_max) nq_spec_cand_ops_max = ops;
+                        if (bytes > nq_spec_cand_bytes_max) nq_spec_cand_bytes_max = bytes;
+                        if (!ok) { cmd->spec_state=2; ++nq_spec_refused; continue; }
+                        if (!nq_spec_worth(ops, bytes, ended)) {
+                            cmd->spec_state=2; ++nq_spec_tiny; continue;
+                        }
+                        if (best < 0 || nq_spec_bigger(ops, bytes, best_ops, best_bytes)) {
+                            best = (int)i; best_ops = ops; best_bytes = bytes; best_prefix = prefix;
+                        }
+                    }
+                    if (best >= 0) {
+                        nq_queue *spec_q = spec_cand[best].q;
+                        nq_job *spec_j = spec_cand[best].j;
+                        nq_node *spec_ev = spec_cand[best].ev, *spec_cmd = spec_cand[best].cmd;
+                        unsigned spec_max_ops = best_prefix ? best_ops : NQ_SPEC_MAX_OPS;
+                        if (best_prefix) ++nq_spec_prefix;
+                        spec_cmd->spec_state=1;
+                        nq_spec_node=spec_cmd;
+                        nq_spec_frame_done=spec_j->frame;
+                        atomic_store_explicit(&nq_spec_mode, spec_ev->mode, memory_order_relaxed);
+                        atomic_store_explicit(&nq_spec_value, spec_ev->value, memory_order_relaxed);
+                        atomic_store_explicit(&nq_spec_released, 0, memory_order_relaxed);
+                        atomic_store_explicit(&nq_spec_word, (uintptr_t)spec_ev->event, memory_order_release);
+                        pthread_mutex_unlock(&nq_mu);
+                        dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
+                        dm_host_work++; mtl_prepare(); dm_host_work--;
+                        gfx_enter();
+                        if (frame!=spec_j->frame) { frame=spec_j->frame; mtl_set_frame(frame); }
+                        mtl_queue_activate(spec_q->serial); mtl_set_queue_origin_lower_left(spec_q->origin);
+                        mtl_queue_waited();   // the wait's barrier, as when the latch has released
+                        uint64_t handle=(uintptr_t)spec_cmd->bytes;
+                        mtl_sub_begin();
+                        ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
+                        dm_latch_spec_hold(1);
+                        uint64_t slice0=now_ns();
+                        spec_cmd->spec_at=dm_latch_spec_exec(spec_cmd->bytes, (uint64_t)nq_spec_ms*1000000ull, spec_max_ops);
+                        uint64_t slice_ns=now_ns()-slice0;
+                        dm_latch_spec_pause();
+                        gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+                        ++nq_spec_slices; nq_spec_slice_ns+=slice_ns;
+                        if (dm_latch_spec_ready()) ++nq_spec_early;
+                        nq_spec_overran = slice_ns > (uint64_t)nq_spec_ms*2000000ull + 1000000ull;
+                        nq_spec_since=now_ns();
+                        nq_spec_gen=nvn_dirty_now();
+                        pthread_mutex_lock(&nq_mu);
+                        goto scan_again;
+                    }
                 }
-            } else if (reasons != NQ_WAIT_MAPPED || !spec_cmd) nq_spec_candidate = NULL;
+            }
             uint64_t prior_park=0, first_park=0;
             unsigned checked=0;
         repark:;
@@ -1064,6 +1110,16 @@ static void *nq_worker(void *unused) {
                 if (recheck) ++replay.frame.multi_rechecks;
                 unsigned i=nq_watch_ready(watch,mapped_count);
                 if (i==mapped_count) {
+                    // A matured speculative park is judged on a full scan: the recheck shortcut below
+                    // would otherwise repark past it for the whole multi-head park (1.9.18)
+                    if (recheck && nq_spec_ms && !nq_spec_node && !nq_test_held && spec_ncand &&
+                        nq_spec_guard_ready(&nq_spec_guard_state, now_ns())) {
+                        int open = 0;
+                        for (unsigned k = 0; k < spec_ncand; k++)
+                            if (spec_cand[k].j->frame != nq_spec_frame_done) open = 1;
+                        if (open && nq_spec_park_ready(&nq_spec_park_state, 1, nq_spec_enqueues, now_ns()))
+                            goto scan_again;
+                    }
                     if (recheck) { ++checked; prior_park+=resumed-parked; goto repark; }
                     continue;   // unexpected wake, rebuild the full scan
                 }
@@ -1100,7 +1156,7 @@ static void *nq_worker(void *unused) {
         if(n->receipt) nq_put(n->receipt);
         pthread_mutex_unlock(&nq_mu);
 #if DM_ANDROID
-        nq_spec_candidate = NULL;   // the park ended; the next candidate times its own
+        nq_spec_park_reset(&nq_spec_park_state);   // the park ended; the next episode times its own
         // A held speculative slice ends here: its latch released (this node was the wait, or the word now
         // reads met), or other work must encode first, which forces the held chunk out ahead of it (a soft
         // end: the guard cools down after a run of them and retries). The slice's own node releases it
@@ -1404,10 +1460,22 @@ static void nq_flatten(nq_capture *capture,const uint8_t *p,unsigned depth) {
 }
 static void nq_enqueue(nq_queue *q,nq_job *j) {
 #if DM_ANDROID
-    // New runnable work (a job whose head is not a mapped wait): a speculative slice's park must hold
-    // without it. A job that only parks behind another latch does not force a held slice out, and the
-    // producer queueing the next frame behind the latch is the normal heavy-scene shape.
-    if (nq_spec_ms && j->first && j->first->kind != NQ_EVENT) ++nq_spec_enqueues;
+    // New runnable work: a speculative slice's park must hold without it, so only a job that actually
+    // becomes runnable restarts its quiet timer -- it lands at the head of an empty queue and its first
+    // node can run now (commands, a present or a fence outright; a sync whose receipt is already
+    // published; a wait whose word already reads met; an empty job, which retires at once). A job queued
+    // behind a parked head, or one that only parks behind another latch or an unpublished receipt, does
+    // not: the producer queueing the next frame behind the latch is the normal heavy-scene shape, and
+    // counting it restarted the timer every frame so the park never matured (1.9.18).
+    if (nq_spec_ms && !q->first) {
+        nq_node *n = j->first;
+        if (!n || n->kind == NQ_COMMANDS || n->kind == NQ_PRESENT || n->kind == NQ_FENCE ||
+            (n->kind == NQ_SYNC && (!n->receipt || n->receipt->published)) ||
+            (n->kind == NQ_EVENT && (!n->event || nq_predicate(
+                atomic_load_explicit((_Atomic uint32_t *)n->event, memory_order_acquire),
+                n->mode, n->value))))
+            ++nq_spec_enqueues;
+    }
 #endif
     if(q->last) q->last->next=j;
     else {

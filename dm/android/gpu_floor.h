@@ -67,6 +67,82 @@ static int gf_thermal_allow(gf_thermal *t, int state) {
     return 0;   // an unknown reading neither cools nor resets: the floor stays held
 }
 
+// The dynamic gate (DM_VK_GPU_CLOCK_DYN=1, off by default; gfx_vk_floor.inc): the floor and the turbo
+// above, where the player has already turned them on, apply only while the frame is actually GPU-bound,
+// instead of for the whole session. Each frame feeds its GPU time at the top clock, its raw GPU time and
+// its time on screen, each as a share of the frame budget (the chosen rate's hold), the clock's share of
+// its top (0: not known), and whether variable resolution sits below its ceiling or at it. A rolling
+// 30-frame window's 90th percentiles judge: the gate opens after GF_DYN_RUN windows in a row where the
+// top-clock GPU share is at least 0.90, or shown is at least 1.05 with raw GPU at least 0.75 while the
+// governor holds the clock at or under 0.92 of its top, or resolution is below its ceiling (the clock
+// then helps it climb back); it closes after GF_DYN_RUN windows where the top-clock share is at most
+// 0.55, shown at most 1.00 and resolution is back at its ceiling. An open gate holds at least
+// GF_DYN_HOLD_NS and a closed one GF_DYN_OFF_NS, so a scene on the line does not flap the constraint.
+// The gate alone never turns anything on: with the floor and the turbo both off it has nothing to gate,
+// and AutoTDP, which holds the clocks itself, ignores it (gfx_vk_floor.inc). Heat still wins: the
+// thermal guard above forces it closed (gf_dyn_force_off) at serious or the player's own earlier line.
+enum { GF_DYN_WIN = 30, GF_DYN_RUN = 3 };
+#define GF_DYN_HOLD_NS 5000000000ull   // an open gate holds at least this long
+#define GF_DYN_OFF_NS 1000000000ull    // a closed gate stays closed at least this long
+typedef struct {
+    float top[GF_DYN_WIN], raw[GF_DYN_WIN], shown[GF_DYN_WIN], clock[GF_DYN_WIN];
+    int n, at;                 // samples held, and the ring's next slot
+    int on, on_run, off_run;   // the gate, and the judging windows in a row each way
+    uint64_t since_ns;         // when the gate last opened
+    uint64_t off_since_ns; int off_known;   // when it last closed (never: the first opening waits for nothing)
+    uint64_t opens, closes;
+    float p_top, p_raw, p_shown, p_clock;   // the last window judged, for the log
+} gf_dyn;
+// DM_VK_GPU_CLOCK_DYN's value: on only for a plain 1
+static int gf_dyn_enabled(const char *v) { return v && v[0] == '1' && !v[1]; }
+static float gf_dyn_clamp(double x) { return x < 0 ? 0.0f : x > 4 ? 4.0f : (float)x; }
+static float gf_dyn_p90(const float *v, int n) {
+    float s[GF_DYN_WIN];
+    for (int i = 0; i < n; i++) s[i] = v[i];
+    for (int i = 1; i < n; i++) { float x = s[i]; int j = i - 1; while (j >= 0 && s[j] > x) { s[j + 1] = s[j]; j--; } s[j + 1] = x; }
+    return s[(9 * n + 9) / 10 - 1];   // the 90th percentile, the dyn_rows.h way
+}
+// One frame -> the gate (1: the floor/turbo may apply). A load's frame (shown far past the budget) and a
+// frame with no GPU time yet say nothing about the load and are left out of the window.
+static int gf_dyn_frame(gf_dyn *d, double top, double raw, double shown, double clock,
+                        int below_ceiling, int at_ceiling, uint64_t now_ns) {
+    if (!(shown > 0) || shown > 4 || raw < 0 || top < 0) return d->on;
+    d->top[d->at] = gf_dyn_clamp(top);
+    d->raw[d->at] = gf_dyn_clamp(raw);
+    d->shown[d->at] = gf_dyn_clamp(shown);
+    d->clock[d->at] = gf_dyn_clamp(clock);
+    d->at = (d->at + 1) % GF_DYN_WIN;
+    if (d->n < GF_DYN_WIN) { d->n++; if (d->n < GF_DYN_WIN) return d->on; }
+    d->p_top = gf_dyn_p90(d->top, d->n);
+    d->p_raw = gf_dyn_p90(d->raw, d->n);
+    d->p_shown = gf_dyn_p90(d->shown, d->n);
+    d->p_clock = gf_dyn_p90(d->clock, d->n);
+    if (!d->on) {
+        int want = d->p_top >= 0.90f ||
+                   (d->p_shown >= 1.05f && d->p_raw >= 0.75f && d->p_clock > 0 && d->p_clock <= 0.92f) ||
+                   below_ceiling;
+        d->on_run = want ? d->on_run + 1 : 0;
+        if (d->on_run >= GF_DYN_RUN && (!d->off_known || now_ns - d->off_since_ns >= GF_DYN_OFF_NS)) {
+            d->on = 1; d->on_run = 0; d->off_run = 0; d->since_ns = now_ns; d->opens++;
+        }
+    } else {
+        int done = d->p_top <= 0.55f && d->p_shown <= 1.00f && at_ceiling;
+        d->off_run = done ? d->off_run + 1 : 0;
+        if (d->off_run >= GF_DYN_RUN && now_ns - d->since_ns >= GF_DYN_HOLD_NS) {
+            d->on = 0; d->off_run = 0; d->on_run = 0;
+            d->off_since_ns = now_ns; d->off_known = 1; d->closes++;
+        }
+    }
+    return d->on;
+}
+// The thermal guard's force: the gate closes at once, whatever the window says, and the closed minimum
+// runs from there, so the clock returns only on fresh load evidence after the heat has cleared.
+static void gf_dyn_force_off(gf_dyn *d, uint64_t now_ns) {
+    if (d->on) { d->on = 0; d->closes++; }
+    d->on_run = 0; d->off_run = 0;
+    d->off_since_ns = now_ns; d->off_known = 1;
+}
+
 static int gf_has(const gf_ids *s, unsigned id) { return s->bit[id / 8] >> (id % 8) & 1; }
 
 // The contexts descriptor fd owns

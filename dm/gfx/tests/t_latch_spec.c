@@ -80,6 +80,59 @@ int main(void) {
     assert(nq_spec_worth(NQ_SPEC_MIN_OPS, 0, 1) && nq_spec_worth(0, NQ_SPEC_MIN_BYTES, 1));
     assert(!nq_spec_worth(NQ_SPEC_MIN_OPS - 1, NQ_SPEC_MIN_BYTES - 1, 1));
 
+    // The prefix scan (1.9.18): a clean prefix worth a slice before a refused op is sliced up to that
+    // op; the refused op itself (signal, update, copy) is never inside the slice. A trivial prefix
+    // refuses the whole continuation, as before.
+    static uint8_t big[8192];
+    int prefix;
+    for (int refused_op = 0; refused_op < 3; refused_op++) {
+        uint32_t op = (uint32_t[]){OP_SIGNAL_EVENT, OP_UPDATE_UB, OP_COPY_B2B}[refused_op];
+        n = 0;
+        for (int i = 0; i < NQ_SPEC_MIN_OPS; i++) n += put(big + n, OP_BARRIER, 16);
+        size_t at_refused = n;
+        n += put(big + n, op, 24);
+        n += put(big + n, OP_DRAW, 40);
+        n += put(big + n, OP_END, 8);
+        assert(nq_spec_scan_prefix_ex(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &prefix));
+        assert(prefix && !ended && ops == NQ_SPEC_MIN_OPS && bytes == at_refused);
+        assert(!nq_spec_scan(big, n, NQ_SPEC_MAX_OPS));   // the old whole scan still refuses it
+    }
+    n = 0;   // worth by bytes alone: two large clean ops, then a copy
+    n += put(big + n, OP_DRAW, 2048);
+    n += put(big + n, OP_DRAW, 2048);
+    n += put(big + n, OP_COPY_T2T, 24);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_prefix_ex(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &prefix));
+    assert(prefix && ops == 2 && bytes == 4096);
+    n = 0;   // a trivial prefix before a refused op: refused whole
+    n += put(big + n, OP_BIND_PROGRAM, 16);
+    n += put(big + n, OP_UPDATE_UB, 24);
+    n += put(big + n, OP_END, 8);
+    assert(!nq_spec_scan_prefix_ex(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &prefix));
+    assert(!prefix && ops == 1 && bytes == 16);
+    n = 0;   // no refused op: not a prefix, ended as before
+    n += put(big + n, OP_DRAW, 40);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_prefix_ex(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &prefix));
+    assert(!prefix && ended && ops == 1);
+    // The largest worth candidate wins, ops first, bytes on a tie (the first head is the trivial one)
+    assert(nq_spec_bigger(200, 1000, 2, 56));
+    assert(!nq_spec_bigger(2, 56, 200, 1000));
+    assert(nq_spec_bigger(64, 8192, 64, 4096) && !nq_spec_bigger(64, 4096, 64, 4096));
+    // The park episode timer: matures after the quiet minimum, runnable work or the park ending
+    // restarts it, and the candidate set changing alone does not
+    nq_spec_park park = {0};
+    const uint64_t p0 = 5000000000ull;
+    assert(!nq_spec_park_ready(&park, 1, 7, p0));
+    assert(!nq_spec_park_ready(&park, 1, 7, p0 + NQ_SPEC_PARK_MIN_NS - 1));
+    assert(nq_spec_park_ready(&park, 1, 7, p0 + NQ_SPEC_PARK_MIN_NS));
+    assert(!nq_spec_park_ready(&park, 1, 8, p0 + NQ_SPEC_PARK_MIN_NS));   // runnable work queued
+    assert(!nq_spec_park_ready(&park, 1, 8, p0 + 2 * NQ_SPEC_PARK_MIN_NS - 1));
+    assert(nq_spec_park_ready(&park, 1, 8, p0 + 2 * NQ_SPEC_PARK_MIN_NS));
+    assert(!nq_spec_park_ready(&park, 0, 8, p0 + 3 * NQ_SPEC_PARK_MIN_NS));   // the park ended
+    assert(!nq_spec_park_ready(&park, 1, 8, p0 + 3 * NQ_SPEC_PARK_MIN_NS));
+    assert(nq_spec_park_ready(&park, 1, 8, p0 + 4 * NQ_SPEC_PARK_MIN_NS));
+
     // The guard: a soft end counts by its reason and never ends the session; a run of them cools down
     const uint64_t t0 = 1000000000ull;
     nq_spec_guard g = {0};

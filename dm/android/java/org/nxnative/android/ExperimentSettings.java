@@ -53,7 +53,9 @@ final class ExperimentSettings {
                 + "bounded slice of the work behind it is encoded speculatively and held unsubmitted "
                 + "until the latch releases, so the GPU stops waiting for that encoding. On is a 4 ms "
                 + "slice (env.txt DM_NVN_LATCH_SPEC=1..8 names another budget). Only a park that holds "
-                + "with no new work queued and a continuation that is not tiny is tried. Risk: encoding "
+                + "with no new runnable work queued is tried, every waiting head is judged and the "
+                + "largest continuation that is not tiny is taken, up to a signal/update/copy it must "
+                + "not encode early. Risk: encoding "
                 + "reads guest memory the producer may still write before signalling, so the picture can "
                 + "be wrong; other work going first only pauses it for a cooldown and it retries, but a "
                 + "commit or external read over the held work turns it off for the session, and CPU and "
@@ -61,7 +63,9 @@ final class ExperimentSettings {
               "리플레이가 mapped latch에서 멈춰 있는 동안(무거운 프레임 로그에서 5-12ms), 그 뒤 작업의 "
                 + "일부를 투기적으로 인코딩해 latch가 풀릴 때까지 제출하지 않고 들고 있어, GPU가 그 인코딩을 "
                 + "기다리지 않게 합니다. 켜기는 4ms 슬라이스입니다(env.txt DM_NVN_LATCH_SPEC=1..8로 다른 예산 "
-                + "지정 가능). 새 작업 없이 대기가 이어지고 다음 구간이 너무 작지 않을 때만 시도합니다. "
+                + "지정 가능). 새 runnable 작업 없이 대기가 이어질 때만 시도하고, 기다리는 모든 head를 "
+                + "평가해 너무 작지 않은 가장 큰 구간을 고르며, 미리 인코딩하면 안 되는 signal/update/copy "
+                + "직전에서 멈춥니다. "
                 + "리스크: 신호를 보내기 전에 생산자가 아직 쓸 수 있는 게스트 메모리를 인코딩이 읽어 화면이 "
                 + "틀어질 수 있습니다. 다른 작업이 먼저 가야 하면 잠시 쉬었다가 다시 시도하지만, 들고 있는 "
                 + "작업을 제출하거나 외부에서 읽으면 그 세션 동안 꺼지며, CPU·전력 소모가 늘 수 있습니다. "
@@ -167,6 +171,25 @@ final class ExperimentSettings {
                     + "리스크: 이 프로세스가 아닌 기기 설정이라 게임이 멈출 때까지 기기 전체의 발열과 "
                     + "배터리 소모가 늘 수 있고, 강제 종료된 세션이 남긴 상태는 다음 시작 때 정리됩니다. "
                     + "기본 꺼짐. 재시작하면 적용됩니다."));
+            s.def = "0"; out.add(s);
+
+            s = new Launcher.Setting("DM_VK_GPU_CLOCK_DYN", "toggle", SECTION,
+                t("Dynamic GPU clock (only under load)", "동적 GPU 클럭 (부하일 때만)"),
+                t("A gate on the two rows above, not a clock setting of its own: with Keep the GPU "
+                    + "clock up or GPU power control off already on, they apply only while the frame "
+                    + "is GPU-bound (sustained load over a 30-frame window, or variable resolution "
+                    + "below its ceiling) and clear when it eases, instead of for the whole session. "
+                    + "With both rows off it does nothing, and AutoTDP ignores it. Risk: while the "
+                    + "gate is open the heat and battery risks of those rows apply in full, and the "
+                    + "clock moving can make frame times less even; at serious thermal state it is "
+                    + "forced off. Not measured on a device yet. Off by default. Restart to apply.",
+                  "위 두 항목에 거는 게이트로, 자체 클럭 설정은 아닙니다. GPU 클럭 유지나 GPU 전력 제어 "
+                    + "끄기를 이미 켜 둔 경우, 세션 내내가 아니라 프레임이 GPU에 묶여 있을 때만(30프레임 "
+                    + "윈도우의 지속 부하, 또는 가변 해상도가 상한 아래일 때) 적용하고 부하가 풀리면 "
+                    + "해제합니다. 두 항목이 모두 꺼져 있으면 아무 일도 하지 않고, AutoTDP와 함께 쓰면 "
+                    + "무시됩니다. 리스크: 게이트가 열려 있는 동안 위 항목들의 발열·배터리 리스크가 그대로 "
+                    + "적용되고, 클럭이 오르내려 프레임 간격이 덜 균일해질 수 있으며, 발열 단계가 serious "
+                    + "이상이면 강제 해제됩니다. 아직 실기 측정이 없습니다. 기본 꺼짐. 재시작하면 적용됩니다."));
             s.def = "0"; out.add(s);
         }
 
@@ -276,6 +299,7 @@ final class ExperimentSettings {
             case "DM_VK_NPU_OUT_DL":
             case "DM_SHADOW_DYNAMIC":
             case "DM_VK_GPU_TURBO":
+            case "DM_VK_GPU_CLOCK_DYN":
             case "DM_VK_FG_ODD_GRID":
             case "DM_VK_FG_REBASE":
             case "DM_VK_FG_QUALITY":

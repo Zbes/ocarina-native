@@ -52,6 +52,16 @@ X int g_thermal_held(void) { return th.held; }
 X unsigned long long g_thermal_clears(void) { return th.clears; }
 X unsigned long long g_thermal_restores(void) { return th.restores; }
 X int g_thermal_cool(void) { return GF_THERMAL_COOL; }
+static gf_dyn dyn;
+X int g_dyn_enabled(const char *v) { return gf_dyn_enabled(v); }
+X void g_dyn_reset(void) { memset(&dyn, 0, sizeof dyn); }
+X int g_dyn_frame(double top, double raw, double shown, double clock, int below, int at_ceiling,
+                  unsigned long long now_ns) {
+    return gf_dyn_frame(&dyn, top, raw, shown, clock, below, at_ceiling, now_ns);
+}
+X void g_dyn_force_off(unsigned long long now_ns) { gf_dyn_force_off(&dyn, now_ns); }
+X unsigned long long g_dyn_opens(void) { return dyn.opens; }
+X unsigned long long g_dyn_closes(void) { return dyn.closes; }
 '''
 EINVAL, EPERM, MAX = 22, 1, 1
 
@@ -69,12 +79,16 @@ class GpuFloor(unittest.TestCase):
         L.g_sent.restype = L.g_refused.restype = ctypes.c_ulonglong
         L.g_thermal_clears.restype = L.g_thermal_restores.restype = ctypes.c_ulonglong
         L.g_thermal_at.argtypes = [ctypes.c_char_p]
+        L.g_dyn_enabled.argtypes = [ctypes.c_char_p]
+        L.g_dyn_frame.argtypes = [ctypes.c_double] * 4 + [ctypes.c_int] * 2 + [ctypes.c_ulonglong]
+        L.g_dyn_force_off.argtypes = [ctypes.c_ulonglong]
+        L.g_dyn_opens.restype = L.g_dyn_closes.restype = ctypes.c_ulonglong
         L.g_ctx.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 
     @classmethod
     def tearDownClass(cls): shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def setUp(self): self.lib.k_reset()
+    def setUp(self): self.lib.k_reset(); self.lib.g_dyn_reset()
 
     @staticmethod
     def fds(*fd): return (ctypes.c_int * max(len(fd), 1))(*fd), len(fd)
@@ -185,6 +199,73 @@ class GpuFloor(unittest.TestCase):
             self.assertEqual(L.g_thermal_allow(0), 0)
         self.assertEqual(L.g_thermal_allow(0), 1)
         self.assertEqual((L.g_thermal_clears(), L.g_thermal_restores()), (2, 2))
+
+    # The dynamic gate (DM_VK_GPU_CLOCK_DYN=1): a rolling 30-frame window's p90 shares of the budget
+    def dyn_frames(self, n, top, raw, shown, clock, below, at_ceiling, now_s):
+        gate = None
+        for _ in range(n):
+            gate = self.lib.g_dyn_frame(top, raw, shown, clock, below, at_ceiling,
+                                        int(now_s * 1_000_000_000))
+        return gate
+
+    def test_the_dynamic_gate_value(self):
+        for v, want in [(None, 0), (b'', 0), (b'0', 0), (b'1', 1), (b'yes', 0), (b'10', 0)]:
+            with self.subTest(v=v): self.assertEqual(self.lib.g_dyn_enabled(v), want)
+
+    def test_the_dynamic_gate_opens_on_sustained_top_clock_load(self):
+        # Light frames: the gate stays closed however long they run
+        self.assertEqual(self.dyn_frames(90, 0.40, 0.45, 1.00, 0.90, 0, 1, 10), 0)
+        # Heavy at the top clock: a few heavy frames in the window do not open it (the p90 still
+        # reads light), sustained heavy frames do, three judging windows in a row
+        self.assertEqual(self.dyn_frames(3, 0.95, 1.00, 1.10, 0.95, 0, 1, 11), 0)
+        self.assertEqual(self.dyn_frames(10, 0.95, 1.00, 1.10, 0.95, 0, 1, 11), 1)
+        self.assertEqual((self.lib.g_dyn_opens(), self.lib.g_dyn_closes()), (1, 0))
+
+    def test_the_dynamic_gate_opens_when_shown_slips_under_a_held_down_clock(self):
+        # Shown slipping, raw GPU high, the governor holding the clock under 0.92 of its top
+        self.assertEqual(self.dyn_frames(40, 0.70, 0.80, 1.10, 0.85, 0, 1, 10), 1)
+
+    def test_the_dynamic_gate_stays_closed_at_the_top_clock_without_gpu_load(self):
+        # Shown slipping but the clock already at its top and the GPU share low: no clock to gain
+        self.assertEqual(self.dyn_frames(60, 0.60, 0.60, 1.10, 1.00, 0, 1, 10), 0)
+        # An unknown clock does not count as held down
+        self.lib.g_dyn_reset()
+        self.assertEqual(self.dyn_frames(60, 0.70, 0.80, 1.10, 0.0, 0, 1, 10), 0)
+
+    def test_the_dynamic_gate_opens_below_the_resolution_ceiling(self):
+        self.assertEqual(self.dyn_frames(40, 0.60, 0.65, 1.00, 0.90, 1, 0, 10), 1)
+
+    def test_the_dynamic_gate_closes_on_sustained_ease_at_the_ceiling(self):
+        self.assertEqual(self.dyn_frames(40, 0.95, 1.00, 1.10, 0.95, 0, 1, 10), 1)
+        # Ease inside the 5 s minimum hold: still open
+        self.assertEqual(self.dyn_frames(60, 0.40, 0.45, 1.00, 0.90, 0, 1, 13), 1)
+        # Ease past it, three judging windows: closed
+        self.assertEqual(self.dyn_frames(10, 0.40, 0.45, 1.00, 0.90, 0, 1, 16), 0)
+        self.assertEqual((self.lib.g_dyn_opens(), self.lib.g_dyn_closes()), (1, 1))
+        # Load again inside the 1 s closed minimum: still closed, then it opens
+        self.assertEqual(self.dyn_frames(60, 0.95, 1.00, 1.10, 0.95, 0, 1, 16.5), 0)
+        self.assertEqual(self.dyn_frames(10, 0.95, 1.00, 1.10, 0.95, 0, 1, 17.5), 1)
+
+    def test_the_dynamic_gate_does_not_close_below_the_ceiling_or_under_load(self):
+        self.assertEqual(self.dyn_frames(40, 0.60, 0.65, 1.00, 0.90, 1, 0, 10), 1)
+        # Light but still below the ceiling long past the hold: the gate stays open to climb back
+        self.assertEqual(self.dyn_frames(90, 0.40, 0.45, 1.00, 0.90, 1, 0, 30), 1)
+        # Back at the ceiling and light: it closes
+        self.assertEqual(self.dyn_frames(40, 0.40, 0.45, 1.00, 0.90, 0, 1, 31), 0)
+
+    def test_the_thermal_guard_forces_the_dynamic_gate_closed(self):
+        self.assertEqual(self.dyn_frames(40, 0.95, 1.00, 1.10, 0.95, 0, 1, 10), 1)
+        self.lib.g_dyn_force_off(11_000_000_000)   # serious thermal state, inside the minimum hold
+        self.assertEqual(self.lib.g_dyn_closes(), 1)
+        # Fresh load evidence inside the closed minimum does not reopen it; after it, it does
+        self.assertEqual(self.dyn_frames(60, 0.95, 1.00, 1.10, 0.95, 0, 1, 11.5), 0)
+        self.assertEqual(self.dyn_frames(10, 0.95, 1.00, 1.10, 0.95, 0, 1, 12.5), 1)
+
+    def test_a_load_frame_says_nothing_to_the_dynamic_gate(self):
+        # Shown far past the budget (a load) and no GPU time yet: left out of the window
+        self.assertEqual(self.dyn_frames(60, 0.95, 1.00, 9.00, 0.95, 0, 1, 10), 0)
+        self.assertEqual(self.dyn_frames(60, -1, -1, 1.00, 0.95, 0, 1, 10), 0)
+        self.assertEqual(self.dyn_frames(40, 0.95, 1.00, 1.10, 0.95, 0, 1, 10), 1)
 
 
 if __name__ == '__main__':

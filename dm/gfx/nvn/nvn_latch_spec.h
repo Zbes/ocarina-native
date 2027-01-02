@@ -18,7 +18,14 @@
 // other work or a present had to go first, an internal submit wait proceeded, the latch stayed shut far past
 // the slice, the slice overran its budget -- counts toward a run that pauses the experiment for a cooldown
 // and then retries; only a hard end, work actually submitted out of order or an external read or pool drop
-// proceeding over the held chunk, disables it for the session. Guest writes landing during the park are
+// proceeding over the held chunk, disables it for the session. 1.9.18: the tiny rule itself was right, but
+// only the first mapped head's segment was ever judged, and that segment is the trivial one -- the large
+// encoding work behind another head was never even evaluated, so slices stayed tiny or never started. The
+// park is now timed as an episode (any head's continuation may be picked, the largest worth one is), a job
+// queued behind a parked head does not restart the quiet timer (only work that actually becomes runnable
+// does, nvn_queue.inc), and a continuation whose clean prefix before a refused op (a signal, an update, a
+// copy: never encoded early) is itself worth a slice is sliced up to that op and resumed exactly there.
+// Guest writes landing during the park are
 // counted and logged, not a trip: a game preparing its next frame writes guest memory then whether or not the
 // slice read it, so the count says how exposed a run was, and the picture says whether it mattered. Off,
 // nothing here runs.
@@ -59,33 +66,73 @@ static inline int nq_spec_op_ok(uint32_t op) {
     }
 }
 
-// The first max_ops ops of a continuation: 1 when every one may be encoded speculatively and the walk stays
-// inside the bytes. OP_END ends it cleanly (*ended, with the op and byte counts of the whole continuation);
-// running out of ops is fine (the slice stops there too, and the continuation plainly is not tiny).
-static inline int nq_spec_scan_ex(const uint8_t *p, size_t len, unsigned max_ops,
-                                  unsigned *ops, size_t *bytes, int *ended) {
-    size_t at = 0;
-    *ops = 0; *bytes = 0; *ended = 0;
-    for (unsigned i = 0; i < max_ops; i++) {
-        if (len - at < sizeof(op_hdr)) return 0;
-        op_hdr h; memcpy(&h, p + at, sizeof h);
-        if (h.size < sizeof(op_hdr) || (h.size & 7) || h.size > len - at) return 0;
-        if (h.op == OP_END) { *ops = i; *bytes = at; *ended = 1; return 1; }
-        if (!nq_spec_op_ok(h.op)) return 0;
-        at += h.size;
-    }
-    *ops = max_ops; *bytes = at;
-    return 1;
-}
-static inline int nq_spec_scan(const uint8_t *p, size_t len, unsigned max_ops) {
-    unsigned ops; size_t bytes; int ended;
-    return nq_spec_scan_ex(p, len, max_ops, &ops, &bytes, &ended);
-}
 // A continuation worth a slice: it runs past the scan, or the whole of it is at least the minimum above. A
 // trivial one encodes in no time after the latch anyway; holding its chunk only invites a forced end.
 static inline int nq_spec_worth(unsigned ops, size_t bytes, int ended) {
     return !ended || ops >= NQ_SPEC_MIN_OPS || bytes >= NQ_SPEC_MIN_BYTES;
 }
+
+// The first max_ops ops of a continuation: 1 when a slice may encode from its start and the walk stays
+// inside the bytes. OP_END ends it cleanly (*ended, with the op and byte counts of the whole continuation);
+// running out of ops is fine (the slice stops there too, and the continuation plainly is not tiny). A
+// refused op (a signal, an update, a copy: never encoded early) stops the scan at *prefix: the slice is
+// capped at the prefix's op count, so it resumes exactly at the refused op once the latch is reached in
+// order, and the prefix is worth slicing only by the same tiny rule. A refused op behind a trivial prefix
+// refuses the whole continuation, as before. *ops/*bytes always name the clean prefix scanned, so the
+// caller can tell a tiny prefix from broken bytes only by the return: broken bytes return 0 with the
+// counts of whatever clean prefix preceded them.
+static inline int nq_spec_scan_prefix_ex(const uint8_t *p, size_t len, unsigned max_ops,
+                                         unsigned *ops, size_t *bytes, int *ended, int *prefix) {
+    size_t at = 0;
+    *ops = 0; *bytes = 0; *ended = 0; *prefix = 0;
+    for (unsigned i = 0; i < max_ops; i++) {
+        if (len - at < sizeof(op_hdr)) { *ops = i; *bytes = at; return 0; }
+        op_hdr h; memcpy(&h, p + at, sizeof h);
+        if (h.size < sizeof(op_hdr) || (h.size & 7) || h.size > len - at) { *ops = i; *bytes = at; return 0; }
+        if (h.op == OP_END) { *ops = i; *bytes = at; *ended = 1; return 1; }
+        if (!nq_spec_op_ok(h.op)) {
+            *ops = i; *bytes = at;
+            if (!nq_spec_worth(i, at, 1)) return 0;
+            *prefix = 1;
+            return 1;
+        }
+        at += h.size;
+    }
+    *ops = max_ops; *bytes = at;
+    return 1;
+}
+static inline int nq_spec_scan_ex(const uint8_t *p, size_t len, unsigned max_ops,
+                                  unsigned *ops, size_t *bytes, int *ended) {
+    int prefix;
+    return nq_spec_scan_prefix_ex(p, len, max_ops, ops, bytes, ended, &prefix) && !prefix;
+}
+static inline int nq_spec_scan(const uint8_t *p, size_t len, unsigned max_ops) {
+    unsigned ops; size_t bytes; int ended;
+    return nq_spec_scan_ex(p, len, max_ops, &ops, &bytes, &ended);
+}
+
+// Which of two worth continuations a slice takes: the larger encoding job, ops first (they drive the
+// encode time) and bytes to break a tie. The first head's segment is the trivial one in the logs, so
+// taking it by position starved the slice; every mapped head is judged and this picks among them.
+static inline int nq_spec_bigger(unsigned ops, size_t bytes, unsigned best_ops, size_t best_bytes) {
+    return ops > best_ops || (ops == best_ops && bytes > best_bytes);
+}
+
+// The park episode's quiet timer: a slice starts only once every head has stayed parked on a mapped word
+// for NQ_SPEC_PARK_MIN_NS with no new runnable work queued. The episode, not one candidate, is timed, so
+// the candidate set may be re-judged whole when the timer matures; runnable work arriving (enqueues, the
+// caller's count of jobs that actually became runnable) or the park ending restarts it. Returns 1 when a
+// slice may be judged now.
+typedef struct { uint64_t since_ns, enqueues; int active; } nq_spec_park;
+static inline int nq_spec_park_ready(nq_spec_park *p, int eligible, uint64_t enqueues, uint64_t now_ns) {
+    if (!eligible) { p->active = 0; return 0; }
+    if (!p->active || p->enqueues != enqueues) {
+        p->active = 1; p->enqueues = enqueues; p->since_ns = now_ns;
+        return 0;
+    }
+    return now_ns - p->since_ns >= NQ_SPEC_PARK_MIN_NS;
+}
+static inline void nq_spec_park_reset(nq_spec_park *p) { p->active = 0; }
 
 // How a held slice ended. The queue names other work and a present; the replay names the rest through
 // dm_latch_spec_violated (gfx_vk.c), whose value is one of these. Soft ends say the park was not the quiet

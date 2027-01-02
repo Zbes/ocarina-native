@@ -109,6 +109,7 @@ typedef struct {
 } records;
 
 static _Atomic unsigned spec_execs;   // test_latch_spec's bind+barrier continuation
+static _Atomic unsigned tiny_execs, spec_signal_execs;   // a barrier-only continuation; a signal op
 void mtl_exec(const uint8_t *handle) {
     if (!seen) {
         pthread_mutex_lock(&gate);
@@ -119,7 +120,9 @@ void mtl_exec(const uint8_t *handle) {
     }
     op_hdr h;
     memcpy(&h, handle, sizeof h);
+    if (h.op == OP_BARRIER) { ++tiny_execs; return; }   // test_latch_spec_heads' tiny continuation
     if (h.op == OP_SIGNAL_EVENT) {
+        ++spec_signal_execs;
         assert(h.size == 24);
         memcpy(&h, handle + 24, sizeof h);
         assert(h.op == OP_END);
@@ -540,6 +543,109 @@ static void test_latch_spec(queue_t *q) {
     assert(spec_execs == 1 && submitted == before + 1);
     nvn_sync_release(&done);
     puts("PASS: mapped-latch speculative slice encodes ahead, commits behind the latch");
+}
+
+// 1.9.18 candidate choice: every mapped head is judged and the largest worth continuation is sliced,
+// not the first head's trivial segment. The tiny head is submitted first; with the experiment on the
+// big continuation behind the second latch encodes during the park and the tiny one does not, and
+// neither commits until its latch releases.
+static void test_latch_spec_heads(queue_t *q) {
+    queue_t other = {.serial = 79};
+    _Atomic uint32_t word_tiny = 0, word_big = 0;
+    struct {
+        op_hdr wait; uintptr_t event; uint32_t mode, value;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier;
+        op_hdr end;
+    } tiny = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word_tiny, 0, 1,
+              {{OP_BARRIER, 16}, 1, 0}, {OP_END, 8}};
+    struct {
+        op_hdr wait; uintptr_t event; uint32_t mode, value;
+        op_hdr bind; p_bind_program bp;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier[64];
+        op_hdr end;
+    } big = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word_big, 0, 1,
+             {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
+             {{0}}, {OP_END, 8}};
+    for (int i = 0; i < 64; i++) big.barrier[i] = (typeof(big.barrier[0])){{OP_BARRIER, 16}, 1, 0};
+    uint64_t tiny_handle = (uintptr_t)&tiny, big_handle = (uintptr_t)&big;
+    sync_t done_tiny = {0}, done_big = {0};
+    const char *e = getenv("DM_NVN_LATCH_SPEC");
+    int spec_on = e && *e && *e != '0' && !getenv("DM_VK_SAFE");
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    program.serial = releases + 1;
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    nq_spec_frame_done = 0;   // the frame counter is fixed at 1 here; a fresh slice allowance
+    unsigned execs_before = spec_execs, tiny_before = tiny_execs;
+    uint64_t before = submitted;
+    nvn_queue_submit(q, 1, &tiny_handle);
+    nvn_queue_fence(q, &done_tiny);
+    nvn_queue_submit(&other, 1, &big_handle);
+    nvn_queue_fence(&other, &done_big);
+    if (spec_on) {
+        while (spec_execs == execs_before) nanosleep(&(struct timespec){0, 100000}, NULL);
+        // The big continuation encoded ahead; the tiny head's segment was judged and skipped, and
+        // nothing committed or published while either latch is shut
+        assert(tiny_execs == tiny_before && submitted == before);
+        assert(!nvn_sync_wait(&done_tiny, 0) && !nvn_sync_wait(&done_big, 0));
+    } else {
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(spec_execs == execs_before && tiny_execs == tiny_before && submitted == before);
+    }
+    nvn_event_publish((volatile uint32_t *)&word_tiny, 0, 1);
+    nvn_event_publish((volatile uint32_t *)&word_big, 0, 1);
+    assert(nvn_sync_wait(&done_tiny, UINT64_MAX) && nvn_sync_wait(&done_big, UINT64_MAX));
+    assert(spec_execs == execs_before + 1 && tiny_execs == tiny_before + 1);
+    assert(submitted == before + 2);
+    nvn_sync_release(&done_tiny);
+    nvn_sync_release(&done_big);
+    nvn_queue_forget(&other);
+    puts("PASS: mapped-latch slice judges every head and takes the largest worth continuation");
+}
+
+// 1.9.18 prefix slice: a worth clean prefix before a signal is encoded during the park, the signal
+// itself never is, and the resume encodes it only once the latch has released in order.
+static void test_latch_spec_prefix(queue_t *q) {
+    _Atomic uint32_t word = 0, signalled = 0;
+    struct {
+        op_hdr wait; uintptr_t event; uint32_t mode, value;
+        op_hdr bind; p_bind_program bp;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier[64];
+        op_hdr signal; uintptr_t sevent; uint32_t smode, svalue;
+        op_hdr end;
+    } rec = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word, 0, 1,
+             {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
+             {{0}}, {OP_SIGNAL_EVENT, 24}, (uintptr_t)&signalled, 0, 1, {OP_END, 8}};
+    for (int i = 0; i < 64; i++) rec.barrier[i] = (typeof(rec.barrier[0])){{OP_BARRIER, 16}, 1, 0};
+    uint64_t handle = (uintptr_t)&rec;
+    sync_t done = {0};
+    const char *e = getenv("DM_NVN_LATCH_SPEC");
+    int spec_on = e && *e && *e != '0' && !getenv("DM_VK_SAFE");
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    program.serial = releases + 1;
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    nq_spec_frame_done = 0;
+    unsigned execs_before = spec_execs, signals_before = spec_signal_execs;
+    uint64_t before = submitted, prefix_before = nq_spec_prefix;
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    if (spec_on) {
+        while (spec_execs == execs_before) nanosleep(&(struct timespec){0, 100000}, NULL);
+        // The prefix encoded ahead; the signal was not, and nothing committed behind the latch
+        assert(spec_signal_execs == signals_before && submitted == before);
+        assert(nq_spec_prefix == prefix_before + 1 && !nvn_sync_wait(&done, 0));
+    } else {
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(spec_execs == execs_before && spec_signal_execs == signals_before && submitted == before);
+    }
+    nvn_event_publish((volatile uint32_t *)&word, 0, 1);
+    assert(nvn_sync_wait(&done, UINT64_MAX));
+    assert(spec_execs == execs_before + 1);
+    // On, the resume encodes the signal in order; off, the whole continuation encodes at once and the
+    // synthetic backend returns at the bind, so the signal op is never separately seen
+    assert(spec_signal_execs == signals_before + (unsigned)spec_on);
+    assert(submitted == before + 1);
+    nvn_sync_release(&done);
+    puts("PASS: mapped-latch prefix slice stops before the signal and resumes there in order");
 }
 
 // Another queue must still be able to resolve a wait by issuing an exact
@@ -992,6 +1098,8 @@ int main(void) {
     test_prompt_receipts();
     test_queue_waits(&q);
     test_latch_spec(&q);
+    test_latch_spec_heads(&q);
+    test_latch_spec_prefix(&q);
     test_handoff(&q);
     test_progress_probe();
     test_multi_waits();

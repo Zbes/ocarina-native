@@ -293,7 +293,8 @@ def latch_spec_lines(records):
     if not rows:
         return []
     last = rows[-1]
-    keys = ("slices", "early", "refused", "tiny", "forced_other",
+    keys = ("slices", "early", "refused", "tiny", "heads", "prefix",
+            "cand_ops_max", "cand_bytes_max", "forced_other",
             "forced_present", "submit_waits", "hard_commit",
             "hard_external", "guest_write_parks", "long", "overruns",
             "clean", "soft_trips")
