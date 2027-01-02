@@ -78,7 +78,7 @@ def assert_installed(version,code):
 previous=sys.argv[2] if len(sys.argv)>2 else None
 assert 'Success' in adb('install',previous or apk)
 identity=uid()
-if previous: assert_installed('1.90.19',81)
+if previous: assert_installed('1.90.18',80)
 start()
 d=wait('Choose game file','Export logs')
 # A freshly booted emulator can redraw the activity or lose a tap while
