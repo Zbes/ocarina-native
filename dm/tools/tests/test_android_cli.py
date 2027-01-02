@@ -186,29 +186,27 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_launcher_experiments_keep_their_defaults(self):
         # The Experiments section (ExperimentSettings): opt-ins off, pace borrowing on as before,
-        # set reuse Auto and omitted from launcher.txt (the host's Adreno 830 rule decides), the
-        # render floor at the game's 480p with 420/360 opt-in, and the handheld-only rows absent
-        # docked (dm/android/tests/LauncherHomeTest.java carries the full checks)
+        # set reuse Auto and omitted from launcher.txt (the host's Adreno 830 rule decides); no row
+        # is mode-specific after the 1.9.19 cleanup, so handheld and docked list the same rows
+        # (dm/android/tests/LauncherHomeTest.java carries the full checks)
         out = self.jvm('ExperimentCheck', r"""public class ExperimentCheck { public static void main(String[] a) {
-    int[] levels = Launcher.renderLevels(a[0]);
     for (boolean dock : new boolean[] {false, true}) {
-        java.util.List<Launcher.Setting> rows = ExperimentSettings.define(dock, dock ? null : levels, "480", !dock, true, "0", true);
+        java.util.List<Launcher.Setting> rows = ExperimentSettings.define(true, "0");
         StringBuilder sb = new StringBuilder(dock ? "docked" : "handheld");
         for (Launcher.Setting s : rows) sb.append(' ').append(s.key).append('=').append(s.def)
             .append(s.omit == null ? "" : "(omit " + s.omit + ")");
         System.out.println(sb);
     }
-    Launcher.Setting reuse = ExperimentSettings.define(false, levels, "480", true, true, "0", true).get(1);
+    Launcher.Setting reuse = ExperimentSettings.define(true, "0").get(1);
     System.out.println("reuse kept " + Launcher.nearest(reuse, "1") + " " + Launcher.nearest(reuse, "x"));
 } }
 """, '810,768,720,672,630,576,540,480,420,360')
         self.assertEqual(out.split('\n'), [
             'handheld DM_NVN_LATCH_SPEC=0 DM_VK_SET_REUSE=auto(omit auto) DM_VK_PACE_BORROW=1 '
-            'DM_VK_NPU_OUT_DL=0 DM_RENDER_FLOOR=480 DM_SHADOW_DYNAMIC=0 DM_VK_GPU_FLOOR=0 DM_VK_GPU_TURBO=0 '
-            'DM_VK_GPU_CLOCK_DYN=0 '
+            'DM_VK_GPU_FLOOR=0 DM_VK_GPU_CLOCK_DYN=0 '
             'DM_VK_FG_ODD_GRID=0 DM_VK_FG_REBASE=0 DM_VK_FG_QUALITY=0 DM_VK_MIP_STREAM=0',
             'docked DM_NVN_LATCH_SPEC=0 DM_VK_SET_REUSE=auto(omit auto) DM_VK_PACE_BORROW=1 '
-            'DM_VK_NPU_OUT_DL=0 DM_VK_GPU_FLOOR=0 DM_VK_GPU_TURBO=0 DM_VK_GPU_CLOCK_DYN=0 '
+            'DM_VK_GPU_FLOOR=0 DM_VK_GPU_CLOCK_DYN=0 '
             'DM_VK_FG_ODD_GRID=0 DM_VK_FG_REBASE=0 DM_VK_FG_QUALITY=0 DM_VK_MIP_STREAM=0',
             'reuse kept 1 auto', ''])
 
