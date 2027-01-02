@@ -281,7 +281,7 @@ jobs:
           set -euo pipefail
           bt="$ANDROID_HOME/build-tools/36.0.0"
           curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.90.17/ocarina-native-z-1.90.17.apk' -o /tmp/stable.apk
-          echo 'f3d96ac6e48be09c44142b19175e7c5c7d857b95203f8aa6ee74531faecb8190  /tmp/stable.apk' | sha256sum -c -
+          echo '482899acebeeae2b1cdf3496b9894234e380dd877efa61a3e46f5a6c7d1ff99a  /tmp/stable.apk' | sha256sum -c -
           "$bt/apksigner" verify --verbose --print-certs /tmp/stable.apk | tee /tmp/stable-cert
           grep -Fx 'Signer #1 certificate SHA-256 digest: e0ec5f65509dbfe56279a93d9913e3378e4667225e7cbb139b8995ee3fbf7623' /tmp/stable-cert
           python - <<'PY'
