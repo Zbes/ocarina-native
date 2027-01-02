@@ -176,7 +176,15 @@ static inline void gc_attribute(gc_stats *s, const gc_point *p, uint64_t first, 
     }
 }
 
-static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t epoch) {
+// A frame is slow past 9/8 of the cap's hold: 37.5 ms at the 30 cap,
+// 28.125 ms at the 40 cap, where a one-refresh slip (33.3 ms) used to
+// count as on time and the worker trial never saw the pressure. No cap
+// (unlocked) keeps the 30-cap threshold.
+static inline uint64_t gc_slow_ns(int cap) {
+    return cap > 0 ? UINT64_C(9000000000) / ((unsigned)cap * 8) : 37500000;
+}
+
+static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t epoch, int cap) {
     gc_point a = w->prev;
     int contiguous = w->epoch == epoch && frame == w->frame + 1;
     // Do not charge a signal covering a pause or missing sample.
@@ -201,7 +209,8 @@ static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t ep
     if (cpu > wall + 500000) { ++s->missed; return; }
     if (cpu > wall) cpu = wall;
     w->valid_from = since ? since : a.wall;
-    gc_attribute(s, &p, a.long_signals, w->valid_from, wall > 37500000);
+    int slow = wall > gc_slow_ns(cap);
+    gc_attribute(s, &p, a.long_signals, w->valid_from, slow);
     for (int i=0; i<GC_WAITS; ++i) s->wait[i] += p.wait[i]-a.wait[i];
     s->after_signal += p.after_signal-a.after_signal;
     s->signals += p.signals-a.signals;
@@ -211,7 +220,7 @@ static inline void gc_tick(gc_window *w, gc_point p, uint64_t frame, uint64_t ep
     ++s->n;
     s->wall += wall; s->cpu += cpu; s->offcpu += wall-cpu;
     s->cpu_over += cpu > 33333333;
-    if (wall > 37500000) {
+    if (slow) {
         s->slow_address += p.wait[2]-a.wait[2];
         s->slow_resume += p.after_signal-a.after_signal;
         ++s->slow; s->slow_cpu += cpu; s->slow_off += wall-cpu;

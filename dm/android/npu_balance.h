@@ -12,8 +12,12 @@ typedef struct {
 
 static inline int npu_balance_valid(uint32_t total, uint32_t rows) {
     uint32_t base = npu_parallel_rows(total, -1);
+    // The upward bound is base+3 (was base+2): at the measured 20/4
+    // split the GPU part ran 2.0 ms against the HTP's 1.5 ms and the
+    // balance sat on the bound, proposed fixed, with the GPU the
+    // bottleneck. The downward bound is unchanged.
     return total >= 12 && total <= 128 && rows > 0 && rows < total
-        && rows + 2 >= base && rows <= base + 2;
+        && rows + 2 >= base && rows <= base + 3;
 }
 
 // The GPU-side gap spans the event wait, not the delay until GPU input is ready.
@@ -29,7 +33,10 @@ static inline int npu_balance_sample(npu_balance *b, uint32_t gpu, uint32_t gap,
     if (in <= 10000) b->in_us += in;
     if (out <= 10000) b->out_us += out;
     if (gap > 400 && gap * 4 > htp) b->to_gpu++;
-    else if (gap < 150 && gpu > htp + 500) b->to_npu++;
+    // 200 us of GPU excess votes to move a row (was 500): the measured
+    // 2.0/1.5 ms split clears it, a balanced split does not. The
+    // 3/4-of-window vote in npu_balance_next still guards the move.
+    else if (gap < 150 && gpu > htp + 200) b->to_npu++;
     return ++b->count == NPU_BALANCE_WINDOW;
 }
 

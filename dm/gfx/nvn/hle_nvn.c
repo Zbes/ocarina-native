@@ -1035,7 +1035,7 @@ static void gc_at_present(uint64_t f) {
     }
     gc_point p = {0};
     if (dm_guest_main_point) dm_guest_main_point(&p);
-    gc_tick(&w, p, f, epoch);
+    gc_tick(&w, p, f, epoch, cap);
     gc_stats *s = &w.stats;
     unsigned span = s->n + s->missed;
     // Worker decisions consume short deltas of this same cumulative

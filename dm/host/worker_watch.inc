@@ -397,7 +397,12 @@ static int gw_slice(const gc_stats *s, gc_stats *out) {
 void dm_guest_worker_window(const gc_stats *totals, uint64_t frame, int cap, double gpu_ms) {
     if (!gw_enabled) return;
     // Thermal probes can call binder. Do not hold any registry lock.
-    int probe = gw_extra && dm_worker_cores_on() && cap == 30;
+    // DM_WORKER_EXTRA_40=0 keeps the trial at the 30 cap only, as
+    // before 1.9.14; the fast-cores switch stays the master gate.
+    static int extra_40 = -1;
+    if (extra_40 < 0) { const char *e = getenv("DM_WORKER_EXTRA_40"); extra_40 = !e || atoi(e) != 0; }
+    int probe = gw_extra && dm_worker_cores_on() && gw_cap_allowed(cap) &&
+                (cap == 30 || extra_40);
     int thermal = probe ? dm_thermal_now() : -1;
     float heat = probe ? dm_thermal_headroom() : -1;
     if (pthread_mutex_trylock(&gw_lock)) return;

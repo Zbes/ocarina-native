@@ -112,6 +112,12 @@ static inline int gw_bridge(const gw_policy *p, gw_cost incumbent, gw_cost leade
            old_late_ns >= new_late_ns - new_late_ns / 3;
 }
 
+// The extra-core trial runs at the 30 and 40 caps. At 40 the serial
+// replay/latch/GPU chain slips a third of frames one refresh (33.3 ms
+// against a 25 ms hold); the trial, its pair comparison, cooldown and
+// thermal gates are the same evidence either cap demands.
+static inline int gw_cap_allowed(int cap) { return cap == 30 || cap == 40; }
+
 static inline int gw_cool(int thermal, float heat) {
     // Some devices expose only Android status. Require nominal in that case.
     return (thermal == 0 && heat == -1.f) ||
@@ -133,7 +139,7 @@ static inline uint64_t gw_pick(gw_policy *p, gw_cost c, int allowed, int cap,
         *p = (gw_policy){.cooldown = GW_COOLDOWN};
         return 0;
     }
-    if (!allowed || cap != 30 || good < GW_STEP-1 || good > GW_STEP || slow < 3 ||
+    if (!allowed || !gw_cap_allowed(cap) || good < GW_STEP-1 || good > GW_STEP || slow < 3 ||
             !gw_safe(thermal, heat, gpu_ms) || !gw_eligible(c, GW_STEP)) {
         *p = (gw_policy){0};
         return 0;

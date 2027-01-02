@@ -1,7 +1,8 @@
 # Guest engine modifications: what is possible, and what is not
 
 Written 2027-01-02 for 1.9.13, from the heavy-scene Y700 Gen 4 logs and
-the patch structure already in the tree. This page records where the
+the patch structure already in the tree; the policy line was
+corrected in 1.9.14 (see that section). This page records where the
 line sits before anyone spends a week locating a constant the project
 would not use.
 
@@ -57,34 +58,75 @@ itself already reads:
 
 ## The policy line
 
-[CONTRIBUTING.md](../CONTRIBUTING.md) is explicit: **the game as
-made** -- a setting may change how the game is drawn or paced, never
-what is in it. Two more rules bound any guest change: general before
-special (a platform rule before a profile key or a build-ID gate, and
-fixed addresses run only on the build they were found in), and no
-regressions (a gain that costs something elsewhere becomes a setting,
-off by default).
+Corrected 2027-01-02 for 1.9.14. The 1.9.13 text of this section
+read [CONTRIBUTING.md](../CONTRIBUTING.md)'s "the game as made" as a
+ban on any setting that changes what is drawn. That was stricter
+than the project's rule. The rule is about defaults: **the game as
+made is the default**, and a change that costs anything anywhere --
+including drawn detail -- may exist only as a setting the player
+turns on, off by default, with its cost named. Two more rules bound
+any guest change: general before special (a platform rule before a
+profile key or a build-ID gate, and fixed addresses run only on the
+build they were found in), and no regressions (a default never gets
+worse).
 
-That rules out the usual engine-tuning levers, however effective
-they would be:
+So these are allowed as opt-in settings, off by default, provided
+gameplay and saves are untouched -- the same world, the same actors,
+the same save bytes, only drawn cheaper:
 
-- **LOD distance or bias** -- objects swap detail nearer or farther
-  than the game chose: what is drawn changes.
-- **Vegetation, grass or foliage density** -- fewer plants than the
-  game placed: content removed for speed.
-- **Particle counts, spawn rates or lifetimes** -- effects the game
-  made, thinned.
-- **Draw distance, actor update distance or AI tick rates** -- what
-  exists and behaves in the world, changed; gameplay and visibility
-  go with it.
-- **Texture or mesh quality swaps below the game's own choices** --
-  the same picture argument fails once the asset itself is a lesser
-  one the game did not pick for this mode.
+- **LOD distance or bias** -- objects swap detail nearer than the
+  game chose. Allowed opt-in; not implemented yet (candidate below).
+- **Vegetation, grass or foliage density** -- fewer decorative
+  plants drawn. Allowed opt-in where the plants are decoration only;
+  anything gameplay reads (cover, pickups, collision) is not
+  decoration and stays.
+- **Particle counts, spawn rates or lifetimes** -- effects thinned.
+  Allowed opt-in on the same terms.
 
-None of these is implemented, and none is planned as a setting,
-opt-in or otherwise: the policy is about what the port is, not about
-defaults. A stub could technically write any constant the game
-reads; the structure is not the limit, the line above is.
+And these stay out, opt-in or not, because they change what exists
+and behaves in the world rather than how it is drawn:
+
+- **Draw distance and actor update distance** -- what is present and
+  simulated; visibility and gameplay go with it. Excluded.
+- **AI tick rates and anything that writes game state** -- gameplay
+  and saves must be identical with the setting on or off. Excluded.
+- **Texture or mesh quality swaps below the game's own choices** as
+  a default; as an opt-in they would still need the game's own tiers
+  to pick from, as the shadow sizes do.
+
+Nothing in the allowed list is implemented yet. The correction is
+that they are candidates for opt-in settings, not banned levers;
+each still has to show what the section below asks, and its default
+is the game as made.
+
+## Candidate: an LOD-bias opt-in (not implemented)
+
+No LOD site address is recorded in this repository, so 1.9.14 does
+not implement this; it is documented so the locating work, when
+someone does it, lands in the structure that exists:
+
+- **Where it would live**: a profile stub in
+  `dm/games/0400486024DEC000/patches.py`, beside `shadow_tier`,
+  fingerprint-gated to the build the site was found in, reading a
+  host state-page field the loader writes from the setting, and
+  registering a capability (say `LOD_BIAS`) in the fixups table so
+  the launcher only offers the setting where the packed build
+  carries the stub. A locator miss leaves the game's own bias and
+  logs red, as the other stubs do.
+- **Shape**: one bias value, defaulting to the game's own, offered
+  as an off-by-default setting (for example "LOD: original /
+  nearer"), never written by a preset and never a default.
+- **Expected saving**: unmeasured. The heavy-scene chain is
+  replay CPU ~13 ms plus the mapped latch ~7 ms plus the GPU tail
+  against a 25 ms hold at the 40 cap; nearer LOD cuts vertex and
+  fragment work in the GPU tail and some replay command volume, so
+  the saving is bounded by that tail, not by the whole frame. Any
+  number before an on-device A/B on the same route would be a guess.
+- **Risks**: visible pop-in where detail swaps; a site that also
+  feeds actor or collision decisions would cross the policy line
+  above and must be rejected, not clamped; a bias the game reads
+  once at start (as the shadow tier is) would need a restart note in
+  the setting text.
 
 ## What remains possible
 
@@ -115,7 +157,9 @@ commit and the docs:
    found in; a miss leaves the game's own behaviour, logged red.
 3. The stub's contract with the state page is written down, and a
    capability in the fixups table gates every setting that needs it.
-4. It changes drawing or pacing only, by the table above.
+4. It changes drawing or pacing only, by the table above and the
+   policy line: gameplay and saves identical with it on or off,
+   draw/actor distance untouched.
 5. It is a setting, off by default, if it costs anything anywhere;
    and its on-device A/B (same route, cold and warm apart, frame
    times and the settings line) is recorded, or the change says

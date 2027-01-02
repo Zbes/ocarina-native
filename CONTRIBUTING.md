@@ -55,7 +55,7 @@ device, its GPU driver and its Android version, and what was not run.
   fixed (the game's own code, a driver), and said so in the comment.
 - **General before special.** A rule that follows the platform's semantics or what the binary shows comes before a profile key, a rewriter cut or a build-ID gate.
   The game's values go in its profile, not in the code. Fixed addresses run only on the build they were found in.
-- **The game as made.** A setting may change how the game is drawn or paced, never what is in it.
+- **The game as made, by default.** Defaults draw and pace the game as made. A setting the player turns on may draw it cheaper (LOD bias, decorative vegetation or particle density), off by default with its cost named, only while gameplay and saves stay identical and draw/actor distance is untouched.
 - **No regressions.** A default never gets worse; a gain that costs something elsewhere becomes a setting, off by default.
 - **No drivers in the repository or the app:** players bring their own.
 - **English everywhere.** A log line that says something is wrong or unimplemented starts with `[RED] `.

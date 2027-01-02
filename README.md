@@ -1,10 +1,10 @@
-# Ocarina Android · 1.9.13
+# Ocarina Android · 1.9.14
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.13/ocarina-native-z-1.90.13.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.13) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.14/ocarina-native-z-1.90.14.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.14) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.13**, 런처 표시는 **1.9.13**입니다.
+앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.14**, 런처 표시는 **1.9.14**입니다.
 
-**기존 0.1~1.9.12에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.9.13에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -14,7 +14,7 @@
 
 **Y700 4세대(Snapdragon 8 Elite) 권장 설정**은 런처의 **성능 프리셋**으로 한 번에 적용할 수 있습니다. **부드러움**은 40 FPS 제한, 프레임 생성 끄기, Snapdragon GSR, 720p 상한이고, **FG 60**은 30 FPS 제한, 프레임 생성 2배+원본 30 FPS 우선, Snapdragon GSR, 630p 상한이며, **화질**은 40 FPS 제한, 프레임 생성 끄기, 게임 기본 업스케일러+NPU, 720p 상한입니다. 공통으로 가변 해상도 켜기, 그림자 낮음, 고성능 CPU 코어 켜기, 안티앨리어싱 기본이 적용됩니다. 적용 전에 변경 내용을 확인하고 기존 설정이 백업되어 **이전 설정으로 복원**할 수 있으며, 독 모드의 해상도는 바뀌지 않습니다. 무거운 장면 로그에서 프레임 생성(FG60)은 표시 간격 상대 지터 CV 0.34에 원본 26.6 FPS였고, 40 FPS 제한+프레임 생성 끄기는 CV 0.15에 원본 33.3 FPS였습니다. 기본값은 FG 60 조합(120Hz, 퀄컴 시스템 드라이버, 휴대 모드, 630p, GSR 선명도 2.0·직접 출력 켜기, GPU 클럭 유지 끄기)이며 직접 저장한 설정은 그대로 유지됩니다. 프리셋 조합 전체의 실기 효과는 아직 측정하지 않았습니다.
 
-1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.13의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.14의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -24,15 +24,25 @@
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
 
+## 1.9.14 변경 사항
+
+- **40 FPS 제한에서 워커 코어 확장** — 게스트 워커 스레드에 빠른 코어를 추가로 허용하는 적응형 시험이 30 FPS 제한 전용이라, 40 FPS 제한에서 프레임의 3분의 1이 한 주사율(33.3ms) 밀리는데도 발동하지 않았습니다. 이제 40 제한에서도 같은 시험(쌍 비교·쿨다운·열 게이트 유지)이 돌고, 느린 프레임 판정도 제한 기준(홀드의 9/8, 40 제한에서는 28.1ms)으로 셉니다. 고성능 CPU 코어 스위치가 마스터 게이트인 점은 그대로이고, `env.txt`에 `DM_WORKER_EXTRA_40=0`을 넣으면 이전처럼 30 제한에서만 돕니다.
+- **NPU 분할 밸런스** — GPU 2.0ms 대 NPU 1.5ms로 GPU가 병목인데도 분할(20/4행)이 상한에 막혀 고정돼 있었습니다. 상한을 한 행 넓히고(GPU 행 기준 base+3) 이동 투표 임계를 500µs에서 200µs로 낮췄습니다. 윈도우 4분의 3 투표 가드는 그대로입니다.
+- **엔진 수정 정책 정정** — LOD·식생·파티클 감소는 금지 사항이 아닙니다. 기본값은 게임 원본 그대로이고, 게임플레이·세이브가 변하지 않으며 드로우/액터 거리를 건드리지 않는 범위에서 기본 꺼짐 opt-in 설정으로만 허용됩니다. LOD 사이트 주소가 저장소에 없어 이번 버전에서는 구현하지 않고 후보로 문서화했습니다.
+
+기존 설정과 게임 준비 데이터는 그대로 사용합니다. 기본값과 독 모드 프로필은 바뀌지 않습니다. 이번 변경의 실기 효과는 아직 측정하지 않았습니다.
+
+Version **1.9.14** lets the adaptive guest-worker extra-core trial run at the 40 fps cap, where it was locked to the 30 cap while a third of frames slipped one refresh (33.3 ms against a 25 ms hold): the same trial, pair comparison, cooldown and thermal gates apply, slow frames are now counted against the cap's hold (9/8 of it, 28.1 ms at 40), the fast-cores switch stays the master gate, and `DM_WORKER_EXTRA_40=0` in env.txt restores the 30-cap-only behaviour. The NPU row balance can move one row further (base+3) and votes at 200 us of GPU excess instead of 500, so the measured 20/4 split (GPU 2.0 ms, HTP 1.5 ms) is no longer pinned at the bound; the 3/4-of-window vote guard is unchanged. The engine-modification policy is corrected: LOD, vegetation and particle reductions are not banned -- the game as made is the default, and they may exist only as off-by-default opt-ins that leave gameplay, saves and draw/actor distance untouched; no LOD site address is in the repository, so that opt-in is documented as a candidate, not implemented. Defaults, saved settings and the docked profile are unchanged. On-device effects have not been measured yet.
+
 ## 1.9.13 변경 사항
 
 - **성능 프리셋** — 런처 설정 맨 위에서 **부드러움**(40 FPS 제한, 프레임 생성 끄기, Snapdragon GSR, 720p 상한), **FG 60**(30 FPS 제한, 프레임 생성 2배+원본 30 FPS 우선, Snapdragon GSR, 630p 상한), **화질**(40 FPS 제한, 프레임 생성 끄기, 게임 기본 업스케일러+NPU, 720p 상한) 중 하나를 한 번에 적용합니다. 공통으로 가변 해상도 켜기, 그림자 낮음, 고성능 CPU 코어 켜기, 안티앨리어싱 기본이 함께 설정됩니다. 무거운 장면 로그에서 FG60은 표시 간격 상대 지터 CV 0.34에 원본 26.6 FPS, 40 FPS 제한+프레임 생성 끄기는 CV 0.15에 원본 33.3 FPS였습니다.
 - **확인·백업·복원** — 적용 전에 바뀌는 설정과 바꿀 수 없는 설정(`env.txt` 지정, NPU 런타임 없음 등)을 먼저 보여 주고, 기존 설정을 백업해 **이전 설정으로 복원**할 수 있습니다. 프리셋은 휴대 모드용이라 독 모드에서는 비활성화되고 독 해상도는 바뀌지 않습니다. 기본값과 기존 저장 설정은 그대로입니다.
-- **엔진 수정 가능성 문서** — 게스트 패치 구조와, LOD·식생·파티클 감소처럼 게임 내용을 바꾸는 수정이 정책상 금지되는 이유, 가능한 레버를 [docs/engine-modifications.md](docs/engine-modifications.md)에 정리했습니다.
+- **엔진 수정 가능성 문서** — 게스트 패치 구조와 가능한 레버를 [docs/engine-modifications.md](docs/engine-modifications.md)에 정리했습니다. LOD·식생·파티클 감소를 금지로 적은 부분은 1.9.14에서 정정했습니다(기본값은 원본 그대로, 기본 꺼짐 opt-in만 허용).
 
 기존 설정과 게임 준비 데이터는 그대로 사용합니다. 프리셋 조합의 실기 효과는 아직 측정하지 않았습니다.
 
-Version **1.9.13** adds one-tap performance presets at the top of the launcher settings: **Smooth** (40 fps cap, frame generation off, Snapdragon GSR, 720-row ceiling), **FG 60** (30 fps cap, 2x generation with Prioritize 30, GSR, 630-row ceiling) and **Quality** (40 fps cap, generation off, the game's own upscaler on the NPU, 720-row ceiling), all with variable resolution on, low shadows, fast CPU cores on and Original anti-aliasing. In the heavy-scene logs FG60 showed a relative shown-gap jitter of CV 0.34 at a 26.6 fps source, against CV 0.15 at 33.3 fps for the 40 cap without generation. Applying asks first, listing every change and every key it cannot change (fixed in `env.txt`, or no NPU runtime downloaded), and backs up the settings it overwrites for **Restore previous settings**; the presets are handheld only, disabled in docked mode, and never write docked mode's own resolution. Defaults and saved settings are kept. [docs/engine-modifications.md](docs/engine-modifications.md) records the guest patch structure and why LOD, vegetation or particle reductions are out of policy. The presets as combinations have not been measured on a device yet.
+Version **1.9.13** adds one-tap performance presets at the top of the launcher settings: **Smooth** (40 fps cap, frame generation off, Snapdragon GSR, 720-row ceiling), **FG 60** (30 fps cap, 2x generation with Prioritize 30, GSR, 630-row ceiling) and **Quality** (40 fps cap, generation off, the game's own upscaler on the NPU, 720-row ceiling), all with variable resolution on, low shadows, fast CPU cores on and Original anti-aliasing. In the heavy-scene logs FG60 showed a relative shown-gap jitter of CV 0.34 at a 26.6 fps source, against CV 0.15 at 33.3 fps for the 40 cap without generation. Applying asks first, listing every change and every key it cannot change (fixed in `env.txt`, or no NPU runtime downloaded), and backs up the settings it overwrites for **Restore previous settings**; the presets are handheld only, disabled in docked mode, and never write docked mode's own resolution. Defaults and saved settings are kept. [docs/engine-modifications.md](docs/engine-modifications.md) records the guest patch structure; its reading of LOD, vegetation or particle reductions as out of policy was corrected in 1.9.14 (the game as made is the default, off-by-default opt-ins only). The presets as combinations have not been measured on a device yet.
 
 ## 1.9.12 변경 사항
 

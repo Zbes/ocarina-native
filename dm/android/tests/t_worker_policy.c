@@ -95,7 +95,8 @@ int main(void) {
     assert(!gw_pick(&p,c,on,cap,n,20,th,h,gpu) && !p.last); \
 } while (0)
     REFUSE(0,30,30,0,0.5f,22);
-    REFUSE(1,40,30,0,0.5f,22);
+    REFUSE(1,60,30,0,0.5f,22);
+    REFUSE(1,0,30,0,0.5f,22);
     REFUSE(1,30,28,0,0.5f,22);
     REFUSE(1,30,30,-1,-1,22);
     REFUSE(1,30,30,2,0.5f,22);
@@ -118,6 +119,18 @@ int main(void) {
     assert(!p.last && !p.reference && !p.cooldown && !p.pairs);
     assert(!sample(&p,c,17) && sample(&p,c,17)==42 && p.reference==34);
     assert(sample(&p,c,17)==42 && !sample(&p,c,17) && p.cooldown==GW_COOLDOWN);
+    // The 40 cap runs the same trial: two reference windows, then the
+    // pair comparison keeps or cools down exactly as at 30.
+    p = (gw_policy){0};
+    assert(gw_cap_allowed(30) && gw_cap_allowed(40));
+    assert(!gw_cap_allowed(0) && !gw_cap_allowed(60));
+    assert(!gw_pick(&p,c,1,40,GW_STEP,20,0,0.5f,22) && p.streak == 1);
+    assert(gw_pick(&p,c,1,40,GW_STEP,20,0,0.5f,22) == 42 && p.reference == 40);
+    assert(gw_pick(&p,c,1,40,GW_STEP,10,0,0.5f,22) == 42);
+    assert(gw_pick(&p,c,1,40,GW_STEP,10,0,0.5f,22) == 42 && p.pairs == 1);
+    // Switching caps mid-trial still resets to the normal set.
+    assert(!gw_pick(&p,c,1,30,GW_STEP,10,0,0.5f,22) || p.last == 42);
     puts("PASS: worker attribution, thermal gates, repeated pressure and cooldown");
+    puts("PASS: extra-core trial allowed at the 40 cap, refused elsewhere");
     return 0;
 }
