@@ -35,6 +35,7 @@ typedef struct {
     unsigned outcomes;     // last originals' lateness, newest in bit 0
     unsigned seen, good, short_gap;   // this trial's borrowed scoring
     unsigned trials, used, seen_total, good_total, backoffs;
+    int lease_span;        // originals the two lates may span (0 or 4; 3 restores 1.9.9's pattern: DM_VK_PACE_BORROW_LEASE)
 } pb_tracker;
 
 static inline void pb_stop(pb_tracker *t) {
@@ -95,11 +96,12 @@ static inline void pb_observe(pb_tracker *t, uint64_t target, uint64_t actual,
         return;
     }
     if (how == PB_BORROWED) return;   // a lease already ended; stale mark
-    t->outcomes = ((t->outcomes << 1) | (unsigned)late) & 7u;
-    unsigned lates = (t->outcomes & 1u) + ((t->outcomes >> 1) & 1u) +
-                     ((t->outcomes >> 2) & 1u);
-    // Two lates in the last three originals: a pattern, not a hitch.
-    // One on-time bridge is allowed, as in the preroll's 3/1 scoring.
+    int span = t->lease_span == 3 ? 3 : 4;
+    t->outcomes = ((t->outcomes << 1) | (unsigned)late) & ((1u << span) - 1u);
+    unsigned lates = 0;
+    for (int i = 0; i < span; i++) lates += (t->outcomes >> i) & 1u;
+    // Two lates in the last span originals: a pattern, not a hitch.
+    // On-time bridges are allowed, as in the preroll's 3/1 scoring.
     if (lates >= 2 && actual >= t->backoff_until) {
         t->start = actual;
         t->seen = t->good = t->short_gap = 0;

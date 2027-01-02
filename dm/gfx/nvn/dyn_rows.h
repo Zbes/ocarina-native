@@ -27,6 +27,11 @@
 //   evidence the level above fits in play (1.9.8: on the Y700 such windows at 3-5 % of the hold climbed 480 to 630 rows in about 4 s, and re-entering
 //   the heavy scene at the ceiling was the worst stretch of the session, three times over): idle windows do not count towards the climb, and only
 //   DR_IDLE_FITS of them in a row -- a scene that stays that light for seconds on end -- step up one level (DM_RENDER_IDLE_GUARD=0: as before).
+// Below the game's own floor (game_floor, the smallest size the game itself has: 480 rows here; 1.9.10 adds 420 and 360 under it, drawn by scaling that
+// floor's views down, loader.c rows_put) the picture is the host's, not the game's, so those levels are reached mainly while severe: a severe window steps
+// there (or deeper) at once, a merely over window at the game's floor needs DR_SUB_WINDOWS in a row to cross to the first of them, and deeper than that
+// only a severe window goes. Windows held at or below the floor by this are counted in sub_held, for dyn_tick's log. game_floor 0: every level is the
+// game's own, as before.
 // After a change DR_SETTLE frames count for nothing (the GPU's time is read up to 8 frames late, and the first frames at a size make its render targets); a
 // load or a hitch (a frame on screen for more than DR_GAP_HOLDS holds) loses only its own sample, not the window (1.9.7: one 100 ms hitch discarded the
 // whole window). dm/tools/tests/test_dyn_rows.py checks it
@@ -52,6 +57,7 @@
 #define DR_DBACK_MAX 20.0
 #define DR_IDLE 0.25        // a window under this much of the hold is a load or idle, not a fit: it does not count towards climbing (1.9.8)
 #define DR_IDLE_FITS 6      // idle windows in a row (about 6 s at 30 fps) before one level up: a scene that light for that long is play, not a load
+#define DR_SUB_WINDOWS 3    // windows in a row over the hold at the game's own floor before crossing below it without a severe window (1.9.10)
 
 typedef struct {
     int n, at;                       // levels (rows, largest first) and the one in effect
@@ -67,6 +73,7 @@ typedef struct {
     int blocked, forced;             // windows the guard kept from stepping down; steps kept or pushed further down while severe
     int idle_fits, idle;             // idle windows in a row; idle windows that did not count towards climbing (for dyn_tick's log)
     int idle_guard, prop_down;       // 1.9.8's rules, on unless dyn_tick's env switches turn them off (DM_RENDER_IDLE_GUARD / DM_RENDER_PROP_DOWN)
+    int game_floor, sub_wait, sub_held;   // the game's own smallest size in rows (0: none named); over windows in a row at it; windows held at/below it (1.9.10)
 } dr_state;
 
 static inline void dr_init(dr_state *s, const int *rows, int n, int at) {
@@ -92,7 +99,7 @@ static inline int dr_level_of(const dr_state *s, int rows) {
     int best = 0; for (int i = 1; i < s->n; i++) { int d = s->rows[i] - rows, b = s->rows[best] - rows; if ((d < 0 ? -d : d) < (b < 0 ? -b : b)) best = i; }
     return best;
 }
-static inline void dr_restart(dr_state *s) { s->nw = 0; s->fits = 0; s->idle_fits = 0; s->settle = DR_SETTLE; }
+static inline void dr_restart(dr_state *s) { s->nw = 0; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->settle = DR_SETTLE; }
 static inline double dr_twice(double b, double max) { return b * 2 > max ? max : b * 2; }
 static inline float dr_p90(const float *w, int n) {
     float v[DR_WIN]; memcpy(v, w, (size_t)n * sizeof *v);
@@ -104,7 +111,7 @@ static inline float dr_p90(const float *w, int n) {
 // its first. -> the level stepped to
 static inline int dr_down(dr_state *s, int step, uint64_t now) {
     for (int i = s->at; i < s->at + step; i++) { s->until[i] = now + (uint64_t)(s->back[i] * 1e9); if (i == s->at) s->back[i] = dr_twice(s->back[i], DR_BACK_MAX); }
-    s->from = s->at; s->at += step; s->fits = 0; s->idle_fits = 0; s->settle = DR_SETTLE; s->changes++;
+    s->from = s->at; s->at += step; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->settle = DR_SETTLE; s->changes++;
     return s->at;
 }
 // How many levels down a window at p (refreshes, against the hold) asks for: to the largest level at or under the target rows, the current rows
@@ -145,7 +152,7 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
             }
             if (over) {   // no: back up, and not down from there again for a while
                 s->duntil[u] = now + (uint64_t)(s->dback[u] * 1e9); s->dback[u] = dr_twice(s->dback[u], DR_DBACK_MAX);
-                s->until[u] = 0; s->at = u; s->fits = 0; s->idle_fits = 0; s->settle = DR_SETTLE; s->changes++; s->undone++;
+                s->until[u] = 0; s->at = u; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->settle = DR_SETTLE; s->changes++; s->undone++;
                 return s->at;
             }
             // it reached the hold, or the shown time fits now: the step stays, however little it freed
@@ -155,8 +162,19 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
         s->fits = 0; s->idle_fits = 0;
         if (s->at >= s->n - 1) return s->at;
         if (now < s->duntil[s->at]) { s->blocked++; return s->at; }
-        return dr_down(s, dr_step(s, p, hold), now);   // as far down as the excess asks, in one window
+        int step = dr_step(s, p, hold);
+        if (s->game_floor > 0 && s->rows[s->at + step] < s->game_floor && !severe) {
+            // Below the game's own floor is the host's size, not the game's (1.9.10): a severe window goes there at once (above), a merely over
+            // one lands at the game's floor first, crosses to the first level under it only after DR_SUB_WINDOWS over windows in a row there,
+            // and never goes deeper than that without a severe window
+            int sub = 0; while (sub < s->n && s->rows[sub] >= s->game_floor) sub++;
+            if (s->at < sub - 1) step = sub - 1 - s->at;
+            else if (s->at == sub - 1 && ++s->sub_wait >= DR_SUB_WINDOWS) step = 1;
+            else { s->sub_held++; return s->at; }
+        }
+        return dr_down(s, step, now);   // as far down as the excess asks, in one window
     }
+    s->sub_wait = 0;
     if (p > fit || sp > (float)(DR_SHOWN_DOWN * hold)) { s->fits = 0; s->idle_fits = 0; return s->at; }   // between, or shown slipping: stays
     s->back[s->at] = DR_BACK0;   // it fits: a later failure here waits the shortest time again
     if (s->idle_guard && p < (float)(DR_IDLE * hold)) {   // a load or idle screen: not evidence for the climb, counted apart and much slower

@@ -341,13 +341,29 @@ static void install_fps_state(module_t *m) {
 // rows taken (above the game's own only with the view-size stubs, in handheld mode)
 static int g_rows_dyn, g_rows_lv[16], g_rows_nlv;   // the legacy Dynamic; the levels the rule walks (DM_RENDER_LEVELS, largest first; handheld only)
 static int g_rows_fallback, g_rows_ceil;   // DM_RENDER_FALLBACK: the chosen size (g_rows_ceil) is a ceiling the rule may step below (hle_nvn.c dyn_tick)
+static int g_rows_game_floor;   // DM_RENDER_GAME_FLOOR: the game's own smallest 3D size in rows (handheld, view-size stubs only; 0: none named)
+// Below the game's own floor the game has no level to walk to (1.9.10: 420 and 360 rows under Ocarina of Time's 480): the level stub is held at the
+// floor's level (+0x10 = floor/own) and the view-size stubs scale that level's views by rows/floor at +0x294 (0.875 / 0.75), which they take as they
+// take a factor above 1.0 (patches.py render_scale_store_body multiplies by any positive factor but 1.0). Their status stub forces new sizes only
+// where the last scaled value it stored (+0x290) differs from the game's current scale, which a step between two scaled sizes (420 to 360, the level
+// unchanged) does not change: clearing +0x290 after writing a factor other than 1.0 forces the recompute. A return to 1.0 must not clear it: the
+// nonzero stored value is what makes that return recompute once at the game's own size.
 static void rows_put(int rows, const char *why) {
-    float sc = rows == g_rows_own ? 1.0f : (float)rows / (float)g_rows_own;
+    float sc, up;
+    if (g_render_view_cap && g_rows_game_floor > 0 && rows < g_rows_game_floor) {
+        sc = (float)g_rows_game_floor / (float)g_rows_own; up = (float)rows / (float)g_rows_game_floor;
+    } else {
+        sc = rows == g_rows_own ? 1.0f : (float)rows / (float)g_rows_own; up = sc > 1.0f ? sc : 1.0f;
+    }
     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
-    if (g_render_view_cap) { float up = sc > 1.0f ? sc : 1.0f; memcpy(dm_fps_state + 0x294, &up, sizeof up); }
-    if (why) LOG("%s: 3D views asked at %d rows, %.3f of the game's own %d (%s; was %d)", g_fps_mod, rows, sc, g_rows_own, why, g_rows_now);
+    if (g_render_view_cap) {
+        memcpy(dm_fps_state + 0x294, &up, sizeof up);
+        if (up != 1.0f) { uint32_t z = 0; memcpy(dm_fps_state + 0x290, &z, sizeof z); }
+    }
+    if (why) LOG("%s: 3D views asked at %d rows, %.3f of the game's own %d (%s; was %d)", g_fps_mod, rows, (float)rows / (float)g_rows_own, g_rows_own, why, g_rows_now);
     g_rows_now = rows;
 }
+int dm_render_game_floor(void) { return g_rows_game_floor; }   // dyn_tick's rule gates the levels under it (dyn_rows.h game_floor)
 int dm_render_rows_live(int rows) {
     if (!dm_fps_state || !g_render_scale_cap || g_rows_own <= 0) return -1;
     if (rows == 0) {   // the legacy Dynamic: the largest level as ceiling, the variable resolution on
@@ -416,34 +432,74 @@ void dm_fps_state_apply(void) {
     const char *rr = getenv("DM_RENDER_ROWS"), *rs = getenv("DM_RENDER_SCALE"); float sc = 1.0f, hi = g_render_scale_max;
     int docked = dm_opmode() != 0, own = docked ? DM_GAME_RENDER_ROWS_DOCKED : DM_GAME_RENDER_ROWS_HANDHELD;
     int rr_dyn = rr && !strcmp(rr, "dynamic");   // the Dynamic 3D resolution: from the largest of the profile's levels (below), the game's own size here
+    // The game's own floor and the levels under it (1.9.10): DM_RENDER_GAME_FLOOR (the profile's: Ocarina of Time's smallest handheld level, 480) names
+    // where the game's sizes end; DM_RENDER_LEVELS may list host sizes below it (420, 360), drawn by scaling the floor level's views (rows_put). That
+    // needs the view-size stubs and handheld mode, as a size above the game's own does: docked mode and a stub that only lowers keep the old range, and
+    // levels under it are left out. DM_RENDER_FLOOR (env.txt) raises the variable resolution's floor: =480 stops at the game's own floor again, as
+    // before 1.9.10. The levels are read first, since the smallest kept is the rows range's bottom where it is under the old half-size bottom
+    int game_floor = 0, user_floor = 0, raw_lv[16], nraw = 0;
+    const char *gf = getenv("DM_RENDER_GAME_FLOOR"), *uf = getenv("DM_RENDER_FLOOR"), *lv = getenv("DM_RENDER_LEVELS");
+    if (gf && *gf && own > 0 && !docked && g_render_view_cap) {
+        char *end; long v = strtol(gf, &end, 10);
+        if (end == gf || *end || v < (own + 1) / 2 || v >= own) LOG("[RED] DM_RENDER_GAME_FLOOR=%s: must be %d to %d rows (under the game's own %d); sizes below the game's floor are off", gf, (own + 1) / 2, own - 1, own);
+        else game_floor = (int)v;
+    }
+    if (uf && *uf && own > 0) {
+        char *end; long v = strtol(uf, &end, 10);
+        if (end == uf || *end || v < 1 || v > own) LOG("[RED] DM_RENDER_FLOOR=%s: must be 1 to %d rows; the variable resolution keeps the profile's floor", uf, own);
+        else user_floor = (int)v;
+    }
+    int hi_rows = own > 0 ? (g_render_view_cap && docked ? own : (int)(hi * (float)own)) : 0;
+    if (lv && *lv && own > 0 && !docked) {
+        for (const char *q = lv; *q && nraw < 16;) {
+            char *end; long r = strtol(q, &end, 10); if (end == q) break;
+            if (r > own / 4 && r <= hi_rows && (!nraw || r < raw_lv[nraw - 1])) raw_lv[nraw++] = (int)r;
+            else LOG("[RED] DM_RENDER_LEVELS=%s: %ld rows left out (each to %d, largest first)", lv, r, hi_rows);
+            q = *end == ',' ? end + 1 : end;
+        }
+    }
+    int lo_rows = own > 0 ? (own + 1) / 2 : 0, smallest = 0;
+    for (int i = 0; i < nraw; i++) if (raw_lv[i] >= user_floor) smallest = raw_lv[i];
+    if (game_floor && smallest && smallest < lo_rows) lo_rows = smallest;   // the host sizes under the game's floor widen the range (360, not 405)
     if (rr && !rr_dyn) {
-        char *end; long rows = strtol(rr, &end, 10); int lo_rows = (own + 1) / 2, hi_rows = (int)(hi * (float)own);
+        char *end; long rows = strtol(rr, &end, 10);
         if (own <= 0) LOG("[RED] DM_RENDER_ROWS=%s: the game's profile names no render_base, the 3D views' own size; keeping the game's size (DM_RENDER_SCALE takes a factor)", rr);
         else if (end == rr || *end || rows < lo_rows || rows > hi_rows) LOG("[RED] DM_RENDER_ROWS=%s: must be %d to %d rows (the game's own 3D views have %d in %s mode); keeping the game's size", rr, lo_rows, hi_rows, own, docked ? "console" : "handheld");
         else { sc = (float)rows / (float)own; LOG("%s: 3D views asked at %ld rows, %.3f of the game's own %d (DM_RENDER_ROWS)%s", g_fps_mod, rows, sc, own, sc > 1.0f ? "; a stub that raises the size holds it to what the game can draw" : ""); }
-    } else if (rs) { char *end; sc = strtof(rs, &end); if (end == rs || *end || !(sc >= 0.5f && sc <= hi)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.5 to %.1f; keeping the game's size", rs, hi); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
-    if (sc > 1.0f && g_render_view_cap && docked) { LOG("[RED] %s=%s: 3D views above the game's own size are for handheld mode here (DM_OPMODE=0): console mode's render targets are not checked against the game's memory for them; keeping the game's size", rr ? "DM_RENDER_ROWS" : "DM_RENDER_SCALE", rr ? rr : rs); sc = 1.0f; }
-    memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
-    if (g_render_view_cap) { float up = sc > 1.0f ? sc : 1.0f; memcpy(dm_fps_state + 0x294, &up, sizeof up); }
-    g_rows_dyn = g_rows_fallback = 0;
-    if (own > 0) { g_rows_own = own; g_rows_lo = (own + 1) / 2; g_rows_hi = g_render_view_cap && docked ? own : (int)(hi * (float)own); g_rows_now = g_rows_ceil = (int)(sc * (float)own + 0.5f); }
-    // The variable 3D resolution's levels, from the profile's DM_RENDER_LEVELS (rows, largest first: Ocarina of Time's eight handheld levels, 810 to 480),
-    // hle_nvn.c dyn_tick choosing one each frame from the GPU's and the shown time against the frame rate chosen (dyn_rows.h). Levels outside the rows
-    // taken are left out; console mode has other levels, so the list is for handheld mode only, and docked mode has no variable resolution
-    const char *lv = getenv("DM_RENDER_LEVELS"); g_rows_nlv = 0;
-    if (lv && *lv && own > 0 && !docked) {
-        for (const char *p = lv; *p && g_rows_nlv < 16;) {
-            char *end; long r = strtol(p, &end, 10); if (end == p) break;
-            if (r >= g_rows_lo && r <= g_rows_hi && (!g_rows_nlv || r < g_rows_lv[g_rows_nlv - 1])) g_rows_lv[g_rows_nlv++] = (int)r;
-            else LOG("[RED] DM_RENDER_LEVELS=%s: %ld rows left out (each from %d to %d, largest first)", lv, r, g_rows_lo, g_rows_hi);
-            p = *end == ',' ? end + 1 : end;
-        }
-        if (g_rows_nlv < 2) g_rows_nlv = 0;
+    } else if (rs) {
+        char *end; float lo_sc = game_floor && own > 0 && lo_rows < (own + 1) / 2 ? (float)lo_rows / (float)own : 0.5f;
+        sc = strtof(rs, &end);
+        if (end == rs || *end || !(sc >= lo_sc && sc <= hi)) { LOG("[RED] DM_RENDER_SCALE=%s: must be %.3f to %.1f; keeping the game's size", rs, lo_sc, hi); sc = 1.0f; }
+        else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc);
     }
+    if (sc > 1.0f && g_render_view_cap && docked) { LOG("[RED] %s=%s: 3D views above the game's own size are for handheld mode here (DM_OPMODE=0): console mode's render targets are not checked against the game's memory for them; keeping the game's size", rr ? "DM_RENDER_ROWS" : "DM_RENDER_SCALE", rr ? rr : rs); sc = 1.0f; }
+    g_rows_dyn = g_rows_fallback = 0; g_rows_game_floor = game_floor;
+    if (own > 0) {
+        g_rows_own = own; g_rows_lo = lo_rows; g_rows_hi = hi_rows; g_rows_now = g_rows_ceil = (int)(sc * (float)own + 0.5f);
+        if (game_floor && g_rows_now < game_floor) rows_put(g_rows_now, NULL);   // a host size under the game's floor: the floor level, scaled (rows_put)
+        else {
+            memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
+            if (g_render_view_cap) { float up = sc > 1.0f ? sc : 1.0f; memcpy(dm_fps_state + 0x294, &up, sizeof up); }
+        }
+    } else {
+        memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
+        if (g_render_view_cap) { float up = sc > 1.0f ? sc : 1.0f; memcpy(dm_fps_state + 0x294, &up, sizeof up); }
+    }
+    // The variable 3D resolution's levels, from the profile's DM_RENDER_LEVELS (rows, largest first: Ocarina of Time's eight handheld levels, 810 to
+    // 480, and the host's 420 and 360 under them since 1.9.10), hle_nvn.c dyn_tick choosing one each frame from the GPU's and the shown time against
+    // the frame rate chosen (dyn_rows.h). Levels outside the rows taken, or under DM_RENDER_FLOOR, are left out; console mode has other levels, so
+    // the list is for handheld mode only, and docked mode has no variable resolution
+    g_rows_nlv = 0;
+    for (int i = 0; i < nraw; i++) {
+        if (raw_lv[i] >= lo_rows && raw_lv[i] >= user_floor) g_rows_lv[g_rows_nlv++] = raw_lv[i];
+        else if (raw_lv[i] < user_floor) LOG("%s: DM_RENDER_FLOOR=%d: the %d-row level is left out", g_fps_mod, user_floor, raw_lv[i]);
+        else LOG("[RED] DM_RENDER_LEVELS=%s: %d rows left out (each from %d to %d, largest first)", lv, raw_lv[i], lo_rows, hi_rows);
+    }
+    if (g_rows_nlv < 2) g_rows_nlv = 0;
     if (rr_dyn) {
         if (!g_rows_nlv) LOG("[RED] DM_RENDER_ROWS=dynamic: %s; keeping the game's size", own <= 0 ? "the game's profile names no render_base" : docked ? "the profile's levels are handheld mode's (DM_OPMODE=0)" : "the profile lists no levels for it (DM_RENDER_LEVELS)");
         else { g_rows_dyn = 1; g_rows_fallback = 1; g_rows_ceil = g_rows_lv[0]; if (g_rows_lv[0] != g_rows_now) rows_put(g_rows_lv[0], NULL);
-               LOG("%s: 3D resolution Dynamic: %d rows is a ceiling, stepping down to %d for the frame rate chosen (DM_RENDER_ROWS=dynamic, read as the variable resolution on; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_lv[0], g_rows_lv[g_rows_nlv - 1]); }
+               LOG("%s: 3D resolution Dynamic: %d rows is a ceiling, stepping down to %d for the frame rate chosen%s (DM_RENDER_ROWS=dynamic, read as the variable resolution on; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_lv[0], g_rows_lv[g_rows_nlv - 1], g_rows_game_floor && g_rows_lv[g_rows_nlv - 1] < g_rows_game_floor ? ", under the game's own floor only while severe or sustained" : ""); }
     }
     // DM_RENDER_FALLBACK (the launcher's and the in-game menu's variable-resolution toggle since 1.9.7, the smoothness preset's default on; env.txt
     // names it the same way): the fixed size chosen above is a ceiling, and the rule (dyn_rows.h) may step below it, to the profile levels' floor,
@@ -455,7 +511,7 @@ void dm_fps_state_apply(void) {
     else if (fb && !strcmp(fb, "1") && !g_rows_dyn && !docked) {
         if (!g_rows_nlv) LOG("[RED] DM_RENDER_FALLBACK=1: %s; keeping the fixed size", own <= 0 ? "the game's profile names no render_base" : "the profile lists no levels for it (DM_RENDER_LEVELS)");
         else { g_rows_fallback = 1; g_rows_ceil = g_rows_now;
-               LOG("%s: variable 3D resolution: %d rows is a ceiling, stepping down to %d under sustained load and back up when it fits (DM_RENDER_FALLBACK=1; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_ceil, g_rows_lv[g_rows_nlv - 1]); }
+               LOG("%s: variable 3D resolution: %d rows is a ceiling, stepping down to %d under sustained load and back up when it fits%s (DM_RENDER_FALLBACK=1; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_ceil, g_rows_lv[g_rows_nlv - 1], g_rows_game_floor && g_rows_lv[g_rows_nlv - 1] < g_rows_game_floor ? ", under the game's own floor only while severe or sustained (DM_RENDER_FLOOR=480 stops at it)" : ""); }
     }
     // The shadow maps' size tier in handheld mode, for builds whose stub takes it (the SHADOW_TIER capability: Ocarina of Time's graphics mode setup, patches.py shadow_tier):
     // 0 (the default) the game's own, 1 console mode's, 2 the game's largest (Ocarina of Time: 1000, 1600 and 3072 px for the sun's cascades). Console mode keeps its own tier

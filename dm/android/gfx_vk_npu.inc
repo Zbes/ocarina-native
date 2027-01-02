@@ -54,7 +54,7 @@ int vk_npu_live(int v) {
 #include "npu_rt.h"
 // One count of workgroups of a network on the NPU (NPU_NPU): its graph's state, 1 being made, 2 ready, -1 not to be (the network runs whole at that size); its session
 typedef struct { uint32_t gx, rows; _Atomic int st; npu_sess *sess; } npu_size;
-#define NPU_SIZES 6
+#define NPU_SIZES 6   // graphs a network keeps, one a dispatch size: the variable resolution's walk (630 to 360 since 1.9.10) can ask for most of them, so each new size is logged with its slot; a size past them runs whole on the GPU (the RED line below), which the log then shows
 void dm_render_rows_busy(int d);   // loader.c
 // wst: the network's weights (NPU_NPU), 0 not read yet, 1 being read (the in-part that copies them recorded), 2 kept in w, -1 not to be (the network runs whole at every size)
 typedef struct { char key[17]; uint32_t words, ls; VkPipelineLayout pl; VkPipeline p[3], pw; lmod *m[3]; int failed; _Atomic int wst; uint32_t w[4096]; npu_size sz[NPU_SIZES]; int nsz;
@@ -505,6 +505,8 @@ static int npu_run_npu(npu_net *e, const vshader *s, VkDescriptorSet set, const 
         cb_barrier();
         // (until the graph is made the network runs whole, its frames dearer than they will be: the Dynamic 3D resolution judges none of them, loader.c dm_render_rows_busy)
         z = &e->sz[e->nsz++]; z->gx = g[0]; z->rows = k; atomic_store(&z->st, 1); dm_render_rows_busy(1);
+        LOG("[npu] upscaler network %s dispatched %ux%u groups (the NPU's rows %u): graph %d of %d for this size (a size under the game's floor has no network of its own; this dispatch is the one the game chose)",
+            e->key, g[0], g[1], k, e->nsz, NPU_SIZES);
         npu_job j = {.kind = NJ_BUILD, .read = ws == 0, .e = e, .z = z, .seq = C->seq, .gx = g[0], .rows = k,
                      .dump = (const uint8_t *)g_npu_b[NPU_DUMP].map + e->base * 4,
                      .res = (uint8_t *)g_npu_b[NPU_RES].map + e->base * 4};

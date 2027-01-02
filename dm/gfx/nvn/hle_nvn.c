@@ -2512,7 +2512,7 @@ static void ul_step(int h, uint64_t r) {
 // rate or ceiling starts the rule afresh at the level in effect; work that makes the frames cost more than they will (an NPU graph being made for a
 // size's network, which runs whole on the GPU meanwhile) restarts its window
 #include "dyn_rows.h"
-int dm_render_rows_dyn(const int **levels, int *now, int *busy), dm_render_rows_auto(int rows), dm_render_rows_ceiling(void);
+int dm_render_rows_dyn(const int **levels, int *now, int *busy), dm_render_rows_auto(int rows), dm_render_rows_ceiling(void), dm_render_game_floor(void);
 static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, double hz, uint64_t tnow) {
     static dr_state s; static int on, hold_was, ceil_was; static uint64_t nlog, blog;
     const int *lv = NULL; int now = 0, busy = 0, n = dm_render_rows_dyn(&lv, &now, &busy);
@@ -2529,7 +2529,7 @@ static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, dou
     if (m < 2) { on = 0; return; }
     const int hold = fix ? (fix < kmin ? kmin : fix) : nvn_fstep_cap_refreshes(hz, 30);
     if (!on || hold != hold_was || ceil != ceil_was) {
-        dr_init(&s, sub, m, 0); s.at = dr_level_of(&s, now); on = 1; hold_was = hold; ceil_was = ceil;
+        dr_init(&s, sub, m, 0); s.at = dr_level_of(&s, now); s.game_floor = dm_render_game_floor(); on = 1; hold_was = hold; ceil_was = ceil;
         LOG("[nvn] 3D resolution fallback (DM_RENDER_FALLBACK=1): from %d rows, one of %d levels (%d to %d) for a frame every %d refreshes (%.1f fps%s): the GPU's time a frame at its top clock under %.0f %% of that, its time on screen beside it",
             s.rows[s.at], m, sub[0], sub[m - 1], hold, hz / hold, fix ? "" : ", 30 fps's while unlocked", DR_FIT * 100);
     }
@@ -2539,11 +2539,14 @@ static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, dou
       if (prop_down < 0) { const char *e = getenv("DM_RENDER_PROP_DOWN"); prop_down = !(e && *e == '0');
           if (!prop_down) LOG("[nvn] DM_RENDER_PROP_DOWN=0: the fallback steps down one level, two when severe, as before 1.9.8"); }
       s.idle_guard = idle_guard; s.prop_down = prop_down; }
-    const int was = s.at, undone = s.undone, forced = s.forced, blocked = s.blocked;
+    const int was = s.at, undone = s.undone, forced = s.forced, blocked = s.blocked, sub_held = s.sub_held;
     const int at = dr_frame(&s, gpu > 0 ? (sc > 0 ? gpu * sc : gpu) : -1, shown, hold, tnow);
     if (s.blocked != blocked && (blog++ < 20 || blog % 50 == 0))   // the guard kept it from stepping down: said, where before it was silent
         LOG("[nvn] 3D resolution fallback: held at %d rows by the guard for %.1f s more (a step down from here freed under 3 %% of the hold): the GPU at its top clock %.2f refreshes a frame, shown %.2f (90th percentiles; %d-refresh hold); %d blocked windows so far",
             s.rows[s.at], s.duntil[s.at] > tnow ? (s.duntil[s.at] - tnow) / 1e9 : 0.0, s.p90[s.at], s.sp90[s.at], hold, s.blocked);
+    if (s.sub_held != sub_held && (blog++ < 20 || blog % 50 == 0))   // held at/under the game's own floor: below it only while severe or sustained (1.9.10)
+        LOG("[nvn] 3D resolution fallback: held at %d rows, the game's own floor is %d: under it only while severe, or after %d over windows in a row at it: the GPU at its top clock %.2f refreshes a frame, shown %.2f (90th percentiles; %d-refresh hold); %d such windows so far",
+            s.rows[s.at], s.game_floor, DR_SUB_WINDOWS, s.p90[s.at], s.sp90[s.at], hold, s.sub_held);
     if (at == was) return;
     dm_render_rows_auto(s.rows[at]);
     if (nlog++ < 60 || nlog % 50 == 0)
@@ -2553,6 +2556,9 @@ static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, dou
             s.forced != forced ? ", further down: the smaller size freed under 3 % of the hold but the frame is still severe" : "",
             s.p90[was], s.sp90[was], 100.0 * s.p90[was] / hold, hold,
             sc > 0 ? "" : ", its clock not known: the time as read", s.changes, s.idle);
+        if (s.game_floor && s.rows[at] < s.game_floor)
+            LOG("[nvn] 3D resolution fallback: %d rows is under the game's own %d-row floor (the floor level's views scaled by %.3f); %d windows were held at the floor first",
+                s.rows[at], s.game_floor, (double)s.rows[at] / s.game_floor, s.sub_held);
 }
 static void ul_tick(int c) {
     static uint64_t prev, phw, w_at; static int late, nwin, nlog, old = -1, wtime = -1; static double lc[3], win[30];   // w_at: when the window's first frame came

@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.10 Below the game's floor (420/360), pace-borrow lease widened
+
+- Pair Android 1.90.10 (code 72) with launcher 1.9.10. Verify an upgrade from signed 1.90.9 and compare the preparation stamp, tools and pack library.
+- `DM_RENDER_LEVELS` gains the host's 420 and 360 under the game's eight handheld levels, and `DM_RENDER_GAME_FLOOR=480` names where the game's sizes end (android_defaults.txt; the built-in profile reaches existing players over their old defaults.txt, and the launcher's toggle note names the smallest level, 360p, from the list). Under the floor the level stub is held at 480 and the view-size stubs scale that level's views by rows/480 (loader.c rows_put); +0x290 is cleared after a factor other than 1.0 so a step between scaled sizes (420 to 360) recomputes, and kept on the return to 1.0 so that return recomputes once. The rule (dyn_rows.h game_floor) goes under the floor at once while severe, crosses to 420 after three merely-over windows in a row at 480, and goes deeper than 420 only while severe; the gain guard, down-bans and idle-climb guard are unchanged, and held windows are logged (sub_held). `DM_RENDER_FLOOR=480` in env.txt trims the levels back to the game's floor. Docked mode ignores the levels and the game floor and keeps its range; a stub without the view sizes takes no host sizes. A fixed `DM_RENDER_ROWS=360`/`DM_RENDER_SCALE` down to 360/810 is taken handheld with the levels listed. On a device, run the heavy scene at 630p with the toggle on and read the fallback lines: 480 held, then 420/360 under severe or sustained load, the picture at those rows (not stuck at 420 after a step to 360), and the climb back; with the NPU upscaler, read the `[npu]` graph lines for the dispatch size the game chose under the floor and whether the six graph slots lasted.
+- `pace_borrow.h`: a lease needs two lates in the last four originals (was three; `DM_VK_PACE_BORROW_LEASE=3` restores it, `DM_VK_PACE_BORROW=0` still turns the borrow off). Scoring, backoff, cap and sleep floor unchanged. On a device, compare `why_no_lease` in chain_window and pace_borrow good/seen against 1.9.9 in the same slipping stretch.
+- Existing settings are kept; the new floor reaches variable-resolution users. On-device effects are unmeasured.
+
 ### 1.9.9 Pace-slack borrowing generalised, chain window
 
 - Pair Android 1.90.9 (code 71) with launcher 1.9.9. Verify an upgrade from signed 1.90.8 and compare the preparation stamp, tools and pack library.

@@ -868,6 +868,7 @@ static _Atomic int g_pace_borrow_on;
 static _Atomic uint64_t g_pace_borrow_cap_ns = 3000000;
 static _Atomic uint64_t pb_early_until, pb_early_source[8], pb_backoff_until;
 static _Atomic int pb_blocked;
+static int g_pb_lease_span;   // DM_VK_PACE_BORROW_LEASE=3: 1.9.9's two-lates-in-three pattern (pace_borrow.h); 0: two in four since 1.9.10
 static int pb_allowed(void);
 static void pb_publish(uint64_t now);
 static void pb_reset(void) {
@@ -945,10 +946,12 @@ static void vs_read(void) {   // the main thread, before a present
         {   // the pace borrow learns from originals only, before the
             // report consumes the record (pace_borrow.h)
             const fg_present_record *rec=&reports.slot[past[i].presentID%FG_RECORDS];
-            if (rec->used && rec->id==past[i].presentID && rec->kind!=FG_MID && at)
+            if (rec->used && rec->id==past[i].presentID && rec->kind!=FG_MID && at) {
+                pb.lease_span=g_pb_lease_span;
                 pb_observe(&pb, rec->original ? rec->original : rec->target, at, period,
                            rec->borrowed ? PB_BORROWED : rec->preroll ? PB_OTHER : PB_PLAIN,
                            pb_allowed());
+            }
         }
         fg_track_report(&reports, past[i].presentID, at, period);
         if (at<=scan.since || at<=scan.last) continue;
@@ -2567,6 +2570,10 @@ void android_main(struct android_app *app) {
     g_fg_headroom=g_fg_match && (!headroom_fg || strcmp(headroom_fg,"0"));
     const char *borrow=getenv("DM_VK_PACE_BORROW");
     int pace_borrow=!getenv("DM_VK_SAFE") && (!borrow || strcmp(borrow,"0"));
+    const char *borrow_lease=getenv("DM_VK_PACE_BORROW_LEASE");
+    g_pb_lease_span=borrow_lease && !strcmp(borrow_lease,"3") ? 3 : 0;
+    if (g_pb_lease_span) LOG("[front] DM_VK_PACE_BORROW_LEASE=3: a pace-borrow lease needs two lates in three originals, as in 1.9.9");
+    else if (borrow_lease && strcmp(borrow_lease,"4")) LOG("[RED] DM_VK_PACE_BORROW_LEASE=%s: must be 3 or 4; two lates in four originals earn a lease",borrow_lease);
     const char *borrow_ms=getenv("DM_VK_PACE_BORROW_MS");
     double borrow_cap_ms=borrow_ms ? atof(borrow_ms) : 3.0;
     if (!(borrow_cap_ms>0)) pace_borrow=0;

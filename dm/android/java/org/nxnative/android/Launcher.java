@@ -1829,7 +1829,7 @@ public class Launcher extends Activity {
         if (rows.isEmpty()) return null;
         return new String[][] {rows.toArray(new String[0]), labels.toArray(new String[0]), scales.toArray(new String[0]), {own != null ? own : rows.get(0)}};
     }
-    // The variable resolution's levels (DM_RENDER_LEVELS, rows largest first: Ocarina of Time's eight handheld levels, 810 to 480), or null without
+    // The variable resolution's levels (DM_RENDER_LEVELS, rows largest first: Ocarina of Time's eight handheld levels, 810 to 480, and the host's 420 and 360 under them since 1.9.10; the toggle note below names the smallest, so it follows the list), or null without
     // two of them or with one that is not a number: then there is no toggle to offer
     static int[] renderLevels(String levels) {
         if (levels == null) return null;

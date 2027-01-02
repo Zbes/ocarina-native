@@ -71,7 +71,8 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
                        if ln and not ln.startswith('#') and '=' in ln)
         levels = list(map(int, profile['DM_RENDER_LEVELS'].split(',')))
         fixed = dict(entry.split(':') for entry in profile['DM_RENDER_SIZES'].split(','))
-        self.assertEqual(levels, [810, 768, 720, 672, 630, 576, 540, 480])
+        self.assertEqual(levels, [810, 768, 720, 672, 630, 576, 540, 480, 420, 360])   # the game's eight, then the host's two under its floor (1.9.10)
+        self.assertEqual(profile['DM_RENDER_GAME_FLOOR'], '480')
         self.assertIn('1120x630', fixed)
         for size, scale in fixed.items():
             rows = int(size.split('x')[1])
@@ -121,7 +122,7 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
 } }
 """, sizes, levels)
         self.assertEqual(out.split('\n'), ['960|1707 x 960 (89 %)', '810|1440 x 810 (75 %, Original)', '720|1280 x 720 (67 %)', '630|1120 x 630 (58 %)',
-                                           'default 810, levels 810-480, kept 0.5: 630',
+                                           'default 810, levels 810-360, kept 0.5: 630',
                                            'DM_RENDER_FALLBACK toggle 1 Variable resolution',
                                            'migrates 810 1, fixed true, no levels true true', ''])
 

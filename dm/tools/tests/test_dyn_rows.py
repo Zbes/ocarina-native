@@ -28,6 +28,9 @@ X int r_forced(void) { return s.forced; }
 X int r_idle(void) { return s.idle; }
 X void r_flags(int idle_guard, int prop_down) { s.idle_guard = idle_guard; s.prop_down = prop_down; }
 X int r_levels_under(const int *levels, int n, int ceil, int *out) { return dr_levels_under(levels, n, ceil, out); }
+X void r_game_floor(int rows) { s.game_floor = rows; }
+X int r_sub_held(void) { return s.sub_held; }
+X int r_nw(void) { return s.nw; }
 '''
 
 
@@ -196,6 +199,51 @@ class DynRows(unittest.TestCase):
             t += 1 / 30
             at = self.lib.r_frame(6.0, HOLD, HOLD, int(t * 1e9))
         self.assertEqual(levels[at], 540)
+
+    def feed(self, levels, at, g, windows, t=0.0, shown=None):
+        """windows judged windows at a constant GPU time g (refreshes), from level index at (None: keep the state) -> (rows, t)"""
+        if at is not None:
+            self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), at)
+            self.lib.r_game_floor(480)
+            at_now = at
+        else:
+            at_now = levels.index(self.last_rows)
+        judged = 0
+        while judged < windows:   # count judged windows (the window empties), however many frames they take
+            t += 1.0 / 30
+            before = self.lib.r_nw()
+            at_now = self.lib.r_frame(g, HOLD if shown is None else shown, HOLD, int(t * 1e9))
+            if before and not self.lib.r_nw():
+                judged += 1
+        self.last_rows = levels[at_now]
+        return self.last_rows, t
+
+    def test_below_the_games_floor(self):
+        # 1.9.10: 420 and 360 under the game's own 480 floor. A merely over window (4.4 of a 4-refresh hold, not severe) at 480 crosses to 420
+        # only after three over windows in a row; deeper than that takes a severe window; a severe window at 480 goes under at once, as far as
+        # its excess asks; and it climbs back out when it fits
+        levels = [630, 576, 540, 480, 420, 360]
+        rows, t = self.feed(levels, 3, 4.4, 2)
+        self.assertEqual(rows, 480)
+        self.assertGreaterEqual(self.lib.r_sub_held(), 1)
+        rows, t = self.feed(levels, None, 4.4, 1, t)
+        self.assertEqual(rows, 420)
+        rows, t = self.feed(levels, None, 4.2, 3, t)   # the step freed a little (else the guard undoes it), still merely over at 420: no deeper without a severe window
+        self.assertEqual(rows, 420)
+        rows, t = self.feed(levels, None, 5.2, 1, t)   # severe: further down
+        self.assertEqual(rows, 360)
+        rows, t = self.feed(levels, None, 2.0, 6, t + 200)   # fits, past the levels' waits: back up out of the host sizes
+        self.assertGreaterEqual(rows, 480)
+        rows, _ = self.feed(levels, 3, 5.2, 1)          # severe at the game's floor: under it in one window
+        self.assertEqual(rows, 420)
+        rows, _ = self.feed(levels, 3, 6.4, 1)          # severe enough: straight to 360
+        self.assertEqual(rows, 360)
+        # Without a game floor named, every level is the game's own: one over window steps down, as before
+        self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), 3)
+        at = 3
+        for i in range(40):
+            at = self.lib.r_frame(4.4, HOLD, HOLD, int((i + 1) / 30 * 1e9))
+        self.assertEqual(levels[at], 420)
 
     def test_levels_under_a_ceiling(self):
         # a ceiling that is not a level is walked from and climbed back to (960 over the game's levels, a size between two); below every level, alone

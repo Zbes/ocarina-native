@@ -56,7 +56,8 @@ its start: when one of those changed, Play asks whether to restart the game (pro
 - **3D resolution:** the size the 3D scene is drawn at, before the game's upscaler takes it to the screen's 1080 rows. **1440 x 810** is the game's own handheld
   size (Original). 1707 x 960 is sharper and slower. 1280 x 720 and 1120 x 630 are faster and softer.
 - **Variable resolution** (handheld only, on by default): the 3D resolution is a ceiling, and the scene steps below it through the game's own handheld
-  sizes, down to 480 rows, while the frame stays over the chosen rate's hold, and back up when it fits. Off holds the chosen size. Docked mode has no
+  sizes and the host's 420 and 360 rows under the game's own 480-row floor (reached while severe, or after three over windows in a row at 480;
+  `DM_RENDER_FLOOR=480` in env.txt stops at 480 again), while the frame stays over the chosen rate's hold, and back up when it fits. Off holds the chosen size. Docked mode has no
   toggle. A saved Dynamic choice from before 1.9.7 becomes an 810-row ceiling with the toggle on.
 - **Frame rate:** **30 fps** by default: every frame shown for the same time. The other fixed rates are those the screen's refresh shows evenly (60, 40, 30, 24 and
   20 on a 120 Hz screen); a screen that shows 30 unevenly (144 Hz) starts at the nearest rate it lists. **Unlocked** shows each frame as soon as it is ready.

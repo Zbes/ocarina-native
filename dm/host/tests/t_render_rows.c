@@ -33,7 +33,7 @@ static fields start(uint32_t largest, int view, int docked, const char *rows, co
 static int is(fields f, float level, float view) { return f.level == level && f.view == view; }
 
 int main(void) {
-    unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
+    unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS"); unsetenv("DM_RENDER_GAME_FLOOR"); unsetenv("DM_RENDER_FLOOR");
     char s[32]; fields f;
     const int hh = DM_GAME_RENDER_ROWS_HANDHELD, dk = DM_GAME_RENDER_ROWS_DOCKED;
     // The factor alone, whatever the profile: as before for a stub that only lowers the size, and its largest scale holds
@@ -110,6 +110,54 @@ int main(void) {
     assert(dm_render_fallback_live(-1) == -1 && dm_render_fallback_live(1) == -1);
     assert(dm_render_rows_ceiling() == 0 && dm_render_rows_live(-1) == 720);
     unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
+    // Below the game's own floor (1.9.10): DM_RENDER_GAME_FLOOR=480
+    // with 420 and 360 in the levels. The level stub is held at the
+    // floor's level (+0x10 = 480/810) and the view-size stubs scale
+    // it (+0x294 = rows/480); +0x290 is cleared after a factor other
+    // than 1.0 so a step between scaled sizes recomputes, and kept on
+    // the return to 1.0, which is what makes that return recompute.
+    // DM_RENDER_FLOOR=480 trims the levels back to the game's floor.
+    // Docked mode and a stub without the view sizes keep the old range
+    setenv("DM_RENDER_LEVELS", "810,768,720,672,630,576,540,480,420,360", 1);
+    setenv("DM_RENDER_GAME_FLOOR", "480", 1);
+    setenv("DM_RENDER_FALLBACK", "1", 1);
+    start(2, 1, 0, "630", NULL);
+    { const int *lv; int now, busy; float level, view; uint32_t stored;
+      assert(dm_render_game_floor() == 480);
+      assert(dm_render_rows_dyn(&lv, &now, &busy) == 10 && lv[9] == 360);
+      stored = 0x3f000000; memcpy(dm_fps_state + 0x290, &stored, 4);
+      assert(dm_render_rows_auto(420) == 420);
+      memcpy(&level, dm_fps_state + 0x10, 4); memcpy(&view, dm_fps_state + 0x294, 4); memcpy(&stored, dm_fps_state + 0x290, 4);
+      assert(level == 480.0f / 810.0f && view == 420.0f / 480.0f && stored == 0);
+      stored = 0x3f000000; memcpy(dm_fps_state + 0x290, &stored, 4);
+      assert(dm_render_rows_auto(360) == 360);
+      memcpy(&level, dm_fps_state + 0x10, 4); memcpy(&view, dm_fps_state + 0x294, 4); memcpy(&stored, dm_fps_state + 0x290, 4);
+      assert(level == 480.0f / 810.0f && view == 360.0f / 480.0f && stored == 0);
+      stored = 0x3f000000; memcpy(dm_fps_state + 0x290, &stored, 4);
+      assert(dm_render_rows_auto(480) == 480);
+      memcpy(&level, dm_fps_state + 0x10, 4); memcpy(&view, dm_fps_state + 0x294, 4); memcpy(&stored, dm_fps_state + 0x290, 4);
+      assert(level == 480.0f / 810.0f && view == 1.0f && stored == 0x3f000000);
+      assert(dm_render_rows_live(-1) == 630);
+      assert(dm_render_fallback_live(0) == 0);
+      memcpy(&view, dm_fps_state + 0x294, 4); assert(view == 1.0f); }
+    f = start(2, 1, 0, "360", NULL);
+    assert(f.level == 480.0f / 810.0f && f.view == 360.0f / 480.0f);
+    f = start(2, 1, 0, NULL, "0.45");
+    assert(f.level == 480.0f / 810.0f && f.view == 365.0f / 480.0f);
+    assert(is(start(2, 1, 0, NULL, "0.44"), 1.0f, 1.0f));
+    assert(is(start(2, 1, 0, "359", NULL), 1.0f, 1.0f));
+    setenv("DM_RENDER_FLOOR", "480", 1);
+    start(2, 1, 0, "630", NULL);
+    { const int *lv; int now, busy;
+      assert(dm_render_rows_dyn(&lv, &now, &busy) == 8 && lv[7] == 480);
+      assert(is(start(2, 1, 0, "360", NULL), 1.0f, 1.0f)); }
+    unsetenv("DM_RENDER_FLOOR");
+    start(2, 1, 1, "720", NULL);
+    assert(dm_render_game_floor() == 0 && dm_render_fallback_live(-1) == -1);
+    assert(is(start(2, 1, 1, "360", NULL), 1.0f, 1.0f));
+    assert(is(start(1, 0, 0, "360", NULL), 1.0f, 0.0f));
+    unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
+    unsetenv("DM_RENDER_GAME_FLOOR"); unsetenv("DM_RENDER_FLOOR");
     }
     printf("t_render_rows: PASS (own rows %d handheld, %d console)\n", hh, dk);
     return 0;

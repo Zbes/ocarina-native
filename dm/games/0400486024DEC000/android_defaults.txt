@@ -102,16 +102,25 @@ DM_OPMODE=0
 # (including 648 and 540 to 630). Test requests in env.txt still go through the game's size picker.
 # The launcher sets DM_RENDER_ROWS to the chosen size's rows; DM_OUTPUT_HEIGHT their output's rows, for the share each label shows (810 of 1080: 75 %)
 DM_RENDER_SIZES=1707x960:1.18519,1440x810:1.0,1280x720:0.88889,1120x630:0.77778
-# DM_RENDER_LEVELS: the game's own eight handheld levels in rows, largest first, which the variable resolution walks below the chosen size's ceiling
-# (DM_RENDER_FALLBACK below; the legacy DM_RENDER_ROWS=dynamic is the largest level's ceiling with it on). Its own load rule asks for a GPU frame under 18 ms (108 % of a 1/60 s frame), which a
-# phone's GPU never meets here, so it would sit at 480 rows; the host's rule (dm/gfx/nvn/dyn_rows.h, hle_nvn.c dyn_tick) picks the level instead, from the GPU's time a
-# frame at its top clock against the frame rate chosen (30 fps's while Unlocked). The NPU takes every level (each of its networks one graph a size: the game note, NPU)
-DM_RENDER_LEVELS=810,768,720,672,630,576,540,480
-# DM_RENDER_FALLBACK=1 (the launcher's and the in-game menu's variable-resolution toggle since 1.9.7, preset on, not measured on a
-# device yet): the size above is a ceiling and the rule steps below it (630 to 576/540, floor 480) while the frame stays over the
-# chosen rate's hold, back up to the ceiling when it fits (loader.c, hle_nvn.c dyn_tick). A fixed 630p alone never moves, which the
-# 1.9.5 logs showed at a 42 ms GPU average in a heavy scene, so the smoothness preset turns this on; the toggle, or
-# DM_RENDER_FALLBACK=0 in env.txt, keeps the size fixed. Docked mode has no toggle and ignores it.
+# DM_RENDER_LEVELS: the levels the variable resolution walks below the chosen size's ceiling, largest first: the game's own eight handheld levels
+# (810 to 480) and, since 1.9.10, the host's 420 and 360 under them. The game's own load rule asks for a GPU frame under 18 ms (108 % of a 1/60 s
+# frame), which a phone's GPU never meets here, so it would sit at 480 rows; the host's rule (dm/gfx/nvn/dyn_rows.h, hle_nvn.c dyn_tick) picks the
+# level instead, from the GPU's time a frame at its top clock against the frame rate chosen (30 fps's while Unlocked). The 1.9.9 Y700 logs sat at
+# the 480 floor through the slipping stretches (GPU about 24.5 ms a frame on average, p95 about 29), so the walk now continues under the floor: a
+# severe window steps there at once, a merely over one needs three over windows in a row at 480 to cross to 420, and 360 takes a severe window.
+# DM_RENDER_FLOOR=480 in env.txt stops at the game's own floor again, as before 1.9.10. The NPU takes every level (each of its networks one graph a
+# size: the game note, NPU); a size under the floor has no network of its own, so the game's upscaler picks the nearest it has (the log's npu lines
+# name the dispatch size chosen)
+DM_RENDER_LEVELS=810,768,720,672,630,576,540,480,420,360
+# DM_RENDER_GAME_FLOOR=480: the game's own smallest handheld level. Under it the game has no level to walk to, so the host holds the level stub at
+# 480 and scales that level's views by 420/480 or 360/480 through the view-size stubs (loader.c rows_put, patches.py render_scale). Handheld mode
+# with those stubs only: docked mode ignores it and keeps its own sizes, as it ignores the levels above
+DM_RENDER_GAME_FLOOR=480
+# DM_RENDER_FALLBACK=1 (the launcher's and the in-game menu's variable-resolution toggle since 1.9.7, preset on): the size above is a ceiling and
+# the rule steps below it (630 to 576/540/480, and under the game's floor to 420/360 while severe or sustained) while the frame stays over the
+# chosen rate's hold, back up to the ceiling when it fits (loader.c, hle_nvn.c dyn_tick). A fixed 630p alone never moves, which the 1.9.5 logs showed
+# at a 42 ms GPU average in a heavy scene, so the smoothness preset turns this on; the toggle, or DM_RENDER_FALLBACK=0 in env.txt, keeps the size
+# fixed. Docked mode has no toggle and ignores it. The launcher's toggle note names the smallest level above (360p) by itself
 DM_RENDER_FALLBACK=1
 DM_OUTPUT_HEIGHT=1080
 DM_ANTIALIAS=game
