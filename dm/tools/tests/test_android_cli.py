@@ -175,10 +175,10 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
 } }
 """)
         self.assertEqual(out.split('\n'), [
-            'smooth {DM_FPS_CAP=40, DM_VK_FG=0, DM_VK_FG_ADAPTIVE=0, DM_RENDER_ROWS=720, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=sgsr, DM_VK_NPU=0, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
+            'smooth {DM_FPS_CAP=40, DM_VK_FG=0, DM_VK_FG_ADAPTIVE=0, DM_RENDER_ROWS=720, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=game, DM_VK_NPU=npu, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
             'fg60 {DM_FPS_CAP=30, DM_VK_FG=1, DM_VK_FG_ADAPTIVE=1, DM_RENDER_ROWS=630, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=sgsr, DM_VK_NPU=0, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
-            'quality {DM_FPS_CAP=40, DM_VK_FG=0, DM_VK_FG_ADAPTIVE=0, DM_RENDER_ROWS=720, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=game, DM_VK_NPU=npu, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
-            'changed [DM_FPS_CAP, DM_VK_FG, DM_VK_FG_ADAPTIVE, DM_RENDER_ROWS] skipped {}',
+            'quality {DM_FPS_CAP=40, DM_VK_FG=0, DM_VK_FG_ADAPTIVE=0, DM_RENDER_ROWS=810, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=game, DM_VK_NPU=npu, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
+            'changed [DM_FPS_CAP, DM_VK_FG, DM_VK_FG_ADAPTIVE, DM_RENDER_ROWS, DM_VK_UPSCALER, DM_VK_NPU] skipped {}',
             'alias {DM_RENDER_ROWS=env}',
             'quality-no-npu {DM_VK_NPU=unavailable} upscaler game',
             'backup true match true', ''])
