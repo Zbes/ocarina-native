@@ -5811,7 +5811,12 @@ static int stage_set_timed(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *
     // reset its pools (past g_ds_cap: the sets freed), so nothing is taken or written; the caller takes every stage's again from the chunk recorded now. Nothing past here
     // closes a chunk (ds_get only takes cur(), the chunk dseq names)
     if (ds_moved(dseq)) { if (own) { free(ii); free(bvs); } return 0; }
-    if (keep) { g_header_hits += repeated; g_header_writes += runs ? nw : nbi; }
+    // header_hits/writes: of the buffer headers considered, how many were already right in the kept table
+    // and how many had to be written. Until 1.9.17 writes counted every header considered, hits included,
+    // so it rose with the stage count and read as descriptor writes it never was (the 2027-01-02 logs'
+    // ~2.5M a 150 frames at ~85% hits); with runs the only header considered here is the support buffer's.
+    if (keep) { uint32_t considered = runs ? nw : nbi;
+        g_header_hits += repeated; g_header_writes += considered > repeated ? considered - repeated : 0; }
     if (runs) {
         // nw is 0 or 1, the number of support descriptors before these arrays.
         set_runs_write(runs, wr + nw, bi + nw, ii);

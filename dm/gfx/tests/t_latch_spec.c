@@ -1,5 +1,5 @@
 // dm/gfx/nvn/nvn_latch_spec.h: DM_NVN_LATCH_SPEC's budget, which ops a speculative slice may encode, the scan
-// over a continuation's bytes, and the guard that disables the experiment for the session.
+// over a continuation's bytes, the tiny-continuation rule, and the guard: soft ends cool down and retry, hard ends disable it.
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -67,23 +67,56 @@ int main(void) {
       memcpy(buf, &h, sizeof h);
       assert(!nq_spec_scan(buf, sizeof h, NQ_SPEC_MAX_OPS)); }
 
-    // The guard: one forced submit ends it; the soft signs need a run, and a clean slice resets the run
+    // The scan's counts and the tiny rule: the 1.9.16 slice was a trivial continuation (slice_ms=0.000)
+    unsigned ops; size_t bytes; int ended;
+    n = 0;
+    n += put(buf + n, OP_BIND_PROGRAM, 16);
+    n += put(buf + n, OP_DRAW, 40);
+    n += put(buf + n, OP_END, 8);
+    assert(nq_spec_scan_ex(buf, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended));
+    assert(ended && ops == 2 && bytes == 56 && !nq_spec_worth(ops, bytes, ended));
+    assert(nq_spec_scan_ex(buf, n, 2, &ops, &bytes, &ended));
+    assert(!ended && ops == 2 && nq_spec_worth(ops, bytes, ended));   // runs past the scan: not tiny
+    assert(nq_spec_worth(NQ_SPEC_MIN_OPS, 0, 1) && nq_spec_worth(0, NQ_SPEC_MIN_BYTES, 1));
+    assert(!nq_spec_worth(NQ_SPEC_MIN_OPS - 1, NQ_SPEC_MIN_BYTES - 1, 1));
+
+    // The guard: a soft end counts by its reason and never ends the session; a run of them cools down
+    const uint64_t t0 = 1000000000ull;
     nq_spec_guard g = {0};
-    assert(nq_spec_guard_note(&g, 0, 0, 0, 0) && g.clean == 1);
-    assert(!nq_spec_guard_note(&g, 1, 0, 0, 0) && g.off);
-    assert(!nq_spec_guard_note(&g, 0, 0, 0, 0));   // stays off
+    assert(nq_spec_guard_ready(&g, t0));
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_CLEAN, 0, 0, 0, t0) && g.clean == 1);
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_OTHER_WORK, 1, 0, 0, t0) && !g.off);
+    assert(g.forced_other == 1 && g.guest_writes == 1 && g.soft_run == 1);
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_CLEAN, 0, 0, 0, t0) && g.soft_run == 0);
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_PRESENT, 0, 0, 0, t0) && g.forced_present == 1);
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_SUBMIT_WAIT, 0, 0, 0, t0) && g.submit_waits == 1);
+    assert(nq_spec_guard_ready(&g, t0));                       // two soft ends: still sampling
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_OTHER_WORK, 0, 0, 0, t0) && !g.off);
+    assert(g.soft_trips == 1 && g.soft_run == 0);
+    assert(!nq_spec_guard_ready(&g, t0 + NQ_SPEC_COOLDOWN_NS - 1));
+    assert(nq_spec_guard_ready(&g, t0 + NQ_SPEC_COOLDOWN_NS));   // the cooldown over: it retries
+    // Long latches and overruns are soft too, and their totals survive the clean slice after them
     g = (nq_spec_guard){0};
+    for (int i = 0; i < NQ_SPEC_SOFT_MAX; i++)
+        assert(nq_spec_guard_note(&g, NQ_SPEC_END_CLEAN, 0, 1, 1, t0));
+    assert(!g.off && g.soft_trips == 1 && g.long_total == 3 && g.overrun_total == 3);
+    assert(nq_spec_guard_note(&g, NQ_SPEC_END_CLEAN, 0, 0, 0, t0));
+    assert(g.long_total == 3 && g.overrun_total == 3 && g.long_run == 0 && g.overrun_run == 0);
     for (int i = 0; i < 64; i++)                    // guest writes count, they do not trip the guard
-        assert(nq_spec_guard_note(&g, 0, 1, 0, 0));
-    assert(g.guest_writes == 64 && !g.off);
+        assert(nq_spec_guard_note(&g, NQ_SPEC_END_CLEAN, 1, 0, 0, t0));
+    assert(g.guest_writes == 64 && !g.off && g.soft_trips == 1);
+    // A hard end -- order actually broken over the held chunk -- ends it for the session, by reason
     g = (nq_spec_guard){0};
-    for (int i = 0; i < NQ_SPEC_LONG_MAX - 1; i++)
-        assert(nq_spec_guard_note(&g, 0, 0, 1, 0));
-    assert(!nq_spec_guard_note(&g, 0, 0, 1, 0) && g.off);
+    assert(!nq_spec_guard_note(&g, NQ_SPEC_END_COMMIT, 0, 0, 0, t0) && g.off);
+    assert(g.hard_commit == 1 && g.hard_reason == NQ_SPEC_END_COMMIT);
+    assert(!nq_spec_guard_ready(&g, t0 + 10 * NQ_SPEC_COOLDOWN_NS));
+    assert(!nq_spec_guard_note(&g, NQ_SPEC_END_CLEAN, 0, 0, 0, t0));   // stays off
     g = (nq_spec_guard){0};
-    for (int i = 0; i < NQ_SPEC_OVERRUN_MAX - 1; i++)
-        assert(nq_spec_guard_note(&g, 0, 0, 0, 1));
-    assert(!nq_spec_guard_note(&g, 0, 0, 0, 1) && g.off);
+    assert(!nq_spec_guard_note(&g, NQ_SPEC_END_EXTERNAL, 0, 0, 0, t0) && g.off);
+    assert(g.hard_external == 1 && g.hard_reason == NQ_SPEC_END_EXTERNAL);
+    assert(nq_spec_end_hard(NQ_SPEC_END_COMMIT) && nq_spec_end_hard(NQ_SPEC_END_EXTERNAL));
+    assert(!nq_spec_end_hard(NQ_SPEC_END_OTHER_WORK) && !nq_spec_end_hard(NQ_SPEC_END_PRESENT)
+        && !nq_spec_end_hard(NQ_SPEC_END_SUBMIT_WAIT) && !nq_spec_end_hard(NQ_SPEC_END_CLEAN));
 
     puts("t_latch_spec ok");
     return 0;

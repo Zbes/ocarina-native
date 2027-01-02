@@ -558,6 +558,10 @@ static nq_node *nq_spec_node;               // the commands node whose slice is 
 static uint64_t nq_spec_since, nq_spec_gen; // the slice's end, and the guest-write generation then
 static uint64_t nq_spec_frame_done;         // one slice a frame at most
 static uint64_t nq_spec_slices, nq_spec_slice_ns, nq_spec_held_ns, nq_spec_refused, nq_spec_early;
+static uint64_t nq_spec_tiny, nq_spec_enqueues;   // tiny continuations skipped; jobs queued (nq_enqueue)
+static nq_node *nq_spec_candidate;                // the continuation whose park is being timed
+static uint64_t nq_spec_candidate_since, nq_spec_candidate_enq, nq_spec_candidate_frame;
+static int nq_spec_overran;                       // the held slice overran its budget (noted at its finish)
 static _Atomic uintptr_t nq_spec_word;
 static _Atomic unsigned nq_spec_mode, nq_spec_value;
 static _Atomic int nq_spec_released;
@@ -575,25 +579,40 @@ __attribute__((weak)) const uint8_t *dm_latch_spec_exec(const uint8_t *p, uint64
 __attribute__((weak)) void dm_latch_spec_pause(void) {}    // the slice ends: the backend lock goes back
 __attribute__((weak)) void dm_latch_spec_resume(void) {}   // the continuation resumes under it again
 __attribute__((weak)) void dm_latch_spec_release(void) { dm_latch_spec_hold(0); }   // the latch released: the held chunk goes to the GPU
-__attribute__((weak)) int dm_latch_spec_violated(void) { return 0; }   // a forced submit or CPU read while held
+__attribute__((weak)) int dm_latch_spec_violated(void) { return 0; }   // how the replay ended the hold (nq_spec_end), 0 none
 __attribute__((weak)) uint64_t nvn_dirty_now(void) { return 0; }   // nvn_dirty.c's guest-write generation
-// The held slice is over: release its chunk and feed the guard. Worker only, nq_mu not held (the release
-// takes the backend lock). forced: other work had to encode before the latch released.
-static void nq_spec_finish(int forced) {
+// The held slice is over: release its chunk and feed the guard, once, with how it ended. Worker only, nq_mu
+// not held (the release takes the backend lock). end is the queue's reason (other work, a present, clean);
+// the replay's own reason, when it has one, is the truer one and wins: a commit or an external read over the
+// held chunk is hard, an internal submit wait soft (nvn_latch_spec.h). A soft trip pauses slices for the
+// cooldown and says so once; a hard end disables the experiment for the session.
+static void nq_spec_finish(int end) {
     if (!nq_spec_node) return;
     uint64_t held = now_ns() - nq_spec_since;
     int guest_wrote = nvn_dirty_now() != nq_spec_gen;
     int violated = dm_latch_spec_violated();
+    if (violated) end = violated;
     dm_latch_spec_release();
     nq_spec_held_ns += held;
+    unsigned trips = nq_spec_guard_state.soft_trips;
     int was_off = nq_spec_guard_state.off;
-    nq_spec_guard_note(&nq_spec_guard_state, forced || violated, guest_wrote, held > 50000000ull, 0);
+    nq_spec_guard_note(&nq_spec_guard_state, end, guest_wrote, held > NQ_SPEC_LONG_NS, nq_spec_overran, now_ns());
+    nq_spec_overran = 0;
     if (nq_spec_guard_state.off && !was_off)
-        LOG("[RED] [nvn] DM_NVN_LATCH_SPEC off for this session: %s (slices %llu, forced %u, guest-write parks %u, long latches %u, overruns %u)",
-            forced || violated ? "work had to submit or read while a slice was held" : "the latch stayed shut or the slice overran too often",
-            (unsigned long long)nq_spec_slices, nq_spec_guard_state.forced, nq_spec_guard_state.guest_writes,
-            nq_spec_guard_state.long_latches, nq_spec_guard_state.overruns);
+        LOG("[RED] [nvn] DM_NVN_LATCH_SPEC off for this session: %s over a held slice (slices %llu, other-work %u, present %u, submit-wait %u, commit %u, external-read %u, guest-write parks %u, long %u, overruns %u)",
+            nq_spec_end_name(end), (unsigned long long)nq_spec_slices,
+            nq_spec_guard_state.forced_other, nq_spec_guard_state.forced_present,
+            nq_spec_guard_state.submit_waits, nq_spec_guard_state.hard_commit,
+            nq_spec_guard_state.hard_external, nq_spec_guard_state.guest_writes,
+            nq_spec_guard_state.long_total, nq_spec_guard_state.overrun_total);
+    else if (nq_spec_guard_state.soft_trips != trips)
+        LOG("[nvn] DM_NVN_LATCH_SPEC cooling down for %llu ms after soft ends (last %s; slices %llu, other-work %u, present %u, submit-wait %u, long %u, overruns %u), then it retries",
+            (unsigned long long)(NQ_SPEC_COOLDOWN_NS / 1000000ull), nq_spec_end_name(end),
+            (unsigned long long)nq_spec_slices, nq_spec_guard_state.forced_other,
+            nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
+            nq_spec_guard_state.long_total, nq_spec_guard_state.overrun_total);
     nq_spec_node = NULL;
+    nq_spec_candidate = NULL;
     atomic_store_explicit(&nq_spec_word, 0, memory_order_release);
 }
 // Under nq_mu, only after verifying that the saved replay order still
@@ -755,14 +774,19 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)sig->callback,sig->api_ns*ms,sig->callback_ns*ms,
         sig->receipt*ms,sig->fence*ms,sig->acquire*ms,(unsigned long long)sig->relaxed,
         (unsigned long long)sig->expired,(unsigned long long)sig->scanned);
-    if (nq_spec_ms) LOG("[perf] latch_spec frame=%llu budget_ms=%u off=%d slices=%llu slice_ms=%.3f held_ms=%.3f "
-        "early=%llu refused=%llu forced=%u guest_write_parks=%u long=%u overruns=%u clean=%u (cumulative)",
+    if (nq_spec_ms) LOG("[perf] latch_spec frame=%llu budget_ms=%u off=%d cooldown=%d slices=%llu slice_ms=%.3f held_ms=%.3f "
+        "early=%llu refused=%llu tiny=%llu forced_other=%u forced_present=%u submit_waits=%u hard_commit=%u "
+        "hard_external=%u guest_write_parks=%u long=%u overruns=%u clean=%u soft_trips=%u (cumulative)",
         (unsigned long long)frame, nq_spec_ms, nq_spec_guard_state.off,
+        !nq_spec_guard_ready(&nq_spec_guard_state, now_ns()) && !nq_spec_guard_state.off,
         (unsigned long long)nq_spec_slices, nq_spec_slices ? nq_spec_slice_ns*1e-6/nq_spec_slices : 0.0,
         nq_spec_slices ? nq_spec_held_ns*1e-6/nq_spec_slices : 0.0,
         (unsigned long long)nq_spec_early, (unsigned long long)nq_spec_refused,
-        nq_spec_guard_state.forced, nq_spec_guard_state.guest_writes,
-        nq_spec_guard_state.long_latches, nq_spec_guard_state.overruns, nq_spec_guard_state.clean);
+        (unsigned long long)nq_spec_tiny, nq_spec_guard_state.forced_other,
+        nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
+        nq_spec_guard_state.hard_commit, nq_spec_guard_state.hard_external,
+        nq_spec_guard_state.guest_writes, nq_spec_guard_state.long_total,
+        nq_spec_guard_state.overrun_total, nq_spec_guard_state.clean, nq_spec_guard_state.soft_trips);
 }
 #endif
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
@@ -821,7 +845,7 @@ static void *nq_worker(void *unused) {
     int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
     nq_signal_tuned=tune_wake && nq_signal_lab(getenv("DM_SCENE_LAB"));
     nq_spec_ms = getenv("DM_VK_SAFE") ? 0 : nq_spec_budget_ms(getenv("DM_NVN_LATCH_SPEC"));
-    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the continuation behind a mapped latch is encoded during the park, its chunk held until the latch releases (nvn_latch_spec.h; the guard turns it off for the session if work must submit or read while held)", nq_spec_ms, nq_spec_ms);
+    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the continuation behind a mapped latch is encoded during a sustained park with no new work queued, its chunk held until the latch releases (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
     unsigned notified=0;
 #endif
     for(;;) {
@@ -903,14 +927,29 @@ static void *nq_worker(void *unused) {
             if(q) break;
 #if DM_ANDROID
             // Every head is parked on a mapped word: encode a bounded slice behind one latch instead of only
-            // sleeping (nvn_latch_spec.h). One slice a frame, only while no other slice is held, and only a
-            // continuation the scan clears. The chunk stays unsubmitted (dm_latch_spec_hold) and no receipt,
-            // fence or event is published for it until the latch releases and the node is reached in order.
-            if (nq_spec_ms && !nq_spec_guard_state.off && !nq_spec_node && !nq_test_held &&
-                reasons==NQ_WAIT_MAPPED && spec_cmd && spec_j->frame!=nq_spec_frame_done) {
-                if (!nq_spec_scan(spec_cmd->bytes, spec_cmd->length, NQ_SPEC_MAX_OPS)) {
-                    spec_cmd->spec_state=2; ++nq_spec_refused;
+            // sleeping (nvn_latch_spec.h). One slice a frame, only while no other slice is held, only once
+            // this park has held for NQ_SPEC_PARK_MIN_NS with no new work queued (a brief park in a light
+            // scene is not the stretch the slice exists for, and other work arriving inside it forced the
+            // 1.9.16 slice out), and only a continuation the scan clears and that is not tiny. The chunk
+            // stays unsubmitted (dm_latch_spec_hold) and no receipt, fence or event is published for it
+            // until the latch releases and the node is reached in order.
+            if (nq_spec_ms && !nq_spec_node && !nq_test_held &&
+                reasons==NQ_WAIT_MAPPED && spec_cmd && spec_j->frame!=nq_spec_frame_done &&
+                nq_spec_guard_ready(&nq_spec_guard_state, now_ns())) {
+                uint64_t spec_now = now_ns();
+                if (nq_spec_candidate != spec_cmd || nq_spec_candidate_frame != spec_j->frame ||
+                    nq_spec_candidate_enq != nq_spec_enqueues) {
+                    nq_spec_candidate = spec_cmd; nq_spec_candidate_frame = spec_j->frame;
+                    nq_spec_candidate_enq = nq_spec_enqueues; nq_spec_candidate_since = spec_now;
+                } else if (spec_now - nq_spec_candidate_since >= NQ_SPEC_PARK_MIN_NS) {
+                unsigned spec_ops; size_t spec_bytes; int spec_ended;
+                if (!nq_spec_scan_ex(spec_cmd->bytes, spec_cmd->length, NQ_SPEC_MAX_OPS,
+                                    &spec_ops, &spec_bytes, &spec_ended)) {
+                    spec_cmd->spec_state=2; ++nq_spec_refused; nq_spec_candidate=NULL;
+                } else if (!nq_spec_worth(spec_ops, spec_bytes, spec_ended)) {
+                    spec_cmd->spec_state=2; ++nq_spec_tiny; nq_spec_candidate=NULL;
                 } else {
+                    nq_spec_candidate=NULL;
                     spec_cmd->spec_state=1;
                     nq_spec_node=spec_cmd;
                     nq_spec_frame_done=spec_j->frame;
@@ -936,14 +975,14 @@ static void *nq_worker(void *unused) {
                     gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
                     ++nq_spec_slices; nq_spec_slice_ns+=slice_ns;
                     if (dm_latch_spec_ready()) ++nq_spec_early;
-                    if (slice_ns > (uint64_t)nq_spec_ms*2000000ull + 1000000ull)
-                        nq_spec_guard_note(&nq_spec_guard_state, 0, 0, 0, 1);
+                    nq_spec_overran = slice_ns > (uint64_t)nq_spec_ms*2000000ull + 1000000ull;
                     nq_spec_since=now_ns();
                     nq_spec_gen=nvn_dirty_now();
                     pthread_mutex_lock(&nq_mu);
                     goto scan_again;
                 }
-            }
+                }
+            } else if (reasons != NQ_WAIT_MAPPED || !spec_cmd) nq_spec_candidate = NULL;
             uint64_t prior_park=0, first_park=0;
             unsigned checked=0;
         repark:;
@@ -1061,12 +1100,16 @@ static void *nq_worker(void *unused) {
         if(n->receipt) nq_put(n->receipt);
         pthread_mutex_unlock(&nq_mu);
 #if DM_ANDROID
+        nq_spec_candidate = NULL;   // the park ended; the next candidate times its own
         // A held speculative slice ends here: its latch released (this node was the wait, or the word now
-        // reads met), or other work must encode first, which forces the held chunk out and ends the
-        // experiment. The slice's own node releases it too, submitting the slice before its rest encodes.
+        // reads met), or other work must encode first, which forces the held chunk out ahead of it (a soft
+        // end: the guard cools down after a run of them and retries). The slice's own node releases it
+        // too, submitting the slice before its rest encodes.
         if (nq_spec_node && (n==nq_spec_node || n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT ||
                              dm_latch_spec_ready()))
-            nq_spec_finish(n!=nq_spec_node && n->kind!=NQ_EVENT && !dm_latch_spec_ready());
+            nq_spec_finish(n==nq_spec_node || n->kind==NQ_EVENT || dm_latch_spec_ready()
+                               ? NQ_SPEC_END_CLEAN
+                               : n->kind==NQ_PRESENT ? NQ_SPEC_END_PRESENT : NQ_SPEC_END_OTHER_WORK);
 #endif
         uint64_t fence=0, present=0;
 #if DM_ANDROID
@@ -1360,6 +1403,12 @@ static void nq_flatten(nq_capture *capture,const uint8_t *p,unsigned depth) {
     }
 }
 static void nq_enqueue(nq_queue *q,nq_job *j) {
+#if DM_ANDROID
+    // New runnable work (a job whose head is not a mapped wait): a speculative slice's park must hold
+    // without it. A job that only parks behind another latch does not force a held slice out, and the
+    // producer queueing the next frame behind the latch is the normal heavy-scene shape.
+    if (nq_spec_ms && j->first && j->first->kind != NQ_EVENT) ++nq_spec_enqueues;
+#endif
     if(q->last) q->last->next=j;
     else {
         q->first=j;

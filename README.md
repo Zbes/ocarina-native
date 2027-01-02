@@ -1,10 +1,10 @@
-# Ocarina Android · 1.9.16
+# Ocarina Android · 1.9.17
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.16/ocarina-native-z-1.90.16.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.16) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.17/ocarina-native-z-1.90.17.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.17) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.16**, 런처 표시는 **1.9.16**입니다.
+앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.17**, 런처 표시는 **1.9.17**입니다.
 
-**기존 0.1~1.9.15에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.9.16에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -14,7 +14,7 @@
 
 **권장 설정**은 런처의 **성능 프리셋**으로 한 번에 적용할 수 있습니다. **부드러움(권장)**은 720p 상한, 40 FPS 제한, 프레임 생성 끄기, 게임 기본 업스케일러+NPU 켜기, 가변 해상도 켜기, 그림자 낮음입니다. 게임 기본 업스케일링은 NPU를 켰을 때와 껐을 때가 확실히 다르므로, 게임 기본 업스케일러를 고를 때는 NPU 켜기를 함께 적용하세요(NPU 런타임이 없으면 설치 전까지 GPU에서 동작합니다). **화질**은 같은 조합에서 상한만 810p(게임 기본 해상도)로 높인 것이고, **FG 60**은 30 FPS 제한, 프레임 생성 2배+원본 30 FPS 우선, Snapdragon GSR, 630p 상한입니다. 공통으로 고성능 CPU 코어 켜기, 안티앨리어싱 기본이 적용됩니다. 적용 전에 변경 내용을 확인하고 기존 설정이 백업되어 **이전 설정으로 복원**할 수 있으며, 독 모드의 해상도는 바뀌지 않습니다. 무거운 장면 로그에서 프레임 생성(FG60)은 표시 간격 상대 지터 CV 0.34에 원본 26.6 FPS였고, 40 FPS 제한+프레임 생성 끄기는 CV 0.15에 원본 33.3 FPS였습니다. 기본값은 FG 60 조합(120Hz, 퀄컴 시스템 드라이버, 휴대 모드, 630p, GSR 선명도 2.0·직접 출력 켜기, GPU 클럭 유지 끄기)이며 직접 저장한 설정은 그대로 유지됩니다. 프리셋 조합 전체의 실기 효과는 아직 측정하지 않았습니다.
 
-1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.16의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.17의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -23,6 +23,17 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.9.17 변경 사항
+
+- **mapped latch 겹치기 가드 수정** — 1.9.16 로그에서는 가벼운 장면의 작은 구간에서 한 번 시도한 뒤 가드가 세션 내내 꺼져, 정작 무거운 장면은 측정되지 않았습니다. 이제 새 작업 없이 대기가 이어지고 다음 구간이 너무 작지 않을 때만 시도하고, 다른 작업·present가 먼저 가야 하면 잠시 쉬었다가 다시 시도합니다. 들고 있는 작업을 실제로 제출하거나 외부에서 읽을 때만 세션 동안 꺼집니다. 종료 사유는 로그에 분리해 남습니다.
+- **NPU 출력 device-local 복사** — Y700에서 오히려 느려진 것으로 측정돼(out-part 1207→1382µs, 약 14% 악화) 옵션 문구에 명시했습니다. 기본은 꺼짐 그대로입니다.
+- **GPU 클럭 유지/터보** — 한 세션에서 소폭 개선이 보였지만 세션 간 편차 안쪽이고 발열·전력은 측정되지 않아, 기본값 승격 없이 실험 옵션으로 유지하고 문구에 적었습니다.
+- **계측** — `header_writes`가 실제로 다시 쓴 헤더 수만 세도록 고쳤습니다. 이전에는 검토한 헤더 전체를 세어 descriptor 쓰기처럼 보였습니다.
+
+기존 설정과 게임 준비 데이터는 그대로 사용합니다. 기본값과 독 모드 프로필, 해상도·그림자 회복은 바뀌지 않습니다. 이번 변경의 실기 효과는 아직 측정하지 않았습니다.
+
+Version **1.9.17** reworks the mapped-latch speculative encoding guard: in the 1.9.16 log its only slice ran on a trivial continuation in a light scene, was forced out, and the guard disabled it for the session before the heavy scene was measured. A slice now starts only after the park holds with no new work queued and the continuation is not tiny; other work or a present going first only pauses it for a cooldown and it retries, and only a commit or external read over the held work disables it for the session, with the end reason logged apart. The NPU output device-local copy measured slower on the Y700 (out-part 1207 to 1382 us) and its row now says so; GPU clock floor and turbo suggested a small gain in one session, inside session variance with heat and power unmeasured, so both stay experiments with defaults unchanged. `header_writes` now counts headers actually rewritten instead of every header considered. Defaults, saved settings, the docked profile and resolution/shadow recovery are unchanged. On-device effects have not been measured yet.
 
 ## 1.9.16 변경 사항
 
@@ -791,11 +802,11 @@ Y700 4세대에서는 시스템 기본 드라이버, **30 FPS**, 프레임 생�
 
 For a frameless home screen shortcut, long-press an empty space and add the **Ocarina Android 1×1 widget**. Some launchers apply their own background to regular app icons.
 
-[Download Ocarina Android 1.9.16](https://github.com/Zbes/ocarina-native/releases/download/1.90.16/ocarina-native-z-1.90.16.apk). Install over versions 0.1 through 1.9.15 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. The recommended settings are the launcher's **performance presets**: **Smooth** (recommended) is a 720p ceiling, a 40 FPS cap, frame generation off, the game's own upscaler with **NPU on**, variable resolution on and low shadows. The game's own upscaling differs clearly with the NPU on versus off, so turn the NPU on with it (without the NPU runtime installed it runs on the GPU until then). **Quality** is the same combination with the ceiling raised to 810p, the game's own size, and **FG 60** is a 30 FPS cap, 2x frame generation with Prioritize 30, Snapdragon GSR and a 630p ceiling. All three also set fast CPU cores on and Original anti-aliasing; applying asks first, backs up your current settings for **Restore previous settings**, and never changes docked mode's resolution. The defaults still carry the FG 60 combination and saved choices are kept, though a default also reaches an existing player who never saved that setting. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
+[Download Ocarina Android 1.9.17](https://github.com/Zbes/ocarina-native/releases/download/1.90.17/ocarina-native-z-1.90.17.apk). Install over versions 0.1 through 1.9.16 without uninstalling. Starting with 0.2, use **Update** in the launcher for future stable releases, then confirm with Android. From 1.3.1, opening the launcher checks GitHub for a newer stable release. A gold **Update available** button (**NEW** on narrow screens) appears when one is available. Checks reuse results for ten minutes and retain an offline notice for up to a day. Manual checks always refresh. Downloads and installation require confirmation. The app checks the APK hash, size, identity, version and signer. The system driver uses the upstream filtered blit. The recommended settings are the launcher's **performance presets**: **Smooth** (recommended) is a 720p ceiling, a 40 FPS cap, frame generation off, the game's own upscaler with **NPU on**, variable resolution on and low shadows. The game's own upscaling differs clearly with the NPU on versus off, so turn the NPU on with it (without the NPU runtime installed it runs on the GPU until then). **Quality** is the same combination with the ceiling raised to 810p, the game's own size, and **FG 60** is a 30 FPS cap, 2x frame generation with Prioritize 30, Snapdragon GSR and a 630p ceiling. All three also set fast CPU cores on and Original anti-aliasing; applying asks first, backs up your current settings for **Restore previous settings**, and never changes docked mode's resolution. The defaults still carry the FG 60 combination and saved choices are kept, though a default also reaches an existing player who never saved that setting. This fork installs alongside upstream. Export the original save to ZIP, prepare your own game in the new app, then import the ZIP. Keep the old app until you have checked your progress.
 
-The launcher shows **1.9.16**. The Android version and GitHub tag are **1.90.16** for compatibility with the in-app updater.
+The launcher shows **1.9.17**. The Android version and GitHub tag are **1.90.17** for compatibility with the in-app updater.
 
-Builds through 1.9.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Versions 1.9.2 through 1.9.16 still need on-device gameplay testing. A full playthrough and other devices remain unverified. For the recommended combination, apply **Smooth** above in handheld mode; **Quality** raises only the ceiling to 810p, and **FG 60** keeps 2x generation at a 30 FPS cap for 120 Hz displays (a 40 FPS cap cannot split evenly at 120 Hz with generation). The presets as combinations have not been measured on a device yet. Heavy scenes may drop below 30 FPS or briefly stall.
+Builds through 1.9.1 were play-tested on a Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite, 16 GB). Versions 1.9.2 through 1.9.17 still need on-device gameplay testing. A full playthrough and other devices remain unverified. For the recommended combination, apply **Smooth** above in handheld mode; **Quality** raises only the ceiling to 810p, and **FG 60** keeps 2x generation at a 30 FPS cap for 120 Hz displays (a 40 FPS cap cannot split evenly at 120 Hz with generation). The presets as combinations have not been measured on a device yet. Heavy scenes may drop below 30 FPS or briefly stall.
 
 Version **1.9** adds **Scene transition optimization** to the launcher. It starts restoring known pipelines earlier in the order used on the last route, combines compatible attachment clears, and reduces repeated checks while waiting for event publishers. With progressive textures on, eligible large arrays can be staged before use, and small low-value disk lookups are reduced. The renderer checks the original data before reuse. Turn off scene optimization and restart the game to restore the prior behavior. The separate progressive texture option keeps its existing value. No change to game preparation tools is required.
 

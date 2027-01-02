@@ -52,16 +52,20 @@ final class ExperimentSettings {
             t("While the replay parks on a mapped latch (5-12 ms of a heavy frame in the logs), a "
                 + "bounded slice of the work behind it is encoded speculatively and held unsubmitted "
                 + "until the latch releases, so the GPU stops waiting for that encoding. On is a 4 ms "
-                + "slice (env.txt DM_NVN_LATCH_SPEC=1..8 names another budget). Risk: encoding reads "
-                + "guest memory the producer may still write before signalling, so the picture can be "
-                + "wrong; guards turn it off for the session if held work must submit or read, and CPU "
-                + "and power use can rise. Off by default. Restart to apply.",
+                + "slice (env.txt DM_NVN_LATCH_SPEC=1..8 names another budget). Only a park that holds "
+                + "with no new work queued and a continuation that is not tiny is tried. Risk: encoding "
+                + "reads guest memory the producer may still write before signalling, so the picture can "
+                + "be wrong; other work going first only pauses it for a cooldown and it retries, but a "
+                + "commit or external read over the held work turns it off for the session, and CPU and "
+                + "power use can rise. Not yet measured in a heavy scene. Off by default. Restart to apply.",
               "리플레이가 mapped latch에서 멈춰 있는 동안(무거운 프레임 로그에서 5-12ms), 그 뒤 작업의 "
                 + "일부를 투기적으로 인코딩해 latch가 풀릴 때까지 제출하지 않고 들고 있어, GPU가 그 인코딩을 "
                 + "기다리지 않게 합니다. 켜기는 4ms 슬라이스입니다(env.txt DM_NVN_LATCH_SPEC=1..8로 다른 예산 "
-                + "지정 가능). 리스크: 신호를 보내기 전에 생산자가 아직 쓸 수 있는 게스트 메모리를 인코딩이 "
-                + "읽어 화면이 틀어질 수 있고, 들고 있는 작업을 제출·읽어야 하면 가드가 그 세션 동안 끄며, "
-                + "CPU·전력 소모가 늘 수 있습니다. 기본 꺼짐. 재시작하면 적용됩니다."));
+                + "지정 가능). 새 작업 없이 대기가 이어지고 다음 구간이 너무 작지 않을 때만 시도합니다. "
+                + "리스크: 신호를 보내기 전에 생산자가 아직 쓸 수 있는 게스트 메모리를 인코딩이 읽어 화면이 "
+                + "틀어질 수 있습니다. 다른 작업이 먼저 가야 하면 잠시 쉬었다가 다시 시도하지만, 들고 있는 "
+                + "작업을 제출하거나 외부에서 읽으면 그 세션 동안 꺼지며, CPU·전력 소모가 늘 수 있습니다. "
+                + "무거운 장면에서는 아직 측정되지 않았습니다. 기본 꺼짐. 재시작하면 적용됩니다."));
         s.on = "4"; s.def = "0"; out.add(s);
 
         s = new Launcher.Setting("DM_VK_SET_REUSE", "choice", SECTION,
@@ -99,16 +103,17 @@ final class ExperimentSettings {
             s = new Launcher.Setting("DM_VK_NPU_OUT_DL", "toggle", SECTION,
                 t("NPU output device-local copy", "NPU 출력 device-local 복사"),
                 t("Copies the NPU's result to a device-local buffer for the upscaler's out-part, instead "
-                    + "of the out-part reading the mapped buffer the NPU wrote (the out-part measured "
-                    + "about 1.16 ms against the in-part's 0.09 ms; whether the mapped reads are why is "
-                    + "what this measures). Needs the game's own upscaler on the NPU. Risk: the copy "
-                    + "itself costs GPU time and memory, so it can be slower; a failed allocation falls "
-                    + "back to the mapped path for the session. Off by default. Restart to apply.",
+                    + "of the out-part reading the mapped buffer the NPU wrote. Measured slower on the "
+                    + "Y700 (2027-01-02): the out-part went from 1207 to 1382 us, about 14% worse, so "
+                    + "leave it off unless retesting on another device. Needs the game's own upscaler on "
+                    + "the NPU. Risk: the copy itself costs GPU time and memory; a failed allocation "
+                    + "falls back to the mapped path for the session. Off by default. Restart to apply.",
                   "NPU 결과를 device-local 버퍼로 복사해 업스케일러 out-part가 그 복사본을 읽게 합니다. "
-                    + "기존에는 NPU가 쓴 mapped 버퍼를 직접 읽었습니다(out-part 약 1.16ms, in-part 약 0.09ms로, "
-                    + "mapped 읽기가 원인인지 확인하는 실험입니다). 게임 기본 업스케일러에 NPU를 켠 상태에서만 "
-                    + "동작합니다. 리스크: 복사 자체가 GPU 시간과 메모리를 써서 오히려 느려질 수 있고, 할당에 "
-                    + "실패하면 그 세션은 mapped 경로로 돌아갑니다. 기본 꺼짐. 재시작하면 적용됩니다."));
+                    + "기존에는 NPU가 쓴 mapped 버퍼를 직접 읽었습니다. Y700에서 측정하니 오히려 느려졌습니다"
+                    + "(2027-01-02, out-part 1207→1382µs, 약 14% 악화). 다른 기기에서 다시 측정할 때가 아니면 "
+                    + "끄는 편이 좋습니다. 게임 기본 업스케일러에 NPU를 켠 상태에서만 동작합니다. 리스크: 복사 "
+                    + "자체가 GPU 시간과 메모리를 쓰고, 할당에 실패하면 그 세션은 mapped 경로로 돌아갑니다. "
+                    + "기본 꺼짐. 재시작하면 적용됩니다."));
             s.def = "0"; out.add(s);
         }
 
@@ -137,11 +142,12 @@ final class ExperimentSettings {
             // choice and the in-game menu's switch keep meaning the same thing (LiveSettings).
             s = new Launcher.Setting("DM_VK_GPU_FLOOR", "toggle", SECTION,
                 t("Keep the GPU clock up", "GPU 클럭 최대로 유지"),
-                UiLang.ko() ? "GPU 클럭을 최대로 유지합니다. 일부 장면의 성능이 향상될 수 있지만 발열과 전력 소모가 늘며, 기기가 뜨거워지면 오히려 성능이 떨어질 수 있습니다."
+                UiLang.ko() ? "GPU 클럭을 최대로 유지합니다. Y700 한 세션에서는 소폭 개선이 보였지만 세션 간 편차 안쪽이고 발열·전력은 측정되지 않았습니다. 발열과 전력 소모가 늘며, 기기가 뜨거워지면 오히려 성능이 떨어질 수 있습니다."
                     + ("0".equals(gpuFloorDefault) ? " 이 게임의 기본값은 꺼짐입니다." : " 기본값은 켜짐입니다.") + " 게임 중에도 바꿀 수 있습니다." :
-                "Holds the GPU at its highest clock: faster in some games on some phones, no faster on "
-                    + "others, and slower on a warm phone, which then limits its GPU harder. The phone "
-                    + "runs warmer and uses more battery. "
+                "Holds the GPU at its highest clock: one Y700 session suggested a small gain, inside "
+                    + "the session-to-session variance, with heat and power unmeasured; no faster on "
+                    + "some phones, and slower on a warm phone, which then limits its GPU harder. The "
+                    + "phone runs warmer and uses more battery. "
                     + ("0".equals(gpuFloorDefault) ? "Off by default for this game. " : "On by default. ")
                     + "Also in the in-game menu.");
             s.on = "100"; s.def = gpuFloorDefault != null ? gpuFloorDefault : "100"; out.add(s);
@@ -149,14 +155,16 @@ final class ExperimentSettings {
             s = new Launcher.Setting("DM_VK_GPU_TURBO", "toggle", SECTION,
                 t("GPU power control off (turbo)", "GPU 전력 제어 끄기 (터보)"),
                 t("Turns KGSL's power control off for the whole device while the game submits, as some "
-                    + "emulators' force-maximum-clocks does. Measured no gain on the Odin 3 Portal (the "
-                    + "thermal level still caps the clock). Risk: it is a device setting, not this "
+                    + "emulators' force-maximum-clocks does. No gain measured on the Odin 3 Portal (the "
+                    + "thermal level still caps the clock); one Y700 session suggested a small gain, "
+                    + "heat and power unmeasured. Risk: it is a device setting, not this "
                     + "process's, so heat and battery use can rise for the whole phone until the game "
                     + "pauses; a session killed by force can leave it until the next start clears it. "
                     + "Off by default. Restart to apply.",
                   "게임이 제출하는 동안 기기 전체의 KGSL 전력 제어를 끕니다. 일부 에뮬레이터의 최대 클럭 강제가 "
-                    + "하는 방식입니다. Odin 3 Portal에서는 이득이 측정되지 않았습니다(발열 단계가 여전히 클럭을 "
-                    + "제한합니다). 리스크: 이 프로세스가 아닌 기기 설정이라 게임이 멈출 때까지 기기 전체의 발열과 "
+                    + "하는 방식입니다. Odin 3 Portal에서는 이득이 측정되지 않았고(발열 단계가 여전히 클럭을 "
+                    + "제한합니다), Y700 한 세션에서는 소폭 개선이 보였으나 발열·전력은 측정되지 않았습니다. "
+                    + "리스크: 이 프로세스가 아닌 기기 설정이라 게임이 멈출 때까지 기기 전체의 발열과 "
                     + "배터리 소모가 늘 수 있고, 강제 종료된 세션이 남긴 상태는 다음 시작 때 정리됩니다. "
                     + "기본 꺼짐. 재시작하면 적용됩니다."));
             s.def = "0"; out.add(s);

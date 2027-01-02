@@ -20,6 +20,7 @@
 #include <dlfcn.h>   // dladdr: the timeline's cuts as offsets in the library (gfx_vk_draw.inc prof_write)
 #include "dm.h"
 #include "nvn_obj.h"
+#include "nvn_latch_spec.h"   // DM_NVN_LATCH_SPEC's end reasons (dm_latch_spec_violated)
 #include "nvn_mtl.h"
 #include "nvn_timestamp.h"
 #include "nvn_hmap.h"
@@ -120,14 +121,22 @@ static inline void bk_lock_bg(void) { for (int i = 0; i < 4000 && atomic_load(&g
 static __thread int t_bk_sub;   // this thread holds g_bk for a submission (mtl_sub_begin to mtl_sub_commit): see BK_LOCK
 // Mapped-latch speculative encoding (nvn_queue.inc, nvn_latch_spec.h; DM_NVN_LATCH_SPEC, off by default): while
 // g_spec_hold is set, a slice encoded behind a latch sits in the open chunk unsubmitted. Ordinary cuts
-// (flush, the mid-pass marks) are suppressed and the chunk grows; a forced submit or CPU read that cannot wait
-// sets g_spec_violated, which ends the experiment for the session. The hooks are after chunk_submit.
+// (flush, the mid-pass marks) are suppressed and the chunk grows. Work that cannot wait over the held chunk
+// names how it ended the hold in g_spec_violated (an nq_spec_end): a commit submitting it early or an
+// external read or pool drop proceeding is hard and ends the experiment for the session; an internal submit
+// wait, whose submit the hold suppressed, is soft and only cools it down. The hooks are after chunk_submit.
 static _Atomic int g_spec_hold, g_spec_violated;
-static void spec_guard_wait(void) {   // a CPU read or a pool drop while a slice is held: give the latch a moment, then count it
+static void spec_violate(int end) {   // the first reason stands, unless a hard one follows a soft one
+    int cur = atomic_load_explicit(&g_spec_violated, memory_order_acquire);
+    while ((!cur || (nq_spec_end_hard(end) && !nq_spec_end_hard(cur))) &&
+           !atomic_compare_exchange_weak_explicit(&g_spec_violated, &cur, end,
+                                                  memory_order_release, memory_order_acquire)) {}
+}
+static void spec_guard_wait(void) {   // an external read or a pool drop while a slice is held: give the latch a moment, then it is hard
     if (!atomic_load_explicit(&g_spec_hold, memory_order_acquire)) return;
     for (int i = 0; i < 200 && atomic_load_explicit(&g_spec_hold, memory_order_acquire); i++) usleep(100);
     if (atomic_load_explicit(&g_spec_hold, memory_order_acquire))
-        atomic_store_explicit(&g_spec_violated, 1, memory_order_release);
+        spec_violate(NQ_SPEC_END_EXTERNAL);
 }
 
 // ---------------- The device ----------------
@@ -1179,7 +1188,7 @@ static void wbf_build(chunk *c), wbf_union(void);   // (below, beside chunk_hits
 static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   // (not inlined: its return address names the cut in the timeline)
     if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) {   // a speculative slice held behind its latch (above)
         if (!nvn_fence) return 0;   // an ordinary cut: the chunk goes on growing until the latch releases
-        atomic_store_explicit(&g_spec_violated, 1, memory_order_release);   // a commit while held: submit, and end the experiment
+        spec_violate(NQ_SPEC_END_COMMIT);   // a commit while held: submit out of order, and end the experiment
     }
     if (g_mg_pend && !g_mg_emit) mg_flush(2);   // a mesh group's work in this chunk (gfx_vk_meshemu.inc)
     if (!C) return 0;
@@ -1233,10 +1242,10 @@ static void seq_wait(uint64_t seq) {
     if (g_seq_done < seq) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); while (g_seq_done < seq) pthread_cond_wait(&g_ccv, &g_cmu); { uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_gpu_wait_ns, dt); t_replay_cost.wait += dt; } }
     pthread_mutex_unlock(&g_cmu);
 }
-static void submit_wait(void) { if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) atomic_store_explicit(&g_spec_violated, 1, memory_order_release);
-    uint64_t s = chunk_submit(0); if (s) seq_wait(s); }   // submit and wait until the completion thread has processed it (while a slice is held, the read that follows may miss its writes: counted, and the experiment ends)
+static void submit_wait(void) { if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) spec_violate(NQ_SPEC_END_SUBMIT_WAIT);
+    uint64_t s = chunk_submit(0); if (s) seq_wait(s); }   // submit and wait until the completion thread has processed it (while a slice is held its submit is suppressed and the read that follows may miss its writes: a soft end, counted by reason)
 static void flush(void) { chunk_submit(0); }
-static void all_wait(void) { if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) atomic_store_explicit(&g_spec_violated, 1, memory_order_release);
+static void all_wait(void) { if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) spec_violate(NQ_SPEC_END_SUBMIT_WAIT);
     uint64_t s = chunk_submit(0); seq_wait(s ? s : g_seq); }   // everything submitted so far completed (submit_wait waits for nothing when no chunk is open)   // send what is recorded, without waiting
 // The speculative slice's hooks (nvn_queue.inc): hold the chunk, pause between the slice and its park (the
 // backend lock goes back, so captures and signals are not blocked for the latch), resume, and release the

@@ -503,18 +503,20 @@ static void test_queue_waits(queue_t *q) {
 }
 
 // DM_NVN_LATCH_SPEC (nvn_latch_spec.h): with it on, the continuation behind a mapped latch is encoded
-// during the park, but its commit and fence stay behind the latch; with it off, encoding waits too. The
-// weak backend here encodes the slice whole, so the resume must not encode it a second time either way.
+// during the sustained park, but its commit and fence stay behind the latch; with it off, encoding waits
+// too. The continuation clears the tiny rule (bind and 64 barriers); the weak backend here encodes the
+// slice whole, so the resume must not encode it a second time either way.
 static void test_latch_spec(queue_t *q) {
     _Atomic uint32_t word = 0;
     struct {
         op_hdr wait; uintptr_t event; uint32_t mode, value;
         op_hdr bind; p_bind_program bp;
-        op_hdr barrier; int32_t bits, pad;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier[64];
         op_hdr end;
     } rec = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word, 0, 1,
              {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
-             {OP_BARRIER, 16}, 1, 0, {OP_END, 8}};
+             {{0}}, {OP_END, 8}};
+    for (int i = 0; i < 64; i++) rec.barrier[i] = (typeof(rec.barrier[0])){{OP_BARRIER, 16}, 1, 0};
     uint64_t handle = (uintptr_t)&rec;
     sync_t done = {0};
     const char *e = getenv("DM_NVN_LATCH_SPEC");

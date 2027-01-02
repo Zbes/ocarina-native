@@ -284,6 +284,26 @@ def npu_split_lines(records):
     return out
 
 
+
+def latch_spec_lines(records):
+    # Cumulative counters: the last line is the session's whole story, and
+    # how its slices ended is what decides whether the experiment measured
+    # anything (a forced-out trivial slice in a light scene is not a test).
+    rows = fields_of(records, "latch_spec")
+    if not rows:
+        return []
+    last = rows[-1]
+    keys = ("slices", "early", "refused", "tiny", "forced_other",
+            "forced_present", "submit_waits", "hard_commit",
+            "hard_external", "guest_write_parks", "long", "overruns",
+            "clean", "soft_trips")
+    out = [f"latch_spec ({len(rows)} lines, budget_ms={last.get('budget_ms')} "
+           f"off={last.get('off')} cooldown={last.get('cooldown')} "
+           f"slice_ms={last.get('slice_ms')} held_ms={last.get('held_ms')}):"]
+    out.append("  " + " ".join(f"{k}={last[k]:.0f}" if isinstance(last.get(k), (int, float))
+                               else f"{k}=-" for k in keys))
+    return out
+
 def fg_lines(records):
     out = []
     cadence = fields_of(records, "fg_cadence")
@@ -594,6 +614,7 @@ def report_session(name, records, top):
 
     out.extend(upscale_lines(records))
     out.extend(npu_split_lines(records))
+    out.extend(latch_spec_lines(records))
     out.extend(fg_lines(records))
     out.extend(chain_lines(records))
     out.extend(display_lines(records))

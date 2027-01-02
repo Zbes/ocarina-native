@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.17 Latch guard rework, measured experiment notes
+
+- Pair Android 1.90.17 (code 79) with launcher 1.9.17. Verify an upgrade from signed 1.90.16 and compare the preparation stamp, tools and pack library.
+- The 1.9.16 experiment logs: the latch slice ran once, on a trivial continuation in a light scene (slice_ms=0.000, held 1.148 ms), was forced out, and the guard disabled it for the session, so the heavy scene was never measured. `nvn_latch_spec.h` now names how a held slice ends (other-work / present / submit-wait soft; commit / external-read hard), soft ends pause slices for a 1 s cooldown after a run of three and retry, and only a hard end disables the session. A slice starts only after the park holds 1 ms with no new work queued (`nq_spec_enqueues`) and the continuation is not tiny (under 64 ops and 4 KiB whole). The budget overrun is noted once at the slice's finish; before, it was noted and then cleared by that same finish, so it never accumulated. `latch_spec` log lines carry the split counters; `scripts/analyze-log.py` summarises them.
+- NPU output device-local copy measured slower on the Y700 (out_us 1207 -> 1382 us, +14.5%): the launcher row and `npu_out_dl.h` say so, default stays off, the option stays for a retest elsewhere. GPU clock floor and turbo each suggested a small gain in one session, inside session variance (fps +-1, gap3 +-8%p) with heat and power unmeasured: both stay experiments, defaults unchanged, and the thermal guard (`DM_VK_GPU_FLOOR_THERMAL`) is unchanged. FG odd/rebase were not actually measured (the session had generation off), so their notes still say unmeasured.
+- `header_writes` now counts buffer headers actually rewritten (considered minus hits); it previously counted every header considered, so it rose with the stage count and was not descriptor writes. Log only.
+- Defaults, saved settings, docked profile, resolution and shadow recovery are unchanged. On-device effects are unmeasured.
+
 ### 1.9.16 Experiments section, mapped-latch speculative encoding, GPU clock thermal guard
 
 - Pair Android 1.90.16 (code 78) with launcher 1.9.16. Verify an upgrade from signed 1.90.15 and compare the preparation stamp, tools and pack library.

@@ -73,8 +73,10 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   the battery and the memory. **Overlay transparency** lets the game show through its background: 0 % (the default) a solid block, 100 % the numbers alone,
   with a dark halo that keeps them readable.
 - **Experiments:** the risky attempts in one section, each row naming its expected gain and its risk, in Korean and English. The opt-ins default off: overlapping the
-  mapped latch with speculative encoding (`DM_NVN_LATCH_SPEC`, a 4 ms slice from the toggle, 1-8 ms in env.txt), the NPU output
-  device-local copy (`DM_VK_NPU_OUT_DL`), the variable-resolution floor under the game's own 480p (`DM_RENDER_FLOOR=420` or `360`; handheld only, docked mode
+  mapped latch with speculative encoding (`DM_NVN_LATCH_SPEC`, a 4 ms slice from the toggle, 1-8 ms in env.txt; only a park
+  that holds with no new work queued and a continuation that is not tiny is tried, soft ends cool down and retry, and only a
+  commit or external read over the held work disables it for the session), the NPU output
+  device-local copy (`DM_VK_NPU_OUT_DL`; measured slower on the Y700, out-part 1207 to 1382 us, so its row says to leave it off), the variable-resolution floor under the game's own 480p (`DM_RENDER_FLOOR=420` or `360`; handheld only, docked mode
   keeps its own levels), dynamic shadow quality (`DM_SHADOW_DYNAMIC`; handheld only), **Keep the GPU clock up** (Adreno; off by default for this game, the GPU's
   clock left to the phone, on holds it at its highest clock: faster in some places, warmer, more battery), GPU power control off (`DM_VK_GPU_TURBO`), the frame
   generation odd-hold grid snap, late-pair rebase and pause-when-uneven (`DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY`), and progressive textures
@@ -112,7 +114,7 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Mapped-latch overlap (Experiments) | `DM_NVN_LATCH_SPEC` | `1` to `8` the speculative slice's budget in ms (the toggle writes `4`), `0` or unset off (the default) |
 | Descriptor-set reuse (Experiments) | `DM_VK_SET_REUSE` | unset Auto (the default: on only on the Adreno 830 with Qualcomm's driver), `1` forces it on, `0` is the kill switch |
 | Pace-slack borrowing (Experiments) | `DM_VK_PACE_BORROW` | on by default, `0` off |
-| NPU output device-local copy (Experiments) | `DM_VK_NPU_OUT_DL` | `1` on, `0` off (the default); needs the game's own upscaler on the NPU |
+| NPU output device-local copy (Experiments) | `DM_VK_NPU_OUT_DL` | `1` on, `0` off (the default; measured slower on the Y700); needs the game's own upscaler on the NPU |
 | Variable-resolution floor (Experiments) | `DM_RENDER_FLOOR` | `480` (the default), `420` or `360`; handheld only |
 | Dynamic shadow quality (Experiments) | `DM_SHADOW_DYNAMIC` | `1` on, `0` off (the default); handheld only |
 | GPU power control off (Experiments) | `DM_VK_GPU_TURBO` | `1` on, `0` off (the default); a device-wide KGSL setting |

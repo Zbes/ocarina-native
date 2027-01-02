@@ -260,6 +260,10 @@ public class LauncherHomeTest {
             "GPU clock floor keeps the profile default and its 100 on value");
         check(byKey.get("DM_NVN_LATCH_SPEC").label.contains(ko ? "투기" : "speculative"),
             "mapped latch label localized");
+        check(byKey.get("DM_NVN_LATCH_SPEC").note.contains(ko ? "다시 시도" : "retries"),
+            "mapped latch note says a soft end cools down and retries");
+        check(byKey.get("DM_VK_NPU_OUT_DL").note.contains(ko ? "느려졌습니다" : "Measured slower"),
+            "NPU output copy note says it measured slower");
         check("4".equals(byKey.get("DM_NVN_LATCH_SPEC").on)
             && "3".equals(Launcher.nearest(byKey.get("DM_NVN_LATCH_SPEC"), "3"))
             && "8".equals(Launcher.nearest(byKey.get("DM_NVN_LATCH_SPEC"), "99"))

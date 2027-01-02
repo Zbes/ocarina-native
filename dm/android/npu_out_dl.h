@@ -1,10 +1,11 @@
 // DM_VK_NPU_OUT_DL=1 (gfx_vk_npu.inc, off by default): the out-part
 // reads a device-local copy of the NPU's result instead of the mapped
-// buffer the NPU wrote. The 2027-01-02 Y700 logs put the out-part at
-// about 1.16 ms against the in-part's 0.09 ms (npu_split in_us/out_us);
-// whether the mapped reads are part of that, or the out-part's own
-// work is, is what the experiment measures -- the copy is recorded
-// inside the out-part's timed span, so out_us carries it either way.
+// buffer the NPU wrote. Measured on the Y700 (2027-01-02) it is
+// slower: out_us 1207 -> 1382 us, about 14% worse, so the copy costs
+// more than the mapped reads it replaces there and the launcher note
+// says so. It stays only as a retest on other devices -- the copy is
+// recorded inside the out-part's timed span, so out_us carries it
+// either way.
 // Only the exact opt-in turns it on, DM_VK_SAFE keeps it off, and one
 // allocation or descriptor failure latches it off for the session:
 // the mapped path is the recovery, never a retry loop.
