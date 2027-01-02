@@ -201,8 +201,19 @@ static void adaptive(void) {
     // Age out history on the monotonic clock, even across a gap.
     assert(!fg_load_tick(&l,1,l.serial+1,l.last+90000000000ull,gpu_sample));
 
-    // Real improvement. Hold beyond four seconds only while it helps,
-    // then wait for two good windows of GPU headroom before resuming.
+    // Real improvement, source recovered at 33.3 ms with the GPU at
+    // 29 ms: generation resumes after two such windows (1.9.8; before,
+    // the gain over 4 ms preserved the hold until the stricter cool
+    // test passed, 10-15 s of originals alone on the Y700).
+    trial(&l);
+    assert(run_window(&l,33333333,29,0));
+    assert(!run_window(&l,33333333,29,0));
+    assert(l.bypass && l.reason && !strcmp(l.reason,"gpu_recovered"));
+    assert(l.holds && l.resumes && l.hold_windows==2);
+    rearm(&l);
+    // The old test, kept by DM_VK_FG_HOLD_RELAX=0 (no_relax): the same
+    // windows hold, and only two cool windows resume.
+    l.no_relax=1;
     trial(&l);
     for (int i=0;i<12;i++) assert(run_window(&l,33333333,29,0));
     assert(run_window(&l,33333333,25,0));
@@ -210,6 +221,15 @@ static void adaptive(void) {
     assert(run_window(&l,33333333,25,0));
     assert(!run_window(&l,33333333,25,0));
     assert(l.bypass && l.reason && !strcmp(l.reason,"headroom"));
+    l.no_relax=0;
+    rearm(&l);
+    // A hold that keeps helping but never recovers is capped (1.9.8):
+    // source 34.8 ms, GPU 32 ms, gain over 4 ms. It says hold_wait on
+    // the way and resumes at the cap, counted.
+    trial(&l);
+    for (int i=0;i<FG_HOLD_CAP-1;i++) assert(run_window(&l,34800000,32,0));
+    assert(!run_window(&l,34800000,32,0));
+    assert(l.bypass && l.reason && !strcmp(l.reason,"hold_cap") && l.caps==1);
     rearm(&l);
     trial(&l);
     assert(run_window(&l,34000000,30,0));

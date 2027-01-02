@@ -37,6 +37,11 @@ public final class HudStatsTest {
         require(FrameStats.evenPct(-1) == -1 && FrameStats.evenPct(0) == 0);
         require(FrameStats.evenPct(754) == 75 && FrameStats.evenPct(755) == 76);
         require(FrameStats.evenPct(1000) == 100 && FrameStats.evenPct(1200) == 100);
+        // The generation summary (1.9.8): one line for source, shown and even.
+        require(FrameStats.fgSummary(30.2f, 59.8f, 92, true).equals("30→60 · 균일 92%"));
+        require(FrameStats.fgSummary(30.2f, 59.8f, 92, false).equals("30→60 · EVEN 92%"));
+        require(FrameStats.fgSummary(29.6f, 29.6f, -1, true).equals("30→30"));
+        require(FrameStats.fgSummary(Float.NaN, 60f, 100, false).equals("--→60 · EVEN 100%"));
 
         float[] frames = new float[512];
         Random cases = new Random(320);

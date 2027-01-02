@@ -25,6 +25,8 @@ X int r_undone(void) { return s.undone; }
 X int r_level_of(int rows) { return dr_level_of(&s, rows); }
 X int r_blocked(void) { return s.blocked; }
 X int r_forced(void) { return s.forced; }
+X int r_idle(void) { return s.idle; }
+X void r_flags(int idle_guard, int prop_down) { s.idle_guard = idle_guard; s.prop_down = prop_down; }
 X int r_levels_under(const int *levels, int n, int ceil, int *out) { return dr_levels_under(levels, n, ceil, out); }
 '''
 
@@ -97,7 +99,7 @@ class DynRows(unittest.TestCase):
         downs = sum(1 for a, b in zip(rows, rows[1:]) if b < a)
         self.assertGreaterEqual(downs, 5)
         self.assertGreater(self.lib.r_blocked(), 0)
-        self.assertEqual(min(rows), 768)
+        self.assertEqual(min(rows), 720)   # 1.9.8: the proportional step from 810 at 1.09 of the hold lands on 720, and is undone from there
         self.assertGreater(rows.count(810) / len(rows), 0.8)
 
     def test_a_hitch_loses_only_its_sample(self):
@@ -155,11 +157,45 @@ class DynRows(unittest.TestCase):
         self.assertLess(first / 15, 1.6)
 
     def test_a_two_level_jump_leaves_the_skipped_level_waiting(self):
-        # severe at 810, fitting at 720 and 768: the jump to 720 leaves 768 waiting too (1.9.7), so the climb back does not try it at once
+        # severe at 810, fitting below: the proportional jump (1.9.8; the window's p90 with its noise lands on 672) leaves the skipped 720 and 768
+        # waiting too (1.9.7), so the climb back does not try them at once
         rows, t = self.run_scene(lambda r: 5.0 if r >= 810 else 2.5, 10)
-        self.assertEqual(rows[-1], 720)
+        self.assertEqual(rows[-1], 672)
         rows, _ = self.run_scene(lambda r: 5.0 if r >= 810 else 2.5, 25, at=None, t0=t)
         self.assertIn(768, rows)   # tried again once its wait is out
+
+    def test_an_idle_window_does_not_climb(self):
+        # 1.9.8: a load's windows (GPU p90 at 4 % of the hold) climbed 480 to 630 in about 4 s on the Y700, and the heavy scene's re-entry at the
+        # ceiling was the worst stretch. Idle windows now count apart, six in a row to a level: 4 s of idle stays at the floor, and the windows
+        # held are counted for the log. With the guard off (DM_RENDER_IDLE_GUARD=0) the same idle climbs at once, as before.
+        rows, _ = self.run_scene(lambda r: 0.16, 4, at=7)
+        self.assertEqual(set(rows), {480})
+        self.assertGreater(self.lib.r_idle(), 0)
+        rows, _ = self.run_scene(lambda r: 0.16, 30, at=7)   # a scene that light for half a minute is play: it does climb, slowly
+        self.assertGreater(rows[-1], 480)
+        self.lib.r_init((ctypes.c_int * len(LEVELS))(*LEVELS), len(LEVELS), 7)
+        self.lib.r_flags(0, 1)
+        rows, _ = self.run_scene(lambda r: 0.16, 4, at=None)
+        self.assertGreater(rows[-1], 480)
+
+    def test_a_severe_window_steps_to_its_level_at_once(self):
+        # 1.9.8: at 1.5 of the hold under a 630 ceiling the rule goes straight to the 480 floor in one window (the Y700 took 2.4-6.3 s of single
+        # steps); a mild excess still steps one level, and with the proportional rule off (DM_RENDER_PROP_DOWN=0) the old two-level step returns
+        levels = [630, 576, 540, 480]
+        for cost, want in ((6.0, 480), (5.2, 540), (4.4, 576)):
+            self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), 0)
+            at, t = 0, 0.0
+            for _ in range(38):   # settle and the first window
+                t += 1 / 30
+                at = self.lib.r_frame(cost, HOLD, HOLD, int(t * 1e9))
+            self.assertEqual(levels[at], want, cost)
+        self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), 0)
+        self.lib.r_flags(1, 0)
+        at, t = 0, 0.0
+        for _ in range(38):   # settle and one window: the old rule's first step
+            t += 1 / 30
+            at = self.lib.r_frame(6.0, HOLD, HOLD, int(t * 1e9))
+        self.assertEqual(levels[at], 540)
 
     def test_levels_under_a_ceiling(self):
         # a ceiling that is not a level is walked from and climbed back to (960 over the game's levels, a size between two); below every level, alone

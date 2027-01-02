@@ -1296,6 +1296,7 @@ static int hud_draw(uint32_t idx, VkImageView image, VkSampler sampler, VkRect2D
 // simulated frames and from the compositor's actual scanouts.
 static _Atomic int64_t g_submissions;
 static int g_fg_recover;
+static int g_fg_hold_relax; // 1.9.8's relaxed hold recovery (fg_load.h), DM_VK_FG_HOLD_RELAX=0 for the old test
 static int g_fg_adaptive; // opt-in, set once by android_main on the window thread
 static jlong JNICALL n_submissions(JNIEnv *e, jclass c) {
     (void)e; (void)c;
@@ -1439,6 +1440,7 @@ static int fg_begin(vkb_frame *fr) {
         int dm_fps_unlock_on(void);
         double mtl_gpu_ms(uint64_t);
         fg_load *l=&fg_state.load;
+        l->no_relax=!g_fg_hold_relax;
         int was=l->hold;
         int eligible=fg_load_eligible(dm_fps_fixed(),refresh) && dm_fps_unlock_on();
         int hold=fg_load_tick_source(l,eligible,fr->n,now,fr->gpu_tag,mtl_gpu_ms,NULL,g_fg_recover);
@@ -1449,9 +1451,9 @@ static int fg_begin(vkb_frame *fr) {
         }
         if (l->reason)
             LOG("[fg] adaptive_hold=%d source_ms=%.2f gpu_ms=%.2f reason=%s baseline_ms=%.2f bypass=%d trial_gpu_ms=%.2f near_windows=%u gpu_samples=%u "
-                "gpu_over30=%u source_over24=%u relief_windows=%u",
+                "gpu_over30=%u source_over24=%u relief_windows=%u hold_windows=%u holds=%u resumes=%u hold_caps=%u",
                 hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows,l->gpu_samples,
-                l->gpu_over30,l->source_over24,l->relief_windows);
+                l->gpu_over30,l->source_over24,l->relief_windows,l->hold_windows,l->holds,l->resumes,l->caps);
         if (hold) return 0;
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
@@ -2471,6 +2473,9 @@ void android_main(struct android_app *app) {
     g_fg_match=g_fg_trial && (!match_fg || strcmp(match_fg,"0"));
     const char *fast_fg=getenv("DM_VK_FG_RECOVER");
     g_fg_recover=!getenv("DM_VK_SAFE") && (!fast_fg || strcmp(fast_fg,"0"));
+    const char *relax_fg=getenv("DM_VK_FG_HOLD_RELAX");
+    g_fg_hold_relax=!getenv("DM_VK_SAFE") && (!relax_fg || strcmp(relax_fg,"0"));
+    if (!g_fg_hold_relax) LOG("[fg] DM_VK_FG_HOLD_RELAX=0: an adaptive hold resumes on the stricter recovery test, uncapped, as before 1.9.8");
     const char *credit_fg=getenv("DM_VK_FG_CREDIT");
     g_fg_credit=g_fg_match && g_fg_recover && (!credit_fg || strcmp(credit_fg,"0"));
     const char *headroom_fg=getenv("DM_VK_FG_HEADROOM");

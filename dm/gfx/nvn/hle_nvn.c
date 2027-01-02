@@ -2533,6 +2533,12 @@ static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, dou
         LOG("[nvn] 3D resolution fallback (DM_RENDER_FALLBACK=1): from %d rows, one of %d levels (%d to %d) for a frame every %d refreshes (%.1f fps%s): the GPU's time a frame at its top clock under %.0f %% of that, its time on screen beside it",
             s.rows[s.at], m, sub[0], sub[m - 1], hold, hz / hold, fix ? "" : ", 30 fps's while unlocked", DR_FIT * 100);
     }
+    { static int idle_guard = -1, prop_down = -1;   // 1.9.8's rule changes, each with its way back for an A/B run
+      if (idle_guard < 0) { const char *e = getenv("DM_RENDER_IDLE_GUARD"); idle_guard = !(e && *e == '0');
+          if (!idle_guard) LOG("[nvn] DM_RENDER_IDLE_GUARD=0: a load's or idle window counts towards climbing back up, as before 1.9.8"); }
+      if (prop_down < 0) { const char *e = getenv("DM_RENDER_PROP_DOWN"); prop_down = !(e && *e == '0');
+          if (!prop_down) LOG("[nvn] DM_RENDER_PROP_DOWN=0: the fallback steps down one level, two when severe, as before 1.9.8"); }
+      s.idle_guard = idle_guard; s.prop_down = prop_down; }
     const int was = s.at, undone = s.undone, forced = s.forced, blocked = s.blocked;
     const int at = dr_frame(&s, gpu > 0 ? (sc > 0 ? gpu * sc : gpu) : -1, shown, hold, tnow);
     if (s.blocked != blocked && (blog++ < 20 || blog % 50 == 0))   // the guard kept it from stepping down: said, where before it was silent
@@ -2541,12 +2547,12 @@ static void dyn_tick(double gpu, double sc, double shown, int fix, int kmin, dou
     if (at == was) return;
     dm_render_rows_auto(s.rows[at]);
     if (nlog++ < 60 || nlog % 50 == 0)
-        LOG("[nvn] 3D resolution fallback: %d rows (from %d)%s: the GPU at its top clock %.2f refreshes a frame there, shown %.2f (90th percentiles; %.0f %% of the %d-refresh hold)%s; %d changes so far",
+        LOG("[nvn] 3D resolution fallback: %d rows (from %d)%s: the GPU at its top clock %.2f refreshes a frame there, shown %.2f (90th percentiles; %.0f %% of the %d-refresh hold)%s; %d changes, %d idle windows held so far",
             s.rows[at], s.rows[was],
             s.undone != undone ? ", back: the smaller size freed under 3 % of the hold" :
             s.forced != forced ? ", further down: the smaller size freed under 3 % of the hold but the frame is still severe" : "",
             s.p90[was], s.sp90[was], 100.0 * s.p90[was] / hold, hold,
-            sc > 0 ? "" : ", its clock not known: the time as read", s.changes);
+            sc > 0 ? "" : ", its clock not known: the time as read", s.changes, s.idle);
 }
 static void ul_tick(int c) {
     static uint64_t prev, phw, w_at; static int late, nwin, nlog, old = -1, wtime = -1; static double lc[3], win[30];   // w_at: when the window's first frame came

@@ -35,6 +35,15 @@ static void check_room(void) {
     // Sudden pressure can still start a real probe.
     assert(!window(&s,37,31));
     assert(window(&s,37,31));
+    // 1.9.8: a recovered source with the GPU under 31 ms resumes after
+    // two windows, saturated trial or not (the old test needed four).
+    assert(window(&s,33.5,29.5));
+    assert(!window(&s,33.5,29.6));
+    assert(s.bypass && s.settle==2 && !strcmp(s.reason,"gpu_recovered"));
+    // DM_VK_FG_HOLD_RELAX=0 (no_relax) keeps the old timing.
+    s=start; s.no_relax=1;
+    assert(!window(&s,37,31));
+    assert(window(&s,37,31));
     assert(window(&s,33.5,29.5));
     assert(window(&s,33.5,29.6)); // renewed pressure resets the counter
     assert(window(&s,33.5,29.4));
@@ -43,7 +52,14 @@ static void check_room(void) {
     s=start;
     assert(!window(&s,37,32));
     assert(window(&s,37,32));
-    for (int i=0;i<4;i++) assert(window(&s,33.5,29.4));
+    // 1.9.8: a saturated trial (32 ms) no longer preserves the hold
+    // once the source and GPU recover.
+    assert(window(&s,33.5,29.4));
+    assert(!window(&s,33.5,29.4) && !strcmp(s.reason,"gpu_recovered"));
+    s=start;
+    assert(!window(&s,37,32));
+    assert(window(&s,37,32));
+    for (int i=0;i<4;i++) assert(window(&s,33.5,32));
     assert(!window(&s,33.5,-1) && !strcmp(s.reason,"no_sample"));
     // Legacy policy remains independently selectable.
     fast=0;
@@ -74,7 +90,8 @@ static void check_pressure_episode(void) {
     assert(s.bypass && !s.recent.failed_at);
     s=partial;
     assert(window(&s,34.2,29) && s.helped);
-    assert(window(&s,34.2,26));
+    // 1.9.8: that window already counts as recovered, so one cool
+    // window after it resumes.
     assert(!window(&s,34.2,26) && !strcmp(s.reason,"headroom"));
     s=partial;
     assert(!window(&s,40.9,29) && !s.recent.failed_at);

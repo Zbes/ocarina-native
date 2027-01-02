@@ -9,7 +9,10 @@
 // settle frames; a heavy scene is where the frame rate is already low). A window's 90th percentiles decide, the GPU's and the frame's time on screen
 // (shown) together (1.9.7: the GPU alone left a 90-100 % of the hold dead band where frames visibly slipped a refresh and nothing stepped down):
 // - over the hold (DR_DOWN), or shown over DR_SHOWN_DOWN of the hold while the GPU is over DR_SHOWN_GPU of it (the slip is the GPU's to fix, not the
-//   CPU's): one level down (two when over by a quarter again);
+//   CPU's): down to the level the excess asks for in one step (1.9.8: the target rows are the current rows times the cube root of DR_FIT of the hold
+//   over the window's p90 -- between the rows' ratio and the pixels', the cost growing more slowly than the pixels -- so a severe scene reaches the
+//   floor in one window instead of 2.4-6.3 s of single steps, Y700 2027-01-02; DM_RENDER_PROP_DOWN=0 keeps the old one level, two when over by a
+//   quarter again). Only the level left downwards doubles its wait; levels a jump skips were never measured, so they wait the same time undoubled;
 // - the first window after a step down checks that the step freed GPU time, DR_GAIN of the hold at least. Where it did not, the size is not what holds the
 //   frame there (in this game the GPU's time hardly follows the size in places: on the Odin 3 at Zora's Fountain, 810 to 576 rows freed about 1 ms of a
 //   33 ms 90th percentile, 2026-12-15). While the frame is still severe (DR_SEVERE) it does not go back up to a worse size: it steps further down, where
@@ -20,7 +23,10 @@
 //   by the two sizes' ratio of rows still fits. The cost grows more slowly than the pixels in this game, mesh and compute work being most of it (at Lake
 //   Hylia on the Odin 3 Portal, 30.1 fps at 540 rows and 28.3 at 810, unlocked: the game note, Render scale), so the pixels' ratio would keep it below
 //   sizes that fit; a guess too low comes back down after a window. A level left downwards waits DR_BACK0 s before it is tried again, doubled each time it
-//   does not hold (to DR_BACK_MAX); a two-level jump leaves both levels it left waiting.
+//   does not hold (to DR_BACK_MAX); a jump leaves every level it left waiting. A window under DR_IDLE of the hold is a load or an idle screen, not
+//   evidence the level above fits in play (1.9.8: on the Y700 such windows at 3-5 % of the hold climbed 480 to 630 rows in about 4 s, and re-entering
+//   the heavy scene at the ceiling was the worst stretch of the session, three times over): idle windows do not count towards the climb, and only
+//   DR_IDLE_FITS of them in a row -- a scene that stays that light for seconds on end -- step up one level (DM_RENDER_IDLE_GUARD=0: as before).
 // After a change DR_SETTLE frames count for nothing (the GPU's time is read up to 8 frames late, and the first frames at a size make its render targets); a
 // load or a hitch (a frame on screen for more than DR_GAP_HOLDS holds) loses only its own sample, not the window (1.9.7: one 100 ms hitch discarded the
 // whole window). dm/tools/tests/test_dyn_rows.py checks it
@@ -44,6 +50,8 @@
 #define DR_BACK_MAX 160.0
 #define DR_DBACK0 5.0       // s a level waits before it is left downwards again (going down from it did not help); doubled each time (1.9.7: was 20 to 160)
 #define DR_DBACK_MAX 20.0
+#define DR_IDLE 0.25        // a window under this much of the hold is a load or idle, not a fit: it does not count towards climbing (1.9.8)
+#define DR_IDLE_FITS 6      // idle windows in a row (about 6 s at 30 fps) before one level up: a scene that light for that long is play, not a load
 
 typedef struct {
     int n, at;                       // levels (rows, largest first) and the one in effect
@@ -57,11 +65,13 @@ typedef struct {
     uint64_t until[DR_MAX], duntil[DR_MAX];  // when it may be tried again upwards / left downwards again (ns)
     int changes, undone;             // changes; steps down undone for not helping
     int blocked, forced;             // windows the guard kept from stepping down; steps kept or pushed further down while severe
+    int idle_fits, idle;             // idle windows in a row; idle windows that did not count towards climbing (for dyn_tick's log)
+    int idle_guard, prop_down;       // 1.9.8's rules, on unless dyn_tick's env switches turn them off (DM_RENDER_IDLE_GUARD / DM_RENDER_PROP_DOWN)
 } dr_state;
 
 static inline void dr_init(dr_state *s, const int *rows, int n, int at) {
     memset(s, 0, sizeof *s); if (n > DR_MAX) n = DR_MAX; s->n = n > 0 ? n : 0; memcpy(s->rows, rows, (size_t)s->n * sizeof *rows);
-    s->at = at < 0 ? 0 : at >= s->n ? s->n - 1 : at; s->settle = DR_SETTLE; s->from = -1;
+    s->at = at < 0 ? 0 : at >= s->n ? s->n - 1 : at; s->settle = DR_SETTLE; s->from = -1; s->idle_guard = s->prop_down = 1;
     for (int i = 0; i < DR_MAX; i++) { s->back[i] = DR_BACK0; s->dback[i] = DR_DBACK0; }
 }
 // The levels a ceiling walks: those at or below it, with the ceiling itself first where it is not one of them (960 over the game's 810 to 480, or a size
@@ -82,19 +92,31 @@ static inline int dr_level_of(const dr_state *s, int rows) {
     int best = 0; for (int i = 1; i < s->n; i++) { int d = s->rows[i] - rows, b = s->rows[best] - rows; if ((d < 0 ? -d : d) < (b < 0 ? -b : b)) best = i; }
     return best;
 }
-static inline void dr_restart(dr_state *s) { s->nw = 0; s->fits = 0; s->settle = DR_SETTLE; }
+static inline void dr_restart(dr_state *s) { s->nw = 0; s->fits = 0; s->idle_fits = 0; s->settle = DR_SETTLE; }
 static inline double dr_twice(double b, double max) { return b * 2 > max ? max : b * 2; }
 static inline float dr_p90(const float *w, int n) {
     float v[DR_WIN]; memcpy(v, w, (size_t)n * sizeof *v);
     for (int i = 1; i < n; i++) for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { float t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
     return v[(n * 9 + 9) / 10 - 1];
 }
-// Leave the levels at..at+step-1 downwards: each waits before it is tried again upwards, the skipped one of a two-level jump too (1.9.7: it had no wait,
-// so the climb back tried it at once). -> the level stepped to
+// Leave the levels at..at+step-1 downwards: each waits before it is tried again upwards, the skipped ones of a jump too (1.9.7: they had no wait, so
+// the climb back tried them at once). Only the level left from doubles its wait (1.9.8): a skipped level was never measured, so its next failure is
+// its first. -> the level stepped to
 static inline int dr_down(dr_state *s, int step, uint64_t now) {
-    for (int i = s->at; i < s->at + step; i++) { s->until[i] = now + (uint64_t)(s->back[i] * 1e9); s->back[i] = dr_twice(s->back[i], DR_BACK_MAX); }
-    s->from = s->at; s->at += step; s->fits = 0; s->settle = DR_SETTLE; s->changes++;
+    for (int i = s->at; i < s->at + step; i++) { s->until[i] = now + (uint64_t)(s->back[i] * 1e9); if (i == s->at) s->back[i] = dr_twice(s->back[i], DR_BACK_MAX); }
+    s->from = s->at; s->at += step; s->fits = 0; s->idle_fits = 0; s->settle = DR_SETTLE; s->changes++;
     return s->at;
+}
+// How many levels down a window at p (refreshes, against the hold) asks for: to the largest level at or under the target rows, the current rows
+// times the cube root of DR_FIT of the hold over p, at least one and at most the floor. With the proportional rule off, the old one level, two
+// when over by a quarter again (and never straight to the floor from two above it, as before)
+static inline int dr_step(const dr_state *s, float p, int hold) {
+    if (!s->prop_down) return p > 1.15f * hold && s->at + 2 < s->n ? 2 : 1;
+    double x = p > 0 ? DR_FIT * hold / p : 1.0; if (x > 1.0) x = 1.0;
+    double y = 1.0; for (int i = 0; i < 8; i++) y = (2.0 * y + x / (y * y)) / 3.0;   // the cube root, no libm in a header
+    const double target = s->rows[s->at] * y;
+    for (int j = s->at + 1; j < s->n; j++) if (s->rows[j] <= target) return j - s->at;
+    return s->n - 1 - s->at;
 }
 // One frame: g its GPU time at the top clock in refreshes (< 0: not known), shown its time on screen in refreshes, hold the chosen rate's hold in refreshes, now in ns.
 // -> the level to draw at (s->at)
@@ -118,25 +140,34 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
         if (s->p90[u] - p < (float)(DR_GAIN * hold) && s->sp90[u] - sp < (float)(DR_GAIN * hold)) {
             if (severe) {   // no: but going back up is worse, so further down (the steps add up), or stay at the floor
                 s->forced++; s->fits = 0;
-                if (s->at < s->n - 1) return dr_down(s, 1, now);
+                if (s->at < s->n - 1) return dr_down(s, dr_step(s, p, hold), now);
                 return s->at;
             }
             if (over) {   // no: back up, and not down from there again for a while
                 s->duntil[u] = now + (uint64_t)(s->dback[u] * 1e9); s->dback[u] = dr_twice(s->dback[u], DR_DBACK_MAX);
-                s->until[u] = 0; s->at = u; s->fits = 0; s->settle = DR_SETTLE; s->changes++; s->undone++;
+                s->until[u] = 0; s->at = u; s->fits = 0; s->idle_fits = 0; s->settle = DR_SETTLE; s->changes++; s->undone++;
                 return s->at;
             }
             // it reached the hold, or the shown time fits now: the step stays, however little it freed
         } else s->dback[u] = DR_DBACK0;   // it helped: the size holds the frame there
     }
     if (over) {   // too slow here: down, if that is not known not to help from here, and this level waits before it is tried again
-        s->fits = 0;
+        s->fits = 0; s->idle_fits = 0;
         if (s->at >= s->n - 1) return s->at;
         if (now < s->duntil[s->at]) { s->blocked++; return s->at; }
-        return dr_down(s, p > 1.15f * down && s->at + 2 < s->n ? 2 : 1, now);   // two levels sooner in a heavy scene
+        return dr_down(s, dr_step(s, p, hold), now);   // as far down as the excess asks, in one window
     }
-    if (p > fit || sp > (float)(DR_SHOWN_DOWN * hold)) { s->fits = 0; return s->at; }   // between, or shown slipping: stays
+    if (p > fit || sp > (float)(DR_SHOWN_DOWN * hold)) { s->fits = 0; s->idle_fits = 0; return s->at; }   // between, or shown slipping: stays
     s->back[s->at] = DR_BACK0;   // it fits: a later failure here waits the shortest time again
+    if (s->idle_guard && p < (float)(DR_IDLE * hold)) {   // a load or idle screen: not evidence for the climb, counted apart and much slower
+        s->idle++; s->fits = 0;
+        if (s->at == 0 || now < s->until[s->at - 1]) { s->idle_fits = 0; return s->at; }   // no banking idle windows against a wait
+        if (++s->idle_fits < DR_IDLE_FITS) return s->at;
+        if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) return s->at;
+        s->at--; s->idle_fits = 0; s->settle = DR_SETTLE; s->changes++;
+        return s->at;
+    }
+    s->idle_fits = 0;
     if (++s->fits < 2 || s->at == 0 || now < s->until[s->at - 1]) return s->at;
     if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) return s->at;
     s->at--; s->fits = 0; s->settle = DR_SETTLE; s->changes++;

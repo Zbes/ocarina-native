@@ -177,20 +177,18 @@ final class Hud {
         float outRate = FrameStats.rate(scanout0, scanout, t - at0);
         frames0 = n; output0 = presented; scanout0 = scanout; at0 = t;
         List<Row> rows = new ArrayList<>();
-        rows.add(new Row("FPS", Float.isNaN(fps) ? "--" : String.format(Locale.ROOT, "%.0f", fps), FrameStats.LABEL_FPS, true, null, 0));
-        // A successful queue present may still miss a physical display refresh,
-        // so SENT counts accepted submissions and OUT the scanouts the
-        // compositor reported; EVEN is the share of scanout gaps within half
-        // a refresh of the interval the cap (with generation) promises
-        // (front_android.c fg_count_even). Count only the real submissions
-        // and scanouts, never infer output from the multiplier.
-        if (presented >= 0) rows.add(new Row(UiLang.t("SENT", "제출"),
-            Float.isNaN(output) ? "--" : String.format(Locale.ROOT, "%.0f", output), 0xFF40E0D2, true, null, 0));
-        if (scanout >= 0) rows.add(new Row(UiLang.t("OUT", "출력"),
-            Float.isNaN(outRate) ? "--" : String.format(Locale.ROOT, "%.0f", outRate), 0xFF40E0D2, true, null, 0));
-        int even = Gamepad.evenPermille();
-        if (even >= 0) rows.add(new Row(UiLang.t("EVEN", "균일"),
-            String.format(Locale.ROOT, "%d%%", FrameStats.evenPct(even)), 0xFF40E0D2, true, null, 0));
+        // With generation on, one summary line (1.9.8): the source rate, the
+        // rate actually shown and the even share ("30→60 · 균일 92%"), where
+        // SENT, OUT and EVEN were three rows to tell apart. Shown is the
+        // scanouts the compositor reported where it reports them, else the
+        // accepted submissions; never inferred from the multiplier. The even
+        // share is of scanout gaps within half a refresh of the interval the
+        // cap (with generation) promises (front_android.c fg_count_even).
+        if (presented >= 0) {
+            float shown = scanout >= 0 && !Float.isNaN(outRate) ? outRate : output;
+            rows.add(new Row("FPS", FrameStats.fgSummary(fps, shown, FrameStats.evenPct(Gamepad.evenPermille()), UiLang.ko()),
+                FrameStats.LABEL_FPS, true, null, 0));
+        } else rows.add(new Row("FPS", Float.isNaN(fps) ? "--" : String.format(Locale.ROOT, "%.0f", fps), FrameStats.LABEL_FPS, true, null, 0));
         if (kind == FPS) { Row prep = prepRow(); if (prep != null) rows.add(prep); return show(rows); }
         int nf = Gamepad.nativeFrameTimes(ft);
         float gpu = Gamepad.nativeGpuMs();
@@ -244,7 +242,8 @@ final class Hud {
         if (r.bars != null && r.target >= 0) return BARS * 1.5f * dp;
         Paint p = r.big ? big : text;
         float width = p.measureText(r.value);
-        if (r.big || r.label.equals("1%L")) width = Math.max(width, p.measureText("888"));
+        if (r.big && r.value.indexOf('→') >= 0) width = Math.max(width, p.measureText("88→88 · EVEN 88%"));   // the generation summary keeps its room
+        else if (r.big || r.label.equals("1%L")) width = Math.max(width, p.measureText("888"));
         else if (r.value.endsWith(" ms")) width = Math.max(width, p.measureText("88.8 ms"));
         else if (r.value.endsWith(" MHz")) width = Math.max(width, p.measureText("8888 MHz"));
         else if (r.color == FrameStats.LABEL_NPU) width = Math.max(width, p.measureText("88.8 ms 888%"));

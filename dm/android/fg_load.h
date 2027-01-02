@@ -4,7 +4,7 @@
 // Optional guard for a 30 fps source with motion interpolation. Observe
 // real arrivals only, never the requested display grid or generated frames.
 // Each sample reads existing completed GPU timestamps without a queue wait.
-enum { FG_LOAD_WINDOW = 16, FG_LOAD_MEMORY_S = 90 };
+enum { FG_LOAD_WINDOW = 16, FG_LOAD_MEMORY_S = 90, FG_HOLD_CAP = 20 };   // hold windows at most (1.9.8, below)
 
 // A failed probe in a busy room can be followed by a short quiet corridor.
 // Keep the cost of that probe across rearming, only within this session.
@@ -22,6 +22,8 @@ typedef struct {
     double mean_ms, gpu_ms, baseline_ms;
     uint64_t gpu_tag[FG_LOAD_WINDOW];
     unsigned gpu_samples, gpu_over30, source_over24, relief_windows;
+    unsigned hold_windows, holds, resumes, caps;   // this hold's windows; probes, resumes and cap resumes so far (the log's counters)
+    int no_relax;   // DM_VK_FG_HOLD_RELAX=0: the recovery test and hold length as before 1.9.8 (front_android.c sets it each frame)
     const char *reason;
 } fg_load;
 
@@ -60,6 +62,7 @@ static inline int fg_load_eligible(int cap, uint64_t refresh) {
 // across a change so draining and priming the history don't bias the test.
 static inline void fg_load_resume(fg_load *l, const char *reason) {
     l->reason = reason;
+    if (l->hold) l->resumes++;
     l->bypass = 1;
     l->hold = 0;
     l->ready = 0;
@@ -94,6 +97,8 @@ static inline void fg_start_probe(fg_load *l, const char *reason) {
     l->bypass = l->room_reported = l->helped = 0;
     l->recent = (fg_load_history){0};
     l->hold = 1;
+    l->holds++;
+    l->hold_windows = 0;
     l->settle = 2;
     l->reason = reason;
 }
@@ -218,6 +223,7 @@ static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial,
             }
         }
     } else {
+        l->hold_windows++;
         // Completed GPU timestamps lag arrivals. Judge a full recovery by
         // source cadence. Confirm a partial recovery with GPU relief.
         if (fast && read_tag && fg_partial_relief(l)) {
@@ -238,14 +244,28 @@ static inline int fg_load_tick_source(fg_load *l, int eligible, uint64_t serial,
             fg_load_resume(l, "no_sample");
         else {
             l->helped = 1;
-            // For a small gain with margin on both clocks, two good
-            // windows suffice. Preserve long holds that saved substantial
-            // source time or started with a saturated GPU.
-            int recovered = fast && l->trial_gpu < 32.0 && l->mean_ms <= 34.5 &&
-                            l->gpu_ms <= 29.5 && l->baseline_ms - l->mean_ms <= 4.0;
+            // Two good windows resume. Before 1.9.8 a hold that saved
+            // substantial source time, or started with a saturated GPU,
+            // was preserved until the stricter cool test passed: on the
+            // Y700 (2027-01-02) the source recovered and generation stayed
+            // off for 10-15 s with nothing logged. A recovered source
+            // with the GPU under 31 ms is enough now; the bypass still
+            // keeps a fresh probe from following at once.
+            int recovered = fast && l->mean_ms <= 34.5 && l->gpu_ms >= 0 &&
+                            (l->no_relax ? l->trial_gpu < 32.0 && l->gpu_ms <= 29.5 &&
+                                           l->baseline_ms - l->mean_ms <= 4.0
+                                         : l->gpu_ms <= 31.0);
             l->ready = (cool || recovered) ? l->ready + 1 : 0;
             if (l->ready >= 2) fg_load_resume(l, cool ? "headroom" : "gpu_recovered");
         }
+        // No hold runs on without a bound or a word: at the cap
+        // generation resumes whatever the clocks say (the bypass
+        // governs any fresh probe), and a long hold says so as it goes.
+        if (l->hold && !l->no_relax && l->hold_windows >= FG_HOLD_CAP) {
+            l->caps++;
+            fg_load_resume(l, "hold_cap");
+        } else if (l->hold && !l->reason && l->hold_windows % 8 == 0)
+            l->reason = "hold_wait";
     }
     l->span = 0;
     l->n = l->late = l->pairs = 0;

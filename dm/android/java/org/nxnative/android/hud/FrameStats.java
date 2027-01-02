@@ -24,6 +24,18 @@ public final class FrameStats {
         return permille < 0 ? -1 : Math.min(100, (permille + 5) / 10);
     }
 
+    /**
+     * The frame-generation summary (1.9.8): source fps, the fps actually shown and the even share on one line ("30→60 · EVEN 92%", Korean
+     * "30→60 · 균일 92%"), where SENT, OUT and EVEN were three rows a player had to tell apart. A held generation reads "30→30", which is the
+     * point. shown is the scanout rate where the compositor reports it, else the submitted rate (Hud); a missing reading is "--" and a
+     * missing even share is left off.
+     */
+    public static String fgSummary(float source, float shown, int evenPct, boolean ko) {
+        String s = (Float.isNaN(source) ? "--" : Integer.toString(Math.round(source))) + "→"
+                + (Float.isNaN(shown) ? "--" : Integer.toString(Math.round(shown)));
+        return evenPct < 0 ? s : s + " · " + (ko ? "균일 " : "EVEN ") + evenPct + "%";
+    }
+
     /** Reuse the HUD's sorting buffer without changing the graph's time order. */
     public static final class Window {
         private final float[] sorted;

@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.8 Idle-climb guard, proportional step down, FG hold recovery, HUD summary
+
+- Pair Android 1.90.8 (code 70) with launcher 1.9.8. Verify an upgrade from signed 1.90.7 and compare the preparation stamp, tools and pack library.
+- The variable-resolution rule (`dyn_rows.h`) no longer counts a load or idle window (GPU p90 under 25 % of the hold, `DR_IDLE`) towards climbing: six in a row (`DR_IDLE_FITS`) step up one level, idle windows are counted in the fallback log line, and `DM_RENDER_IDLE_GUARD=0` restores the old climb. A severe window steps down to the level its excess asks for in one window (target rows = current rows times the cube root of `DR_FIT` of the hold over p90; at 1.5 of the hold 630p goes straight to 480p), skipped levels wait undoubled, and `DM_RENDER_PROP_DOWN=0` restores one-or-two steps. On a device, run the heavy scene, a loading screen and the re-entry at 630p with the toggle on and read the fallback lines: no climb during the load, one step to the floor on re-entry.
+- Adaptive frame generation (`fg_load.h`) resumes after two windows once the source is at most 34.5 ms with the GPU under 31 ms, whatever the trial cost or gain; no hold runs past 20 windows (`hold_cap`), a long hold logs `hold_wait`, and the `adaptive_hold` line carries `hold_windows`/`holds`/`resumes`/`hold_caps`. `DM_VK_FG_HOLD_RELAX=0` restores the old recovery test, uncapped.
+- The HUD shows generation as one summary line ("30→60 · EVEN 92%", Korean "30→60 · 균일 92%"; shown is the scanout rate where reported, else submissions) instead of SENT, OUT and EVEN rows, in the FPS, full and horizontal layouts. The launcher and HUD follow the system language unless a language was picked in the launcher (`UiLang`: system default, Korean, English).
+- No default changes: the rule changes reach only variable-resolution and frame-generation users; docked mode and saved settings are untouched. On-device effects are unmeasured.
+
 ### 1.9.7 Variable-resolution toggle and rule fixes
 
 - Pair Android 1.90.7 (code 69) with launcher 1.9.7. Verify an upgrade from signed 1.90.6 and compare the preparation stamp, tools and pack library.
