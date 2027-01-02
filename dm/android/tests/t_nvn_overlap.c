@@ -705,6 +705,119 @@ static void test_latch_spec_chain(queue_t *q) {
     puts("PASS: mapped-latch chain slice crosses a wait, commits behind both latches");
 }
 
+
+// 1.9.20 consecutive waits: EVENT -> EVENT -> tiny segment -> EVENT -> worth segment. The chain
+// crosses the whole wait run; releasing the first two latches still commits nothing.
+static void test_latch_spec_wait_run(queue_t *q) {
+    _Atomic uint32_t word1 = 0, word2 = 0, word3 = 0;
+    struct {
+        op_hdr wait1; uintptr_t event1; uint32_t mode1, value1;
+        op_hdr wait2; uintptr_t event2; uint32_t mode2, value2;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier;
+        op_hdr wait3; uintptr_t event3; uint32_t mode3, value3;
+        op_hdr bind; p_bind_program bp;
+        struct { op_hdr hdr; int32_t bits, pad; } barriers[64];
+        op_hdr end;
+    } rec = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word1, 0, 1,
+             {OP_WAIT_EVENT, 24}, (uintptr_t)&word2, 0, 1,
+             {{OP_BARRIER, 16}, 1, 0},
+             {OP_WAIT_EVENT, 24}, (uintptr_t)&word3, 0, 1,
+             {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
+             {{0}}, {OP_END, 8}};
+    for (int i = 0; i < 64; i++) rec.barriers[i] = (typeof(rec.barriers[0])){{OP_BARRIER, 16}, 1, 0};
+    uint64_t handle = (uintptr_t)&rec;
+    sync_t done = {0};
+    const char *e = getenv("DM_NVN_LATCH_SPEC");
+    int spec_on = e && *e && *e != '0' && !getenv("DM_VK_SAFE");
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    program.serial = releases + 1;
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    nq_spec_frame_done = 0;
+    unsigned execs_before = spec_execs, tiny_before = tiny_execs;
+    uint64_t before = submitted;
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    if (spec_on) {
+        while (spec_execs == execs_before) nanosleep(&(struct timespec){0, 100000}, NULL);
+        assert(tiny_execs == tiny_before + 1 && submitted == before && !nvn_sync_wait(&done, 0));
+        nvn_event_publish((volatile uint32_t *)&word1, 0, 1);
+        nvn_event_publish((volatile uint32_t *)&word2, 0, 1);
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(submitted == before && !nvn_sync_wait(&done, 0));
+    } else {
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(spec_execs == execs_before && tiny_execs == tiny_before && submitted == before);
+        nvn_event_publish((volatile uint32_t *)&word1, 0, 1);
+        nvn_event_publish((volatile uint32_t *)&word2, 0, 1);
+    }
+    nvn_event_publish((volatile uint32_t *)&word3, 0, 1);
+    assert(nvn_sync_wait(&done, UINT64_MAX));
+    assert(spec_execs == execs_before + 1 && tiny_execs == tiny_before + 1);
+    assert(submitted == before + (spec_on ? 1 : 2));
+    nvn_sync_release(&done);
+    puts("PASS: mapped-latch chain crosses a run of consecutive event waits");
+}
+
+// 1.9.20 job boundary: a tiny segment ends the first job and the worth work starts the next job on
+// the same queue and frame. With the experiment on the chain crosses, the first job's publish and
+// retirement wait for the final commit, and the chain commits once. With a client holding the
+// first job's receipt (refs > 1) it must not cross: the tiny chain alone is not worth a slice.
+static void test_latch_spec_job_boundary(queue_t *q, int hold_receipt) {
+    _Atomic uint32_t word = 0;
+    struct {
+        op_hdr wait; uintptr_t event; uint32_t mode, value;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier;
+        op_hdr end;
+    } tiny = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word, 0, 1,
+              {{OP_BARRIER, 16}, 1, 0}, {OP_END, 8}};
+    struct {
+        op_hdr bind; p_bind_program bp;
+        struct { op_hdr hdr; int32_t bits, pad; } barriers[64];
+        op_hdr end;
+    } big = {{OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
+             {{0}}, {OP_END, 8}};
+    for (int i = 0; i < 64; i++) big.barriers[i] = (typeof(big.barriers[0])){{OP_BARRIER, 16}, 1, 0};
+    uint64_t tiny_handle = (uintptr_t)&tiny, big_handle = (uintptr_t)&big;
+    sync_t done = {0};
+    const char *e = getenv("DM_NVN_LATCH_SPEC");
+    int spec_on = e && *e && *e != '0' && !getenv("DM_VK_SAFE");
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    program.serial = releases + 1;
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    nq_spec_frame_done = 0;
+    unsigned execs_before = spec_execs, tiny_before = tiny_execs;
+    uint64_t before = submitted, job_chains_before = nq_spec_job_chains;
+    nq_receipt *held = NULL;
+    if (hold_receipt) nvn_queue_test_hold(1);
+    nvn_queue_submit(q, 1, &tiny_handle);
+    nvn_queue_submit(q, 1, &big_handle);
+    nvn_queue_fence(q, &done);
+    if (hold_receipt) {
+        pthread_mutex_lock(&nq_mu);
+        held = nq_get(q)->first->receipt;
+        held->refs++;   // a client waiting on the first job: crossing would stall it
+        pthread_mutex_unlock(&nq_mu);
+        nvn_queue_test_hold(0);
+    }
+    if (spec_on && !hold_receipt) {
+        while (spec_execs == execs_before) nanosleep(&(struct timespec){0, 100000}, NULL);
+        assert(tiny_execs == tiny_before + 1 && submitted == before && !nvn_sync_wait(&done, 0));
+        assert(nq_spec_job_chains == job_chains_before + 1);
+    } else {
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(spec_execs == execs_before && tiny_execs == tiny_before && submitted == before);
+        assert(nq_spec_job_chains == job_chains_before);
+    }
+    nvn_event_publish((volatile uint32_t *)&word, 0, 1);
+    assert(nvn_sync_wait(&done, UINT64_MAX));
+    assert(spec_execs == execs_before + 1 && tiny_execs == tiny_before + 1);
+    assert(submitted == before + (spec_on && !hold_receipt ? 1 : 2));
+    if (held) { pthread_mutex_lock(&nq_mu); nq_put(held); pthread_mutex_unlock(&nq_mu); }
+    nvn_sync_release(&done);
+    puts(hold_receipt ? "PASS: mapped-latch chain does not cross a job whose receipt a client holds"
+                      : "PASS: mapped-latch chain crosses a same-frame job boundary, commits once");
+}
+
 // Another queue must still be able to resolve a wait by issuing an exact
 // write. Its explicit fence and the waiter's tail retain the same physical
 // dependency even before the backend makes the write visible.
@@ -1158,6 +1271,9 @@ int main(void) {
     test_latch_spec_heads(&q);
     test_latch_spec_prefix(&q);
     test_latch_spec_chain(&q);
+    test_latch_spec_wait_run(&q);
+    test_latch_spec_job_boundary(&q, 0);
+    test_latch_spec_job_boundary(&q, 1);
     test_handoff(&q);
     test_progress_probe();
     test_multi_waits();

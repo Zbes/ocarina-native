@@ -240,13 +240,13 @@ public class LauncherHomeTest {
         // path), turbo (a device-wide duplicate of the floor) and the render floor (no measured
         // gain) rows are gone; env.txt can still set their keys for a retest.
         String[] expected = {"DM_NVN_LATCH_SPEC", "DM_VK_SET_REUSE", "DM_VK_PACE_BORROW",
-            "DM_VK_GPU_FLOOR", "DM_VK_GPU_CLOCK_DYN", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE",
+            "DM_VK_GPU_FLOOR", "DM_VK_GPU_CLOCK_DYN", "DM_VK_UCLAMP_MIN", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE",
             "DM_VK_FG_QUALITY", "DM_VK_MIP_STREAM"};
         check(rows.size() == expected.length, "experiment rows offered handheld");
         for (int i = 0; i < expected.length; i++)
             check(expected[i].equals(rows.get(i).key), "experiment order " + expected[i]);
         for (String key : new String[] {"DM_NVN_LATCH_SPEC",
-                "DM_VK_GPU_CLOCK_DYN", "DM_VK_FG_ODD_GRID",
+                "DM_VK_GPU_CLOCK_DYN", "DM_VK_UCLAMP_MIN", "DM_VK_FG_ODD_GRID",
                 "DM_VK_FG_REBASE",
                 "DM_VK_FG_QUALITY", "DM_VK_MIP_STREAM"})
             check("0".equals(byKey.get(key).def), key + " defaults off");
@@ -283,6 +283,15 @@ public class LauncherHomeTest {
         check("auto".equals(Launcher.nearest(reuse, "auto")) && "1".equals(Launcher.nearest(reuse, "1"))
             && "0".equals(Launcher.nearest(reuse, "0")) && "auto".equals(Launcher.nearest(reuse, "2")),
             "set reuse choices round-trip, garbage to Auto");
+        check("1024".equals(byKey.get("DM_VK_UCLAMP_MIN").on)
+            && byKey.get("DM_VK_UCLAMP_MIN").note.contains(ko ? "발열" : "heat")
+            && byKey.get("DM_VK_UCLAMP_MIN").note.contains(ko ? "재시작" : "Restart")
+            && "512".equals(Launcher.nearest(byKey.get("DM_VK_UCLAMP_MIN"), "512"))
+            && "1024".equals(Launcher.nearest(byKey.get("DM_VK_UCLAMP_MIN"), "9999"))
+            && "0".equals(Launcher.nearest(byKey.get("DM_VK_UCLAMP_MIN"), "yes")),
+            "uclamp toggle writes 1024, values clamp as the host reads them, heat named");
+        check(byKey.get("DM_VK_FG_ODD_GRID").note.contains("30"),
+            "odd-grid note names the even 30 cap as the uniform generation choice");
         check("50".equals(Launcher.nearest(byKey.get("DM_VK_GPU_FLOOR"), "50")),
             "a GPU floor percentage from env.txt or the menu is kept");
         // No row is mode-specific any more, so docked mode sees the same rows and its profile is

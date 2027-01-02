@@ -80,7 +80,7 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   clock left to the phone, on holds it at its highest clock: faster in some places, warmer, more battery), the dynamic GPU
   clock gate (`DM_VK_GPU_CLOCK_DYN`; applies the floor above only under sustained GPU load,
   forced off at serious thermal state, ignored with AutoTDP, heat and battery risk in full while it
-  is open), the frame
+  is open), the CPU clock floor for replay (uclamp, `DM_VK_UCLAMP_MIN`; cleared at serious thermal state until cooled), the frame
   generation odd-hold grid snap, late-pair rebase and pause-when-uneven (`DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY`), and progressive textures
   (`DM_VK_MIP_STREAM`). Two rows keep the defaults they already had and say so: pace-slack borrowing (`DM_VK_PACE_BORROW`) stays on, and descriptor-set reuse
   (`DM_VK_SET_REUSE`) stays Auto — on only on the Adreno 830 with Qualcomm's driver, with nothing written for Auto, so neither device's default changes. All of
@@ -120,7 +120,8 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Descriptor-set reuse (Experiments) | `DM_VK_SET_REUSE` | unset Auto (the default: on only on the Adreno 830 with Qualcomm's driver), `1` forces it on, `0` is the kill switch |
 | Pace-slack borrowing (Experiments) | `DM_VK_PACE_BORROW` | on by default, `0` off |
 | Dynamic GPU clock (Experiments) | `DM_VK_GPU_CLOCK_DYN` | `1` on, `0` off (the default); gates the clock floor above to sustained GPU load -- turn the floor on too, this row alone does nothing -- restart to apply |
-| Frame generation experiments | `DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY` | each `1` on, `0` off (the default); rebase needs the odd-hold grid snap; test odd-grid/rebase at a 40 fps cap with generation on (120 Hz), quality at a 30 fps cap with generation on -- quality does not judge odd holds, where gaps are uneven by construction |
+| CPU clock floor for replay (Experiments) | `DM_VK_UCLAMP_MIN` | `0` off (the default), `1` to `1024` the util clamp minimum for the replay, completion and recorder threads (the toggle writes `1024`); cleared at serious thermal state until cooled; restart to apply |
+| Frame generation experiments | `DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY` | each `1` on, `0` off (the default); rebase needs the odd-hold grid snap; test odd-grid/rebase at a 40 fps cap with generation on (120 Hz), quality at a 30 fps cap with generation on -- quality does not judge odd holds, where gaps are uneven by construction; cap 30 with generation (the FG 60 preset) is the even combination at 120 Hz, cap 40 alternates 1/2-refresh gaps |
 | Progressive textures (Experiments) | `DM_VK_MIP_STREAM` | `1` on, `0` off (the default) |
 | Use fast CPU cores | `DM_FAST_CORES` | `1` on by default, `0` off for both rendering and the adaptive worker |
 | CPU access to GPU data | `DM_VK_SOURCE_WAIT` | `0` for the previous waits. Otherwise use the latest potentially overlapping completion where the memory coverage is known. |

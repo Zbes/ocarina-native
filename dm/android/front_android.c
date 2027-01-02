@@ -890,6 +890,13 @@ static int g_fg_odd_grid, g_fg_rebase, g_fg_quality;   // DM_VK_FG_ODD_GRID / DM
 // the overlay.
 static _Atomic int64_t g_scanouts;
 static _Atomic unsigned g_even_ok, g_even_n;
+// The overlay's FG status row (1.9.20): cumulative generated frames submitted and generated
+// frames the compositor reported seen/late, and the generation state (0 off, 1 generating,
+// 2 adaptive hold, 3 quality hold), so the HUD can say whether generation is actually running,
+// how many frames it adds a second, and how many of them land late -- the 1.9.19 log's generated
+// frames were seen 99.8% of the time but 58% of them late, which the old summary never showed.
+static _Atomic int64_t g_fg_gen_total, g_fg_mid_seen, g_fg_mid_late;
+static _Atomic int g_fg_hud_state;
 static _Atomic unsigned g_fg_request, g_fg_active;   // JNI owns the selection; the window thread owns all GPU resources
 int dm_fps_fixed(void);
 static int g_fg_trial, g_fg_match, g_fg_credit, g_fg_headroom;
@@ -955,7 +962,10 @@ static void vs_read(void) {   // the main thread, before a present
                            pb_allowed());
             }
         }
-        fg_track_report(&reports, past[i].presentID, at, period);
+        { unsigned seen0=reports.count.seen[FG_MID], late0=reports.count.late[FG_MID];
+          fg_track_report(&reports, past[i].presentID, at, period);
+          atomic_fetch_add(&g_fg_mid_seen, reports.count.seen[FG_MID]-seen0);
+          atomic_fetch_add(&g_fg_mid_late, reports.count.late[FG_MID]-late0); }
         if (at<=scan.since || at<=scan.last) continue;
         if (at > newest) newest = at;
         again |= vs_fit(at);
@@ -1338,6 +1348,14 @@ static jlong JNICALL n_scanout(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     return (atomic_load(&g_fg_active)&1u) ? (jlong)atomic_load(&g_scanouts) : -1;
 }
+static jint JNICALL n_fg_status(JNIEnv *e, jclass c, jlongArray out) {   // Hud.java's FG row
+    (void)c;
+    if (!(atomic_load(&g_fg_active)&1u)) return -1;
+    jlong v[4] = { atomic_load(&g_fg_hud_state), atomic_load(&g_fg_gen_total),
+                   atomic_load(&g_fg_mid_seen), atomic_load(&g_fg_mid_late) };
+    if (out && (*e)->GetArrayLength(e, out) >= 4) (*e)->SetLongArrayRegion(e, out, 0, 4, v);
+    return (jint)v[0];
+}
 static jint JNICALL n_even_permille(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     unsigned n=atomic_load(&g_even_n);
@@ -1452,7 +1470,8 @@ static void fg_apply_request(void) {
     if (request==atomic_load(&g_fg_active) || fg_state.real.img) return;
     fg_reset();
     fg_state.bad=0;
-    if (!(request&1u)) fg_gpu_down();
+    if (!(request&1u)) { fg_gpu_down(); atomic_store(&g_fg_hud_state, 0); }
+    else atomic_store(&g_fg_hud_state, 1);
     atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);
     atomic_store(&g_fg_active,request);
     LOG("[fg] enabled=%u mode=motion2x live=1",request&1u);
@@ -1532,7 +1551,7 @@ static int fg_begin(vkb_frame *fr) {
                 "gpu_over30=%u source_over24=%u relief_windows=%u hold_windows=%u holds=%u resumes=%u hold_caps=%u",
                 hold,l->mean_ms,l->gpu_ms,l->reason,l->baseline_ms,l->bypass,l->trial_gpu,l->near_windows,l->gpu_samples,
                 l->gpu_over30,l->source_over24,l->relief_windows,l->hold_windows,l->holds,l->resumes,l->caps);
-        if (hold) return 0;
+        if (hold) { atomic_store(&g_fg_hud_state, 2); return 0; }
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
     if (g_fg_quality && now>=fg_state.resume_at &&
@@ -1544,7 +1563,7 @@ static int fg_begin(vkb_frame *fr) {
         LOG("[fg] quality_hold=1: scanout gaps stayed uneven, originals alone for 3 s, then generation retries");
     }
     if (now<fg_state.resume_at) {
-        if (g_fg_quality) { fg.valid=0; fg_state.clock=(fg_clock){0}; }
+        if (g_fg_quality) { fg.valid=0; fg_state.clock=(fg_clock){0}; atomic_store(&g_fg_hud_state, 3); }
         return 0;
     }
     // Submit originals during clock acquisition. A driver without feedback
@@ -1586,6 +1605,7 @@ static void fg_submitted(int generated, uint64_t now) {
     if (!fg_state.start || fg_state.bad) return;
     fg_state.present++;
     fg_state.generated+=generated;
+    if (generated) { atomic_fetch_add(&g_fg_gen_total, generated); atomic_store(&g_fg_hud_state, 1); }
     if (generated && g_fg_adaptive) fg_state.load.pairs++;
     if (now-fg_state.start>=5000000000ull) {
         double dt=(double)(now-fg_state.start)*1e-9;
@@ -2313,6 +2333,7 @@ static void gamepad_start(void) {
         {"nativeShake", "(Z)V", (void *)n_shake}, {"nativeOpMode", "()I", (void *)n_opmode}, {"nativeDefaultLayout", "()I", (void *)n_layout}, {"nativeLog", "(Ljava/lang/String;)V", (void *)n_log}, {"nativeEnv", "(Ljava/lang/String;)Ljava/lang/String;", (void *)n_env}, {"nativeFrames", "()J", (void *)n_frames},
         {"nativePresented", "()J", (void *)n_presented}, {"nativeSubmissions", "()J", (void *)n_submissions},
         {"nativeScanout", "()J", (void *)n_scanout}, {"nativeEvenPermille", "()I", (void *)n_even_permille},
+        {"nativeFgStatus", "([J)I", (void *)n_fg_status},
         {"nativeFrameGeneration", "(I)I", (void *)n_frame_generation},
         {"nativePreparing", "()Z", (void *)n_preparing},
         {"nativeHudWidths", "()J", (void *)n_hud_widths},

@@ -43,6 +43,15 @@ public final class HudStatsTest {
         require(FrameStats.fgSummary(29.6f, 29.6f, -1, true).equals("30→30"));
         require(FrameStats.fgSummary(Float.NaN, 60f, 100, false).equals("--→60 · EVEN 100%"));
 
+        // The FG status row (1.9.20): generation rate, even share, late share; holds name themselves.
+        require(FrameStats.fgStatus(1, 34.4f, 39, 58, true).equals("생성 34/s · 균일 39% · 늦음 58%"));
+        require(FrameStats.fgStatus(1, 34.4f, 39, 58, false).equals("GEN 34/s · EVEN 39% · LATE 58%"));
+        require(FrameStats.fgStatus(2, 0f, -1, -1, true).equals("홀드(원본 우선) · 균일 -- · 늦음 --"));
+        require(FrameStats.fgStatus(3, 0f, 40, -1, false).equals("HOLD (uneven) · EVEN 40% · LATE --"));
+        require(FrameStats.fgStatus(1, Float.NaN, -1, -1, false).equals("GEN --/s · EVEN -- · LATE --"));
+        require(FrameStats.fgLevel(1, 49) == 0 && FrameStats.fgLevel(1, 50) == 1
+            && FrameStats.fgLevel(1, 75) == 2 && FrameStats.fgLevel(2, -1) == 1
+            && FrameStats.fgLevel(3, -1) == 1);
         float[] frames = new float[512];
         Random cases = new Random(320);
         FrameStats.Window stats = new FrameStats.Window(frames.length);

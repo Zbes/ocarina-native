@@ -63,6 +63,13 @@ public final class Gamepad extends View {
         try { return nativeScanout(); }
         catch (UnsatisfiedLinkError olderHost) { noScanout = true; return -1; }
     }
+    static native int nativeFgStatus(long[] out);   // FG state (0 off, 1 generating, 2 adaptive hold, 3 quality hold) and cumulative generated/mid-seen/mid-late counts; -1 while disabled
+    private static boolean noFgStatus;
+    static int fgStatus(long[] out) {
+        if (noFgStatus) return -1;
+        try { return nativeFgStatus(out); }
+        catch (UnsatisfiedLinkError olderHost) { noFgStatus = true; return -1; }
+    }
     static int evenPermille() {
         if (noScanout) return -1;
         try { return nativeEvenPermille(); }

@@ -61,6 +61,11 @@ final class Hud {
     private final float[] ft = new float[512], npu = new float[2];   // npu: the NPU's row (Gamepad.nativeNpu)
     private final FrameStats.Window window = new FrameStats.Window(ft.length);
     private long frames0 = -1, output0 = -1, scanout0 = -1, at0;
+    // The FG status row's baseline (1.9.20): generated/seen/late counts over about 5 s, so the
+    // rates do not jump at the twice-a-second tick.
+    private final long[] fgCounts = new long[4];
+    private long fgBaseAt = -1, fgBaseGen, fgBaseSeen, fgBaseLate;
+    private float fgGenRate = Float.NaN; private int fgLatePct = -1;
     private float fps = Float.NaN;
     private Bitmap bm; private Canvas canvas; private ByteBuffer px;
     private final HudScale scale = new HudScale();
@@ -156,6 +161,7 @@ final class Hud {
     // counters afresh on return so the gap is not counted as slow gameplay.
     void resetWindow() {
         at0 = 0; frames0 = output0 = scanout0 = -1; slowAt = 0; fps = Float.NaN; lastKey = null;
+        fgBaseAt = -1; fgGenRate = Float.NaN; fgLatePct = -1;
     }
 
     /** Twice a second (Gamepad's counter tick): the readings, the table, and the block handed to the present when it changed; false: the preparing row alone is done */
@@ -189,6 +195,25 @@ final class Hud {
             rows.add(new Row("FPS", FrameStats.fgSummary(fps, shown, FrameStats.evenPct(Gamepad.evenPermille()), UiLang.ko()),
                 FrameStats.LABEL_FPS, true, null, 0));
         } else rows.add(new Row("FPS", Float.isNaN(fps) ? "--" : String.format(Locale.ROOT, "%.0f", fps), FrameStats.LABEL_FPS, true, null, 0));
+        Row fgRow = null;
+        if (presented >= 0) {
+            int state = Gamepad.fgStatus(fgCounts);
+            if (state >= 0) {
+                if (fgBaseAt < 0 || fgCounts[1] < fgBaseGen) {
+                    fgBaseAt = t; fgBaseGen = fgCounts[1]; fgBaseSeen = fgCounts[2]; fgBaseLate = fgCounts[3];
+                } else if (t - fgBaseAt >= 4000) {
+                    fgGenRate = FrameStats.rate(fgBaseGen, fgCounts[1], t - fgBaseAt);
+                    long seen = fgCounts[2] - fgBaseSeen, late = fgCounts[3] - fgBaseLate;
+                    fgLatePct = seen >= 30 ? (int) Math.min(100, Math.round(100.0 * late / seen)) : -1;
+                    fgBaseAt = t; fgBaseGen = fgCounts[1]; fgBaseSeen = fgCounts[2]; fgBaseLate = fgCounts[3];
+                }
+                int level = FrameStats.fgLevel(state, fgLatePct);
+                fgRow = new Row("FG", FrameStats.fgStatus(state, fgGenRate,
+                    FrameStats.evenPct(Gamepad.evenPermille()), fgLatePct, UiLang.ko()),
+                    level == 0 ? FrameStats.LABEL_FPS : LEVEL[level]);
+                rows.add(fgRow);
+            }
+        }
         if (kind == FPS) { Row prep = prepRow(); if (prep != null) rows.add(prep); return show(rows); }
         int nf = Gamepad.nativeFrameTimes(ft);
         float gpu = Gamepad.nativeGpuMs();
@@ -244,6 +269,7 @@ final class Hud {
         float width = p.measureText(r.value);
         if (r.big && r.value.indexOf('→') >= 0) width = Math.max(width, p.measureText("88→88 · EVEN 88%"));   // the generation summary keeps its room
         else if (r.big || r.label.equals("1%L")) width = Math.max(width, p.measureText("888"));
+        else if (r.label.equals("FG")) width = Math.max(width, p.measureText("GEN 88/s · EVEN 88% · LATE 88%"));
         else if (r.value.endsWith(" ms")) width = Math.max(width, p.measureText("88.8 ms"));
         else if (r.value.endsWith(" MHz")) width = Math.max(width, p.measureText("8888 MHz"));
         else if (r.color == FrameStats.LABEL_NPU) width = Math.max(width, p.measureText("88.8 ms 888%"));

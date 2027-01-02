@@ -142,6 +142,8 @@ typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *
 #if DM_ANDROID
     int signal_turn;
     nq_page *pages;
+    int spec_deferred;              // DM_NVN_LATCH_SPEC: a chain crossed this job; publish/free deferred to its final commit
+    struct nq_job *spec_next;       // the deferred list (nq_spec_deferred)
 #endif
 } nq_job;
 static nq_owned *nq_owned_alloc(nq_job *j, size_t bytes) {
@@ -566,44 +568,167 @@ static unsigned nq_spec_seg_ops_max; static uint64_t nq_spec_seg_bytes_max;     
 static uint64_t nq_spec_stop[NQ_SPEC_STOP_COUNT];  // judged chains by what stopped them (nvn_latch_spec.h)
 static uint64_t nq_spec_chains, nq_spec_chain_segs, nq_spec_chain_waits;   // slices spanning segments, and their totals
 static unsigned nq_spec_chain_segs_max;
-// One judged chain (1.9.19): the segments a slice would encode in order, each segment's clean op cap,
-// the wait node before each segment after the first, and what stopped the walk.
+static unsigned nq_spec_judged_segs_max, nq_spec_judged_waits_max;   // the largest chain judged (1.9.20)
+static uint64_t nq_spec_judged_multi, nq_spec_judged_job_cross;      // judged chains spanning segments / a job boundary
+static uint64_t nq_spec_job_chains, nq_spec_chain_jobs;              // slices spanning a job boundary, and their job totals
+static unsigned nq_spec_chain_jobs_max;
+static uint64_t nq_spec_refused_op[NQ_SPEC_REFUSED_COUNT];           // judged chains by the refused op that stopped them
+static unsigned nq_spec_refused_rest_ops_max; static uint64_t nq_spec_refused_rest_bytes_max;   // work behind that op
+// Why a chain that reached a boundary stopped there (1.9.20), splitting stop_job_end: end_null is a
+// segment with nothing after it and no next job; end_event_noncmd is a run of event waits leading to
+// something that is not commands; the rest name the next job's shape or why it was not crossed.
+enum nq_spec_end_reason {
+    NQ_SPEC_END_NONE = 0,
+    NQ_SPEC_END_NULL,
+    NQ_SPEC_END_EVENT_NONCMD,
+    NQ_SPEC_END_AT_PRESENT,
+    NQ_SPEC_END_NEXT_PRESENT,
+    NQ_SPEC_END_NEXT_FENCE,
+    NQ_SPEC_END_NEXT_SYNC,
+    NQ_SPEC_END_NEXT_EMPTY,
+    NQ_SPEC_END_NEXT_FRAME,
+    NQ_SPEC_END_RECEIPT_REFS,
+    NQ_SPEC_END_SPEC_STATE,
+    NQ_SPEC_END_WAITS,
+    NQ_SPEC_END_REASON_COUNT
+};
+static uint64_t nq_spec_end_reason[NQ_SPEC_END_REASON_COUNT];
+// The next job a judged chain met at a boundary (1.9.20): its first commands segment's size where it
+// has one (directly or behind event waits), and how often each shape appeared.
+static uint64_t nq_spec_next_none, nq_spec_next_commands, nq_spec_next_event_commands;
+static uint64_t nq_spec_next_present, nq_spec_next_fence, nq_spec_next_sync, nq_spec_next_other;
+static unsigned nq_spec_next_ops_max; static uint64_t nq_spec_next_bytes_max;
+static nq_job *nq_spec_deferred;       // crossed jobs awaiting the chain's final commit (below)
+static nq_node *nq_spec_deferred_final; // that final segment; its commit retires them
+// One judged chain (1.9.20): the segments a slice would encode in order, each segment's job and clean
+// op cap, every event wait crossed to reach it (waits[], with seg_waits[k] the count crossed before
+// segment k, the parked head's run included), and what stopped the walk.
 typedef struct {
-    nq_node *seg[NQ_SPEC_MAX_SEGS], *wait[NQ_SPEC_MAX_SEGS];
-    unsigned cap[NQ_SPEC_MAX_SEGS], nseg, ops, seg_ops;
+    nq_node *seg[NQ_SPEC_MAX_SEGS], *waits[NQ_SPEC_MAX_WAITS];
+    nq_job *job[NQ_SPEC_MAX_SEGS];
+    unsigned cap[NQ_SPEC_MAX_SEGS], seg_waits[NQ_SPEC_MAX_SEGS];
+    unsigned nseg, nwait, njob, ops, seg_ops;
     size_t bytes, seg_bytes;
-    int stop;
+    int stop, end_reason, refused_op;
+    unsigned refused_rest_ops; size_t refused_rest_bytes;
+    int crossed_job;
 } nq_spec_chain;
-// Walk a job from the segment behind its parked head: consecutive commands segments, crossing only
-// event-wait nodes, stopping before a refused op, a fence or sync node, a segment a slice already
-// encoded, the caps, or the job's end (nvn_latch_spec.h). nq_mu held; nothing is marked here.
-static void nq_spec_chain_walk(nq_node *cmd, nq_spec_chain *c) {
-    *c = (nq_spec_chain){.stop = NQ_SPEC_STOP_JOB_END};
-    nq_node *wait = NULL;
-    for (nq_node *n = cmd; n && c->nseg < NQ_SPEC_MAX_SEGS; ) {
-        if (n->kind != NQ_COMMANDS || n->spec_state == 1 || n->spec_state == 3) break;
+// The first commands segment of a job, behind any event waits: its clean-run size, for the next-job
+// counters. Nothing is marked; a segment a slice already took still counts as the shape met.
+static void nq_spec_next_note(nq_job *next) {
+    if (!next) { ++nq_spec_next_none; return; }
+    nq_node *n = next->first;
+    unsigned waits = 0;
+    while (n && n->kind == NQ_EVENT) { ++waits; n = n->next; }
+    if (!n || n->kind != NQ_COMMANDS) {
+        if (next->first && next->first->kind == NQ_PRESENT) ++nq_spec_next_present;
+        else if (next->first && next->first->kind == NQ_FENCE) ++nq_spec_next_fence;
+        else if (next->first && next->first->kind == NQ_SYNC) ++nq_spec_next_sync;
+        else ++nq_spec_next_other;
+        return;
+    }
+    if (waits) ++nq_spec_next_event_commands; else ++nq_spec_next_commands;
+    unsigned ops; size_t bytes; int ended, refused;
+    nq_spec_scan_run(n->bytes, n->length, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused);
+    if (ops > nq_spec_next_ops_max) nq_spec_next_ops_max = ops;
+    if (bytes > nq_spec_next_bytes_max) nq_spec_next_bytes_max = bytes;
+}
+// Walk from a parked head: its run of event waits, then consecutive commands segments, crossing
+// further wait runs and -- same queue, same frame, private receipt, no present/fence/sync at the
+// boundary -- job boundaries (nvn_latch_spec.h). Stops before a refused op, a fence or sync node, a
+// present, a segment or wait a slice already took, and the caps. nq_mu held; nothing is marked.
+static void nq_spec_chain_walk(nq_queue *q, nq_job *job, nq_node *ev, nq_spec_chain *c) {
+    (void)q;
+    *c = (nq_spec_chain){.stop = NQ_SPEC_STOP_JOB_END, .refused_op = -1};
+    nq_node *n = ev;
+    while (n && n->kind == NQ_EVENT) {
+        if (n->spec_state == 1 || n->spec_state == 3 || c->nwait >= NQ_SPEC_MAX_WAITS) {
+            c->end_reason = c->nwait >= NQ_SPEC_MAX_WAITS ? NQ_SPEC_END_WAITS : NQ_SPEC_END_SPEC_STATE;
+            return;
+        }
+        c->waits[c->nwait++] = n;
+        n = n->next;
+    }
+    if (!n || n->kind != NQ_COMMANDS) { c->end_reason = NQ_SPEC_END_EVENT_NONCMD; return; }
+    for (;;) {
+        if (n->spec_state == 1 || n->spec_state == 3) { c->end_reason = NQ_SPEC_END_SPEC_STATE; return; }
         unsigned ops; size_t bytes; int ended, refused;
         unsigned room = NQ_SPEC_MAX_OPS - c->ops;
         int ok = nq_spec_scan_run(n->bytes, n->length, room, &ops, &bytes, &ended, &refused);
-        c->seg[c->nseg] = n; c->wait[c->nseg] = wait; c->cap[c->nseg] = ops; c->nseg++;
-        if (!c->seg_ops && c->nseg == 1) { c->seg_ops = ops; c->seg_bytes = bytes; }
+        c->seg[c->nseg] = n; c->job[c->nseg] = job; c->cap[c->nseg] = ops;
+        c->seg_waits[c->nseg] = c->nwait; c->nseg++;
+        if (c->nseg == 1) { c->seg_ops = ops; c->seg_bytes = bytes; c->njob = 1; }
+        else if (job != c->job[c->nseg - 2]) c->njob++;
         c->ops += ops; c->bytes += bytes;
         if (!ok) { c->stop = NQ_SPEC_STOP_BROKEN; return; }
-        if (refused >= 0) { c->stop = nq_spec_stop_of_op(refused); return; }
+        if (refused >= 0) {
+            c->stop = nq_spec_stop_of_op(refused);
+            c->refused_op = refused;
+            // The work behind the refused op, counted only: where its record ends is the clean
+            // run's end plus its own size.
+            op_hdr h; memcpy(&h, n->bytes + bytes, sizeof h);
+            nq_spec_scan_rest(n->bytes, n->length, bytes + h.size, NQ_SPEC_MAX_OPS,
+                              &c->refused_rest_ops, &c->refused_rest_bytes);
+            return;
+        }
         if (!ended) { c->stop = NQ_SPEC_STOP_CAP; return; }   // ran to the op cap
+        // The segment ended clean. What follows it, in this job or the next?
         nq_node *next = n->next;
-        if (!next) { c->stop = NQ_SPEC_STOP_JOB_END; return; }
-        if (next->kind == NQ_FENCE) { c->stop = NQ_SPEC_STOP_FENCE; return; }
-        if (next->kind == NQ_SYNC) { c->stop = NQ_SPEC_STOP_SYNC; return; }
-        if (next->kind != NQ_EVENT || !next->next || next->next->kind != NQ_COMMANDS) {
-            c->stop = NQ_SPEC_STOP_JOB_END; return;
+        unsigned waits = 0;
+        while (next && next->kind == NQ_EVENT) { ++waits; next = next->next; }
+        if (next) {
+            if (next->kind == NQ_FENCE || next->kind == NQ_SYNC) {
+                if (waits) c->end_reason = NQ_SPEC_END_EVENT_NONCMD;
+                c->stop = next->kind == NQ_FENCE ? NQ_SPEC_STOP_FENCE : NQ_SPEC_STOP_SYNC;
+                return;
+            }
+            if (next->kind != NQ_COMMANDS) {
+                c->end_reason = waits ? NQ_SPEC_END_EVENT_NONCMD : NQ_SPEC_END_AT_PRESENT;
+                return;
+            }
+            if (c->nseg >= NQ_SPEC_MAX_SEGS) { c->stop = NQ_SPEC_STOP_SEGS; return; }
+            if (c->nwait + waits > NQ_SPEC_MAX_WAITS) { c->end_reason = NQ_SPEC_END_WAITS; return; }
+            nq_node *w = n->next;
+            for (unsigned i = 0; i < waits; i++, w = w->next) {
+                if (w->spec_state == 1 || w->spec_state == 3) { c->end_reason = NQ_SPEC_END_SPEC_STATE; return; }
+                c->waits[c->nwait++] = w;
+            }
+            n = next;
+            continue;
+        }
+        // The job's end. The next job is the chain's to take only on the terms in the header.
+        nq_job *next_job = job->next;
+        nq_spec_next_note(next_job);
+        if (!next_job) { c->end_reason = waits ? NQ_SPEC_END_EVENT_NONCMD : NQ_SPEC_END_NULL; return; }
+        if (next_job->frame != job->frame) { c->end_reason = NQ_SPEC_END_NEXT_FRAME; return; }
+        if (!job->receipt || job->receipt->refs != 1) { c->end_reason = NQ_SPEC_END_RECEIPT_REFS; return; }
+        nq_node *first = next_job->first;
+        unsigned next_waits = 0;
+        while (first && first->kind == NQ_EVENT) { ++next_waits; first = first->next; }
+        if (!first || first->kind != NQ_COMMANDS) {
+            c->end_reason = !next_job->first ? NQ_SPEC_END_NEXT_EMPTY
+                : next_job->first->kind == NQ_PRESENT ? NQ_SPEC_END_NEXT_PRESENT
+                : next_job->first->kind == NQ_FENCE ? NQ_SPEC_END_NEXT_FENCE
+                : next_job->first->kind == NQ_SYNC ? NQ_SPEC_END_NEXT_SYNC
+                : NQ_SPEC_END_EVENT_NONCMD;
+            return;
         }
         if (c->nseg >= NQ_SPEC_MAX_SEGS) { c->stop = NQ_SPEC_STOP_SEGS; return; }
-        if (next->next->spec_state == 1 || next->next->spec_state == 3) return;   // already a slice's
-        wait = next;
-        n = next->next;
+        if (c->nwait + waits + next_waits > NQ_SPEC_MAX_WAITS) { c->end_reason = NQ_SPEC_END_WAITS; return; }
+        nq_node *w = n->next;
+        for (unsigned i = 0; i < waits; i++, w = w->next) {
+            if (w->spec_state == 1 || w->spec_state == 3) { c->end_reason = NQ_SPEC_END_SPEC_STATE; return; }
+            c->waits[c->nwait++] = w;
+        }
+        w = next_job->first;
+        for (unsigned i = 0; i < next_waits; i++, w = w->next) {
+            if (w->spec_state == 1 || w->spec_state == 3) { c->end_reason = NQ_SPEC_END_SPEC_STATE; return; }
+            c->waits[c->nwait++] = w;
+        }
+        c->crossed_job = 1;
+        job = next_job;
+        n = first;
     }
-    if (c->nseg >= NQ_SPEC_MAX_SEGS) c->stop = NQ_SPEC_STOP_SEGS;
 }
 static nq_spec_park nq_spec_park_state;            // the park episode's quiet timer (nvn_latch_spec.h)
 static int nq_spec_overran;                       // the held slice overran its budget (noted at its finish)
@@ -839,6 +964,17 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         "seg_ops_max=%u seg_bytes_max=%llu chains=%llu chain_segs=%llu chain_segs_max=%u chain_waits=%llu "
         "stop_job_end=%llu stop_signal=%llu stop_update=%llu stop_copy=%llu stop_other_op=%llu "
         "stop_broken=%llu stop_fence=%llu stop_sync=%llu stop_cap=%llu stop_segs=%llu "
+        "judged_segs_max=%u judged_waits_max=%u judged_multi=%llu judged_job_cross=%llu "
+        "job_chains=%llu chain_jobs=%llu chain_jobs_max=%u "
+        "end_null=%llu end_event_noncmd=%llu end_present=%llu end_next_present=%llu "
+        "end_next_fence=%llu end_next_sync=%llu end_next_empty=%llu end_next_frame=%llu "
+        "end_receipt_refs=%llu end_spec_state=%llu end_waits=%llu "
+        "refused_signal=%llu refused_update=%llu refused_copy=%llu refused_clear=%llu "
+        "refused_report=%llu refused_reset=%llu refused_render_cond=%llu refused_dlss=%llu "
+        "refused_fence_sync=%llu refused_wait=%llu refused_nested=%llu refused_other=%llu "
+        "refused_rest_ops_max=%u refused_rest_bytes_max=%llu "
+        "next_none=%llu next_commands=%llu next_event_commands=%llu next_present=%llu "
+        "next_fence=%llu next_sync=%llu next_other=%llu next_ops_max=%u next_bytes_max=%llu "
         "forced_other=%u forced_present=%u submit_waits=%u hard_commit=%u "
         "hard_external=%u guest_write_parks=%u long=%u overruns=%u clean=%u soft_trips=%u (cumulative)",
         (unsigned long long)frame, nq_spec_ms, nq_spec_guard_state.off,
@@ -862,6 +998,39 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_SYNC],
         (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_CAP],
         (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_SEGS],
+        nq_spec_judged_segs_max, nq_spec_judged_waits_max,
+        (unsigned long long)nq_spec_judged_multi, (unsigned long long)nq_spec_judged_job_cross,
+        (unsigned long long)nq_spec_job_chains, (unsigned long long)nq_spec_chain_jobs,
+        nq_spec_chain_jobs_max,
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_NULL],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_EVENT_NONCMD],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_AT_PRESENT],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_NEXT_PRESENT],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_NEXT_FENCE],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_NEXT_SYNC],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_NEXT_EMPTY],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_NEXT_FRAME],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_RECEIPT_REFS],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_SPEC_STATE],
+        (unsigned long long)nq_spec_end_reason[NQ_SPEC_END_WAITS],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_SIGNAL],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_UPDATE],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_COPY],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_CLEAR],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_REPORT],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_RESET],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_RENDER_COND],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_DLSS],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_FENCE_SYNC],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_WAIT],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_NESTED],
+        (unsigned long long)nq_spec_refused_op[NQ_SPEC_REFUSED_OTHER],
+        nq_spec_refused_rest_ops_max, (unsigned long long)nq_spec_refused_rest_bytes_max,
+        (unsigned long long)nq_spec_next_none, (unsigned long long)nq_spec_next_commands,
+        (unsigned long long)nq_spec_next_event_commands, (unsigned long long)nq_spec_next_present,
+        (unsigned long long)nq_spec_next_fence, (unsigned long long)nq_spec_next_sync,
+        (unsigned long long)nq_spec_next_other, nq_spec_next_ops_max,
+        (unsigned long long)nq_spec_next_bytes_max,
         nq_spec_guard_state.forced_other,
         nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
         nq_spec_guard_state.hard_commit, nq_spec_guard_state.hard_external,
@@ -925,7 +1094,7 @@ static void *nq_worker(void *unused) {
     int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
     nq_signal_tuned=tune_wake && nq_signal_lab(getenv("DM_SCENE_LAB"));
     nq_spec_ms = getenv("DM_VK_SAFE") ? 0 : nq_spec_budget_ms(getenv("DM_NVN_LATCH_SPEC"));
-    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the largest worth chain behind a mapped latch (the job's consecutive segments across event waits, stopping before a signal/update/copy, a fence or sync node, or the job's end) is encoded during a sustained park with no new runnable work queued, its chunk held until every crossed wait has passed in order (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
+    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the largest worth chain behind a mapped latch (consecutive segments across event-wait runs and same-frame job boundaries with a private receipt, stopping before a signal/update/copy, a present, a fence or sync node) is encoded during a sustained park with no new runnable work queued, its chunk held until every crossed wait has passed in order (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
     unsigned notified=0;
 #endif
     for(;;) {
@@ -966,6 +1135,12 @@ static void *nq_worker(void *unused) {
                 }
 #endif
                 n=j->first;
+#if DM_ANDROID
+                if(!n && j->spec_deferred) {   // crossed by a held chain: publish/free at its final commit
+                    q->first=j->next; if(!q->first) q->last=NULL;
+                    goto scan_again;
+                }
+#endif
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
                     pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
@@ -992,11 +1167,14 @@ static void *nq_worker(void *unused) {
                         else watch[mapped_count]=q;
                         ++mapped_count;
                         if(all_ready) all_ready=nq_multi_ready(&q->mapped_history,n->mapped_word);
-                        if(spec_ncand < NQ_SPEC_HEADS && n->next && n->next->kind==NQ_COMMANDS &&
-                           !n->next->spec_state) {
-                            spec_cand[spec_ncand].q=q; spec_cand[spec_ncand].j=j;
-                            spec_cand[spec_ncand].ev=n; spec_cand[spec_ncand].cmd=n->next;
-                            ++spec_ncand;
+                        if(spec_ncand < NQ_SPEC_HEADS) {
+                            nq_node *cmd=n;
+                            while(cmd && cmd->kind==NQ_EVENT) cmd=cmd->next;
+                            if(cmd && cmd->kind==NQ_COMMANDS && cmd->spec_state!=1 && cmd->spec_state!=3) {
+                                spec_cand[spec_ncand].q=q; spec_cand[spec_ncand].j=j;
+                                spec_cand[spec_ncand].ev=n; spec_cand[spec_ncand].cmd=cmd;
+                                ++spec_ncand;
+                            }
                         }
 #endif
                         n->waiting=1; reasons|=NQ_WAIT_MAPPED; continue;
@@ -1040,10 +1218,23 @@ static void *nq_worker(void *unused) {
                     for (unsigned i = 0; i < spec_ncand; i++) {
                         nq_node *cmd = spec_cand[i].cmd;
                         if (spec_cand[i].j->frame == nq_spec_frame_done) continue;
-                        ++nq_spec_heads;
                         nq_spec_chain chain;
-                        nq_spec_chain_walk(cmd, &chain);
+                        nq_spec_chain_walk(spec_cand[i].q, spec_cand[i].j, spec_cand[i].ev, &chain);
+                        if (!chain.nseg) continue;
+                        ++nq_spec_heads;
                         ++nq_spec_stop[chain.stop];
+                        if (chain.end_reason) ++nq_spec_end_reason[chain.end_reason];
+                        if (chain.nseg > nq_spec_judged_segs_max) nq_spec_judged_segs_max = chain.nseg;
+                        if (chain.nwait > nq_spec_judged_waits_max) nq_spec_judged_waits_max = chain.nwait;
+                        if (chain.nseg > 1) ++nq_spec_judged_multi;
+                        if (chain.crossed_job) ++nq_spec_judged_job_cross;
+                        if (chain.refused_op >= 0) {
+                            ++nq_spec_refused_op[nq_spec_refused_of_op(chain.refused_op)];
+                            if (chain.refused_rest_ops > nq_spec_refused_rest_ops_max)
+                                nq_spec_refused_rest_ops_max = chain.refused_rest_ops;
+                            if (chain.refused_rest_bytes > nq_spec_refused_rest_bytes_max)
+                                nq_spec_refused_rest_bytes_max = chain.refused_rest_bytes;
+                        }
                         if (chain.ops > nq_spec_cand_ops_max) nq_spec_cand_ops_max = chain.ops;
                         if (chain.bytes > nq_spec_cand_bytes_max) nq_spec_cand_bytes_max = chain.bytes;
                         if (chain.seg_ops > nq_spec_seg_ops_max) nq_spec_seg_ops_max = chain.seg_ops;
@@ -1090,8 +1281,8 @@ static void *nq_worker(void *unused) {
                         for (unsigned k = 0; k < best_chain.nseg; k++) {
                             uint64_t spent=now_ns()-slice0;
                             if (k && spent >= budget_ns) break;   // the budget is the chain's whole
-                            if (k) {
-                                // The crossed wait's barrier and guest-copy generation, as
+                            if (k && best_chain.seg_waits[k] > best_chain.seg_waits[k-1]) {
+                                // The crossed waits' barrier and guest-copy generation, as
                                 // passing it in order would (mtl_queue_waited takes the backend
                                 // lock, so the slice pauses around it), then the texture poll
                                 // the segment's own turn would have run.
@@ -1115,24 +1306,44 @@ static void *nq_worker(void *unused) {
                         // commit publishes the chain. A segment the budget never reached stays
                         // untouched for its own turn.
                         pthread_mutex_lock(&nq_mu);
-                        spec_ev->spec_state=3;
-                        nq_spec_waits_left=1;
-                        for (unsigned k = 0; k + 1 < encoded; k++) {
+                        unsigned waits_crossed = best_chain.seg_waits[encoded-1];
+                        for (unsigned k = 0; k < waits_crossed; k++)
+                            best_chain.waits[k]->spec_state=3;
+                        nq_spec_waits_left=waits_crossed;
+                        for (unsigned k = 0; k + 1 < encoded; k++)
                             best_chain.seg[k]->spec_state=3;
-                            if (best_chain.wait[k+1]) {
-                                best_chain.wait[k+1]->spec_state=3;
-                                ++nq_spec_waits_left;
-                            }
-                        }
                         nq_node *spec_cmd=best_chain.seg[encoded-1];
                         spec_cmd->spec_state=1;
                         nq_spec_node=spec_cmd;
+                        // Jobs the encoded chain left behind: their publish and retirement wait
+                        // for the final segment's commit (nvn_latch_spec.h), so their snapshots
+                        // stay pinned while the held chunk is unsubmitted. Their receipts are
+                        // private (refs == 1 was checked at each boundary), so no client stalls.
+                        unsigned jobs_crossed = 1;
+                        for (unsigned k = 0; k + 1 < encoded; k++) {
+                            if (best_chain.job[k] == best_chain.job[k+1]) continue;
+                            ++jobs_crossed;
+                            nq_job *crossed = best_chain.job[k];
+                            if (!crossed->spec_deferred) {
+                                crossed->spec_deferred = 1;
+                                crossed->spec_next = NULL;
+                                nq_job **tail = &nq_spec_deferred;
+                                while (*tail) tail = &(*tail)->spec_next;
+                                *tail = crossed;
+                            }
+                        }
+                        if (nq_spec_deferred) nq_spec_deferred_final = spec_cmd;
                         ++nq_spec_slices; nq_spec_slice_ns+=slice_ns;
                         if (encoded > 1) {
                             ++nq_spec_chains;
                             nq_spec_chain_segs+=encoded;
-                            nq_spec_chain_waits+=encoded-1;
+                            if (waits_crossed > 1) nq_spec_chain_waits+=waits_crossed-1;
                             if (encoded > nq_spec_chain_segs_max) nq_spec_chain_segs_max=encoded;
+                        }
+                        if (jobs_crossed > 1) {
+                            ++nq_spec_job_chains;
+                            nq_spec_chain_jobs+=jobs_crossed;
+                            if (jobs_crossed > nq_spec_chain_jobs_max) nq_spec_chain_jobs_max=jobs_crossed;
                         }
                         if (dm_latch_spec_ready()) ++nq_spec_early;
                         nq_spec_overran = slice_ns > (uint64_t)nq_spec_ms*2000000ull + 1000000ull;
@@ -1384,6 +1595,23 @@ static void *nq_worker(void *unused) {
 #endif
             pthread_mutex_unlock(&nq_mu);
         }
+#if DM_ANDROID
+        if (nq_spec_deferred && n == nq_spec_deferred_final) {
+            // The chain's final segment committed and the queue's physical fence is current:
+            // the crossed jobs publish with it and retire now, in the order they were crossed.
+            pthread_mutex_lock(&nq_mu);
+            nq_job *deferred = nq_spec_deferred;
+            nq_spec_deferred = NULL; nq_spec_deferred_final = NULL;
+            for (nq_job *d = deferred; d; d = d->spec_next) {
+                nq_publish(d->receipt, q->physical);
+                nq_put(d->receipt);
+            }
+            pthread_mutex_unlock(&nq_mu);
+            dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
+            while (deferred) { nq_job *d = deferred; deferred = d->spec_next; nq_job_free(d); }
+            objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+        }
+#endif
         // The worker detached n before replay. No queue user can reach it now.
         // A large command allocation can require an unmap, outside nq_mu.
         nq_node_free(n);

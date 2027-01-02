@@ -256,6 +256,14 @@ int dm_android_rt_declared(mach_port_t t, uint64_t *period_ns, uint64_t *comp_ns
 void dm_android_hint_thread(int32_t tid) { pthread_mutex_lock(&g_hint_mu); g_hint_done = tid; pthread_mutex_unlock(&g_hint_mu); }   // gfx_vk.c chunk_thread
 
 // ---- Experiment: where the replay runs (DM_VK_PIN, DM_VK_PIN_DONE, DM_VK_UCLAMP_MIN), off by default ----
+// 1.9.20: DM_VK_UCLAMP_MIN is a launcher experiment row (on = 1024) and now also covers the recorder
+// (vk-record), with a thermal guard: at thermal state 2 or worse the clamp minimum is cleared on
+// every registered thread and restored only after 600 presents below it, so the experiment cannot
+// hold clocks up through the heat it may cause. The 1.9.19 logs put cmd_cpu at 14.5-15.1 ms, the
+// largest single CPU stretch, with the replay already on the prime cores under ADPF; a 10% CPU
+// clock gain is worth about 1.5 fps in theory, but the GPU averaged 24.8-25.8 ms against the 25 ms
+// cap-40 budget, so the ceiling may eat it. CPU frequencies were not logged at all (p_clock stayed
+// 0), so [perf] cpu_clock now records them every 300 presents whether the experiment is on or not.
 // Breath of the Wild 1.9.0 on an Ayn Odin 2: while adb's screenrecord ran, the replay thread's CPU time fell about 27% (10.8 ms a frame, fitted over 14 runs) at the same
 // draws, so the clock, the core or the memory bus the thread gets, not its work, decides about a quarter of the replay; the performance hint's full-boost requests did not get
 // it. These test which. DM_VK_PIN=<hex CPU mask>: each thread that replays is pinned there (sched_setaffinity; the Odin 2's Cortex-X3 is cpu7, 0x80), DM_VK_PIN_DONE=<mask>
@@ -267,6 +275,118 @@ void dm_android_hint_thread(int32_t tid) { pthread_mutex_lock(&g_hint_mu); g_hin
 #include <sys/resource.h>
 struct dm_sched_attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t runtime, deadline, period; uint32_t util_min, util_max; };   // uapi sched_attr, SCHED_ATTR_SIZE_VER1
 void dm_android_host_thread_cpus(const char *who);
+int dm_thermal_now(void);
+enum { UCLAMP_THREADS = 3 };   // replay, completion, vk-record
+static pthread_mutex_t g_uclamp_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { int32_t tid; const char *who; int applied; } g_uclamp_t[UCLAMP_THREADS];
+static int g_uclamp_value = -1;          // DM_VK_UCLAMP_MIN, clamped 0..1024; -1 unread, 0 off
+static int g_uclamp_hot, g_uclamp_cool;  // cleared by the thermal guard; presents below it since
+static unsigned g_uclamp_clears, g_uclamp_restores, g_uclamp_refused;
+static int uclamp_env(void) {
+    if (g_uclamp_value < 0) {
+        const char *um = getenv("DM_VK_UCLAMP_MIN");
+        int v = um && *um ? atoi(um) : 0;
+        g_uclamp_value = v < 0 ? 0 : v > 1024 ? 1024 : v;
+    }
+    return g_uclamp_value;
+}
+static int uclamp_set(int32_t tid, int value) {   // g_uclamp_mu held
+    struct dm_sched_attr a; memset(&a, 0, sizeof a); a.size = sizeof a;
+    a.flags = 0x08 | 0x10 | 0x20;   // SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN
+    errno = 0; int nv = getpriority(PRIO_PROCESS, (id_t)tid); a.nice = errno ? 0 : nv;
+    a.util_min = (uint32_t)value; a.util_max = 1024;
+    return syscall(SYS_sched_setattr, tid, &a, 0) ? errno : 0;
+}
+static void uclamp_apply_all(int value, const char *why) {   // g_uclamp_mu held
+    for (int i = 0; i < UCLAMP_THREADS; i++) {
+        if (!g_uclamp_t[i].tid) continue;
+        int err = uclamp_set(g_uclamp_t[i].tid, value);
+        g_uclamp_t[i].applied = !err && value > 0;
+        if (err) ++g_uclamp_refused;
+        LOG("[place] %s thread %d: util clamp minimum %d %s (%s)", g_uclamp_t[i].who,
+            g_uclamp_t[i].tid, value, err ? strerror(err) : "set", why);
+    }
+}
+// A thread the clamp covers, as it starts: registered, and clamped at once unless the device is
+// already hot (the guard then restores it once it has cooled, dm_android_uclamp_present).
+void dm_android_uclamp_thread(const char *who) {
+    if (!uclamp_env()) return;
+    pthread_mutex_lock(&g_uclamp_mu);
+    int slot = -1;
+    for (int i = 0; i < UCLAMP_THREADS; i++) {
+        if (g_uclamp_t[i].tid == gettid()) { slot = -2; break; }
+        if (!g_uclamp_t[i].tid && slot < 0) slot = i;
+    }
+    if (slot >= 0) {
+        g_uclamp_t[slot].tid = gettid(); g_uclamp_t[slot].who = who;
+        int th = dm_thermal_now();
+        if (th >= 2) {
+            g_uclamp_hot = 1; g_uclamp_cool = 0;
+            LOG("[place] %s thread %d: util clamp minimum %d held off, thermal state %d", who, gettid(), g_uclamp_value, th);
+        } else {
+            if (th < 0) LOG("[place] %s thread %d: thermal state unknown, util clamp minimum applied without its guard reading", who, gettid());
+            int err = uclamp_set(gettid(), g_uclamp_value);
+            g_uclamp_t[slot].applied = !err;
+            if (err) ++g_uclamp_refused;
+            LOG("[place] %s thread %d: util clamp minimum %d %s", who, gettid(), g_uclamp_value,
+                err ? strerror(err) : "set");
+        }
+    }
+    pthread_mutex_unlock(&g_uclamp_mu);
+}
+// Once a present (dm_android_hint_frame): the thermal guard, and the cpu_clock line every 300.
+static long cpu_freq_read(const char *policy, const char *file) {
+    char path[160]; snprintf(path, sizeof path, "%s/%s", policy, file);
+    FILE *f = fopen(path, "r"); if (!f) return -1;
+    long v = -1; if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); return v;
+}
+static void cpu_clock_log(int thermal) {
+    // The prime policy (highest cpuinfo_max_freq) and the main one (most related CPUs, where the
+    // game's threads run): scaling_cur_freq of each, in MHz.
+    char prime[128] = "", mainp[128] = ""; long prime_max = -1; int main_cores = -1;
+    DIR *d = opendir("/sys/devices/system/cpu/cpufreq");
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (strncmp(e->d_name, "policy", 6)) continue;
+            char path[128]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s", e->d_name);
+            long mx = cpu_freq_read(path, "cpuinfo_max_freq");
+            if (mx > prime_max) { prime_max = mx; snprintf(prime, sizeof prime, "%s", path); }
+            char rel[160]; snprintf(rel, sizeof rel, "%s/related_cpus", path);
+            FILE *f = fopen(rel, "r"); int cores = 0;
+            if (f) { char buf[256]; if (fgets(buf, sizeof buf, f)) { cores = 1; for (char *c = buf; *c; c++) if (*c == ' ') cores++; } fclose(f); }
+            if (cores > main_cores) { main_cores = cores; snprintf(mainp, sizeof mainp, "%s", path); }
+        }
+        closedir(d);
+    }
+    long prime_cur = prime[0] ? cpu_freq_read(prime, "scaling_cur_freq") : -1;
+    long main_cur = mainp[0] ? cpu_freq_read(mainp, "scaling_cur_freq") : -1;
+    long main_max = mainp[0] ? cpu_freq_read(mainp, "cpuinfo_max_freq") : -1;
+    pthread_mutex_lock(&g_uclamp_mu);
+    int applied = 0; for (int i = 0; i < UCLAMP_THREADS; i++) applied += g_uclamp_t[i].applied;
+    LOG("[perf] cpu_clock prime_mhz=%ld prime_max_mhz=%ld main_mhz=%ld main_max_mhz=%ld "
+        "uclamp=%d uclamp_applied=%d uclamp_clears=%u uclamp_restores=%u uclamp_refused=%u thermal=%d",
+        prime_cur > 0 ? prime_cur / 1000 : -1, prime_max > 0 ? prime_max / 1000 : -1,
+        main_cur > 0 ? main_cur / 1000 : -1, main_max > 0 ? main_max / 1000 : -1,
+        uclamp_env(), applied, g_uclamp_clears, g_uclamp_restores, g_uclamp_refused, thermal);
+    pthread_mutex_unlock(&g_uclamp_mu);
+}
+void dm_android_uclamp_present(void) {
+    static unsigned presents;
+    int th = dm_thermal_now();
+    if (uclamp_env()) {
+        pthread_mutex_lock(&g_uclamp_mu);
+        if (th >= 2 && !g_uclamp_hot) {
+            g_uclamp_hot = 1; g_uclamp_cool = 0; ++g_uclamp_clears;
+            uclamp_apply_all(0, "thermal guard");
+        } else if (g_uclamp_hot && th >= 0 && th < 2 && ++g_uclamp_cool >= 600) {
+            g_uclamp_hot = 0; g_uclamp_cool = 0; ++g_uclamp_restores;
+            uclamp_apply_all(g_uclamp_value, "cooled");
+        }
+        pthread_mutex_unlock(&g_uclamp_mu);
+    }
+    if (++presents >= 300) { presents = 0; cpu_clock_log(th); }
+}
 void dm_android_place_thread(int done) {   // gfx_vk.c, once per thread: done = the replay's completion thread
     int32_t tid = gettid(); const char *who = done ? "completion" : "replay";
     dm_android_host_thread_cpus(who);
@@ -277,15 +397,7 @@ void dm_android_place_thread(int done) {   // gfx_vk.c, once per thread: done = 
         int r = m ? sched_setaffinity(tid, sizeof cs, &cs) : -1;
         LOG("[place] %s thread %d: CPU mask 0x%lx %s", who, tid, m, !m ? "is empty, not pinned" : r ? strerror(errno) : "set");
     }
-    const char *um = getenv("DM_VK_UCLAMP_MIN");
-    if (um && *um) {
-        struct dm_sched_attr a; memset(&a, 0, sizeof a); a.size = sizeof a;
-        a.flags = 0x08 | 0x10 | 0x20;   // SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN
-        errno = 0; int nv = getpriority(PRIO_PROCESS, (id_t)tid); a.nice = errno ? 0 : nv;   // the permission check compares the nice given with the thread's: give its own
-        int v = atoi(um); a.util_min = (uint32_t)(v < 0 ? 0 : v > 1024 ? 1024 : v); a.util_max = 1024;
-        long r = syscall(SYS_sched_setattr, tid, &a, 0);
-        LOG("[place] %s thread %d: util clamp minimum %u %s (nice %d)", who, tid, a.util_min, r ? strerror(errno) : "set", a.nice);
-    }
+    dm_android_uclamp_thread(who);
 }
 // ---- Where the game's threads run: the CPUs below the fastest cluster (DM_GUEST_CPUS, DM_HOST_CPUS) ----
 // On the Switch 2 a game's threads share six cores at a fixed clock of about 1 GHz, and the game picks each one's cores itself; a phone's scheduler (EAS/WALT) instead places a
@@ -411,6 +523,7 @@ int dm_worker_set_cpus(int32_t tid, uint64_t mask) {
 }
 void dm_sprof_thread(const char *who) __attribute__((weak));   // sprof.c (a diagnostic; not in the host tests)
 void dm_android_host_thread_cpus(const char *who) {   // after a pinned creator: its own
+    if (who && !strcmp(who, "vk-record")) dm_android_uclamp_thread(who);   // the recorder too (1.9.20)
     if (dm_sprof_thread) dm_sprof_thread(who);
     pthread_once(&g_cpus_once, cpus_init);
     int t = who ? tc_find(who) : -1;
@@ -448,6 +561,7 @@ int dm_thermal_now(void);
 // gfx_vk.c hint_frame, on the present thread once per present: the frame's work (0 = none to report), the other threads that acquired or replayed it, the frame step's target
 // (0 = it does not decide the hold), whether its thermal cap holds 30 fps and whether the GPU holds the frame
 void dm_android_hint_frame(uint64_t work_ns, uint64_t start_ns, uint64_t cpu_ns, uint64_t gpu_ns, const int32_t *tids, int n, uint64_t hold_ns, int thermal, int gpu_held) {
+    dm_android_uclamp_present();   // the uclamp experiment's thermal guard and cpu_clock line (1.9.20)
     pthread_mutex_lock(&g_hint_mu);
     if (g_hint_on > 0) { g_hint_hold = hint_hold_on() ? (int64_t)hold_ns : 0; g_hint_gquiet = gpu_held ? 0 : g_hint_gquiet < HINT_STABLE ? g_hint_gquiet + 1 : HINT_STABLE; hint_retarget(); }
     if (g_hint_on > 0 && g_hint_target > 0) {

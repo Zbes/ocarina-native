@@ -150,19 +150,45 @@ final class ExperimentSettings {
             s.def = "0"; out.add(s);
         }
 
+        s = new Launcher.Setting("DM_VK_UCLAMP_MIN", "toggle", SECTION,
+            t("CPU clock floor for replay (uclamp)", "리플레이 CPU 클럭 하한 (uclamp)"),
+            t("Asks the scheduler to keep the replay, completion and recorder threads at a high "
+                + "CPU clock (util clamp minimum 1024; env.txt DM_VK_UCLAMP_MIN=0..1024 names a "
+                + "lower one). In the 1.9.19 logs the replay's command encoding was the largest "
+                + "single CPU stretch (14.5-15.1 ms), so a faster CPU clock could help there, but "
+                + "the GPU already averaged about the whole 25 ms cap-40 budget, so the gain may "
+                + "be eaten by the GPU ceiling. Risk: heat and battery use rise, and a hot phone "
+                + "then limits everything harder; at serious thermal state the clamp is cleared "
+                + "until the phone has cooled. Not measured on a device yet. Off by default. "
+                + "Restart to apply.",
+              "리플레이·completion·recorder 스레드의 CPU 클럭을 높게 유지하도록 스케줄러에 요청합니다"
+                + "(util clamp 하한 1024, env.txt DM_VK_UCLAMP_MIN=0..1024로 더 낮게 지정 가능). "
+                + "1.9.19 로그에서 리플레이의 명령 인코딩이 가장 큰 단일 CPU 구간(14.5-15.1ms)이라 "
+                + "CPU 클럭이 오르면 도움이 될 수 있지만, GPU가 이미 cap40 예산 25ms를 거의 다 쓰고 "
+                + "있어 이득이 GPU 천장에 먹힐 수 있습니다. 리스크: 발열·배터리 소모가 늘고, 뜨거워진 "
+                + "기기는 전체를 더 세게 제한합니다. 발열 단계가 serious 이상이면 식을 때까지 하한을 "
+                + "해제합니다. 아직 실기 측정이 없습니다. 기본 꺼짐. 재시작하면 적용됩니다."));
+        s.on = "1024"; s.def = "0"; out.add(s);
+
         s = new Launcher.Setting("DM_VK_FG_ODD_GRID", "toggle", SECTION,
             t("Frame generation: odd-hold grid snap", "프레임 생성: 홀수 홀드 그리드 스냅"),
             t("With 2x frame generation at an odd hold (40 fps at 120 Hz), snaps the generated "
                 + "midpoint onto the display grid and puts its original after it. Expected gain: a more "
                 + "even shown cadence where the midpoint otherwise lands between refreshes. Test it "
                 + "with frame generation on at a 40 fps cap on a 120 Hz screen; at a 30 fps cap (an "
-                + "even hold) it never fires. Risk: the "
+                + "even hold) it never fires. For the most even generation, a 30 fps cap with "
+                + "generation on (the FG 60 preset) splits each source evenly at 120 Hz; at a "
+                + "40 fps cap generation alternates 1- and 2-refresh gaps by construction and "
+                + "can feel little smoother than 40. Risk: the "
                 + "original moves later, so judder or latency can get worse; not measured on a device "
                 + "yet. Off by default. Restart to apply.",
               "홀수 홀드(120Hz에서 40 FPS)에서 프레임 생성 2배를 켠 경우, 생성한 중간 프레임을 표시 그리드에 "
                 + "맞추고 원본을 그 뒤에 둡니다. 기대효과: 중간 프레임이 주사율 사이에 떨어지는 구간에서 표시 "
                 + "간격이 더 균일해집니다. 120Hz에서 40 FPS 제한+프레임 생성 켜기로 테스트하세요. 30 FPS "
-              + "제한(짝수 홀드)에서는 발동하지 않습니다. 리스크: 원본이 뒤로 밀려 끊김이나 지연이 심해질 수 있고, 아직 실기 "
+              + "제한(짝수 홀드)에서는 발동하지 않습니다. 가장 균일한 프레임 생성은 30 FPS 제한+프레임 "
+                + "생성 켜기(FG 60 프리셋)로, 120Hz에서 원본 하나가 정확히 둘로 나뉩니다. 40 FPS 제한에서는 "
+                + "생성 간격이 구조적으로 1·2 리프레시를 오가 40 FPS와 체감 차이가 작을 수 있습니다. "
+                + "리스크: 원본이 뒤로 밀려 끊김이나 지연이 심해질 수 있고, 아직 실기 "
                 + "측정이 없습니다. 기본 꺼짐. 재시작하면 적용됩니다."));
         s.def = "0"; out.add(s);
 
@@ -236,6 +262,11 @@ final class ExperimentSettings {
             case "DM_VK_FG_QUALITY":
             case "DM_VK_MIP_STREAM":
                 return "1".equals(v) ? "1" : "0";
+            case "DM_VK_UCLAMP_MIN": {
+                int u;
+                try { u = Integer.parseInt(v.trim()); } catch (RuntimeException e) { return "0"; }
+                return Integer.toString(Math.max(0, Math.min(u, 1024)));
+            }
             case "DM_VK_PACE_BORROW":
                 return "0".equals(v) ? "0" : "1";
             case "DM_VK_SET_REUSE":

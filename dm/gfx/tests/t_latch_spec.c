@@ -156,6 +156,32 @@ int main(void) {
     { op_hdr h = {OP_DRAW, 4096}; memcpy(big + n, &h, sizeof h); n += sizeof h; }
     assert(!nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
     assert(ops == 1 && refused == -1);
+    // The refused op itself, split from its stop class (1.9.20), and the work behind it counted
+    assert(nq_spec_refused_of_op(OP_SIGNAL_EVENT) == NQ_SPEC_REFUSED_SIGNAL);
+    assert(nq_spec_refused_of_op(OP_UPDATE_UB) == NQ_SPEC_REFUSED_UPDATE);
+    assert(nq_spec_refused_of_op(OP_COPY_B2T) == NQ_SPEC_REFUSED_COPY);
+    assert(nq_spec_refused_of_op(OP_CLEAR_TEX) == NQ_SPEC_REFUSED_CLEAR);
+    assert(nq_spec_refused_of_op(OP_REPORT_COUNTER) == NQ_SPEC_REFUSED_REPORT);
+    assert(nq_spec_refused_of_op(OP_RESET_COUNTER) == NQ_SPEC_REFUSED_RESET);
+    assert(nq_spec_refused_of_op(OP_RENDER_COND) == NQ_SPEC_REFUSED_RENDER_COND);
+    assert(nq_spec_refused_of_op(OP_DLSS) == NQ_SPEC_REFUSED_DLSS);
+    assert(nq_spec_refused_of_op(OP_FENCE_SYNC) == NQ_SPEC_REFUSED_FENCE_SYNC);
+    assert(nq_spec_refused_of_op(OP_WAIT_SYNC) == NQ_SPEC_REFUSED_WAIT);
+    assert(nq_spec_refused_of_op(OP_CALL) == NQ_SPEC_REFUSED_NESTED);
+    n = 0;
+    n += put(big + n, OP_BARRIER, 16);
+    size_t at_refused2 = n;
+    n += put(big + n, OP_RENDER_COND, 24);
+    n += put(big + n, OP_DRAW, 40);
+    n += put(big + n, OP_BARRIER, 16);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
+    assert(ops == 1 && refused == OP_RENDER_COND);
+    unsigned rest_ops; size_t rest_bytes;
+    nq_spec_scan_rest(big, n, at_refused2 + 24, NQ_SPEC_MAX_OPS, &rest_ops, &rest_bytes);
+    assert(rest_ops == 2 && rest_bytes == 56);
+    nq_spec_scan_rest(big, n, n, NQ_SPEC_MAX_OPS, &rest_ops, &rest_bytes);   // nothing behind the end
+    assert(rest_ops == 0 && rest_bytes == 0);
     // The largest worth candidate wins, ops first, bytes on a tie (the first head is the trivial one)
     assert(nq_spec_bigger(200, 1000, 2, 56));
     assert(!nq_spec_bigger(2, 56, 200, 1000));

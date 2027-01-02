@@ -298,7 +298,19 @@ def latch_spec_lines(records):
             "chains", "chain_segs", "chain_segs_max", "chain_waits",
             "stop_job_end", "stop_signal", "stop_update", "stop_copy",
             "stop_other_op", "stop_broken", "stop_fence", "stop_sync",
-            "stop_cap", "stop_segs", "forced_other",
+            "stop_cap", "stop_segs", "judged_segs_max", "judged_waits_max",
+            "judged_multi", "judged_job_cross", "job_chains", "chain_jobs",
+            "chain_jobs_max", "end_null", "end_event_noncmd", "end_present",
+            "end_next_present", "end_next_fence", "end_next_sync",
+            "end_next_empty", "end_next_frame", "end_receipt_refs",
+            "end_spec_state", "end_waits", "refused_signal", "refused_update",
+            "refused_copy", "refused_clear", "refused_report", "refused_reset",
+            "refused_render_cond", "refused_dlss", "refused_fence_sync",
+            "refused_wait", "refused_nested", "refused_other",
+            "refused_rest_ops_max", "refused_rest_bytes_max", "next_none",
+            "next_commands", "next_event_commands", "next_present",
+            "next_fence", "next_sync", "next_other", "next_ops_max",
+            "next_bytes_max", "forced_other",
             "forced_present", "submit_waits", "hard_commit",
             "hard_external", "guest_write_parks", "long", "overruns",
             "clean", "soft_trips")
@@ -328,6 +340,7 @@ def fg_lines(records):
                        f"rebase={cadence[-1].get('rebase')} "
                        f"odd_snapped={total(cadence, 'odd_snapped'):.0f} "
                        f"odd_rebased={total(cadence, 'odd_rebased'):.0f} "
+                       f"quality={cadence[-1].get('quality')} "
                        f"quality_holds={total(cadence, 'quality_holds'):.0f}")
         out.append(f"  tight_late={total(cadence, 'tight_late'):.0f}  "
                    f"trimmed={total(cadence, 'trimmed'):.0f}  "
@@ -340,6 +353,18 @@ def fg_lines(records):
                    f"alternating seen/even="
                    f"{total(cadence, 'alternating_seen'):.0f}/"
                    f"{total(cadence, 'alternating_even'):.0f}")
+    ids = fields_of(records, "present_ids")
+    if ids:
+        mid_sent, mid_seen = total(ids, "mid_sent"), total(ids, "mid_seen")
+        real_sent = total(ids, "real_sent")
+        out.append(f"present_ids ({len(ids)} windows): "
+                   f"mid seen/sent={mid_seen:.0f}/{mid_sent:.0f} "
+                   f"({share(mid_seen, mid_sent):.1f}%)  "
+                   f"mid_late={total(ids, 'mid_late'):.0f} "
+                   f"({share(total(ids, 'mid_late'), mid_seen):.1f}% of seen)  "
+                   f"real seen/sent={total(ids, 'real_seen'):.0f}/{real_sent:.0f} "
+                   f"real_late={total(ids, 'real_late'):.0f}  "
+                   f"expired={total(ids, 'expired'):.0f}")
     phase = fields_of(records, "fg_phase")
     if phase:
         gaps = {k: total(phase, k)
@@ -364,6 +389,28 @@ def fg_lines(records):
                            f"({share(total(phase, f'{name}_even'), n):.1f}% even)")
     return out
 
+
+
+def cpu_clock_lines(records):
+    rows = fields_of(records, "cpu_clock")
+    if not rows:
+        return []
+    last = rows[-1]
+    prime = [f["prime_mhz"] for f in rows
+             if isinstance(f.get("prime_mhz"), (int, float)) and f["prime_mhz"] > 0]
+    main = [f["main_mhz"] for f in rows
+            if isinstance(f.get("main_mhz"), (int, float)) and f["main_mhz"] > 0]
+    out = [f"cpu_clock ({len(rows)} lines, uclamp={last.get('uclamp')} "
+           f"applied={last.get('uclamp_applied')} clears={last.get('uclamp_clears')} "
+           f"restores={last.get('uclamp_restores')} refused={last.get('uclamp_refused')} "
+           f"thermal={last.get('thermal')}):"]
+    if prime:
+        out.append(f"  prime_mhz mean={sum(prime)/len(prime):.0f} max={max(prime):.0f} "
+                   f"(cpuinfo max {last.get('prime_max_mhz')})")
+    if main:
+        out.append(f"  main_mhz mean={sum(main)/len(main):.0f} max={max(main):.0f} "
+                   f"(cpuinfo max {last.get('main_max_mhz')})")
+    return out
 
 
 def chain_lines(records):
@@ -621,6 +668,7 @@ def report_session(name, records, top):
     out.extend(npu_split_lines(records))
     out.extend(latch_spec_lines(records))
     out.extend(fg_lines(records))
+    out.extend(cpu_clock_lines(records))
     out.extend(chain_lines(records))
     out.extend(display_lines(records))
     out.extend(tex_reuse_lines(records))

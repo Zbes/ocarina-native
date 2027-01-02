@@ -48,6 +48,22 @@
 // released clean only once every wait the chain crossed has been consumed in order and the final segment is
 // reached; other work or a present forcing it out early is the same soft end as before. Why a chain stopped
 // is counted by reason, so the next log says which boundary actually binds.
+//
+// 1.9.20: the 1.9.19 logs (cap 40, NPU on; FG off, then FG on) again sliced none: 7718 and 7625 heads
+// judged, the largest candidate still 46 ops / 1296 bytes, and every chain stopped at its first
+// segment -- signal (2561/2539), another refused op (2568/2539), or the job's end (2589/2547), with no
+// multi-segment chain judged at all. Capture cuts at every wait and signal, so a signal or another
+// refused op (report/reset counter, render condition, DLSS) sits inside the first segment, and the
+// walk's one exact EVENT -> COMMANDS step never happened. The chain now crosses any run of
+// consecutive event waits (EVENT -> EVENT -> COMMANDS included) and, on the same queue and frame,
+// a job boundary into commands or event waits then commands, provided every job it leaves behind
+// has a private receipt (refs == 1: no client can be waiting on it, so suppressing its publish
+// until the final segment commits cannot stall a producer) and the boundary is not a present,
+// fence or sync node. A crossed job's publish and retirement are deferred until that final commit
+// (nvn_queue.inc), so its snapshots stay pinned while the held chunk is unsubmitted. Refused ops
+// are still never encoded early or jumped over, and the guards are unchanged. The log now splits
+// the job-end stop by what actually bound it, names the refused op, and records how much work sat
+// behind that op and in the next job, so the next run says whether any of this binds.
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
@@ -56,6 +72,7 @@
 
 enum { NQ_SPEC_MAX_OPS = 8192 };   // ops scanned, and the most a slice may encode: the scan covers the slice
 enum { NQ_SPEC_MAX_SEGS = 8 };     // commands segments one chain may span (1.9.19, above)
+enum { NQ_SPEC_MAX_WAITS = 32 };   // event waits one chain may cross, consecutive runs included (1.9.20)
 enum { NQ_SPEC_MIN_OPS = 64, NQ_SPEC_MIN_BYTES = 4096 };   // a whole continuation under both is not worth holding
 #define NQ_SPEC_PARK_MIN_NS 1000000ull        // the park holds this long, no new work queued, before a slice
 #define NQ_SPEC_LONG_NS 50000000ull           // held past this, the latch stayed shut far past the slice
@@ -175,6 +192,55 @@ static inline int nq_spec_stop_of_op(int op) {
         case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T:
         case OP_CLEAR_TEX: case OP_CLEAR_BUF: return NQ_SPEC_STOP_COPY;
         default: return NQ_SPEC_STOP_OTHER_OP;
+    }
+}
+// The refused op itself, counted apart from its stop class (1.9.20): the 1.9.19 log's other_op
+// bucket could not say whether a report, a render condition or DLSS bound the chain, and each has a
+// different answer. Signal/update/copy keep their stop classes; these split the rest.
+enum nq_spec_refused {
+    NQ_SPEC_REFUSED_SIGNAL = 0,
+    NQ_SPEC_REFUSED_UPDATE,
+    NQ_SPEC_REFUSED_COPY,
+    NQ_SPEC_REFUSED_CLEAR,
+    NQ_SPEC_REFUSED_REPORT,
+    NQ_SPEC_REFUSED_RESET,
+    NQ_SPEC_REFUSED_RENDER_COND,
+    NQ_SPEC_REFUSED_DLSS,
+    NQ_SPEC_REFUSED_FENCE_SYNC,
+    NQ_SPEC_REFUSED_WAIT,
+    NQ_SPEC_REFUSED_NESTED,
+    NQ_SPEC_REFUSED_OTHER,
+    NQ_SPEC_REFUSED_COUNT
+};
+static inline int nq_spec_refused_of_op(int op) {
+    switch (op) {
+        case OP_SIGNAL_EVENT: return NQ_SPEC_REFUSED_SIGNAL;
+        case OP_UPDATE_UB: return NQ_SPEC_REFUSED_UPDATE;
+        case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T:
+            return NQ_SPEC_REFUSED_COPY;
+        case OP_CLEAR_TEX: case OP_CLEAR_BUF: return NQ_SPEC_REFUSED_CLEAR;
+        case OP_REPORT_COUNTER: return NQ_SPEC_REFUSED_REPORT;
+        case OP_RESET_COUNTER: return NQ_SPEC_REFUSED_RESET;
+        case OP_RENDER_COND: return NQ_SPEC_REFUSED_RENDER_COND;
+        case OP_DLSS: return NQ_SPEC_REFUSED_DLSS;
+        case OP_FENCE_SYNC: return NQ_SPEC_REFUSED_FENCE_SYNC;
+        case OP_WAIT_EVENT: case OP_WAIT_SYNC: return NQ_SPEC_REFUSED_WAIT;
+        case OP_JUMP: case OP_CALL: case OP_BEGIN: return NQ_SPEC_REFUSED_NESTED;
+        default: return NQ_SPEC_REFUSED_OTHER;
+    }
+}
+// What sat behind a refused op in its segment (1.9.20, counted, never encoded): the ops and bytes
+// from just past the refused op at byte offset `at` to the segment's OP_END, a broken record, or
+// the op cap. It says how much work jumping the op would unlock, which the chain must not do.
+static inline void nq_spec_scan_rest(const uint8_t *p, size_t len, size_t at, unsigned max_ops,
+                                     unsigned *ops, size_t *bytes) {
+    *ops = 0; *bytes = 0;
+    for (unsigned i = 0; i < max_ops; i++) {
+        if (len - at < sizeof(op_hdr)) return;
+        op_hdr h; memcpy(&h, p + at, sizeof h);
+        if (h.size < sizeof(op_hdr) || (h.size & 7) || h.size > len - at) return;
+        if (h.op == OP_END) return;
+        at += h.size; *ops = i + 1; *bytes += h.size;
     }
 }
 // A chain worth a slice: the same tiny rule, on the chain's total. A chain that ran to the op cap is

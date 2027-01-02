@@ -203,10 +203,10 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
 """, '810,768,720,672,630,576,540,480,420,360')
         self.assertEqual(out.split('\n'), [
             'handheld DM_NVN_LATCH_SPEC=0 DM_VK_SET_REUSE=auto(omit auto) DM_VK_PACE_BORROW=1 '
-            'DM_VK_GPU_FLOOR=0 DM_VK_GPU_CLOCK_DYN=0 '
+            'DM_VK_GPU_FLOOR=0 DM_VK_GPU_CLOCK_DYN=0 DM_VK_UCLAMP_MIN=0 '
             'DM_VK_FG_ODD_GRID=0 DM_VK_FG_REBASE=0 DM_VK_FG_QUALITY=0 DM_VK_MIP_STREAM=0',
             'docked DM_NVN_LATCH_SPEC=0 DM_VK_SET_REUSE=auto(omit auto) DM_VK_PACE_BORROW=1 '
-            'DM_VK_GPU_FLOOR=0 DM_VK_GPU_CLOCK_DYN=0 '
+            'DM_VK_GPU_FLOOR=0 DM_VK_GPU_CLOCK_DYN=0 DM_VK_UCLAMP_MIN=0 '
             'DM_VK_FG_ODD_GRID=0 DM_VK_FG_REBASE=0 DM_VK_FG_QUALITY=0 DM_VK_MIP_STREAM=0',
             'reuse kept 1 auto', ''])
 

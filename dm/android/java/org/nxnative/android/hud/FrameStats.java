@@ -36,6 +36,27 @@ public final class FrameStats {
         return evenPct < 0 ? s : s + " · " + (ko ? "균일 " : "EVEN ") + evenPct + "%";
     }
 
+    /**
+     * The FG status row (1.9.20): whether generation is running, how many generated frames a
+     * second it adds, the even share and how many generated frames land late ("생성 34/s · 균일
+     * 39% · 늦음 58%", English "GEN 34/s · EVEN 39% · LATE 58%"). A hold names itself instead of
+     * reading as a silent 0. state: 1 generating, 2 adaptive hold, 3 quality hold (front_android.c);
+     * a missing rate or share is "--".
+     */
+    public static String fgStatus(int state, float genRate, int evenPct, int latePct, boolean ko) {
+        String head = state == 2 ? (ko ? "홀드(원본 우선)" : "HOLD (source first)")
+                : state == 3 ? (ko ? "홀드(불균일)" : "HOLD (uneven)")
+                : (ko ? "생성 " : "GEN ") + (Float.isNaN(genRate) ? "--" : Math.round(genRate)) + "/s";
+        return head + " · " + (ko ? "균일 " : "EVEN ") + (evenPct < 0 ? "--" : evenPct + "%")
+                + " · " + (ko ? "늦음 " : "LATE ") + (latePct < 0 ? "--" : latePct + "%");
+    }
+
+    /** The FG row's level: 0 generating cleanly, 1 held or half the generated frames late, 2 most of them late */
+    public static int fgLevel(int state, int latePct) {
+        if (state == 2 || state == 3) return 1;
+        return latePct >= 75 ? 2 : latePct >= 50 ? 1 : 0;
+    }
+
     /** Reuse the HUD's sorting buffer without changing the graph's time order. */
     public static final class Window {
         private final float[] sorted;
@@ -118,7 +139,7 @@ public final class FrameStats {
     /** The colour of a row's label, by its text (Hud) */
     public static int labelColor(String label) {
         switch (label) {
-            case "FPS": case "THR": case "FT": case "1%L": return LABEL_FPS;
+            case "FPS": case "FG": case "THR": case "FT": case "1%L": return LABEL_FPS;
             case "GPU": return LABEL_GPU;
             case "CPU": return LABEL_CPU;
             case "NPU": return LABEL_NPU;

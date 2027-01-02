@@ -1181,8 +1181,8 @@ public class Launcher extends Activity {
         return PerfPreset.FG60.equals(id) ? "FG 60" : PerfPreset.QUALITY.equals(id) ? t("Quality", "화질") : t("Smooth", "부드러움");
     }
     static String presetSummary(String id) {
-        if (PerfPreset.FG60.equals(id)) return t("30 FPS cap · 2× frame generation with Prioritize 30 · Snapdragon GSR · 630p ceiling · needs the source to hold 30; heavy scenes can push it under",
-            "30 FPS 제한 · 프레임 생성 2배+원본 30 FPS 우선 · Snapdragon GSR · 630p 상한 · 원본 30 유지가 전제, 무거운 장면에서는 밀릴 수 있음");
+        if (PerfPreset.FG60.equals(id)) return t("30 FPS cap · 2× frame generation with Prioritize 30 · Snapdragon GSR · 630p ceiling · the even split at 120 Hz (a 40 cap alternates 1/2-refresh gaps) · needs the source to hold 30; heavy scenes can push it under",
+            "30 FPS 제한 · 프레임 생성 2배+원본 30 FPS 우선 · Snapdragon GSR · 630p 상한 · 120Hz에서 균일하게 나뉘는 조합(cap40은 1·2 리프레시 교대) · 원본 30 유지가 전제, 무거운 장면에서는 밀릴 수 있음");
         if (PerfPreset.QUALITY.equals(id)) return t("40 FPS cap · frame generation off · game's own upscaler with NPU on · 810p ceiling",
             "40 FPS 제한 · 프레임 생성 끄기 · 게임 기본 업스케일러+NPU 켜기 · 810p 상한");
         return t("40 FPS cap · frame generation off · game's own upscaler with NPU on · 720p ceiling",
