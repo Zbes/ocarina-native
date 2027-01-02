@@ -138,7 +138,7 @@ static inline int fg_poll_ms(int *prompt, int pending, uint64_t acquire, uint64_
 enum { FG_SOLO, FG_MID, FG_REAL, FG_KINDS, FG_RECORDS = 64 };
 typedef struct {
     uint32_t id, trial_epoch;
-    uint8_t used, kind, seen, pending, train, lead_hint, from_credit, preroll;
+    uint8_t used, kind, seen, pending, train, lead_hint, from_credit, preroll, borrowed;   // borrowed: pace_borrow.h shortened this original's pace sleep
     uint64_t target, actual;
     uint64_t original, queued, refresh, lock_ns, submit_ns, present_ns;
 } fg_present_record;

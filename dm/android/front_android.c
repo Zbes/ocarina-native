@@ -32,6 +32,7 @@
 #include "front_hitch.h"
 #include "scene_lab.h"
 #include "fg_present.h"
+#include "pace_borrow.h"   // the generalised pace-slack borrow and its scoring (1.9.9)
 #include "fg_fence_wait.h"
 
 int main(int argc, char **argv);   // main.c
@@ -858,6 +859,23 @@ static struct display_samples {
     unsigned gaps, slow;
 } scan;
 static fg_tracker reports;
+// The generalised pace borrow (pace_borrow.h): the window thread owns
+// the tracker and publishes a short lease; the replay thread only
+// reads the atomics in front_pace_wake. DM_VK_PACE_BORROW=0 turns it
+// off, DM_VK_PACE_BORROW_MS lowers the 3 ms cap (android_main).
+static pb_tracker pb;
+static _Atomic int g_pace_borrow_on;
+static _Atomic uint64_t g_pace_borrow_cap_ns = 3000000;
+static _Atomic uint64_t pb_early_until, pb_early_source[8], pb_backoff_until;
+static _Atomic int pb_blocked;
+static int pb_allowed(void);
+static void pb_publish(uint64_t now);
+static void pb_reset(void) {
+    pb = (pb_tracker){0};
+    atomic_store(&pb_early_until, 0);
+    atomic_store(&pb_backoff_until, 0);
+    atomic_store(&pb_blocked, 0);
+}
 static uint64_t fg_epoch;
 static int g_fg_guard, g_fg_relock, g_fg_spacing, g_fg_margin, g_fg_slack, g_fg_phase;
 static int g_fg_odd_grid, g_fg_rebase, g_fg_quality;   // DM_VK_FG_ODD_GRID / DM_VK_FG_REBASE, off unless asked (fg_present.h)
@@ -924,6 +942,14 @@ static void vs_read(void) {   // the main thread, before a present
     for (uint32_t i = 0; i < n; i++) {
         uint64_t at=past[i].actualPresentTime;
         if (fg_before_epoch(&reports,at,fg_epoch)) continue;
+        {   // the pace borrow learns from originals only, before the
+            // report consumes the record (pace_borrow.h)
+            const fg_present_record *rec=&reports.slot[past[i].presentID%FG_RECORDS];
+            if (rec->used && rec->id==past[i].presentID && rec->kind!=FG_MID && at)
+                pb_observe(&pb, rec->original ? rec->original : rec->target, at, period,
+                           rec->borrowed ? PB_BORROWED : rec->preroll ? PB_OTHER : PB_PLAIN,
+                           pb_allowed());
+        }
         fg_track_report(&reports, past[i].presentID, at, period);
         if (at<=scan.since || at<=scan.last) continue;
         if (at > newest) newest = at;
@@ -955,6 +981,7 @@ static void vs_read(void) {   // the main thread, before a present
         scan.last=at;
     }
     if (newest && g_display_grid) atomic_store_explicit(&g_vs_at, newest, memory_order_relaxed);
+    pb_publish(mono_ns());   // a fresh lease/backoff state for the replay's next sleep
     if (again) g_vs_again = 1;   // asked again before the next present
     // DM_VK_PRESENT_STATS=1: how long each picture was on screen, in refreshes, from the times the swapchain reports, and how many came up more than a refresh after
     // the time asked for; a line every 600 pictures
@@ -1340,13 +1367,55 @@ static struct {
 // replay worker records which source actually got a shorter pacing wait.
 // Only atomics cross this boundary, and skipped publications cannot alias.
 static _Atomic uint64_t fg_early_until, fg_early_source[8];
-uint64_t front_fg_wake(uint64_t next, uint64_t now, uint64_t period, uint64_t source) {
+// The borrow runs only on the display grid with no presentation lead
+// (shifted targets are the lead's business) and stops while the
+// delivery guard, suspect midpoints or the spacing controller say
+// the pair is already tight. Generation need not be on.
+static int pb_allowed(void) {
+    return atomic_load(&g_pace_borrow_on) && g_display_grid &&
+           vkb()->has_display_timing && vs_lead_fixed()==0 &&
+           !atomic_load(&g_vs_lead) && !reports.guarded &&
+           !reports.suspect && !reports.spacing;
+}
+static void pb_publish(uint64_t now) {
+    int allowed=pb_allowed();
+    atomic_store(&pb_blocked, atomic_load(&g_pace_borrow_on) && !allowed);
+    atomic_store(&pb_early_until,
+                 pb_request(&pb,now,atomic_load(&g_vs_r),allowed));
+    atomic_store(&pb_backoff_until,pb.backoff_until);
+}
+// The replay thread's pace wake: the generation preroll first (its
+// pattern is the narrower, older one), then the generalised borrow.
+// Either way only the sleep shortens; the caller's grid still
+// advances from next and show_at is never touched here. why is a
+// chain_window.h reason for the window log.
+uint64_t front_pace_wake(uint64_t next, uint64_t now, uint64_t period,
+                         uint64_t source, int *why) {
+    *why=CW_WHY_NO_LEASE;
+    if (!source || atomic_load(&g_side) || atomic_load(&g_bg)) {
+        *why=CW_WHY_GUARDED;
+        return next;
+    }
     uint64_t until=atomic_load_explicit(&fg_early_until,memory_order_relaxed);
-    if (!until || !source || atomic_load(&g_side) || atomic_load(&g_bg)) return next;
     unsigned active=atomic_load(&g_fg_active);
-    if (!(active&1u) || active!=atomic_load(&g_fg_request)) return next;
-    uint64_t wake=fg_preroll_wake(next,now,period,atomic_load(&g_vs_r),until);
-    if (wake!=next) atomic_store(&fg_early_source[source%8],source);
+    if (until && (active&1u) && active==atomic_load(&g_fg_request)) {
+        uint64_t wake=fg_preroll_wake(next,now,period,atomic_load(&g_vs_r),until);
+        if (wake!=next) {
+            atomic_store(&fg_early_source[source%8],source);
+            *why=CW_WHY_PREROLL;
+            return wake;
+        }
+    }
+    if (!atomic_load(&g_pace_borrow_on)) { *why=CW_WHY_OFF; return next; }
+    if (atomic_load(&pb_blocked)) { *why=CW_WHY_GUARDED; return next; }
+    until=atomic_load_explicit(&pb_early_until,memory_order_relaxed);
+    if (!until) {
+        *why=atomic_load(&pb_backoff_until)>now ? CW_WHY_BACKOFF : CW_WHY_NO_LEASE;
+        return next;
+    }
+    uint64_t wake=pb_wake(next,now,period,atomic_load(&g_vs_r),until,
+                          atomic_load(&g_pace_borrow_cap_ns),why);
+    if (wake!=next) atomic_store(&pb_early_source[source%8],source);
     return wake;
 }
 static void fg_reset(void) {
@@ -1364,6 +1433,7 @@ static void fg_reset(void) {
     reports.phase_history=0;
     fg_preroll_stop(&reports,0);
     atomic_store(&fg_early_until,0);
+    pb_reset();
     reports.credit_due=0;
     reports.mid_start=reports.ready_cost=reports.ready_at=0;
     fg_trial_reset(&reports,0);
@@ -1399,6 +1469,7 @@ static void fg_relock_display(uint64_t now) {
     fg_epoch=now;
     fg_relock(&reports);
     atomic_store(&fg_early_until,0);
+    pb_reset();
     fg_state.clock=(fg_clock){0};
     fg_state.grid=(fg_grid){0};
     fg.valid=0;
@@ -1416,6 +1487,7 @@ static void fg_display_change(uint64_t now) {
     fg_state.load=(fg_load){0};
     fg_state.spacing_mid=fg_state.mid_done=0;
     reports=(fg_tracker){0};
+    pb_reset();
     atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);
     scan=(struct display_samples){.since=now};
 }
@@ -1686,6 +1758,9 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             g_fg_match,c->ready_short,c->ready_skip,g_fg_credit,c->clock_credit,
             g_fg_headroom,c->lead_hint,c->lead_seen,c->lead_even,c->credit_pair,
             c->sparse_try,c->sparse_stale,c->sparse_tight,c->sparse_hint,c->sparse_seen,c->sparse_even);
+        LOG("[perf] pace_borrow enabled=%d cap_ms=%.2f trials=%u used=%u seen=%u good=%u backoff=%u active=%d",
+            atomic_load(&g_pace_borrow_on),atomic_load(&g_pace_borrow_cap_ns)*1e-6,
+            pb.trials,pb.used,pb.seen_total,pb.good_total,pb.backoffs,!!pb.start);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     static lab_totals lab;
@@ -1977,7 +2052,17 @@ static int frame_draw(void) {
                     }
                     atomic_store(&fg_early_until,fg_preroll_request(&reports,presented,fg_state.grid.refresh));
                 }
-                else fg_track_submit(&reports,vid,extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
+                else {
+                    fg_track_submit(&reports,vid,extra ? FG_REAL : FG_SOLO,pt.desiredPresentTime);
+                    // Which mechanism shortened this original's pace
+                    // sleep, for the borrow's scoring (pace_borrow.h).
+                    if (fr.n && atomic_load(&pb_early_source[fr.n%8])==fr.n) {
+                        reports.slot[vid%FG_RECORDS].borrowed=1;
+                        ++pb.used;
+                    } else if (fr.n && atomic_load(&fg_early_source[fr.n%8])==fr.n)
+                        reports.slot[vid%FG_RECORDS].preroll=1;
+                }
+                pb_publish(presented);
                 if (extra) {
                     // The display fit can change by a few ns between the two presents.
                     uint64_t period=fg_state.grid.refresh ? fg_state.grid.refresh : atomic_load(&g_vs_r);
@@ -2480,6 +2565,16 @@ void android_main(struct android_app *app) {
     g_fg_credit=g_fg_match && g_fg_recover && (!credit_fg || strcmp(credit_fg,"0"));
     const char *headroom_fg=getenv("DM_VK_FG_HEADROOM");
     g_fg_headroom=g_fg_match && (!headroom_fg || strcmp(headroom_fg,"0"));
+    const char *borrow=getenv("DM_VK_PACE_BORROW");
+    int pace_borrow=!getenv("DM_VK_SAFE") && (!borrow || strcmp(borrow,"0"));
+    const char *borrow_ms=getenv("DM_VK_PACE_BORROW_MS");
+    double borrow_cap_ms=borrow_ms ? atof(borrow_ms) : 3.0;
+    if (!(borrow_cap_ms>0)) pace_borrow=0;
+    if (borrow_cap_ms>3.0) borrow_cap_ms=3.0;   // the cap only lowers
+    atomic_store(&g_pace_borrow_cap_ns,(uint64_t)(borrow_cap_ms*1e6));
+    atomic_store(&g_pace_borrow_on,pace_borrow);
+    if (!pace_borrow) LOG("[front] DM_VK_PACE_BORROW=0: the replay's pace sleep is never shortened for a late original");
+    else if (borrow_ms) LOG("[front] DM_VK_PACE_BORROW_MS=%.2f: the pace borrow caps at %.2f ms",borrow_cap_ms,borrow_cap_ms);
     const char *odd_fg=getenv("DM_VK_FG_ODD_GRID"), *rebase_fg=getenv("DM_VK_FG_REBASE");
     g_fg_odd_grid=!getenv("DM_VK_SAFE") && odd_fg && !strcmp(odd_fg,"1");
     g_fg_rebase=g_fg_odd_grid && rebase_fg && !strcmp(rebase_fg,"1");

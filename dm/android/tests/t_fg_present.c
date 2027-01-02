@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include "../fg_clock.h"
 #include "../fg_present.h"
+#include "../pace_borrow.h"
 
 static void check_clock_credit(void) {
     const uint64_t r=8333333, t=1000000000;
@@ -667,6 +668,132 @@ static void check_preroll(void) {
     puts("PASS: 6000 30/120 source wakes, unchanged real targets, wrap, stale feedback and no-gain rollback");
 }
 
+
+// The generalised pace borrow (pace_borrow.h): no generation input at
+// all, so the same simulation is the FG-off solo path; the slot count
+// covers even and odd holds. A consistently late original earns a
+// lease, borrowed originals that keep the nominal gap renew it, and
+// crowding (short gaps) backs off.
+static void check_pace_borrow(void) {
+    const uint64_t r=8333333, t=1000000000;
+    for (unsigned slots=2;slots<=7;slots++) {
+        pb_tracker h={0};
+        uint64_t period=slots*r;
+        // Two late originals in a row start the trial; one does not.
+        for (unsigned i=0;i<2;i++) {
+            uint64_t target=t+i*period;
+            pb_observe(&h,target,target+r/2+r,r,PB_PLAIN,1);
+            assert((h.start!=0)==(i==1));
+        }
+        assert(h.trials==1);
+        uint64_t until=pb_request(&h,h.latest+r,r,1);
+        assert(until==h.latest+r+55000000);
+        // Borrowed originals land on time. The first gap is a refresh
+        // short (its predecessor was late); the rest are nominal, so
+        // the trial renews at twelve with eleven good.
+        for (unsigned i=2;i<14;i++) {
+            uint64_t target=t+i*period, now=h.latest+r, next=now+16000000;
+            until=pb_request(&h,now,r,1);
+            assert(until);
+            int why=-1;
+            uint64_t wake=pb_wake(next,now,period,r,until,3000000,&why);
+            assert(why==CW_BORROWED && wake==next-3000000);
+            pb_observe(&h,target,target+r/2,r,PB_BORROWED,1);
+        }
+        assert(h.seen_total==12 && h.good_total==11 && !h.backoffs && h.start);
+        // Guarded/tight stops the trial at once, with no lease.
+        assert(!pb_request(&h,h.latest+r,r,0) && !h.start);
+    }
+    // One on-time bridge between two lates still starts a trial; a
+    // single late, or lates the preroll borrowed, do not.
+    {
+        pb_tracker h={0};
+        pb_observe(&h,t,t+r/2+r,r,PB_PLAIN,1);
+        pb_observe(&h,t+4*r,t+4*r+r/2,r,PB_PLAIN,1);
+        assert(!h.start);
+        pb_observe(&h,t+8*r,t+8*r+r/2+r,r,PB_PLAIN,1);
+        assert(h.start && h.trials==1);
+        pb_tracker g={0};
+        pb_observe(&g,t,t+r/2+r,r,PB_OTHER,1);
+        pb_observe(&g,t+4*r,t+4*r+r/2+r,r,PB_OTHER,1);
+        assert(!g.start && !g.trials);
+    }
+    // Evenness worsening under borrow: crowding gaps back off, the
+    // lease dies, and no new trial starts until the backoff passes
+    // and the late pattern repeats.
+    {
+        pb_tracker h={0};
+        for (unsigned i=0;i<2;i++)
+            pb_observe(&h,t+i*4*r,t+i*4*r+r/2+r,r,PB_PLAIN,1);
+        assert(h.start);
+        uint64_t actual=h.latest;
+        for (unsigned i=2;i<6 && h.start;i++) {
+            actual+=3*r;   // a refresh short of the nominal gap, every time
+            pb_observe(&h,t+i*4*r,actual,r,PB_BORROWED,1);
+        }
+        assert(!h.start && h.backoffs==1 && h.backoff_until>actual);
+        assert(!pb_request(&h,actual+r,r,1));
+        uint64_t base=h.backoff_until;
+        // Lates inside the backoff count towards the pattern but
+        // cannot start a trial until it has passed.
+        pb_observe(&h,base-8*r,base-8*r+r/2+r,r,PB_PLAIN,1);
+        assert(!h.start);
+        pb_observe(&h,base-4*r,base-4*r+r/2+r,r,PB_PLAIN,1);
+        assert(!h.start);   // two lates, still cooling down
+        pb_observe(&h,base,base+r/2+r,r,PB_PLAIN,1);
+        assert(h.start && h.trials==2);
+    }
+    // A trial whose borrowed frames never arrive expires to backoff.
+    {
+        pb_tracker h={0};
+        for (unsigned i=0;i<2;i++)
+            pb_observe(&h,t+i*4*r,t+i*4*r+r/2+r,r,PB_PLAIN,1);
+        h.latest=h.start+900000001ull;
+        assert(!pb_request(&h,h.latest,r,1) && h.backoffs==1 && !h.start);
+    }
+    // The wake itself: sleep floor, cap, period range, stale lease,
+    // and the grid point never moves (only the wake inside it).
+    {
+        int why=-1;
+        uint64_t next=t+30000000, until=t+55000000;
+        assert(pb_wake(next,next-2000000,4*r,r,until,3000000,&why)==next && why==CW_WHY_SLEEP);
+        assert(pb_wake(next,next-1999999,4*r,r,until,3000000,&why)==next && why==CW_WHY_SLEEP);
+        assert(pb_wake(next,t,4*r,r,until,1000000,&why)==next-1000000 && why==CW_BORROWED);
+        assert(pb_wake(next,t,4*r,r,until,0,&why)==next && why==CW_WHY_OFF);
+        assert(pb_wake(next,t,r,r,until,3000000,&why)==next && why==CW_WHY_PERIOD);
+        assert(pb_wake(next,t,8*r,r,until,3000000,&why)==next && why==CW_WHY_PERIOD);
+        assert(pb_wake(next,next-16000000,3*r,r,until,3000000,&why)==next-3000000 && why==CW_BORROWED);
+        assert(pb_wake(next,t,4*r,r,t,3000000,&why)==next && why==CW_WHY_STALE);
+        for (uint64_t sleep=1500000;sleep<=20000000;sleep+=1000) {
+            uint64_t wake=pb_wake(next,next-sleep,4*r,r,until,3000000,&why);
+            assert(wake<=next && next-wake<=3000000);
+            assert(wake==next || wake-(next-sleep)>=500000);
+            assert(sleep<=2000000 ? wake==next : wake<next);
+        }
+    }
+    // The chain window's bins and reasons (chain_window.h).
+    {
+        cw_acc a={0};
+        for (unsigned i=0;i<CW_FRAMES;i++) {
+            cw_add_sleep(&a,i<150?10000000:17000000,i%3?CW_WHY_NO_LEASE:CW_BORROWED);
+            cw_add_queue(&a,i%4);
+            cw_add_wake_publish(&a,20000000);
+            cw_add_margin(&a,i<30?-1000000:5000000);
+        }
+        assert(cw_full(&a) && a.sleep_ge2==CW_FRAMES && a.queue_max==3);
+        assert(a.why[CW_BORROWED]==100 && a.why[CW_WHY_NO_LEASE]==200);
+        double p50=cw_quantile(a.sleep_h,a.sleep_n,0.5,0);
+        double p95=cw_quantile(a.sleep_h,a.sleep_n,0.95,0);
+        assert(p50>9.5 && p50<10.5 && p95>16.5 && p95<17.5);
+        double m50=cw_quantile(a.margin_h,a.margin_n,0.5,40.0);
+        assert(m50>4.5 && m50<5.5 && a.margin_late==30);
+        a.mapped_parks0=7; a.mapped_seen=1;
+        cw_reset(&a);
+        assert(!a.n && a.mapped_parks0==7 && a.mapped_seen);
+    }
+    puts("PASS: pace borrow lease, renewal, evenness backoff, sleep floor, odd holds, chain window");
+}
+
 static void check_alternating_wakes(void) {
     const uint64_t r=8333333, t=1000000000;
     for (int mode=0;mode<9;mode++) {
@@ -951,6 +1078,7 @@ int main(void) {
     check_refresh_modes();
     check_refresh_train();
     check_preroll();
+    check_pace_borrow();
     check_alternating_wakes();
     check_sparse_mid();
     check_mid_headroom();

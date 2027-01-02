@@ -30,6 +30,7 @@
 #include "nvn_fmt_mtl.h"
 #include "gfx_vk.h"
 #include "scene_lab.h"
+#include "chain_window.h"   // the serial chain's 300-present window log (1.9.9)
 #include "texture_retention.h"
 #include "dmsh_chain.h"   // the translated shaders' chain (DMSH_CHAIN): the driver's cache file is named for it (gfx_vk_draw.inc pc_stamp)
 #include "spv_readonly.h"
@@ -5828,6 +5829,39 @@ uint64_t mtl_present_slept_ns(uint64_t *end_ns) {
     return on ? g_psleep_ns : 0;
 }
 static uint64_t g_pace_per; static int g_pace_due;   // the period of the present mtl_present_pace sleeps after (both on the replay thread)
+// The chain window (chain_window.h), the replay thread's alone: each
+// pace sleep with its borrow reason and the queue depth at wake, the
+// wake-to-publish span and the publish margin before show_at, logged
+// every 300 sleeps. Log only; nothing paces by it.
+static cw_acc g_cw;
+static uint64_t g_cw_wake_end;
+static void cw_log(void) {
+    uint64_t parks=0, at=0, ns=0;
+    void dm_mapped_park_totals(uint64_t *, uint64_t *, uint64_t *);
+    dm_mapped_park_totals(&parks,&at,&ns);
+    uint64_t dparks=g_cw.mapped_seen && parks>=g_cw.mapped_parks0 ? parks-g_cw.mapped_parks0 : 0;
+    double mapped_at=dparks ? (double)(at-g_cw.mapped_at0)/dparks*1e-6 : -1.0;
+    double mapped_ms=dparks ? (double)(ns-g_cw.mapped_ns0)/300.0*1e-6 : 0.0;
+    LOG("[perf] chain_window frames=%u sleep_p50_ms=%.2f sleep_p95_ms=%.2f sleep_ge2_pct=%.1f "
+        "queue_avg=%.2f queue_max=%u wake_publish_p50_ms=%.2f wake_publish_p95_ms=%.2f wake_publish_n=%u "
+        "ready_margin_p50_ms=%.2f ready_margin_p95_ms=%.2f ready_late_pct=%.1f ready_n=%u "
+        "borrowed=%u preroll=%u why_off=%u why_no_lease=%u why_backoff=%u why_guarded=%u "
+        "why_sleep=%u why_period=%u why_stale=%u mapped_parks=%llu mapped_at_ms=%.2f mapped_ms=%.3f",
+        g_cw.n,
+        cw_quantile(g_cw.sleep_h,g_cw.sleep_n,0.5,0), cw_quantile(g_cw.sleep_h,g_cw.sleep_n,0.95,0),
+        g_cw.sleep_n ? 100.0*g_cw.sleep_ge2/g_cw.sleep_n : 0.0,
+        g_cw.queue_n ? (double)g_cw.queue_sum/g_cw.queue_n : 0.0, g_cw.queue_max,
+        cw_quantile(g_cw.wake_h,g_cw.wake_n,0.5,0), cw_quantile(g_cw.wake_h,g_cw.wake_n,0.95,0), g_cw.wake_n,
+        cw_quantile(g_cw.margin_h,g_cw.margin_n,0.5,40.0), cw_quantile(g_cw.margin_h,g_cw.margin_n,0.95,40.0),
+        g_cw.margin_n ? 100.0*g_cw.margin_late/g_cw.margin_n : 0.0, g_cw.margin_n,
+        g_cw.why[CW_BORROWED], g_cw.why[CW_WHY_PREROLL], g_cw.why[CW_WHY_OFF],
+        g_cw.why[CW_WHY_NO_LEASE], g_cw.why[CW_WHY_BACKOFF], g_cw.why[CW_WHY_GUARDED],
+        g_cw.why[CW_WHY_SLEEP], g_cw.why[CW_WHY_PERIOD], g_cw.why[CW_WHY_STALE],
+        (unsigned long long)dparks, mapped_at, mapped_ms);
+    g_cw.mapped_parks0=parks; g_cw.mapped_at0=at; g_cw.mapped_ns0=ns;
+    g_cw.mapped_seen=1;
+    cw_reset(&g_cw);
+}
 enum { PRES_RING = 64 };   // each present's fence (mtl_present_wait, below) and when its commits completed (the performance hint's frame, hint_frame)
 typedef struct { uint64_t ticket, fence, done; } pres_f;   // done: CLOCK_MONOTONIC ns, 0 = not yet
 static pres_f g_pres_f[PRES_RING]; static uint64_t g_pres_lo = 1; static pthread_mutex_t g_pres_mu = PTHREAD_MUTEX_INITIALIZER;   // g_pres_lo: the oldest present not seen completed
@@ -5994,6 +6028,12 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     pthread_mutex_unlock(&g_bk);
     g_pace_per = period_s > 0 ? (uint64_t)(period_s * 1e9) : 16666667ull; g_pace_due = 1;
     const uint64_t ready_front = replay_clock_ns();
+    if (g_cw_wake_end) {   // the chain window: wake -> this publish, and its margin
+        if (ready_front > g_cw_wake_end) cw_add_wake_publish(&g_cw,ready_front-g_cw_wake_end);
+        g_cw_wake_end=0;
+    }
+    if (v && g_frame.show_at)
+        cw_add_margin(&g_cw,(int64_t)g_frame.show_at-(int64_t)ready_front);
     void front_android_present(const tex_t *t, const int crop[4]); front_android_present(t, crop);
     const uint64_t returned = replay_clock_ns();
     if (returned - before_lock >= 20000000 || reclaimed - prepared >= 2000000 ||
@@ -6043,16 +6083,33 @@ void mtl_present_pace(void) {
     unsigned tk = (g_tl_np - 1) & 15; g_tl_pres[tk].pace0 = tl_now();   // (the timeline)
     if (next > now && next - now < 1000000000ull) {
         // Only borrow slack from this sleep. Keep the following frame's
-        // nominal time and the original image's display deadline intact.
-        uint64_t front_fg_wake(uint64_t, uint64_t, uint64_t, uint64_t);
-        uint64_t wake = locked ? front_fg_wake(next, now, g_pace_per,
-            atomic_load_explicit(&g_presents, memory_order_relaxed) + 1) : next;
+        // nominal time and the original image's display deadline intact:
+        // the grid below still advances from next, never from wake.
+        uint64_t front_pace_wake(uint64_t, uint64_t, uint64_t, uint64_t, int *);
+        int why = CW_WHY_PERIOD;
+        uint64_t wake = locked ? front_pace_wake(next, now, g_pace_per,
+            atomic_load_explicit(&g_presents, memory_order_relaxed) + 1, &why) : next;
         mach_wait_until(wake);
         g_psleep_end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         g_psleep_ns = g_psleep_end - now;
+        cw_add_sleep(&g_cw,g_psleep_ns,why);
+        {   // how far the game already is ahead of the replay at wake
+            uint64_t dm_nvn_frame_count(void);
+            uint64_t queued=dm_nvn_frame_count(), done=atomic_load_explicit(&g_presents,memory_order_relaxed);
+            cw_add_queue(&g_cw,queued>done ? (unsigned)(queued-done>99?99:queued-done) : 0);
+        }
+        g_cw_wake_end=g_psleep_end;
+        if (cw_full(&g_cw)) cw_log();
     } else {
         uint64_t r=0;
         if (locked) front_vsync(&r);
+        if (locked && next && next<=now && now-next<1000000000ull) {
+            // Already late: no sleep to borrow from. Counted, so the
+            // window's sleep distribution is not only the easy frames.
+            cw_add_sleep(&g_cw,0,CW_WHY_SLEEP);
+            g_cw_wake_end=now;
+            if (cw_full(&g_cw)) cw_log();
+        }
         next=dp_keep_start(next,now,g_pace_per,r);
         g_psleep_ns=0;
     }

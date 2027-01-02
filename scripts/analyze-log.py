@@ -335,6 +335,68 @@ def fg_lines(records):
     return out
 
 
+
+def chain_lines(records):
+    """chain_window (300-present windows) and pace_borrow counters.
+
+    The quantiles are per-window; report their frame-weighted mean and
+    the worst window's p95 rather than pretending to re-derive a
+    distribution. Why counters sum over windows. pace_borrow counters
+    are cumulative per process, so the last line is the session total.
+    """
+    out = []
+    rows = fields_of(records, "chain_window")
+    if rows:
+        frames = total(rows, "frames")
+        def wmean(key, weight="frames"):
+            num = sum(f[key] * f.get(weight, 0) for f in rows
+                      if isinstance(f.get(key), (int, float)) and f[key] >= 0)
+            den = sum(f.get(weight, 0) for f in rows
+                      if isinstance(f.get(key), (int, float)) and f[key] >= 0)
+            return num / den if den else math.nan
+        out.append(f"chain_window ({len(rows)} windows, frames={frames:.0f}):")
+        out.append(f"  sleep p50={wmean('sleep_p50_ms'):.2f}ms "
+                   f"p95={wmean('sleep_p95_ms'):.2f}ms "
+                   f"(worst p95={max(f.get('sleep_p95_ms', 0) for f in rows):.2f}ms)  "
+                   f"sleep>=2ms={wmean('sleep_ge2_pct'):.1f}%  "
+                   f"queue_avg={wmean('queue_avg'):.2f} "
+                   f"queue_max={max(f.get('queue_max', 0) for f in rows):.0f}")
+        out.append(f"  wake->publish p50={wmean('wake_publish_p50_ms', 'wake_publish_n'):.2f}ms "
+                   f"p95={wmean('wake_publish_p95_ms', 'wake_publish_n'):.2f}ms "
+                   f"(n={total(rows, 'wake_publish_n'):.0f})  "
+                   f"ready margin p50={wmean('ready_margin_p50_ms', 'ready_n'):.2f}ms "
+                   f"p95={wmean('ready_margin_p95_ms', 'ready_n'):.2f}ms "
+                   f"late={wmean('ready_late_pct', 'ready_n'):.1f}% "
+                   f"(n={total(rows, 'ready_n'):.0f})")
+        why_keys = ("borrowed", "preroll", "why_off", "why_no_lease",
+                    "why_backoff", "why_guarded", "why_sleep",
+                    "why_period", "why_stale")
+        why = {k: total(rows, k) for k in why_keys}
+        whole = sum(why.values())
+        out.append("  pace wake: " + "  ".join(
+            f"{k}={why[k]:.0f} ({share(why[k], whole):.1f}%)" for k in why_keys))
+        parks = total(rows, "mapped_parks")
+        if parks:
+            at = sum(f["mapped_at_ms"] * f.get("mapped_parks", 0) for f in rows
+                     if isinstance(f.get("mapped_at_ms"), (int, float))
+                     and f["mapped_at_ms"] >= 0)
+            out.append(f"  mapped parks={parks:.0f} "
+                       f"({parks / frames:.2f}/frame)  "
+                       f"park starts {at / parks:.2f}ms into the frame  "
+                       f"mapped={wmean('mapped_ms'):.3f}ms/frame")
+    borrow = fields_of(records, "pace_borrow")
+    if borrow:
+        last = borrow[-1]
+        seen = last.get("seen", 0)
+        out.append(f"pace_borrow (cumulative, last of {len(borrow)} lines): "
+                   f"enabled={last.get('enabled')} cap_ms={last.get('cap_ms')} "
+                   f"trials={last.get('trials')} used={last.get('used')} "
+                   f"seen={seen} good={last.get('good')} "
+                   f"({share(last.get('good', 0), seen):.1f}% good) "
+                   f"backoff={last.get('backoff')} active={last.get('active')}")
+    return out
+
+
 def display_lines(records):
     rows = fields_of(records, "swap_images")
     if not rows:
@@ -402,7 +464,8 @@ def report_session(name, records, top):
     watched = ("window", "stage_window", "stage_pairs", "nvn_hitch", "front_hitch",
                "replay_peak", "caller_wait", "tex_slow", "pool_work",
                "upscale_activity", "npu_split", "fg_cadence", "fg_phase",
-               "swap_images", "tex_reuse", "tex_retain")
+               "swap_images", "tex_reuse", "tex_retain", "chain_window",
+               "pace_borrow")
     out.append("  lines: " + "  ".join(f"{t}={counts.get(t, 0)}" for t in watched))
     if not any(counts.get(t) for t in watched):
         out.append("  no hitch/window diagnostics in this session")
@@ -475,6 +538,7 @@ def report_session(name, records, top):
     out.extend(upscale_lines(records))
     out.extend(npu_split_lines(records))
     out.extend(fg_lines(records))
+    out.extend(chain_lines(records))
     out.extend(display_lines(records))
     out.extend(tex_reuse_lines(records))
 

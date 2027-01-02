@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.9 Pace-slack borrowing generalised, chain window
+
+- Pair Android 1.90.9 (code 71) with launcher 1.9.9. Verify an upgrade from signed 1.90.8 and compare the preparation stamp, tools and pack library.
+- `pace_borrow.h`: originals shown a refresh late twice in three earn a lease to shorten the replay's pacing sleep by up to 3 ms (3/8 of a refresh at most), generation on or off and at odd holds (2-7 refresh periods) as well as the four-slot pair the preroll already covers; the preroll keeps precedence where it fires. The grid and show_at never move, a sleep of 2 ms or less lends nothing, 0.5 ms of idle stays, and guarded/suspect/spacing stops the trial. Borrowed originals are scored on their gap against the nominal one: two crowding gaps, or few nominal gaps in twelve, back off 2 s; twelve with at least six nominal renew. `DM_VK_PACE_BORROW=0` (or `DM_VK_SAFE`) turns it off, `DM_VK_PACE_BORROW_MS` only lowers the cap. On a device, run the heavy scene at 720p/30 cap with generation on, off and at a 40 fps cap, and read `pace_borrow` (trials/used/seen/good/backoff) beside frame p95 and over37.5: the borrow should fire in all three and p95 should not worsen with it off/on (`DM_VK_PACE_BORROW=0` A/B).
+- `chain_window.h` logs every 300 pace sleeps: sleep p50/p95 and the share at least 2 ms, queue depth at wake (game frames ahead of replay presents), wake-to-publish p50/p95, ready margin (show_at less publish) p50/p95 and late share, borrow/preroll/no-borrow reason counts, and the mapped parks' count, mean start offset from the frame boundary and ms per frame (`dm_mapped_park_totals` in nvn_queue.inc). Log only, on by default; `scripts/analyze-log.py` summarises it and the cumulative `pace_borrow` line.
+- No default changes: settings, presets and docked mode are untouched; the borrow reaches only a display-grid session whose originals are already slipping a refresh. On-device effects are unmeasured.
+
 ### 1.9.8 Idle-climb guard, proportional step down, FG hold recovery, HUD summary
 
 - Pair Android 1.90.8 (code 70) with launcher 1.9.8. Verify an upgrade from signed 1.90.7 and compare the preparation stamp, tools and pack library.

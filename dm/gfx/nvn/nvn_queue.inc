@@ -728,6 +728,20 @@ static nq_cost nq_cost_end(nq_cost c) {
 // Ocarina Native: how long the replay waited for queued work before its next continuation, and for what (bit 0: no queue had any, the game's next submission;
 // bit 1: a queue's next node waited on an event or sync), for the Android backend's frame timeline (gfx_vk.c tl_chunk), which takes and clears them
 uint64_t nq_idle_ns; int nq_idle_kind;
+#if DM_ANDROID
+// The mapped parks' position in the frame, for gfx_vk.c's chain
+// window: cumulative parks whose sleep was purely a mapped wait,
+// their start offset from the frame boundary (the pace sleep's end)
+// and their duration. The worker writes, the replay reads (same
+// thread in practice); atomics keep it honest either way.
+static _Atomic uint64_t nq_mapped_parks, nq_mapped_at_ns, nq_mapped_park_ns;
+static uint64_t nq_frame_start;   // the worker's: the last pace sleep's end
+void dm_mapped_park_totals(uint64_t *parks, uint64_t *at_ns, uint64_t *park_ns) {
+    *parks=atomic_load_explicit(&nq_mapped_parks,memory_order_relaxed);
+    *at_ns=atomic_load_explicit(&nq_mapped_at_ns,memory_order_relaxed);
+    *park_ns=atomic_load_explicit(&nq_mapped_park_ns,memory_order_relaxed);
+}
+#endif
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
     nvn_stage_thread();   // its CPU time a frame is a cost term of the unlocked pacer (hle_nvn.c ul_tick)
@@ -854,6 +868,12 @@ static void *nq_worker(void *unused) {
 #if DM_ANDROID
             uint64_t resumed=now_ns();
             nq_replay_park(&replay.frame,reasons,resumed-parked,rc==ETIMEDOUT);
+            if (reasons==NQ_WAIT_MAPPED && nq_frame_start && parked>nq_frame_start &&
+                parked-nq_frame_start<200000000ull) {
+                atomic_fetch_add_explicit(&nq_mapped_parks,1,memory_order_relaxed);
+                atomic_fetch_add_explicit(&nq_mapped_at_ns,parked-nq_frame_start,memory_order_relaxed);
+                atomic_fetch_add_explicit(&nq_mapped_park_ns,resumed-parked,memory_order_relaxed);
+            }
             int recheck=nq_multi_parked && !nq_multi_added && nq_can_recheck(mapped_count,known,rc==ETIMEDOUT,
                 nq_test_held,nq_multi_published,watch_issue,nq_issue);
             int direct=nq_multi_parked && nq_can_dispatch(mapped_count,known,nq_test_held,
@@ -985,6 +1005,7 @@ static void *nq_worker(void *unused) {
             mtl_present_pace();   // a pacing sleep outside g_sub_mu (nvn_obj.h)
 #if DM_ANDROID
             uint64_t end = now_ns(), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            nq_frame_start = end;   // the chain window's frame boundary
             replay.frame.pace = end - pace.wall;
             replay.frame.pace_cpu = cpu - pace.cpu;
             uint64_t epoch = atomic_load_explicit(&g_caller_epoch, memory_order_relaxed);

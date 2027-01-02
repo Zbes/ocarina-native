@@ -1,0 +1,163 @@
+// Generalised pace-slack borrowing (1.9.9). The frame-generation
+// preroll (fg_present.h) already borrows up to 3 ms from the replay's
+// pacing sleep, but only inside a four-refresh pair whose midpoint
+// latched 3/1 twice. The 1.9.8 logs showed the same one-refresh slip
+// with generation off and at odd holds, where no preroll can fire:
+// every stage fits the hold, the serial chain crosses the latch, and
+// the pace sleep still holds 15-17 ms of slack. This tracker widens
+// the lease to the pattern itself -- originals repeatedly shown a
+// refresh late -- whatever presents them (solo, a pair's original, an
+// odd hold's original).
+//
+// The borrow is a replay wake, not a presentation-time offset: the
+// nominal grid, show_at and the next period are untouched, so input
+// latency is unchanged by construction; only work starts earlier
+// inside a sleep that already existed. It never spins, never borrows
+// from a sleep of 2 ms or less, keeps 0.5 ms of idle, and caps at
+// 3 ms (DM_VK_PACE_BORROW_MS can only lower it). A trial is scored on
+// the borrowed originals' gaps: evenness that worsens (short gaps, or
+// few nominal gaps) backs off for 2 s, as the preroll's scoring does.
+// Guarded/tight/spacing states stop the trial at once (the caller
+// passes allowed=0). DM_VK_PACE_BORROW=0 turns it off.
+#pragma once
+#include <stdint.h>
+#include "chain_window.h"
+#include "fg_present.h"
+
+// How an original was presented, for scoring.
+enum { PB_PLAIN, PB_BORROWED, PB_OTHER };   // OTHER: the preroll borrowed it
+
+typedef struct {
+    uint64_t start;        // trial start (actual scanout), 0 = no trial
+    uint64_t backoff_until;
+    uint64_t latest;       // newest original's actual scanout
+    uint64_t prev_actual, prev_target;
+    unsigned outcomes;     // last originals' lateness, newest in bit 0
+    unsigned seen, good, short_gap;   // this trial's borrowed scoring
+    unsigned trials, used, seen_total, good_total, backoffs;
+} pb_tracker;
+
+static inline void pb_stop(pb_tracker *t) {
+    t->start = 0;
+    t->seen = t->good = t->short_gap = 0;
+    t->outcomes = 0;
+}
+static inline void pb_backoff(pb_tracker *t, uint64_t at) {
+    ++t->backoffs;
+    pb_stop(t);
+    t->backoff_until = at + 2000000000ull;
+}
+
+// One original's display report. target is its nominal show_at (half a
+// refresh before the latch it aimed at); late is a latch a refresh or
+// more past that, the same test fg_track_report counts. allowed is
+// the caller's guard state at report time.
+static inline void pb_observe(pb_tracker *t, uint64_t target, uint64_t actual,
+                              uint64_t refresh, int how, int allowed) {
+    if (!target || !actual || !fg_four_period(refresh)) return;
+    if (t->latest && actual <= t->latest) return;   // out of order: no pattern
+    int late = actual > target + refresh;
+    // The gap against the previous original, in refreshes, beside the
+    // nominal one their targets promise. A borrowed original is good
+    // when it keeps the nominal gap, short when it crowds its
+    // predecessor (the evenness the borrow must not break).
+    int gap_known = 0, gap_good = 0, gap_short = 0;
+    if (t->prev_actual && t->prev_target && target > t->prev_target &&
+        actual > t->prev_actual) {
+        uint64_t want = (target - t->prev_target + refresh / 2) / refresh;
+        uint64_t got = (actual - t->prev_actual + refresh / 2) / refresh;
+        if (want >= 2 && want <= 7) {
+            gap_known = 1;
+            gap_good = got == want;
+            gap_short = got < want;
+        }
+    }
+    t->prev_actual = actual;
+    t->prev_target = target;
+    t->latest = actual;
+    if (how == PB_OTHER) return;   // the preroll's frame: neither scored nor pattern
+    if (!allowed) { pb_stop(t); return; }
+    if (t->start) {
+        if (how != PB_BORROWED) return;   // unborrowed inside a trial: no evidence
+        ++t->seen;
+        ++t->seen_total;
+        int good = gap_known ? gap_good : !late;
+        t->good += good;
+        t->good_total += good;
+        t->short_gap += gap_short;
+        if (t->short_gap >= 2 || (t->seen >= 6 && t->good <= 1) ||
+            (t->seen == 12 && t->good < 6))
+            pb_backoff(t, actual);
+        else if (t->seen == 12) {   // renew: judge the next dozen afresh
+            t->seen = t->good = t->short_gap = 0;
+            t->start = actual;
+        }
+        return;
+    }
+    if (how == PB_BORROWED) return;   // a lease already ended; stale mark
+    t->outcomes = ((t->outcomes << 1) | (unsigned)late) & 7u;
+    unsigned lates = (t->outcomes & 1u) + ((t->outcomes >> 1) & 1u) +
+                     ((t->outcomes >> 2) & 1u);
+    // Two lates in the last three originals: a pattern, not a hitch.
+    // One on-time bridge is allowed, as in the preroll's 3/1 scoring.
+    if (lates >= 2 && actual >= t->backoff_until) {
+        t->start = actual;
+        t->seen = t->good = t->short_gap = 0;
+        ++t->trials;
+    }
+}
+
+// The lease to publish for the replay thread: a short expiry the wake
+// checks, refreshed at each present. 0 = no borrow. A trial whose
+// borrowed frames never arrive (the sleep stayed short) backs off
+// instead of holding the lease open, as the preroll does.
+static inline uint64_t pb_request(pb_tracker *t, uint64_t now, uint64_t refresh,
+                                  int allowed) {
+    if (!allowed) { pb_stop(t); return 0; }
+    if (!t->start || !fg_four_period(refresh) || !t->latest ||
+        t->latest > now || now - t->latest > 16 * refresh)
+        return 0;
+    if (now > t->start && now - t->start > 900000000ull) {
+        pb_backoff(t, now);
+        return 0;
+    }
+    return now + 55000000ull;
+}
+
+// Shorten one pacing sleep. next is the nominal grid wake and stays
+// the grid's: the caller still advances its grid from next, never
+// from the returned wake, and show_at is not an input here at all.
+// cap_ns is the player's cap (already clamped to 3 ms by the caller);
+// the borrow is also at most 3/8 of a refresh, as the preroll's is.
+static inline uint64_t pb_wake(uint64_t next, uint64_t now, uint64_t period,
+                               uint64_t refresh, uint64_t until,
+                               uint64_t cap_ns, int *why) {
+    if (!fg_four_period(refresh) || period < 2 * refresh - refresh / 8 ||
+        period > 7 * refresh + refresh / 8) {
+        *why = CW_WHY_PERIOD;
+        return next;
+    }
+    if (now >= until || until - now > 55000000ull) {
+        *why = CW_WHY_STALE;
+        return next;
+    }
+    if (next <= now || next - now > period + refresh / 2) {
+        *why = CW_WHY_SLEEP;
+        return next;
+    }
+    uint64_t early = 3 * refresh / 8;
+    if (early > 3000000) early = 3000000;
+    if (early > cap_ns) early = cap_ns;
+    if (!early) { *why = CW_WHY_OFF; return next; }
+    uint64_t sleep = next - now;
+    if (sleep <= 2000000) { *why = CW_WHY_SLEEP; return next; }
+    uint64_t borrow;
+    if (sleep >= early + 500000) borrow = early;
+    else if (early > 1500000)
+        borrow = early * (sleep - 2000000) / (early - 1500000);
+    else
+        borrow = sleep - 2000000 < early ? sleep - 2000000 : early;
+    if (!borrow) { *why = CW_WHY_SLEEP; return next; }
+    *why = CW_BORROWED;
+    return next - borrow;
+}

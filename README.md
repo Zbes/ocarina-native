@@ -1,10 +1,10 @@
-# Ocarina Android · 1.9.8
+# Ocarina Android · 1.9.9
 
-**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.8/ocarina-native-z-1.90.8.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.8) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
+**[Android APK 다운로드](https://github.com/Zbes/ocarina-native/releases/download/1.90.9/ocarina-native-z-1.90.9.apk)** · [릴리즈 노트](https://github.com/Zbes/ocarina-native/releases/tag/1.90.9) · [English](#english) · [원본 프로젝트](https://github.com/steinpdh/ocarina-native)
 
-앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.8**, 런처 표시는 **1.9.8**입니다.
+앱 내 업데이트 호환성을 위해 Android 버전과 GitHub 태그는 **1.90.9**, 런처 표시는 **1.9.9**입니다.
 
-**기존 0.1~1.9.7에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
+**기존 0.1~1.9.8에서 업데이트**하려면 게임을 저장하고 종료한 뒤 위 APK를 기존 앱 위에 설치하세요. 앱을 삭제하면 저장 데이터도 사라질 수 있습니다. 0.2부터 런처 상단의 **업데이트**(좁은 화면은 ↑)로 다음 정식 버전을 확인할 수 있습니다. **다운로드 → 설치**를 누르고 Android에서 최종 확인하세요. 설치 권한을 요청하면 이 앱에 한해 허용하고 돌아오세요. 1.3.1부터 런처를 열면 GitHub에서 최신 정식 버전을 확인하고 새 버전이 있을 때만 **업데이트 있음**(좁은 화면은 **NEW**)을 표시합니다. 확인 결과는 10분간 재사용하며 오프라인에서는 최대 24시간 유지합니다. 버튼을 누르면 즉시 다시 확인합니다. 자동 다운로드나 설치는 하지 않습니다. 설치 전 APK의 크기, SHA-256, 앱 ID, 버전과 서명을 확인합니다.
 
 **원본 앱에서 옮기는 경우** 이 버전은 별도 앱 `dev.ocarinanative.zbes`로 설치됩니다. 기존 앱의 저장 데이터와 설정을 자동으로 읽지 않습니다. 원본에서 게임을 종료하고 **Export save**로 ZIP을 보관하세요. 새 앱에서 게임을 준비한 뒤 **저장 데이터 가져오기**로 복원하고 진행 상황을 확인하세요.
 
@@ -14,7 +14,7 @@
 
 **Y700 4세대(Snapdragon 8 Elite) 권장 설정**은 120Hz, 퀄컴 시스템 드라이버, 휴대 모드, 630p, 그림자 낮음, Snapdragon GSR(선명도 2.0, GSR 직접 출력 켜기), 안티앨리어싱 기본, 30 FPS 제한, 2배 프레임 생성 켜기, 원본 30 FPS 우선 켜기, 고성능 CPU 코어 활용 켜기, GPU 클럭 유지 끄기입니다. 이 조합이 기본값에 들어 있으며, 직접 저장한 설정은 그대로 유지됩니다. 다만 해당 설정을 한 번도 저장하지 않은 기존 사용자에게도 기본값이 적용됩니다. 40 FPS 제한은 120Hz에서 프레임 간격을 균등하게 나눌 수 없어 프레임 생성과 함께 쓰지 않는 편이 부드럽습니다. NPU 업스케일러는 속도만 보면 Snapdragon GSR보다 대체로 느립니다. 이 조합 전체의 실기 효과는 아직 측정하지 않았습니다.
 
-1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.8의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
+1.9.1까지 Lenovo Legion Y700 4세대(Snapdragon 8 Elite, 16GB)에서 플레이했습니다. 1.9.2~1.9.9의 실제 게임 성능과 다른 기기의 호환성은 아직 확인하지 못했습니다. 게임 전체를 끝까지 검증하지 않았고, 부하가 큰 지역이나 로딩 중에는 30 FPS 아래로 떨어지거나 화면이 잠시 멈출 수 있습니다.
 
 ## 플레이 방법
 
@@ -23,6 +23,15 @@
 3. **바로 실행**을 켜면 다음에 앱 아이콘을 누를 때 준비된 게임으로 바로 들어갑니다. 첫 실행 확인이나 게임 파일 준비가 필요하면 해당 절차를 먼저 표시합니다. 자동 실행 직후 앱이 종료된 경우 설정 화면으로 돌아갈 수 있도록 90초 안에 다시 실행하면 한 번 자동 시작을 건너뜁니다.
 4. 뒤로 버튼으로 사이드 메뉴를 열고 바깥을 누르거나 뒤로 버튼을 다시 누르면 조작을 계속할 수 있습니다. **런처**는 게임을 끝내고 설정으로 돌아가며 **종료**는 게임과 런처를 모두 닫습니다. 두 동작 모두 확인 후 진행합니다. 먼저 게임을 저장하세요.
 5. 홈으로 나가거나 전원 버튼으로 화면을 끄면 게임 시간과 소리, 진동이 일시 정지됩니다. 사이드 메뉴만 열면 게임은 계속됩니다. 장시간 절전이나 메모리 부족으로 Android가 앱을 종료하면 진행 중인 게임은 복구되지 않습니다.
+
+## 1.9.9 변경 사항
+
+- **페이스 슬랙 차용 일반화** — 원본 프레임이 한 주사율 늦게 표시되는 패턴이 반복되면(프레임 생성 켜짐·꺼짐, 홀수 홀드 포함), 리플레이의 페이싱 수면에서 최대 3ms를 빌려 다음 프레임 작업을 일찍 시작합니다. 표시 시각(show_at)과 명목 그리드는 그대로라 입력 지연은 변하지 않고, 수면이 2ms 이하면 빌리지 않습니다. 균일도가 나빠지면 채점에서 걸러 2초간 중단합니다. `DM_VK_PACE_BORROW=0`으로 끄고, `DM_VK_PACE_BORROW_MS`로 상한을 낮출 수 있습니다.
+- **체인 계측** — 300프레임마다 `chain_window` 로그에 페이스 수면 분포, 기상 시 큐 깊이, 기상→퍼블리시 소요, 표시 여유(ready margin), 차용 미발동 사유, mapped park 위치가 남습니다. `scripts/analyze-log.py`가 요약합니다.
+
+기존 설정과 게임 준비 데이터는 그대로 사용합니다. 기본값 변경은 없습니다. 이번 변경의 실기 효과는 아직 측정하지 않았습니다.
+
+Version **1.9.9** generalises pace-slack borrowing: when originals repeatedly land a refresh late -- generation on or off, odd holds included -- the replay starts the next frame's work up to 3 ms earlier inside its existing pacing sleep. The nominal grid and show_at are untouched, so input latency does not change; a sleep of 2 ms or less lends nothing, and a trial whose borrowed gaps crowd their predecessors backs off for 2 s (`DM_VK_PACE_BORROW=0` turns it off, `DM_VK_PACE_BORROW_MS` only lowers the cap). A `chain_window` log line every 300 presents records the sleep distribution, queue depth at wake, wake-to-publish time, ready margin, borrow/no-borrow reasons and the mapped parks' position in the frame; `scripts/analyze-log.py` summarises it. Existing settings are kept and no defaults change. On-device effects have not been measured yet.
 
 ## 1.9.8 변경 사항
 
