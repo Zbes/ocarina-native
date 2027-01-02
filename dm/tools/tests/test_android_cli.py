@@ -151,6 +151,38 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
         ]
         self.assertEqual(out.splitlines(), expected)
 
+    @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
+    def test_launcher_performance_presets(self):
+        # 1.9.13: Smooth/FG 60/Quality (PerfPreset) -- the value sets, env.txt and unavailable skips, and the
+        # backup round-trip the launcher's confirm/restore row is built on (dm/android/tests/PerfPresetTest.java
+        # carries the full checks; this probe keeps them in the tool tests CI runs)
+        out = self.jvm('PresetCheck', r"""public class PresetCheck { public static void main(String[] a) {
+    java.util.Set<String> all = new java.util.HashSet<>(java.util.Arrays.asList(PerfPreset.KEYS));
+    java.util.Map<String, String> env = new java.util.HashMap<>();
+    for (String id : PerfPreset.IDS) System.out.println(id + " " + PerfPreset.values(id));
+    java.util.Map<String, String> fg = PerfPreset.values(PerfPreset.FG60);
+    PerfPreset.Plan plan = PerfPreset.plan(PerfPreset.SMOOTH, all, env, fg);
+    System.out.println("changed " + plan.changed.keySet() + " skipped " + plan.skipped);
+    java.util.Map<String, String> fixed = new java.util.HashMap<>(); fixed.put("DM_RENDER_SCALE", "0.77778");
+    System.out.println("alias " + PerfPreset.plan(PerfPreset.SMOOTH, all, fixed, fg).skipped);
+    java.util.Set<String> noNpu = new java.util.HashSet<>(all); noNpu.remove("DM_VK_NPU");
+    System.out.println("quality-no-npu " + PerfPreset.plan(PerfPreset.QUALITY, noNpu, env, fg).skipped
+        + " upscaler " + PerfPreset.plan(PerfPreset.QUALITY, noNpu, env, fg).apply.get("DM_VK_UPSCALER"));
+    java.util.Map<String, String> saved = new java.util.LinkedHashMap<>();
+    saved.put("DM_FPS_CAP", "30"); saved.put("DM_RENDER_ROWS", null);
+    System.out.println("backup " + PerfPreset.decodeBackup(PerfPreset.encodeBackup(saved)).equals(saved)
+        + " match " + PerfPreset.matches(PerfPreset.FG60, all, env, fg));
+} }
+""")
+        self.assertEqual(out.split('\n'), [
+            'smooth {DM_FPS_CAP=40, DM_VK_FG=0, DM_VK_FG_ADAPTIVE=0, DM_RENDER_ROWS=720, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=sgsr, DM_VK_NPU=0, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
+            'fg60 {DM_FPS_CAP=30, DM_VK_FG=1, DM_VK_FG_ADAPTIVE=1, DM_RENDER_ROWS=630, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=sgsr, DM_VK_NPU=0, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
+            'quality {DM_FPS_CAP=40, DM_VK_FG=0, DM_VK_FG_ADAPTIVE=0, DM_RENDER_ROWS=720, DM_RENDER_FALLBACK=1, DM_VK_UPSCALER=game, DM_VK_NPU=npu, DM_SHADOW_TIER=0, DM_FAST_CORES=1, DM_ANTIALIAS=game}',
+            'changed [DM_FPS_CAP, DM_VK_FG, DM_VK_FG_ADAPTIVE, DM_RENDER_ROWS] skipped {}',
+            'alias {DM_RENDER_ROWS=env}',
+            'quality-no-npu {DM_VK_NPU=unavailable} upscaler game',
+            'backup true match true', ''])
+
     @unittest.skipUnless(shutil.which('cc'), 'needs a C compiler')
     def test_the_3d_size_is_one_setting_across_the_settings_files(self):
         # front_android.c env_file, compiled from its source and run over the files in the host's order (env.txt overriding, then panel.txt, launcher.txt, the profile's

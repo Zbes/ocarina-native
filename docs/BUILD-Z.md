@@ -2,6 +2,13 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.13 Performance presets, engine-modification policy doc
+
+- Pair Android 1.90.13 (code 75) with launcher 1.9.13. Verify an upgrade from signed 1.90.12 and compare the preparation stamp, tools and pack library.
+- `PerfPreset.java` (pure logic) + the launcher's preset row: Smooth (40 cap, generation off, adaptive off, SGSR, 720 ceiling), FG 60 (30 cap, generation and Prioritize 30 on, SGSR, 630 ceiling), Quality (40 cap, generation off, game's own upscaler with the NPU on, 720 ceiling); all three variable resolution on, shadow tier 0, fast cores on, Original AA. Nothing else is written: GSR sharpness/direct, GPU clock floor, overlay and controls keep the player's choices, and docked mode's profile (`dock_render_rows`, 864p default) is never touched -- the row is disabled docked, where the shadow and variable-resolution rows do not exist either.
+- Applying confirms first: every changed key (old -> new), every skipped key with its reason (`env.txt` fixes it, including the DM_RENDER_SCALE alias and the upscaler/NPU cross-locks; or the setting is unavailable here, e.g. the NPU toggle before its runtime is downloaded -- Quality then still picks the game's own upscaler, which runs on the GPU, and says to apply again after installing). The first preset applied backs up the saved choices it overwrites (absences included) in `perf_preset_backup`; later presets keep that backup, and Restore previous settings writes it back exactly and clears it. A preset whose values already match is highlighted and applying it says there is nothing to change. FG 60 warns where the screen's refresh does not split 30 evenly (`fgPresetFits`).
+- The heavy-scene numbers behind the split: FG60 relative shown-gap jitter CV 0.34 at a 26.6 fps source, the 40 cap without generation CV 0.15 at 33.3 fps. `docs/engine-modifications.md` records the guest patch structure (rewriter, fingerprint-gated profile stubs, state page, capabilities) and the policy line: LOD, vegetation and particle reductions change what is in the game and are not implemented or planned as settings. `dm/android/tests/PerfPresetTest.java` covers the three value sets, env/alias/cross-lock skips, unavailable rows, matching and the backup round-trip. Defaults and saved settings are kept; on-device effects are unmeasured.
+
 ### 1.9.12 Pool place split, pace-borrow renewal, resolution damping, present sweep budget
 
 - Pair Android 1.90.12 (code 74) with launcher 1.9.12. Verify an upgrade from signed 1.90.11 and compare the preparation stamp, tools and pack library.

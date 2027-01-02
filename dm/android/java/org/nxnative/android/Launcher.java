@@ -54,10 +54,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static org.nxnative.android.UiLang.t;
 
@@ -1171,12 +1173,198 @@ public class Launcher extends Activity {
         return sw;
     }
 
+    // ---------------- Performance presets (PerfPreset.java) ----------------
+    // One tap sets the handheld settings measured together on the Y700 Gen 4. Applying asks first, listing every
+    // change and every key it cannot change (env.txt fixes it, or this phone has no such setting), and backs up
+    // the settings it overwrites so Restore brings them back. Docked mode's own profile is never written: the
+    // row is disabled there, and the handheld rows key (DM_RENDER_ROWS, not dock_render_rows) is the only
+    // resolution a preset names.
+    static String presetName(String id) {
+        return PerfPreset.FG60.equals(id) ? "FG 60" : PerfPreset.QUALITY.equals(id) ? t("Quality", "화질") : t("Smooth", "부드러움");
+    }
+    static String presetSummary(String id) {
+        if (PerfPreset.FG60.equals(id)) return t("30 FPS cap · 2× frame generation with Prioritize 30 · Snapdragon GSR · 630p ceiling",
+            "30 FPS 제한 · 프레임 생성 2배+원본 30 FPS 우선 · Snapdragon GSR · 630p 상한");
+        if (PerfPreset.QUALITY.equals(id)) return t("40 FPS cap · frame generation off · game's own upscaler on the NPU · 720p ceiling",
+            "40 FPS 제한 · 프레임 생성 끄기 · 게임 기본 업스케일러+NPU · 720p 상한");
+        return t("40 FPS cap · frame generation off · Snapdragon GSR · 720p ceiling",
+            "40 FPS 제한 · 프레임 생성 끄기 · Snapdragon GSR · 720p 상한");
+    }
+    private Set<String> presetAvailable() {
+        Set<String> available = new HashSet<>();
+        for (Setting s : settings) available.add(s.key);
+        return available;
+    }
+    private Setting settingOf(String key) {
+        for (Setting s : settings) if (s.key.equals(key)) return s;
+        return null;
+    }
+    private String presetKeyLabel(String key) {
+        Setting s = settingOf(key);
+        if (s != null) return s.label;
+        switch (key) {
+            case "DM_FPS_CAP": return t("Frame rate", "프레임 제한");
+            case "DM_VK_FG": return t("Frame generation 2×", "프레임 생성 2배");
+            case "DM_VK_FG_ADAPTIVE": return t("Prioritize 30 game FPS", "원본 30 FPS 우선");
+            case "DM_RENDER_ROWS": return t("3D resolution", "3D 해상도");
+            case "DM_RENDER_FALLBACK": return t("Variable resolution", "가변 해상도");
+            case "DM_VK_UPSCALER": return t("Upscaler", "업스케일러");
+            case "DM_VK_NPU": return t("Game's upscaler on the NPU", "게임 업스케일러에 NPU 사용");
+            case "DM_SHADOW_TIER": return t("Shadow quality", "그림자 품질");
+            case "DM_FAST_CORES": return t("Use fast CPU cores", "고성능 CPU 코어 활용");
+            case "DM_ANTIALIAS": return t("Anti-aliasing", "안티앨리어싱");
+            default: return key;
+        }
+    }
+    private String presetValueLabel(String key, String value) {
+        if (value == null) return t("default (no saved choice)", "기본값 (저장된 선택 없음)");
+        if ("DM_FPS_CAP".equals(key)) return "0".equals(value) ? t("Unlocked", "제한 해제") : value + " FPS";
+        if ("DM_RENDER_ROWS".equals(key)) return value + "p";
+        Setting s = settingOf(key);
+        if (s != null && s.values != null && s.labels != null) {
+            int at = indexOf(s.values, value);
+            if (at >= 0) return s.labels[at];
+        }
+        switch (value) {
+            case "sgsr": return "Snapdragon GSR";
+            case "game": return "DM_ANTIALIAS".equals(key) ? t("Original", "기본") : t("Game's own", "게임 기본");
+            case "npu": return "NPU";
+            case "1": return t("On", "켜기");
+            case "0": return "DM_SHADOW_TIER".equals(key) ? t("Low", "낮음") : t("Off", "끄기");
+            default: return value;
+        }
+    }
+    private View presetRow() {
+        Set<String> available = presetAvailable();
+        boolean any = false;
+        for (String key : PerfPreset.KEYS) any |= available.contains(key);
+        if (!any) return null;
+        boolean dock = dockedProfile();
+        LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(px(14), px(12), px(12), px(12)); box.setBackground(new Parchment(dp, Parchment.FIELD));
+        LinearLayout.LayoutParams top = new LinearLayout.LayoutParams(-1, -2); top.topMargin = px(10);
+        box.setLayoutParams(top);
+        box.addView(text(t("Performance preset", "성능 프리셋"), 15, READY, 700));
+        TextView note = text(dock ? t("Presets are for handheld mode. Docked mode keeps its own resolution and settings; switch to Handheld to apply one.",
+                "프리셋은 휴대 모드용입니다. 독 모드의 해상도와 설정은 그대로 유지되며, 적용하려면 휴대 모드로 바꾸세요.")
+            : t("Sets the frame rate, frame generation, resolution ceiling and upscaler together, with variable resolution on, low shadows, fast CPU cores on and Original anti-aliasing. You confirm the changes first, and your current settings are backed up.",
+                "프레임 제한, 프레임 생성, 해상도 상한과 업스케일러를 한 번에 설정합니다. 가변 해상도 켜기, 그림자 낮음, 고성능 코어 켜기, 안티앨리어싱 기본이 함께 적용됩니다. 적용 전에 변경 내용을 확인하고, 기존 설정은 백업됩니다."),
+            12, TEXT2, 400);
+        note.setPadding(0, px(3), px(4), px(8)); note.setLineSpacing(0, 1.17f);
+        box.addView(note);
+        LinearLayout buttons = new LinearLayout(this); buttons.setGravity(Gravity.CENTER_VERTICAL);
+        for (String id : PerfPreset.IDS) {
+            boolean active = !dock && PerfPreset.matches(id, available, envFile, chosen);
+            TextView b = pill(presetName(id), active ? CREAM : LIFT, active ? WHITE : READY);
+            b.setContentDescription(presetName(id) + ": " + presetSummary(id));
+            if (dock) { b.setEnabled(false); b.setAlpha(0.55f); b.setClickable(false); b.setFocusable(false); }
+            else b.setOnClickListener(v -> confirmPreset(id));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            if (buttons.getChildCount() > 0) lp.leftMargin = px(8);
+            buttons.addView(b, lp);
+        }
+        box.addView(buttons);
+        if (prefs.contains(PerfPreset.BACKUP)) {
+            TextView restore = pill(t("Restore previous settings", "이전 설정으로 복원"), LIFT, READY);
+            if (dock) { restore.setEnabled(false); restore.setAlpha(0.55f); restore.setClickable(false); restore.setFocusable(false); }
+            else restore.setOnClickListener(v -> confirmRestorePreset());
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.topMargin = px(8);
+            box.addView(restore, lp);
+        }
+        return box;
+    }
+    private void confirmPreset(final String id) {
+        final PerfPreset.Plan plan = PerfPreset.plan(id, presetAvailable(), envFile, chosen);
+        StringBuilder msg = new StringBuilder(presetSummary(id));
+        msg.append(t("\n\nCommon: variable resolution on, low shadows, fast CPU cores on, Original anti-aliasing.",
+                     "\n\n공통: 가변 해상도 켜기, 그림자 낮음, 고성능 CPU 코어 켜기, 안티앨리어싱 기본."));
+        if (PerfPreset.FG60.equals(id) && !fgPresetFits(30, screenHz()))
+            msg.append(t("\n\nAt this screen's refresh rate, 30 FPS frame generation may not split evenly; it was measured at 120 Hz.",
+                         "\n\n현재 주사율에서는 30 FPS 프레임 생성이 균등하게 나뉘지 않을 수 있습니다. 측정은 120Hz 기준입니다."));
+        if (!plan.changed.isEmpty()) {
+            msg.append(t("\n\nChanges:", "\n\n변경:"));
+            for (Map.Entry<String, String> e : plan.changed.entrySet())
+                msg.append("\n• ").append(presetKeyLabel(e.getKey())).append(": ")
+                   .append(presetValueLabel(e.getKey(), chosen.get(e.getKey()))).append(" → ")
+                   .append(presetValueLabel(e.getKey(), e.getValue()));
+        }
+        for (Map.Entry<String, String> e : plan.skipped.entrySet()) {
+            msg.append("\n• ").append(presetKeyLabel(e.getKey())).append(": ");
+            if (PerfPreset.ENV.equals(e.getValue()))
+                msg.append(t("not changed (fixed in env.txt)", "변경하지 않음 (env.txt에서 지정됨)"));
+            else if (UpscaleChoice.NPU.equals(e.getKey()))
+                msg.append(t("not changed (NPU runtime not downloaded or not available here; the game's own upscaler runs on the GPU until it is installed below, then apply again)",
+                             "변경하지 않음 (NPU 런타임이 없거나 이 기기에서 사용할 수 없음. 설치 전까지 게임 기본 업스케일러가 GPU에서 동작하며, 설치 후 다시 적용하세요)"));
+            else
+                msg.append(t("not changed (not available on this phone)", "변경하지 않음 (이 기기에서 사용할 수 없음)"));
+        }
+        msg.append(prefs.contains(PerfPreset.BACKUP)
+            ? t("\n\nYour earlier backup is kept: Restore previous settings returns to the settings before the first preset. Docked mode's own resolution is not changed.",
+                "\n\n기존 백업은 유지됩니다. ‘이전 설정으로 복원’은 첫 프리셋 적용 전 설정으로 돌아갑니다. 독 모드의 해상도는 바뀌지 않습니다.")
+            : t("\n\nYour current settings are backed up first; Restore previous settings brings them back. Docked mode's own resolution is not changed.",
+                "\n\n기존 설정을 먼저 백업합니다. ‘이전 설정으로 복원’으로 되돌릴 수 있습니다. 독 모드의 해상도는 바뀌지 않습니다."));
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(presetName(id)).setMessage(msg.toString());
+        if (plan.changed.isEmpty())
+            dialog.setMessage(msg + t("\n\nNothing to change.", "\n\n변경할 내용이 없습니다."))
+                  .setPositiveButton(t("OK", "확인"), null);
+        else
+            dialog.setPositiveButton(t("Apply", "적용"), (d, w) -> applyPreset(id, plan))
+                  .setNegativeButton(t("Cancel", "취소"), null);
+        dialog.show();
+    }
+    private void applyPreset(String id, PerfPreset.Plan plan) {
+        SharedPreferences.Editor edit = prefs.edit();
+        {   // the first preset's backup stands until it is restored; a key an earlier plan skipped (env.txt
+            // fixed it, the NPU toggle was missing) joins it now, at the value it still has before this apply
+            Map<String, String> saved = PerfPreset.decodeBackup(prefs.getString(PerfPreset.BACKUP, null));
+            for (String key : plan.apply.keySet()) if (!saved.containsKey(key)) {
+                String pref = preferenceKey(key);
+                saved.put(key, prefs.contains(pref) ? prefs.getString(pref, null) : null);
+            }
+            edit.putString(PerfPreset.BACKUP, PerfPreset.encodeBackup(saved));
+        }
+        for (Map.Entry<String, String> e : plan.apply.entrySet()) {
+            edit.putString(preferenceKey(e.getKey()), e.getValue());
+            chosen.put(e.getKey(), e.getValue());
+        }
+        edit.putString(PerfPreset.LAST, id).apply();
+        Log.i(TAG, "launcher: performance preset " + id + " applied (" + plan.changed.size() + " changed, "
+            + plan.skipped.size() + " skipped)");
+        toast(t("Preset applied: ", "프리셋 적용: ") + presetName(id));
+        showSettings(game);
+    }
+    private void confirmRestorePreset() {
+        final Map<String, String> backup = PerfPreset.decodeBackup(prefs.getString(PerfPreset.BACKUP, null));
+        if (backup.isEmpty()) { prefs.edit().remove(PerfPreset.BACKUP).remove(PerfPreset.LAST).apply(); showSettings(game); return; }
+        StringBuilder msg = new StringBuilder(t("Back to the settings before the first preset:", "첫 프리셋 적용 전 설정으로 돌아갑니다:"));
+        for (Map.Entry<String, String> e : backup.entrySet())
+            msg.append("\n• ").append(presetKeyLabel(e.getKey())).append(": ")
+               .append(presetValueLabel(e.getKey(), chosen.get(e.getKey()))).append(" → ")
+               .append(presetValueLabel(e.getKey(), e.getValue()));
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(t("Restore previous settings", "이전 설정으로 복원")).setMessage(msg.toString())
+            .setPositiveButton(t("Restore", "복원"), (d, w) -> {
+                SharedPreferences.Editor edit = prefs.edit();
+                for (Map.Entry<String, String> e : backup.entrySet())
+                    if (e.getValue() == null) edit.remove(preferenceKey(e.getKey()));
+                    else edit.putString(preferenceKey(e.getKey()), e.getValue());
+                edit.remove(PerfPreset.BACKUP).remove(PerfPreset.LAST).apply();
+                Log.i(TAG, "launcher: performance preset backup restored (" + backup.size() + " settings)");
+                toast(t("Previous settings restored.", "이전 설정을 복원했습니다."));
+                showSettings(game);
+            })
+            .setNegativeButton(t("Cancel", "취소"), null).show();
+    }
+
     void fill() {
         upscalerValue = null;
         npuSwitch = null;
         npu.lastRun = null;
         list.removeAllViews();
         list.addView(quickRow());
+        View preset = presetRow();
+        if (preset != null) list.addView(preset);
         String section = null;
         boolean drv = LauncherDriver.forPhone(), drvDone = false;   // the GPU driver section's rows go after its choice, or alone with their label before the NPU's
         for (Setting s : settings) {
