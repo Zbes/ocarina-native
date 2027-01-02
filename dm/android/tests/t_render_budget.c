@@ -59,5 +59,12 @@ int main(void) {
         if (r<3) assert(later && dropped==64*(r+1));
         else assert(!later && dropped==499 && live[80]==2);
     }
+    // 1.9.12: the present sweep's spare frees are capped a present,
+    // unless pressure, little available memory or a reduced RAM
+    // mode asks for everything at once.
+    assert(rb_spare_limit(0,4096,0)==16u);
+    assert(rb_spare_limit(1,8192,0)==UINT32_MAX);
+    assert(rb_spare_limit(0,4095,0)==UINT32_MAX);
+    assert(rb_spare_limit(0,8192,1)==UINT32_MAX);
     puts("PASS: recent gap grants, early cut, backoff, memory pressure and bounded live rescans");
 }

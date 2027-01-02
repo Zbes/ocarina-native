@@ -24,8 +24,17 @@
 // 3 ms (DM_VK_PACE_BORROW_MS can only lower it). A trial is scored on
 // the borrowed originals' gaps: evenness that worsens (short gaps, or
 // few nominal gaps) backs off for 2 s, as the preroll's scoring does.
-// Guarded/tight/spacing states stop the trial at once (the caller
-// passes allowed=0). DM_VK_PACE_BORROW=0 turns it off.
+// Guarded/tight/spacing states lend nothing (the caller passes
+// allowed=0), but since 1.9.12 they no longer kill the trial, and a
+// trial that expires with no bad evidence renews instead of backing
+// off: in the 1.9.11 logs borrowed gaps scored 97-100 % good, yet in
+// the heavy stretch the sleep stayed at or under 2 ms, so no
+// borrowed original ever arrived, the 900 ms trial expired into a
+// 2 s backoff (one session: 50 trials, all backoff), and the borrow
+// was blocked exactly when the sleep came back. Backoff is now only
+// for scored crowding, as the scoring below already decides.
+// DM_VK_PACE_BORROW_BACKOFF=1 restores the expiry backoff and the
+// guarded stop. DM_VK_PACE_BORROW=0 turns it off.
 #pragma once
 #include <stdint.h>
 #include "chain_window.h"
@@ -43,6 +52,8 @@ typedef struct {
     unsigned seen, good, short_gap;   // this trial's borrowed scoring
     unsigned trials, used, seen_total, good_total, backoffs;
     int lease_span;        // 0 or 1: one late earns a trial (1.9.11); 3 or 4: two lates in that span (DM_VK_PACE_BORROW_LEASE)
+    int legacy_backoff;    // DM_VK_PACE_BORROW_BACKOFF=1: expiry backs off and guarded stops the trial, as before 1.9.12
+    unsigned renewals;     // trials renewed on expiry with no bad evidence (1.9.12, for the log)
 } pb_tracker;
 
 static inline void pb_stop(pb_tracker *t) {
@@ -84,7 +95,7 @@ static inline void pb_observe(pb_tracker *t, uint64_t target, uint64_t actual,
     t->prev_target = target;
     t->latest = actual;
     if (how == PB_OTHER) return;   // the preroll's frame: neither scored nor pattern
-    if (!allowed) { pb_stop(t); return; }
+    if (!allowed) { if (t->legacy_backoff) pb_stop(t); return; }   // guarded lends nothing; the trial itself survives it (1.9.12)
     if (t->start) {
         if (how != PB_BORROWED) return;   // unborrowed inside a trial: no evidence
         ++t->seen;
@@ -120,17 +131,22 @@ static inline void pb_observe(pb_tracker *t, uint64_t target, uint64_t actual,
 
 // The lease to publish for the replay thread: a short expiry the wake
 // checks, refreshed at each present. 0 = no borrow. A trial whose
-// borrowed frames never arrive (the sleep stayed short) backs off
-// instead of holding the lease open, as the preroll does.
+// borrowed frames never arrive (the sleep stayed short in the heavy
+// stretch) renews instead of backing off (1.9.12): no evidence is
+// not bad evidence, and the wake still lends nothing from a sleep
+// of 2 ms or less, so holding the lease open costs nothing until
+// the sleep returns. Scored crowding still backs off in pb_observe.
 static inline uint64_t pb_request(pb_tracker *t, uint64_t now, uint64_t refresh,
                                   int allowed) {
-    if (!allowed) { pb_stop(t); return 0; }
+    if (!allowed) { if (t->legacy_backoff) pb_stop(t); return 0; }
     if (!t->start || !fg_four_period(refresh) || !t->latest ||
         t->latest > now || now - t->latest > 16 * refresh)
         return 0;
     if (now > t->start && now - t->start > 900000000ull) {
-        pb_backoff(t, now);
-        return 0;
+        if (t->legacy_backoff) { pb_backoff(t, now); return 0; }
+        t->start = now;
+        t->seen = t->good = t->short_gap = 0;
+        ++t->renewals;
     }
     return now + 55000000ull;
 }

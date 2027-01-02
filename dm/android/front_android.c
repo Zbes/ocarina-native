@@ -869,6 +869,7 @@ static _Atomic uint64_t g_pace_borrow_cap_ns = 3000000;
 static _Atomic uint64_t pb_early_until, pb_early_source[8], pb_backoff_until;
 static _Atomic int pb_blocked;
 static int g_pb_lease_span;   // DM_VK_PACE_BORROW_LEASE=4/3: two lates in four/three (pace_borrow.h); 0: one late earns a trial since 1.9.11
+static int g_pb_legacy_backoff;   // DM_VK_PACE_BORROW_BACKOFF=1: expiry backs off and guarded stops the trial, as before 1.9.12
 static int pb_allowed(void);
 static void pb_publish(uint64_t now);
 static void pb_reset(void) {
@@ -948,6 +949,7 @@ static void vs_read(void) {   // the main thread, before a present
             const fg_present_record *rec=&reports.slot[past[i].presentID%FG_RECORDS];
             if (rec->used && rec->id==past[i].presentID && rec->kind!=FG_MID && at) {
                 pb.lease_span=g_pb_lease_span;
+                pb.legacy_backoff=g_pb_legacy_backoff;
                 pb_observe(&pb, rec->original ? rec->original : rec->target, at, period,
                            rec->borrowed ? PB_BORROWED : rec->preroll ? PB_OTHER : PB_PLAIN,
                            pb_allowed());
@@ -1382,6 +1384,7 @@ static int pb_allowed(void) {
 }
 static void pb_publish(uint64_t now) {
     int allowed=pb_allowed();
+    pb.legacy_backoff=g_pb_legacy_backoff;
     atomic_store(&pb_blocked, atomic_load(&g_pace_borrow_on) && !allowed);
     atomic_store(&pb_early_until,
                  pb_request(&pb,now,atomic_load(&g_vs_r),allowed));
@@ -1761,9 +1764,9 @@ static void present_sample(uint64_t start, uint64_t ready, uint64_t acquire_star
             g_fg_match,c->ready_short,c->ready_skip,g_fg_credit,c->clock_credit,
             g_fg_headroom,c->lead_hint,c->lead_seen,c->lead_even,c->credit_pair,
             c->sparse_try,c->sparse_stale,c->sparse_tight,c->sparse_hint,c->sparse_seen,c->sparse_even);
-        LOG("[perf] pace_borrow enabled=%d cap_ms=%.2f trials=%u used=%u seen=%u good=%u backoff=%u active=%d",
+        LOG("[perf] pace_borrow enabled=%d cap_ms=%.2f trials=%u used=%u seen=%u good=%u backoff=%u renewals=%u active=%d",
             atomic_load(&g_pace_borrow_on),atomic_load(&g_pace_borrow_cap_ns)*1e-6,
-            pb.trials,pb.used,pb.seen_total,pb.good_total,pb.backoffs,!!pb.start);
+            pb.trials,pb.used,pb.seen_total,pb.good_total,pb.backoffs,pb.renewals,!!pb.start);
         reports.count=(fg_counts){0};  // outstanding IDs can arrive in the next window
     }
     static lab_totals lab;
@@ -2574,6 +2577,9 @@ void android_main(struct android_app *app) {
     g_pb_lease_span=borrow_lease && !strcmp(borrow_lease,"3") ? 3 : borrow_lease && !strcmp(borrow_lease,"4") ? 4 : 0;
     if (g_pb_lease_span) LOG("[front] DM_VK_PACE_BORROW_LEASE=%d: a pace-borrow lease needs two lates in %d originals, as before 1.9.11",g_pb_lease_span,g_pb_lease_span);
     else if (borrow_lease && strcmp(borrow_lease,"1")) LOG("[RED] DM_VK_PACE_BORROW_LEASE=%s: must be 1, 3 or 4; one late original earns a lease",borrow_lease);
+    const char *borrow_backoff=getenv("DM_VK_PACE_BORROW_BACKOFF");
+    g_pb_legacy_backoff=borrow_backoff && !strcmp(borrow_backoff,"1");
+    if (g_pb_legacy_backoff) LOG("[front] DM_VK_PACE_BORROW_BACKOFF=1: a pace-borrow trial that expires backs off and guarded stops it, as before 1.9.12");
     const char *borrow_ms=getenv("DM_VK_PACE_BORROW_MS");
     double borrow_cap_ms=borrow_ms ? atof(borrow_ms) : 3.0;
     if (!(borrow_cap_ms>0)) pace_borrow=0;

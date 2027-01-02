@@ -22,7 +22,10 @@
 //   doubled each time (to DR_DBACK_MAX): a smaller picture for nothing. Where the step reached the hold, or the shown time now fits, it stays: undoing it
 //   would put the frame back over. A step the guard blocks (the level waiting out its time) is counted in blocked, for dyn_tick's log;
 // - under DR_FIT of the hold, twice in a row: one level up, if the level above is not waiting out its time and the window's time grown
-//   by the two sizes' ratio of rows still fits. The shown time does not gate the climb (1.9.11): in the 1.9.10 Y700 logs the rule sat at
+//   by the two sizes' ratio of rows still fits. A level that failed last time it was left downwards is damped (1.9.12): in the 1.9.11
+//   logs 540 and 576 rows traded places on marginal projections, so climbing back to it needs DR_DAMP_FITS fit windows and a
+//   projection inside DR_DAMP_PROJ of the fit line (DR_DAMP_IDLE more idle windows on idle evidence); the DR_RETRY path still
+//   retries it, and a fit window in play at the level clears the damping. DM_RENDER_DAMP=0 restores the undamped climb. The shown time does not gate the climb (1.9.11): in the 1.9.10 Y700 logs the rule sat at
 //   360 rows for about 170 s with the GPU at 21-26 ms of a 33.3 ms hold and the source at 30 fps, because shown p90 stayed over 1.05 of
 //   the hold (over 37.5 ms in about 14 % of frames, the serial chain slipping a refresh the size cannot fix) and every such window reset
 //   the climb count. A GPU window that fits, projected to the level above, is the evidence that level fits; shown slips still step down
@@ -68,6 +71,9 @@
 #define DR_IDLE_FITS 6      // idle windows in a row (about 6 s at 30 fps) before one level up: a scene that light for that long is play, not a load
 #define DR_SUB_WINDOWS 3    // windows in a row over the hold at the game's own floor before crossing below it without a severe window (1.9.10)
 #define DR_RETRY 30         // dead-band windows in a row below the ceiling before one level up is retried anyway (1.9.11, about 30 s)
+#define DR_DAMP_FITS 3      // fit windows in a row to climb back to a level that failed last time (1.9.12; 2 for a level that has not)
+#define DR_DAMP_PROJ 0.95   // and its projected time must fit this much of DR_FIT of the hold, not all of it (1.9.12)
+#define DR_DAMP_IDLE 3      // extra idle windows in a row to climb back to a failed level on idle evidence (1.9.12)
 
 typedef struct {
     int n, at;                       // levels (rows, largest first) and the one in effect
@@ -84,13 +90,15 @@ typedef struct {
     int idle_fits, idle;             // idle windows in a row; idle windows that did not count towards climbing (for dyn_tick's log)
     int idle_guard, prop_down;       // 1.9.8's rules, on unless dyn_tick's env switches turn them off (DM_RENDER_IDLE_GUARD / DM_RENDER_PROP_DOWN)
     int shown_gate;                  // 1.9.11: shown p90 gates the climb only where dyn_tick's DM_RENDER_SHOWN_GATE=1 asks for the old rule
+    int damp_on;                     // 1.9.12: a level that failed is climbed back to only on stronger evidence (DM_RENDER_DAMP=0: as before)
+    int damp[DR_MAX];                // the level failed last time it was left downwards: its next climb is damped until it fits there
     int held, retries, shown_held;   // dead-band windows in a row below the ceiling; retry steps up; fit windows shown would have held (for dyn_tick's log)
     int game_floor, sub_wait, sub_held;   // the game's own smallest size in rows (0: none named); over windows in a row at it; windows held at/below it (1.9.10)
 } dr_state;
 
 static inline void dr_init(dr_state *s, const int *rows, int n, int at) {
     memset(s, 0, sizeof *s); if (n > DR_MAX) n = DR_MAX; s->n = n > 0 ? n : 0; memcpy(s->rows, rows, (size_t)s->n * sizeof *rows);
-    s->at = at < 0 ? 0 : at >= s->n ? s->n - 1 : at; s->settle = DR_SETTLE; s->from = -1; s->idle_guard = s->prop_down = 1;
+    s->at = at < 0 ? 0 : at >= s->n ? s->n - 1 : at; s->settle = DR_SETTLE; s->from = -1; s->idle_guard = s->prop_down = s->damp_on = 1;
     for (int i = 0; i < DR_MAX; i++) { s->back[i] = DR_BACK0; s->dback[i] = DR_DBACK0; }
 }
 // The levels a ceiling walks: those at or below it, with the ceiling itself first where it is not one of them (960 over the game's 810 to 480, or a size
@@ -122,6 +130,13 @@ static inline float dr_p90(const float *w, int n) {
 // the climb back tried them at once). Only the level left from doubles its wait (1.9.8): a skipped level was never measured, so its next failure is
 // its first. -> the level stepped to
 static inline int dr_down(dr_state *s, int step, uint64_t now) {
+    // The level left from failed here (1.9.12): in the 1.9.11 logs
+    // 540 and 576 rows traded places, each climb on two fit windows
+    // and a projection that barely fit, each failure resetting the
+    // wait on one fit window. Its next climb needs stronger
+    // evidence (DR_DAMP_FITS / DR_DAMP_PROJ below); the retry path
+    // still retries it, so recovery is delayed, never denied.
+    s->damp[s->at] = 1;
     for (int i = s->at; i < s->at + step; i++) { s->until[i] = now + (uint64_t)(s->back[i] * 1e9); if (i == s->at) s->back[i] = dr_twice(s->back[i], DR_BACK_MAX); }
     s->from = s->at; s->at += step; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++;
     return s->at;
@@ -206,21 +221,26 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
         return s->at;
     }
     s->back[s->at] = DR_BACK0;   // it fits: a later failure here waits the shortest time again
+    const int damped = s->damp_on && s->at > 0 && s->damp[s->at - 1];   // the level above failed last time (1.9.12)
     if (s->idle_guard && p < (float)(DR_IDLE * hold)) {   // a load or idle screen: not evidence for the climb, counted apart and much slower
         s->idle++; s->fits = 0;
         if (s->at == 0) { s->idle_fits = 0; return s->at; }
-        if (now < s->until[s->at - 1]) { if (s->idle_fits < DR_IDLE_FITS) s->idle_fits++; return s->at; }   // banked (1.9.11): a long load outlasts the wait, and the climb then needs no second load
-        if (++s->idle_fits < DR_IDLE_FITS) return s->at;
+        const int need = DR_IDLE_FITS + (damped ? DR_DAMP_IDLE : 0);   // idle evidence climbs back to a failed level slower still, so a load does not undo the damping
+        if (now < s->until[s->at - 1]) { if (s->idle_fits < need) s->idle_fits++; return s->at; }   // banked (1.9.11): a long load outlasts the wait, and the climb then needs no second load
+        if (++s->idle_fits < need) return s->at;
         if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) return s->at;
         s->at--; s->idle_fits = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++;
         return s->at;
     }
     s->idle_fits = 0;
-    if (++s->fits < 2 || s->at == 0 || now < s->until[s->at - 1]) return s->at;
-    if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) {
+    s->damp[s->at] = 0;   // it fits in play here: this level's next failure starts the damping afresh, an idle window alone does not clear it
+    if (++s->fits < (damped ? DR_DAMP_FITS : 2) || s->at == 0 || now < s->until[s->at - 1]) return s->at;
+    if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit * (float)(damped ? DR_DAMP_PROJ : 1.0)) {
         // Fits here, projected not to fit above: the projection assumes the cost follows the rows, which this game often
-        // does not. DR_RETRY such windows retry the level above anyway (1.9.11), under the same wait as the dead band.
-        if (++s->held >= DR_RETRY) { s->at--; s->fits = 0; s->held = 0; s->retries++; s->settle = DR_SETTLE; s->changes++; }
+        // does not. DR_RETRY such windows retry the level above anyway (1.9.11), under the same wait as the dead band
+        // (the wait is checked since 1.9.12: a damped level's doubled wait outlasts the retry count, and retrying
+        // inside it would undo the damping).
+        if (++s->held >= DR_RETRY && now >= s->until[s->at - 1]) { s->at--; s->fits = 0; s->held = 0; s->retries++; s->settle = DR_SETTLE; s->changes++; }
         return s->at;
     }
     s->at--; s->fits = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++;

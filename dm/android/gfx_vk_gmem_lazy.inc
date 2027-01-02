@@ -41,7 +41,7 @@ static struct {
     int active;
 } g_gm_ahead;
 static struct {
-    uint64_t ticks, tried, offered, used, missed, retry, spared, delayed, probes, peak, revisits;
+    uint64_t ticks, tried, offered, used, missed, retry, spared, delayed, probes, peak, revisits, place_slices;
 } g_gm_pool_budget;
 static int gm_pool_budget_enabled(void) {
     static int enabled = -1;
@@ -50,6 +50,19 @@ static int gm_pool_budget_enabled(void) {
         enabled = !vk_safe() && (!v || strcmp(v, "0"));
     }
     return enabled;
+}
+// The tick/place budget's own switch (1.9.11 tick budget, 1.9.12
+// place split): DM_VK_POOL_TICK_BUDGET=0 places every wanted pool
+// and run whole, however long it takes, as before 1.9.11.
+static int gm_pool_tick_budget_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_POOL_TICK_BUDGET");
+        on = gm_pool_budget_enabled() && !(e && *e == '0');
+        if (!on && e && *e == '0')
+            LOG("[vk] DM_VK_POOL_TICK_BUDGET=0: a pool tick places every wanted pool and run whole, however long it takes");
+    }
+    return on;
 }
 static void gm_pool_budget_cancel(void) {
     if (!g_gm_pool_budget_key.owner) return;
@@ -209,16 +222,47 @@ static int gm_lz_run(gm_lz *L, uint32_t c, uint32_t e, int live, int may_wait) {
     if (probe.what) gm_note_log(&probe);
     return got;
 }
-static int gm_lz_place(gm_lz *L, int live, int may_wait) {   // every run of wanted chunks. → chunks placed
-    int got = 0;
+// Wanted chunks placed in slices inside the tick budget (1.9.12,
+// pool_budget.h pool_place_slice): start is when the caller's tick
+// (or this call) began. A run a prepared buffer matches exactly
+// places whole, warm; the rest of a long run stays wanted and the
+// next tick or submission continues it, place_since dating the
+// remainder so a late one gets a double slice. → chunks placed
+static int gm_lz_place_at(gm_lz *L, int live, int may_wait, uint64_t start) {
+    int got = 0, split = gm_pool_tick_budget_on();
+    unsigned slices = 0;
     for (uint32_t c = 0; c < L->nch;) {
         if (L->st[c] != LZ_WANT) { c++; continue; }
         uint32_t e = c; while (e < L->nch && L->st[e] == LZ_WANT) e++;
-        int r = gm_lz_run(L, c, e, live, may_wait); if (r > 0) got += r;
-        c = e;
+        while (c < e) {
+            uint32_t end = e;
+            if (split && e - c > GM_POOL_PLACE_SLICE) {
+                uintptr_t a = L->lo + (uintptr_t)c * GM_CHUNK;
+                size_t n = gm_lz_end(L, e - 1) - a;
+                int warm = live && g_gm_pool_budget_key.owner &&
+                    gm_same_pool(g_gm_pool_budget_key, (uintptr_t)L->pool, a, n);
+                if (!warm) {
+                    uint64_t now = gm_now();
+                    uint64_t age = L->place_since && now > L->place_since
+                                       ? now - L->place_since : 0;
+                    unsigned slice = pool_place_slice(now - start, slices, age);
+                    if (!slice) { c = e; break; }   // the rest waits for the next tick
+                    if (c + slice < end) end = c + slice;
+                }
+            }
+            int r = gm_lz_run(L, c, end, live, may_wait); if (r > 0) got += r;
+            ++slices; if (split) ++g_gm_pool_budget.place_slices;
+            c = end;
+            if (r < 0) break;   // a pending write kept this run back: as before, the next run still tries
+        }
     }
-    L->want = 0; for (uint32_t c = 0; c < L->nch && !L->want; c++) L->want = L->st[c] == LZ_WANT;   // a pending write kept some back: the tick tries again
+    L->want = 0; for (uint32_t c = 0; c < L->nch && !L->want; c++) L->want = L->st[c] == LZ_WANT;   // a pending write, or the slice budget, kept some back: the tick tries again
+    if (L->want && split) { if (!L->place_since) L->place_since = gm_now(); }
+    else if (!L->want) L->place_since = 0;
     return got;
+}
+static int gm_lz_place(gm_lz *L, int live, int may_wait) {
+    return gm_lz_place_at(L, live, may_wait, gm_now());
 }
 static void gm_lazy_add(const void *pool, uintptr_t lo, size_t size, int live) {   // gm_place, at the pool's first buffer address (or its Initialize)
     for (int i = 0; i < g_nlz; i++) if (g_lz[i].pool == pool) return;
@@ -560,24 +604,22 @@ static void gm_lazy_tick(void) {
                 pend |= L->merge || L->want;
                 continue;
             }
-            if (!pass && budget && visited &&
+            if (!pass && (wr || (scan && L->raw))) gm_lz_scan(L);
+            if (!L->want) continue;
+            if (!pass && visited && gm_pool_tick_budget_on() &&
                 pool_budget_defer_place(gm_now() - now, &L->place_since, gm_now())) {
                 // This tick has spent its budget (1.9.11, pool_budget.h):
                 // the rest of the pools wait for the next tick, inside
                 // the 16 ms slack, instead of one 93 ms transition tick.
-                static int tick_budget = -1;
-                if (tick_budget < 0) { const char *e = getenv("DM_VK_POOL_TICK_BUDGET"); tick_budget = !(e && *e == '0');
-                    if (!tick_budget) LOG("[vk] DM_VK_POOL_TICK_BUDGET=0: a pool tick places every wanted pool, however long it takes"); }
-                if (tick_budget) { ++g_gm_pool_budget.delayed; pend = 1; continue; }
-                L->place_since = 0;
+                // visited counts only pools that placed, so the first
+                // wanted pool of a tick always runs (1.9.12).
+                ++g_gm_pool_budget.delayed; pend = 1; continue;
             }
             visited = 1;
-            if (!pass && (wr || (scan && L->raw))) gm_lz_scan(L);
-            if (!L->want) continue;
             uint64_t start = gm_now(), a0 = g_gp_ns[0], c0 = g_gp_ns[1], w0 = g_gm_waits;
             // Retain original cap allocation order when a cap is set.
             int wait = pass || !budget || g_gm_cap;
-            int got = gm_lz_place(L, 1, wait);
+            int got = gm_lz_place_at(L, 1, wait, now);
             uint64_t cost = gm_now()-start;
             place += cost; if (cost > peak) peak = cost;
             alloc += g_gp_ns[0]-a0; copy += g_gp_ns[1]-c0; placed += (unsigned)got;
@@ -622,10 +664,11 @@ static void gm_lazy_stat(void) {
         g_gm_reserve.resumed,(unsigned long long)g_gm_pool_budget.revisits,(unsigned long long)g_prep_paired);
     for (int i = 0; i < g_nlz; i++) for (uint32_t k = 0; k < g_lz[i].nch; k++) { uint64_t len = gm_lz_end(&g_lz[i], k) - (g_lz[i].lo + (uintptr_t)k * GM_CHUNK); all += len; if (g_lz[i].st[k] == LZ_PLACED) placed += len; }
     LOG("[perf] pool_budget ticks=%llu tried=%llu probes=%llu offered=%llu used=%llu missed=%llu "
-        "retries=%llu spared=%llu merge_deferred=%llu peak_ms=%.3f",
+        "retries=%llu spared=%llu merge_deferred=%llu place_slices=%llu peak_ms=%.3f",
         (unsigned long long)g_gm_pool_budget.ticks, (unsigned long long)g_gm_pool_budget.tried, (unsigned long long)g_gm_pool_budget.probes,
         (unsigned long long)g_gm_pool_budget.offered, (unsigned long long)g_gm_pool_budget.used, (unsigned long long)g_gm_pool_budget.missed,
-        (unsigned long long)g_gm_pool_budget.retry, (unsigned long long)g_gm_pool_budget.spared, (unsigned long long)g_gm_pool_budget.delayed, g_gm_pool_budget.peak*1e-6);
+        (unsigned long long)g_gm_pool_budget.retry, (unsigned long long)g_gm_pool_budget.spared, (unsigned long long)g_gm_pool_budget.delayed,
+        (unsigned long long)g_gm_pool_budget.place_slices, g_gm_pool_budget.peak*1e-6);
     int n = g_nlz; pthread_mutex_unlock(&g_gm_pl);
     LOG("[vk] raw global memory in chunks: %d pools of %.1f MiB, %.1f MiB of them placed; chunks placed for a binding %llu, wanted for pointers %llu (%llu buffers scanned in %.0f ms with the placements they made, %llu words pointing into chunked pools, %llu pools reached), wanted for written pages %llu, kept back by a pending write %llu, "
         "refused %llu (%llu runs over another pool's placed piece), pools merged for a binding across two pieces %llu (%.1f MiB, %.0f ms), bindings across a placed chunk %llu, placements put off (lock busy) %llu; %llu scans (%.2f ms in all); writes that waited for a swap %llu, host writes %llu, faults run again after their swap ended %llu; raw stores into chunks not placed "

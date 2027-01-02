@@ -160,10 +160,14 @@ static VkDeviceMemory img_mem(VkImage img, int dedicated, const VkMemoryRequirem
     if (r != VK_SUCCESS) return VK_NULL_HANDLE;
     *size = mr->size; *type = reusable ? mt : UINT32_MAX; return m;
 }
+static uint64_t g_spare_sweep_deferred;   // expired/over-cap spares a present's budget left for the next present (1.9.12)
 // Called with g_spare_mu held. The ordinary list may use its normal cap
 // or the remainder of the combined budget, whichever is smaller.
-static void spare_trim_to(uint64_t cap) {
+// remaining bounds one present's frees where it is given (the sweep).
+static void spare_trim_to_budget(uint64_t cap, unsigned *remaining) {
     while (g_spare_bytes > cap && g_spare_n) {
+        if (remaining && !*remaining) { ++g_spare_sweep_deferred; return; }
+        if (remaining) --*remaining;
         uint32_t o = 0;
         for (uint32_t i = 1; i < g_spare_n; i++)
             if (g_spare[i]->freed_present < g_spare[o]->freed_present) o = i;
@@ -175,6 +179,7 @@ static void spare_trim_to(uint64_t cap) {
         free(s);
     }
 }
+static void spare_trim_to(uint64_t cap) { spare_trim_to_budget(cap, NULL); }
 static void spare_put(spare_mem *s) {   // dead kind 7, on the completion thread: nothing uses the memory any more
     if (!s) return;
     pthread_mutex_lock(&g_spare_mu);
@@ -219,11 +224,18 @@ static void spare_sweep_(uint64_t now) {   // under g_bk, at a present: spares u
     VkDeviceMemory gone = il_tick(&g_large_spare, &g_spare_bytes, limit, now);
     if (gone) mem_free_later(gone);
     ia_trim_mid(now);
+    // One present's frees are budgeted (1.9.12, render_budget.h):
+    // expired spares and the over-cap trim share the budget, the
+    // rest wait for the next present. Pressure frees all at once.
+    unsigned remaining = present_sweep_budget_on()
+        ? rb_spare_limit(g_mp_level, g_mp_avail, ram_level()) : UINT32_MAX;
     for (uint32_t i = 0; i < g_spare_n;) {
         if (!spare_expired(g_spare[i]->freed_present, now, age)) { i++; continue; }
+        if (!remaining) { ++g_spare_sweep_deferred; break; }
+        --remaining;
         spare_mem *s = g_spare[i]; g_spare[i] = g_spare[--g_spare_n]; g_spare_bytes -= s->size; g_spare_expired++; mem_free_later(s->mem); free(s);
     }
-    spare_trim_to(il_combined_cap(&g_large_spare, cap));
+    spare_trim_to_budget(il_combined_cap(&g_large_spare, cap), &remaining);
     pthread_mutex_unlock(&g_spare_mu);
 }
 static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
@@ -231,7 +243,7 @@ static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
     il_slot ls = g_large_spare;
     uint32_t n = g_spare_n + !!ls.mem;
     for (unsigned i=0;i<IL_MID_COUNT;i++) n+=!!ls.mid.mem[i];
-    uint64_t b = g_spare_bytes, tk = g_spare_taken, tb = g_spare_taken_bytes, ex = g_spare_expired;
+    uint64_t b = g_spare_bytes, tk = g_spare_taken, tb = g_spare_taken_bytes, ex = g_spare_expired, deferred = g_spare_sweep_deferred;
     pthread_mutex_unlock(&g_spare_mu);
     LOG("[perf] image_large limit_mib=%llu held_kib=%llu requests=%llu kept=%llu hits=%llu hit_kib=%llu excluded=%llu rejected=%llu mismatch=%llu expired=%llu trimmed=%llu cumulative=1 staged_hits=%u pending_kib=%llu "
         "mid_stage=%d mid_pending_kib=%llu mid_held_kib=%llu mid_kept=%u mid_requests=%u mid_65792=%u mid_66048=%u mid_excluded=%u mid_mismatch=%u mid_trim=%u mid_failed=%u mid_bind_failed=%u "
@@ -244,9 +256,9 @@ static void spare_stat(void) {   // the periodic line (mtl_mem_stat)
         (unsigned long long)(ls.mid.held>>10),ls.mid.kept,ls.mid.requests,ls.mid.hits_a,ls.mid.hits_b,
         ls.mid.excluded,ls.mid.mismatch,ls.mid.trimmed,ls.mid.failed,g_mid_bind_failed,
         ls.mid.resumed,ls.mid.cap_skips,ls.mid.low_skips);
-    LOG("[perf] image_reuse fast=%d combined=%llu existing_block=%llu exact=%llu blocks_skipped=%llu spare_hits=%llu cumulative=1",
+    LOG("[perf] image_reuse fast=%d combined=%llu existing_block=%llu exact=%llu blocks_skipped=%llu spare_hits=%llu sweep_deferred=%llu cumulative=1",
         ih_reuse_on(), (unsigned long long)g_ih_combined, (unsigned long long)g_ih_reused, (unsigned long long)g_ih_exact,
-        (unsigned long long)g_ih_skipped, (unsigned long long)tk);
+        (unsigned long long)g_ih_skipped, (unsigned long long)tk, (unsigned long long)deferred);
     LOG("[vk] image allocations: %llu, %.1f ms in all (%.2f ms each; by size <256 KB %llu / %.0f ms, <1 MB %llu / %.0f ms, <8 MB %llu / %.0f ms, larger %llu / %.0f ms); spares taken %llu (%.0f MB), kept %u (%.0f MB), let go %llu (cumulative; DM_VK_IMAGE_SPARE%s)", (unsigned long long)g_ia_n,
         g_ia_ns / 1e6, g_ia_n ? g_ia_ns / 1e6 / g_ia_n : 0.0, (unsigned long long)g_ia_sn[0], g_ia_sns[0] / 1e6, (unsigned long long)g_ia_sn[1], g_ia_sns[1] / 1e6,
         (unsigned long long)g_ia_sn[2], g_ia_sns[2] / 1e6, (unsigned long long)g_ia_sn[3], g_ia_sns[3] / 1e6, (unsigned long long)tk, tb / 1048576.0, n, b / 1048576.0, (unsigned long long)ex, spare_on() ? "" : "=0: off");

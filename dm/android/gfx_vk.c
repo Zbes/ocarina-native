@@ -1816,6 +1816,16 @@ static void cg_stat(unsigned long long frame) {
 }
 #include "rt_gap.h"
 #include "render_budget.h"
+// The present sweep's budget (1.9.12, render_budget.h): the spare
+// list's expiry/trim and the eviction scan's overwritten marks are
+// capped a present so a transition does not stack them into one
+// present. DM_VK_PRESENT_SWEEP_BUDGET=0: the old unbounded sweep.
+static int present_sweep_budget_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_PRESENT_SWEEP_BUDGET"); on = !(e && *e == '0');
+        if (!on) LOG("[vk] DM_VK_PRESENT_SWEEP_BUDGET=0: the present sweep frees every expired spare and overwritten image at once, as before 1.9.12"); }
+    return on;
+}
 static _Atomic uint64_t g_mid_grant;
 static _Atomic unsigned g_mid_grants, g_mid_revoked, g_mid_fences;
 static void *chunk_thread(void *arg) {

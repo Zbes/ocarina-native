@@ -193,3 +193,24 @@ static inline int pool_budget_defer_place(uint64_t elapsed_ns, uint64_t *since, 
     if (!*since) *since = now;
     return 1;
 }
+// A single pool's placement is split too (1.9.12): the 1.9.11 tick
+// budget deferred whole pools past 6 ms, but the first pool always
+// ran and one wanted run of 100+ chunks placed in 76-99 ms, so the
+// transition peak was unchanged. A wanted run now places in slices
+// of GM_POOL_PLACE_SLICE chunks while the call is inside the tick
+// budget; the rest stays wanted for the next tick (or submission).
+// The first slice of a call always runs, so progress is guaranteed,
+// and a remainder deferred for GM_POOL_PLACE_SLACK_NS gets one
+// double slice, so a large run still lands inside about 200 ms even
+// at one tick a frame. A run a prepared buffer matches exactly is
+// not split by the caller: its warm placement is already paid for.
+// DM_VK_POOL_TICK_BUDGET=0 turns the split off with the tick budget.
+enum { GM_POOL_PLACE_SLICE = 8, GM_POOL_PLACE_SLICE_LATE = 16 };
+#define GM_POOL_PLACE_SLACK_NS UINT64_C(64000000)
+static inline unsigned pool_place_slice(uint64_t elapsed_ns, unsigned slices,
+                                        uint64_t defer_age_ns) {
+    if (!slices)
+        return defer_age_ns >= GM_POOL_PLACE_SLACK_NS
+                   ? GM_POOL_PLACE_SLICE_LATE : GM_POOL_PLACE_SLICE;
+    return elapsed_ns < GM_POOL_TICK_BUDGET_NS ? GM_POOL_PLACE_SLICE : 0;
+}

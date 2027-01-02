@@ -79,3 +79,16 @@ static inline int rb_admit(unsigned *remaining, unsigned *delayed) {
     ++*delayed;
     return 0;
 }
+
+// The present sweep's spare list (1.9.12): expired spares and the
+// over-cap trim shared no budget, so a scene transition could queue
+// every expired spare's vkFreeMemory on the completion thread in
+// one present, beside the eviction scan's own work. Sixteen a
+// present drains a transition's spares in a few presents; memory
+// pressure, a reduced RAM mode or little available memory frees
+// everything at once, as the cleanup limit above does. The caller
+// passes UINT32_MAX itself where DM_VK_PRESENT_SWEEP_BUDGET=0 asks
+// for the old sweep.
+static inline unsigned rb_spare_limit(int pressure, uint64_t avail_mib, int reduced) {
+    return pressure || avail_mib < 4096 || reduced ? UINT32_MAX : 16u;
+}

@@ -131,7 +131,7 @@ static uint64_t ev_budget(void) {
     else LOG("[vk] image eviction: no byte budget (%s)", !ev_on() ? "off: DM_VK_IMAGE_EVICT=0" : "DM_VK_IMAGE_BUDGET_MB unset or 0");
     return b;
 }
-static void ev_overwritten(uint64_t now, uint64_t age, uint8_t as) {   // the shared images another one over their storage overwrote (ie_sweep), marked as
+static void ev_overwritten(uint64_t now, uint64_t age, uint8_t as, unsigned *remaining, unsigned *delayed) {   // the shared images another one over their storage overwrote (ie_sweep), marked as; remaining bounds one scan's marks where given (1.9.12)
     if (!g_share.n) return;
     ie_ent *e = malloc((size_t)g_share.n * sizeof *e); uint8_t *mark = malloc(g_share.n); if (!e || !mark) { free(e); free(mark); return; }
     uint32_t n = 0;
@@ -141,7 +141,7 @@ static void ev_overwritten(uint64_t now, uint64_t age, uint8_t as) {   // the sh
         nvn_texlayout L; nvn_tex_layout(&k.d, &L); e[n++] = (ie_ent){k.pool, k.off, k.off + (int64_t)(L.size ? L.size : 1), v->last_present, v->last_w, v};
     }
     ie_sweep(e, n, now, age, mark);
-    for (uint32_t i = 0; i < n; i++) { vtex *v = e[i].p; if (mark[i] && !v->evict) v->evict = as; }
+    for (uint32_t i = 0; i < n; i++) { vtex *v = e[i].p; if (mark[i] && !v->evict && (!remaining || rb_admit(remaining, delayed))) v->evict = as; }
     free(e); free(mark);
 }
 // Each image once: the sharing table's, then the objects' that aren't shared (a shared image is in both)
@@ -151,7 +151,7 @@ static void ev_over_budget(uint64_t now, uint64_t target) {   // after the age r
     uint64_t gone = 0;
     EV_EACH(v, if (v->evict) gone += v->mem_bytes);
     if (g_im_live <= gone + target) return;
-    if (ev_alias_age() > EV_BUDGET_AGE) ev_overwritten(now, EV_BUDGET_AGE, 5);   // (else the age sweep before this one has marked them all already)
+    if (ev_alias_age() > EV_BUDGET_AGE) ev_overwritten(now, EV_BUDGET_AGE, 5, NULL, NULL);   // (else the age sweep before this one has marked them all already; over the byte budget nothing is spread)
     uint32_t n = 0;
     EV_EACH(v, if (!v->evict && ev_clean(v, now, EV_BUDGET_AGE)) v->evict = 5; if (v->evict == 5) n++);
     ie_cand *c = n ? malloc(n * sizeof *c) : NULL; uint8_t *mark = n ? malloc(n) : NULL; uint32_t k = 0;
@@ -273,11 +273,17 @@ static void vt_evict(void) {   // under g_bk, at a present
         if (v->reuse_held || rb_admit(&remaining,&delayed)) v->evict = age < ev_age() ? 6 : 1;
     }
     // A deferred image is unmarked. Repeat the normal live checks on the
-    // next pass, including any draw or store since this one. Forced victims
-    // from aliasing, budget and heap drains below never use this limit.
+    // next pass, including any draw or store since this one. The
+    // overwritten marks share the scan's budget since 1.9.12 (a
+    // transition's aliases otherwise all go in one present, beside
+    // the age marks); a deferred one is rechecked live on the retry
+    // pass two presents later, and pressure or the byte budget
+    // still frees everything at once (rb_cleanup_limit). Heap
+    // drains below never use this limit.
+    if (present_sweep_budget_on()) ev_overwritten(now, ev_alias_age(), 3, &remaining, &delayed);
+    else ev_overwritten(now, ev_alias_age(), 3, NULL, NULL);
     retries = delayed ? retries + 1 : 0;
     if (delayed) ++g_retire_spread;
-    ev_overwritten(now, ev_alias_age(), 3);
     if (target != UINT64_MAX) ev_over_budget(now, target);
     ev_drain(now);   // a packaged textures' block whose few images go, so that it empties (gfx_vk_iheap.inc)
     unsigned long_count = 0, grace_count = 0;

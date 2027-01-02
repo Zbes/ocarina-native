@@ -52,6 +52,24 @@ static void test_tick_budget(void) {
     assert(pool_budget_defer_place(90000000, &since, t + 15999999));
     assert(!pool_budget_defer_place(90000000, &since, t + 16000000) && !since);
     assert(!pool_budget_defer_place(0, &since, t + 20000000));
+    // 1.9.12: one pool's run places in slices. The first slice of a
+    // call always runs (progress), later slices only inside the
+    // 6 ms budget, and a remainder deferred 64 ms gets one double
+    // slice, so a 100-chunk run spreads over ticks but still lands.
+    assert(pool_place_slice(90000000, 0, 0) == GM_POOL_PLACE_SLICE);
+    assert(pool_place_slice(5999999, 1, 0) == GM_POOL_PLACE_SLICE);
+    assert(pool_place_slice(6000000, 1, 0) == 0);
+    assert(pool_place_slice(90000000, 0, GM_POOL_PLACE_SLACK_NS - 1) == GM_POOL_PLACE_SLICE);
+    assert(pool_place_slice(90000000, 0, GM_POOL_PLACE_SLACK_NS) == GM_POOL_PLACE_SLICE_LATE);
+    assert(pool_place_slice(90000000, 1, GM_POOL_PLACE_SLACK_NS) == 0);
+    unsigned chunks = 0;
+    for (unsigned tick = 0; chunks < 100; ++tick) {
+        uint64_t age = tick * 33000000ull;
+        unsigned slice = pool_place_slice(90000000, 0, age);
+        assert(slice);
+        chunks += slice;
+        assert(tick < 13);   // landed inside about 200 ms at a tick a frame
+    }
 }
 int main(void) {
     test_tick_budget();

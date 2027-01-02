@@ -126,5 +126,11 @@ DM_RENDER_GAME_FLOOR=480
 # so the smoothness preset turns this on; the toggle, or DM_RENDER_FALLBACK=0 in env.txt, keeps the size fixed. Docked mode has no toggle
 # and ignores it. The launcher's toggle note names the default floor (480p) by itself
 DM_RENDER_FALLBACK=1
+# 1.9.12 switches, all in env.txt: DM_RENDER_DAMP=0 climbs back to a level that failed on the usual evidence (the damped climb
+# needs three fit windows and a projection inside 95 % of the fit line, so 540/576 stop trading places; the retry still tries it);
+# DM_VK_PACE_BORROW_BACKOFF=1 restores the pace-borrow trial expiring into a 2 s backoff and guarded stopping it (now a trial with
+# no bad evidence renews, so the borrow is there when the pace sleep returns); DM_VK_PRESENT_SWEEP_BUDGET=0 frees every expired
+# spare and overwritten image in one present (now capped a present, pressure excepted). DM_VK_POOL_TICK_BUDGET=0 also turns off
+# the pool placement split (a wanted run places in 8-chunk slices inside the 6 ms tick budget)
 DM_OUTPUT_HEIGHT=1080
 DM_ANTIALIAS=game

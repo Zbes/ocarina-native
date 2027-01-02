@@ -32,6 +32,7 @@ X void r_game_floor(int rows) { s.game_floor = rows; }
 X int r_sub_held(void) { return s.sub_held; }
 X int r_nw(void) { return s.nw; }
 X void r_shown_gate(int v) { s.shown_gate = v; }
+X void r_damp(int v) { s.damp_on = v; }
 X int r_retries(void) { return s.retries; }
 X int r_shown_held(void) { return s.shown_held; }
 '''
@@ -296,6 +297,41 @@ class DynRows(unittest.TestCase):
         self.assertEqual(rows, 630)
         rows, t = self.feed(levels, 3, 3.4, 40)
         self.assertGreater(rows, 480)
+
+    def test_a_failed_level_is_damped_not_denied(self):
+        # 1.9.12: 576 rows over the hold, 540 fitting with a marginal
+        # projection (3.3 of 4 at 540 projects to 3.52, inside the
+        # 3.6 fit line but outside the damped 0.95 of it). Undamped,
+        # 540 and 576 trade places every wait; damped, the climb
+        # back waits for the retry and the doubled wait, so the
+        # trades are far fewer, and a lighter scene still climbs to
+        # the ceiling (recovery delayed, never denied).
+        levels = [576, 540, 480]
+        cost = lambda r: 4.2 if r >= 576 else 3.3
+        def trades(damp, seconds=240):
+            self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), 0)
+            self.lib.r_damp(damp)
+            at, t, seen = 0, 0.0, []
+            for _ in range(seconds * 30):
+                t += 1 / 30
+                at = self.lib.r_frame(cost(levels[at]), HOLD, HOLD, int(t * 1e9))
+                seen.append(levels[at])
+            return seen, t
+        damped, t = trades(1)
+        up = lambda rows: sum(1 for a, b in zip(rows, rows[1:]) if a == 540 and b == 576)
+        self.assertLessEqual(up(damped), 3)
+        self.assertGreater(damped.count(540) / len(damped), 0.9)
+        # The retry still tries 576 (not stuck at 540 for good), and
+        # when the scene lightens the climb to the ceiling completes.
+        self.assertGreaterEqual(up(damped), 1)
+        at = levels.index(damped[-1])
+        for _ in range(60 * 30):
+            t += 1 / 30
+            at = self.lib.r_frame(2.0, HOLD, HOLD, int(t * 1e9))
+        self.assertEqual(levels[at], 576)
+        undamped, _ = trades(0)
+        self.assertGreaterEqual(up(undamped), 4)
+        self.assertLess(up(damped), up(undamped))
 
     def test_levels_under_a_ceiling(self):
         # a ceiling that is not a level is walked from and climbed back to (960 over the game's levels, a size between two); below every level, alone

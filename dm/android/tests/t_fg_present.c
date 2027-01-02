@@ -702,8 +702,10 @@ static void check_pace_borrow(void) {
             pb_observe(&h,target,target+r/2,r,PB_BORROWED,1);
         }
         assert(h.seen_total==12 && h.good_total==11 && !h.backoffs && h.start);
-        // Guarded/tight stops the trial at once, with no lease.
-        assert(!pb_request(&h,h.latest+r,r,0) && !h.start);
+        // Guarded/tight lends nothing, but the trial survives it
+        // since 1.9.12, so the lease returns when the guard clears.
+        assert(!pb_request(&h,h.latest+r,r,0) && h.start);
+        assert(pb_request(&h,h.latest+r,r,1));
     }
     // One late starts a trial at once; lates the preroll borrowed
     // do not, and the two-late pattern (lease_span 4) still waits
@@ -771,13 +773,28 @@ static void check_pace_borrow(void) {
         pb_observe(&h,base,base+r/2+r,r,PB_PLAIN,1);
         assert(h.start && h.trials==2);
     }
-    // A trial whose borrowed frames never arrive expires to backoff.
+    // A trial whose borrowed frames never arrive (the sleep stayed
+    // short in the heavy stretch) renews since 1.9.12 instead of
+    // backing off: no evidence is not bad evidence, and the lease is
+    // there when the sleep returns. The legacy switch restores the
+    // expiry backoff and the guarded stop.
     {
         pb_tracker h={0};
         for (unsigned i=0;i<2;i++)
             pb_observe(&h,t+i*4*r,t+i*4*r+r/2+r,r,PB_PLAIN,1);
         h.latest=h.start+900000001ull;
-        assert(!pb_request(&h,h.latest,r,1) && h.backoffs==1 && !h.start);
+        assert(pb_request(&h,h.latest,r,1) && !h.backoffs && h.start==h.latest && h.renewals==1);
+        // Guarded originals do not kill it either.
+        pb_observe(&h,h.latest+4*r,h.latest+4*r+r/2+r,r,PB_PLAIN,0);
+        assert(h.start && pb_request(&h,h.latest+r,r,1));
+        pb_tracker g={0}; g.legacy_backoff=1;
+        for (unsigned i=0;i<2;i++)
+            pb_observe(&g,t+i*4*r,t+i*4*r+r/2+r,r,PB_PLAIN,1);
+        g.latest=g.start+900000001ull;
+        assert(!pb_request(&g,g.latest,r,1) && g.backoffs==1 && !g.start);
+        pb_tracker k={0}; k.legacy_backoff=1;
+        pb_observe(&k,t,t+r/2+r,r,PB_PLAIN,1);
+        assert(k.start && !pb_request(&k,k.latest+r,r,0) && !k.start);
     }
     // The wake itself: sleep floor, cap, period range, stale lease,
     // and the grid point never moves (only the wake inside it).
