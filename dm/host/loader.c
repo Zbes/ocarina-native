@@ -364,6 +364,25 @@ static void rows_put(int rows, const char *why) {
     g_rows_now = rows;
 }
 int dm_render_game_floor(void) { return g_rows_game_floor; }   // dyn_tick's rule gates the levels under it (dyn_rows.h game_floor)
+// Dynamic shadow tier (1.9.11, opt-in DM_SHADOW_DYNAMIC=1): the tier the player chose (DM_SHADOW_TIER) is a ceiling, as the chosen
+// resolution is. While the variable resolution sits below its ceiling under load, the asked tier drops to 0 (the game's own maps);
+// when it is back at the ceiling, the chosen tier is asked again. The controller is a pure function of that one flag and the chosen
+// tier, so there is no state to stick in: below=0 always restores. It is opt-in and off by default because the preset already runs
+// tier 0, Low and Medium measured the same GPU time on the Odin 3 (android_defaults.txt), and the game reads the tier in its
+// graphics mode setup at its start, so a live write is only known to take effect when that setup next runs. Docked mode, a stub
+// without the tier, and a chosen tier 0 are untouched. -> the tier asked, or -1 where dynamic shadow does not apply
+static int g_shadow_user, g_shadow_now, g_shadow_dyn, g_shadow_docked;
+static void shadow_put(int tier) {
+    uint32_t t = (uint32_t)tier;
+    if (g_shadow_tier_cap && dm_fps_state) memcpy(dm_fps_state + 0x298, &t, sizeof t);
+    g_shadow_now = tier;
+}
+int dm_shadow_dynamic(int below) {
+    if (!g_shadow_dyn || !g_shadow_tier_cap || g_shadow_docked || !g_shadow_user || !dm_fps_state) return -1;
+    int want = below ? 0 : g_shadow_user;
+    if (want != g_shadow_now) shadow_put(want);
+    return g_shadow_now;
+}
 int dm_render_rows_live(int rows) {
     if (!dm_fps_state || !g_render_scale_cap || g_rows_own <= 0) return -1;
     if (rows == 0) {   // the legacy Dynamic: the largest level as ceiling, the variable resolution on
@@ -387,6 +406,7 @@ int dm_render_fallback_live(int v) {
         if (v && !g_rows_fallback) LOG("%s: variable 3D resolution on (the in-game menu): %d rows is a ceiling, stepping down to %d under sustained load", g_fps_mod, g_rows_ceil, g_rows_lv[g_rows_nlv - 1]);
         if (!v && g_rows_fallback) LOG("%s: variable 3D resolution off (the in-game menu): holding %d rows", g_fps_mod, g_rows_ceil);
         g_rows_fallback = v;
+        if (!v) dm_shadow_dynamic(0);   // the chosen shadow tier is asked again with the ceiling held (1.9.11)
         if (!v && g_rows_now != g_rows_ceil) rows_put(g_rows_ceil, "the in-game menu");
     }
     return g_rows_fallback;
@@ -435,8 +455,10 @@ void dm_fps_state_apply(void) {
     // The game's own floor and the levels under it (1.9.10): DM_RENDER_GAME_FLOOR (the profile's: Ocarina of Time's smallest handheld level, 480) names
     // where the game's sizes end; DM_RENDER_LEVELS may list host sizes below it (420, 360), drawn by scaling the floor level's views (rows_put). That
     // needs the view-size stubs and handheld mode, as a size above the game's own does: docked mode and a stub that only lowers keep the old range, and
-    // levels under it are left out. DM_RENDER_FLOOR (env.txt) raises the variable resolution's floor: =480 stops at the game's own floor again, as
-    // before 1.9.10. The levels are read first, since the smallest kept is the rows range's bottom where it is under the old half-size bottom
+    // levels under it are left out. Since 1.9.11 the variable resolution stops at the game's own floor by default: on the Y700 the 420/360 sizes
+    // read as a much softer picture for no measured frame gain, and the rule then stayed there (dyn_rows.h). DM_RENDER_FLOOR=420 or =360 in
+    // env.txt opts back in under the floor; a larger value raises the floor as before. The levels are read first, since the smallest kept is
+    // the rows range's bottom where it is under the old half-size bottom
     int game_floor = 0, user_floor = 0, raw_lv[16], nraw = 0;
     const char *gf = getenv("DM_RENDER_GAME_FLOOR"), *uf = getenv("DM_RENDER_FLOOR"), *lv = getenv("DM_RENDER_LEVELS");
     if (gf && *gf && own > 0 && !docked && g_render_view_cap) {
@@ -446,9 +468,10 @@ void dm_fps_state_apply(void) {
     }
     if (uf && *uf && own > 0) {
         char *end; long v = strtol(uf, &end, 10);
-        if (end == uf || *end || v < 1 || v > own) LOG("[RED] DM_RENDER_FLOOR=%s: must be 1 to %d rows; the variable resolution keeps the profile's floor", uf, own);
+        if (end == uf || *end || v < 1 || v > own) LOG("[RED] DM_RENDER_FLOOR=%s: must be 1 to %d rows; the variable resolution keeps the default floor", uf, own);
         else user_floor = (int)v;
     }
+    if (!user_floor && game_floor) user_floor = game_floor;   // 1.9.11: under the game's floor is opt-in (DM_RENDER_FLOOR=420/360)
     int hi_rows = own > 0 ? (g_render_view_cap && docked ? own : (int)(hi * (float)own)) : 0;
     if (lv && *lv && own > 0 && !docked) {
         for (const char *q = lv; *q && nraw < 16;) {
@@ -511,7 +534,7 @@ void dm_fps_state_apply(void) {
     else if (fb && !strcmp(fb, "1") && !g_rows_dyn && !docked) {
         if (!g_rows_nlv) LOG("[RED] DM_RENDER_FALLBACK=1: %s; keeping the fixed size", own <= 0 ? "the game's profile names no render_base" : "the profile lists no levels for it (DM_RENDER_LEVELS)");
         else { g_rows_fallback = 1; g_rows_ceil = g_rows_now;
-               LOG("%s: variable 3D resolution: %d rows is a ceiling, stepping down to %d under sustained load and back up when it fits%s (DM_RENDER_FALLBACK=1; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_ceil, g_rows_lv[g_rows_nlv - 1], g_rows_game_floor && g_rows_lv[g_rows_nlv - 1] < g_rows_game_floor ? ", under the game's own floor only while severe or sustained (DM_RENDER_FLOOR=480 stops at it)" : ""); }
+               LOG("%s: variable 3D resolution: %d rows is a ceiling, stepping down to %d under sustained load and back up when it fits%s (DM_RENDER_FALLBACK=1; hle_nvn.c dyn_tick)", g_fps_mod, g_rows_ceil, g_rows_lv[g_rows_nlv - 1], g_rows_game_floor && g_rows_lv[g_rows_nlv - 1] < g_rows_game_floor ? ", under the game's own floor only while severe or sustained (DM_RENDER_FLOOR asked for it)" : ""); }
     }
     // The shadow maps' size tier in handheld mode, for builds whose stub takes it (the SHADOW_TIER capability: Ocarina of Time's graphics mode setup, patches.py shadow_tier):
     // 0 (the default) the game's own, 1 console mode's, 2 the game's largest (Ocarina of Time: 1000, 1600 and 3072 px for the sun's cascades). Console mode keeps its own tier
@@ -522,6 +545,11 @@ void dm_fps_state_apply(void) {
         else if (docked) { if (strcmp(st, "0")) LOG("DM_SHADOW_TIER=%s: console mode draws its own shadow maps", st); }
         else { tier = (uint32_t)atoi(st); if (tier) LOG("%s: shadow maps at tier %u, handheld mode (DM_SHADOW_TIER)", g_fps_mod, tier); }
     }
+    g_shadow_user = g_shadow_now = (int)tier; g_shadow_docked = docked;
+    const char *sd = getenv("DM_SHADOW_DYNAMIC");
+    g_shadow_dyn = sd && !strcmp(sd, "1");
+    if (sd && strcmp(sd, "0") && strcmp(sd, "1")) LOG("[RED] DM_SHADOW_DYNAMIC=%s: must be 0 or 1; the shadow tier stays as chosen", sd);
+    else if (g_shadow_dyn) LOG("%s: dynamic shadow tier on (DM_SHADOW_DYNAMIC=1): tier %u is a ceiling, 0 while the variable resolution is below its ceiling, restored at it; the game reads the tier in its graphics mode setup", g_fps_mod, tier);
     if (g_shadow_tier_cap) memcpy(dm_fps_state + 0x298, &tier, sizeof tier);
     // The game's own dynamic resolution, for builds whose stubs read it (the DYNAMIC_RESOLUTION capability of a frame step stub: Ocarina of Time's level function): 1 lets it
     // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field

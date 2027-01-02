@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.11 Resolution recovery hotfix, one-late pace borrow, pool tick budget, dynamic shadow opt-in
+
+- Pair Android 1.90.11 (code 73) with launcher 1.9.11. Verify an upgrade from signed 1.90.10 and compare the preparation stamp, tools and pack library.
+- The 1.9.10 Y700 logs sat at 360 rows for about 170 s (source 30 fps, GPU 21-26 ms of the 33.3 ms hold, shown p90 a refresh late): the shown gate reset the climb count every window, and shown severity forced a useless 480->420 step on to 360. The rule (dyn_rows.h) now climbs on the GPU fit alone (`DM_RENDER_SHOWN_GATE=1` restores the gate), severe means the GPU itself over 1.15 of the hold, `DR_SHOWN_GPU` is 0.90 so a fit window is not also over, a level held inside the hold retries one level up after 30 windows (`retries`/`shown_held` logged), idle windows bank against a level's wait, and the climb wait caps at 60 s (was 160). The default floor is the game's own 480 again (loader.c: `DM_RENDER_FLOOR=420`/`360` opts in under it; the launcher and side-menu notes name 480p). Host tests replay the stuck-at-360 log shape, the shown-severe undo, the dead-band retry, and the default/opt-in floors.
+- `pace_borrow.h`: one late original earns a trial (was two in four; `DM_VK_PACE_BORROW_LEASE=4`/`3` restores the two-late pattern, `DM_VK_PACE_BORROW=0` still turns it off). Cap, sleep floor, scoring and backoff unchanged; show_at and the grid never move, so input latency is unchanged by construction.
+- `pool_budget.h`/`gfx_vk_gmem_lazy.inc`: a pool tick's scan/place work is budgeted to 6 ms, the rest deferred to the next tick inside a 16 ms slack (a 93 ms transition tick in the 1.9.10 log); the first pool always runs and no placement is split. `DM_VK_POOL_TICK_BUDGET=0` (or `DM_VK_POOL_BUDGET=0`) turns it off.
+- Dynamic shadow (`DM_SHADOW_DYNAMIC=1`, opt-in, off by default): the chosen tier is a ceiling, 0 asked while the variable resolution is below its ceiling, restored at it and when the toggle goes off (loader.c `dm_shadow_dynamic`, a pure function of the flag so recovery cannot stick). The preset already runs tier 0, Low/Medium measured the same GPU time, and the game reads the tier in its graphics mode setup at its start, so the live effect is unproven; docked mode and tier 0 are untouched.
+- Existing settings are kept; the floor change reaches variable-resolution users, the borrow reaches slipping display-grid sessions. On-device effects are unmeasured: run the heavy scene at 630p and read the fallback lines for the climb back to 630, `why_no_lease`/`pace_borrow` good/seen, `pool_tick total_ms`, and evenness.
+
 ### 1.9.10 Below the game's floor (420/360), pace-borrow lease widened
 
 - Pair Android 1.90.10 (code 72) with launcher 1.9.10. Verify an upgrade from signed 1.90.9 and compare the preparation stamp, tools and pack library.

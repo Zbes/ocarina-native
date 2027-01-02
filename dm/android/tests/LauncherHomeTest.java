@@ -80,11 +80,13 @@ public class LauncherHomeTest {
         check(levels != null && levels[0] == 810 && levels[9] == 360, "variable-resolution levels, host sizes under the game floor included (1.9.10)");
         check(Launcher.renderLevels("810") == null && Launcher.renderLevels("810,x") == null
             && Launcher.renderLevels("480,810") == null && Launcher.renderLevels(null) == null, "no levels, no toggle");
-        Launcher.Setting variable = Launcher.variableSetting(levels);
+        Launcher.Setting variable = Launcher.variableSetting(levels, "480");
         check("DM_RENDER_FALLBACK".equals(variable.key) && "toggle".equals(variable.kind) && "1".equals(variable.def),
             "variable resolution is a toggle, on by default");
         check(variable.label.equals(ko ? "가변 해상도" : "Variable resolution"), "variable-resolution label");
-        check(variable.note.contains("360p"), "the toggle note names the smallest level from the list (360p since 1.9.10)");
+        check(variable.note.contains("480p"), "the toggle note names the default floor, the game's own 480p (under it is opt-in since 1.9.11)");
+        check(Launcher.variableFloor(levels, null) == 360 && Launcher.variableFloor(levels, "x") == 360
+            && Launcher.variableFloor(levels, "480") == 480, "no game floor named: the smallest level is the floor");
         String[] mig = Launcher.legacyDynamic("dynamic", "810,768,720,672,630,576,540,480,420,360");
         check(mig != null && "810".equals(mig[0]) && "1".equals(mig[1]), "saved Dynamic migrates to the 810 ceiling, toggle on");
         check(Launcher.legacyDynamic("630", "810,480") == null && Launcher.legacyDynamic("dynamic", "810") == null,

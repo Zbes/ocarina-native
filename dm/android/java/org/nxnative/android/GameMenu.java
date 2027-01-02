@@ -310,9 +310,10 @@ final class GameMenu {
             // mode the read answers -1 and there is no row
             int var = live(LV_FALLBACK, -1);
             int[] levels = Launcher.renderLevels(Gamepad.nativeEnv("DM_RENDER_LEVELS"));
+            int floor = levels != null ? Launcher.variableFloor(levels, Gamepad.nativeEnv("DM_RENDER_GAME_FLOOR")) : 0;
             if (var >= 0 && levels != null) list.addView(liveToggle(t("Variable resolution", "가변 해상도"),
-                t("Steps below the size above, towards " + levels[levels.length - 1] + "p, under sustained load",
-                  "부하가 계속 높으면 위 해상도에서 최소 " + levels[levels.length - 1] + "p까지 낮춥니다"),
+                t("Steps below the size above, towards " + floor + "p, under sustained load",
+                  "부하가 계속 높으면 위 해상도에서 최소 " + floor + "p까지 낮춥니다"),
                 LV_FALLBACK, var, "variable resolution"));
         }
         PairControls pair = new PairControls();

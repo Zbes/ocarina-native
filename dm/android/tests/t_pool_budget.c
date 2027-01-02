@@ -43,7 +43,18 @@ static void test_ahead(void) {
     assert(!pool_ahead_room(257*m,512*m,4096,0,0,0,0));
 }
 
+static void test_tick_budget(void) {
+    // 1.9.11: past 6 ms in one tick the remaining pools defer, but
+    // never past the 16 ms slack, and a fresh tick runs at once.
+    uint64_t since = 0, t = UINT64_C(9000000000);
+    assert(!pool_budget_defer_place(5999999, &since, t) && !since);
+    assert(pool_budget_defer_place(6000000, &since, t) && since == t);
+    assert(pool_budget_defer_place(90000000, &since, t + 15999999));
+    assert(!pool_budget_defer_place(90000000, &since, t + 16000000) && !since);
+    assert(!pool_budget_defer_place(0, &since, t + 20000000));
+}
 int main(void) {
+    test_tick_budget();
     test_ahead();
     pool_budget_cycle b = {0};
     uint64_t t = UINT64_C(5000000000), now = t + 24000000;

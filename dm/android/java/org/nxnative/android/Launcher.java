@@ -675,7 +675,7 @@ public class Launcher extends Activity {
             // The variable resolution (DM_RENDER_FALLBACK, dyn_rows.h): its own toggle since 1.9.7, where Dynamic was a resolution choice of its own
             // and the fallback an env.txt switch. Handheld with the profile's levels only: docked mode's levels are its own, so no toggle there and a
             // value carried over is quietly ignored (loader.c). On by default, the smoothness preset's; the chosen size is the ceiling it steps below
-            if (levels != null) settings.add(variableSetting(levels));
+            if (levels != null) settings.add(variableSetting(levels, defaults.get("DM_RENDER_GAME_FLOOR")));
         }
         s = new Setting("DM_OPMODE", "choice", "Game", t("Console mode", "구동 모드"),
             t("Handheld is recommended. Docked uses the game's own graphics profile and shadows and may increase load. Restart to apply.",
@@ -1829,7 +1829,7 @@ public class Launcher extends Activity {
         if (rows.isEmpty()) return null;
         return new String[][] {rows.toArray(new String[0]), labels.toArray(new String[0]), scales.toArray(new String[0]), {own != null ? own : rows.get(0)}};
     }
-    // The variable resolution's levels (DM_RENDER_LEVELS, rows largest first: Ocarina of Time's eight handheld levels, 810 to 480, and the host's 420 and 360 under them since 1.9.10; the toggle note below names the smallest, so it follows the list), or null without
+    // The variable resolution's levels (DM_RENDER_LEVELS, rows largest first: Ocarina of Time's eight handheld levels, 810 to 480, and the host's 420 and 360 under them since 1.9.10, opt-in under the game's floor since 1.9.11; the toggle note below names the default floor), or null without
     // two of them or with one that is not a number: then there is no toggle to offer
     static int[] renderLevels(String levels) {
         if (levels == null) return null;
@@ -1845,11 +1845,19 @@ public class Launcher extends Activity {
         int[] lv = "dynamic".equals(saved) ? renderLevels(levels) : null;
         return lv == null ? null : new String[] {Integer.toString(lv[0]), "1"};
     }
-    static Setting variableSetting(int[] levels) {
+    // The floor the toggle note names: the game's own floor where the profile names one (DM_RENDER_GAME_FLOOR, 480 here; under it is
+    // opt-in since 1.9.11, loader.c), else the smallest level listed
+    static int variableFloor(int[] levels, String gameFloor) {
+        int floor = levels[levels.length - 1];
+        try { floor = Math.max(floor, Integer.parseInt(gameFloor.trim())); } catch (RuntimeException e) { /* no game floor named */ }
+        return floor;
+    }
+    static Setting variableSetting(int[] levels, String gameFloor) {
+        int floor = variableFloor(levels, gameFloor);
         Setting s = new Setting("DM_RENDER_FALLBACK", "toggle", "Game", t("Variable resolution", "가변 해상도"),
-            t("The 3D resolution above is a ceiling: under sustained load the scene steps down towards " + levels[levels.length - 1]
+            t("The 3D resolution above is a ceiling: under sustained load the scene steps down towards " + floor
                 + "p to hold the frame rate, and back up when it fits. Also in the side menu.",
-              "위 3D 해상도가 상한이 됩니다. 부하가 계속 높으면 목표 프레임에 맞춰 최소 " + levels[levels.length - 1]
+              "위 3D 해상도가 상한이 됩니다. 부하가 계속 높으면 목표 프레임에 맞춰 최소 " + floor
                 + "p까지 낮추고, 여유가 생기면 다시 올립니다. 사이드 메뉴에서도 바꿀 수 있습니다."));
         s.def = "1";
         return s;

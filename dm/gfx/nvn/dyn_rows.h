@@ -15,12 +15,21 @@
 //   quarter again). Only the level left downwards doubles its wait; levels a jump skips were never measured, so they wait the same time undoubled;
 // - the first window after a step down checks that the step freed GPU time, DR_GAIN of the hold at least. Where it did not, the size is not what holds the
 //   frame there (in this game the GPU's time hardly follows the size in places: on the Odin 3 at Zora's Fountain, 810 to 576 rows freed about 1 ms of a
-//   33 ms 90th percentile, 2026-12-15). While the frame is still severe (DR_SEVERE) it does not go back up to a worse size: it steps further down, where
-//   the steps add up, or stays at the floor. Where it is over but not severe it goes back up, and that level is not left downwards again for DR_DBACK0 s,
+//   33 ms 90th percentile, 2026-12-15). While the GPU itself is still severe (DR_SEVERE) it does not go back up to a worse size: it steps further down, where
+//   the steps add up, or stays at the floor. A shown-severe window whose GPU is inside DR_SEVERE is not that case (1.9.11): in the 1.9.10 logs
+//   480 to 420 rows freed nothing (GPU p90 3.72 to 3.75 of a 4-refresh hold, shown 5.88) and the shown severity forced 360 rows, where the
+//   slips stayed. Where it is over but the GPU is not severe it goes back up, and that level is not left downwards again for DR_DBACK0 s,
 //   doubled each time (to DR_DBACK_MAX): a smaller picture for nothing. Where the step reached the hold, or the shown time now fits, it stays: undoing it
 //   would put the frame back over. A step the guard blocks (the level waiting out its time) is counted in blocked, for dyn_tick's log;
-// - under DR_FIT of the hold, shown fitting too, twice in a row: one level up, if the level above is not waiting out its time and the window's time grown
-//   by the two sizes' ratio of rows still fits. The cost grows more slowly than the pixels in this game, mesh and compute work being most of it (at Lake
+// - under DR_FIT of the hold, twice in a row: one level up, if the level above is not waiting out its time and the window's time grown
+//   by the two sizes' ratio of rows still fits. The shown time does not gate the climb (1.9.11): in the 1.9.10 Y700 logs the rule sat at
+//   360 rows for about 170 s with the GPU at 21-26 ms of a 33.3 ms hold and the source at 30 fps, because shown p90 stayed over 1.05 of
+//   the hold (over 37.5 ms in about 14 % of frames, the serial chain slipping a refresh the size cannot fix) and every such window reset
+//   the climb count. A GPU window that fits, projected to the level above, is the evidence that level fits; shown slips still step down
+//   where the GPU is over DR_SHOWN_GPU of the hold, and the gain guard below undoes a step that freed nothing. DM_RENDER_SHOWN_GATE=1
+//   restores the shown gate. A level below the ceiling whose GPU window is inside the hold but over DR_FIT (the dead band), or whose
+//   projection does not fit, is retried one level up after DR_RETRY such windows in a row (about 30 s), respecting the level above's
+//   wait: a size-insensitive scene is not left at the floor for ever, and a failed retry steps back down and waits longer. The cost grows more slowly than the pixels in this game, mesh and compute work being most of it (at Lake
 //   Hylia on the Odin 3 Portal, 30.1 fps at 540 rows and 28.3 at 810, unlocked: the game note, Render scale), so the pixels' ratio would keep it below
 //   sizes that fit; a guess too low comes back down after a window. A level left downwards waits DR_BACK0 s before it is tried again, doubled each time it
 //   does not hold (to DR_BACK_MAX); a jump leaves every level it left waiting. A window under DR_IDLE of the hold is a load or an idle screen, not
@@ -46,18 +55,19 @@
 #define DR_SETTLE 8         // frames left out after a change (the GPU's time is read up to 8 frames late)
 #define DR_DOWN 1.0         // a window over this much of the hold (its 90th percentile GPU time at the top clock): a level down
 #define DR_SHOWN_DOWN 1.05  // shown over this much of the hold (90th percentile), with the GPU over DR_SHOWN_GPU of it: a level down too
-#define DR_SHOWN_GPU 0.85
-#define DR_SEVERE 1.15      // over this much of the hold (GPU, or shown with the GPU over DR_SHOWN_GPU): no undoing a step that freed little
+#define DR_SHOWN_GPU 0.90   // 1.9.11: was 0.85; a window at or under DR_FIT fits and must not also count as over
+#define DR_SEVERE 1.15      // GPU over this much of the hold: no undoing a step that freed little, and the sub-floor gate opens at once (1.9.11: shown severity alone does neither)
 #define DR_FIT 0.9          // a window at most this much of the hold fits, and the level above is tried once its time grown by the rows' ratio fits too
 #define DR_GAIN 0.03        // a step down that freed less GPU time than this much of the hold did not help
 #define DR_GAP_HOLDS 3.0    // a frame on screen for more than this many holds: a load or a hitch, its sample left out
 #define DR_BACK0 20.0       // s a level waits before it is tried again upwards (it did not hold); doubled each time
-#define DR_BACK_MAX 160.0
+#define DR_BACK_MAX 60.0    // 1.9.11: was 160; sequential levels each waiting 160 s read as never recovering
 #define DR_DBACK0 5.0       // s a level waits before it is left downwards again (going down from it did not help); doubled each time (1.9.7: was 20 to 160)
 #define DR_DBACK_MAX 20.0
 #define DR_IDLE 0.25        // a window under this much of the hold is a load or idle, not a fit: it does not count towards climbing (1.9.8)
 #define DR_IDLE_FITS 6      // idle windows in a row (about 6 s at 30 fps) before one level up: a scene that light for that long is play, not a load
 #define DR_SUB_WINDOWS 3    // windows in a row over the hold at the game's own floor before crossing below it without a severe window (1.9.10)
+#define DR_RETRY 30         // dead-band windows in a row below the ceiling before one level up is retried anyway (1.9.11, about 30 s)
 
 typedef struct {
     int n, at;                       // levels (rows, largest first) and the one in effect
@@ -73,6 +83,8 @@ typedef struct {
     int blocked, forced;             // windows the guard kept from stepping down; steps kept or pushed further down while severe
     int idle_fits, idle;             // idle windows in a row; idle windows that did not count towards climbing (for dyn_tick's log)
     int idle_guard, prop_down;       // 1.9.8's rules, on unless dyn_tick's env switches turn them off (DM_RENDER_IDLE_GUARD / DM_RENDER_PROP_DOWN)
+    int shown_gate;                  // 1.9.11: shown p90 gates the climb only where dyn_tick's DM_RENDER_SHOWN_GATE=1 asks for the old rule
+    int held, retries, shown_held;   // dead-band windows in a row below the ceiling; retry steps up; fit windows shown would have held (for dyn_tick's log)
     int game_floor, sub_wait, sub_held;   // the game's own smallest size in rows (0: none named); over windows in a row at it; windows held at/below it (1.9.10)
 } dr_state;
 
@@ -99,7 +111,7 @@ static inline int dr_level_of(const dr_state *s, int rows) {
     int best = 0; for (int i = 1; i < s->n; i++) { int d = s->rows[i] - rows, b = s->rows[best] - rows; if ((d < 0 ? -d : d) < (b < 0 ? -b : b)) best = i; }
     return best;
 }
-static inline void dr_restart(dr_state *s) { s->nw = 0; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->settle = DR_SETTLE; }
+static inline void dr_restart(dr_state *s) { s->nw = 0; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->held = 0; s->settle = DR_SETTLE; }
 static inline double dr_twice(double b, double max) { return b * 2 > max ? max : b * 2; }
 static inline float dr_p90(const float *w, int n) {
     float v[DR_WIN]; memcpy(v, w, (size_t)n * sizeof *v);
@@ -111,7 +123,7 @@ static inline float dr_p90(const float *w, int n) {
 // its first. -> the level stepped to
 static inline int dr_down(dr_state *s, int step, uint64_t now) {
     for (int i = s->at; i < s->at + step; i++) { s->until[i] = now + (uint64_t)(s->back[i] * 1e9); if (i == s->at) s->back[i] = dr_twice(s->back[i], DR_BACK_MAX); }
-    s->from = s->at; s->at += step; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->settle = DR_SETTLE; s->changes++;
+    s->from = s->at; s->at += step; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++;
     return s->at;
 }
 // How many levels down a window at p (refreshes, against the hold) asks for: to the largest level at or under the target rows, the current rows
@@ -140,7 +152,7 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
     const float down = (float)(DR_DOWN * hold), fit = (float)(DR_FIT * hold);
     const int shown_over = sp > (float)(DR_SHOWN_DOWN * hold) && p > (float)(DR_SHOWN_GPU * hold);
     const int over = p > down || shown_over;
-    const int severe = p > (float)(DR_SEVERE * hold) || (sp >= (float)(DR_SEVERE * hold) && p > (float)(DR_SHOWN_GPU * hold));
+    const int severe = p > (float)(DR_SEVERE * hold);   // the GPU itself (1.9.11): shown severity with the GPU inside this is the chain's, not the size's
     s->p90[s->at] = p; s->sp90[s->at] = sp;
     if (s->from >= 0) {   // the first window after a step down: did it free GPU time?
         const int u = s->from; s->from = -1;
@@ -152,7 +164,7 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
             }
             if (over) {   // no: back up, and not down from there again for a while
                 s->duntil[u] = now + (uint64_t)(s->dback[u] * 1e9); s->dback[u] = dr_twice(s->dback[u], DR_DBACK_MAX);
-                s->until[u] = 0; s->at = u; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->settle = DR_SETTLE; s->changes++; s->undone++;
+                s->until[u] = 0; s->at = u; s->fits = 0; s->idle_fits = 0; s->sub_wait = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++; s->undone++;
                 return s->at;
             }
             // it reached the hold, or the shown time fits now: the step stays, however little it freed
@@ -160,6 +172,13 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
     }
     if (over) {   // too slow here: down, if that is not known not to help from here, and this level waits before it is tried again
         s->fits = 0; s->idle_fits = 0;
+        // At the floor with the GPU inside the hold, the over window is shown's alone: count it towards the retry below, so a
+        // size-insensitive slip at the floor is retried upwards instead of sitting there (1.9.11); a GPU-over window clears it.
+        if (s->at >= s->n - 1 && s->at > 0 && p <= (float)hold) {
+            if (++s->held >= DR_RETRY && now >= s->until[s->at - 1]) {
+                s->at--; s->held = 0; s->retries++; s->settle = DR_SETTLE; s->changes++; return s->at;
+            }
+        } else s->held = 0;
         if (s->at >= s->n - 1) return s->at;
         if (now < s->duntil[s->at]) { s->blocked++; return s->at; }
         int step = dr_step(s, p, hold);
@@ -175,19 +194,35 @@ static inline int dr_frame(dr_state *s, double g, double shown, int hold, uint64
         return dr_down(s, step, now);   // as far down as the excess asks, in one window
     }
     s->sub_wait = 0;
-    if (p > fit || sp > (float)(DR_SHOWN_DOWN * hold)) { s->fits = 0; s->idle_fits = 0; return s->at; }   // between, or shown slipping: stays
+    if (p <= fit && sp > (float)(DR_SHOWN_DOWN * hold)) s->shown_held++;   // shown would have held this climb before 1.9.11; counted for the log
+    if (p > fit || (s->shown_gate && sp > (float)(DR_SHOWN_DOWN * hold))) {
+        // The dead band (GPU inside the hold, over DR_FIT), or the old shown gate: stays, but not for ever. Below the ceiling,
+        // DR_RETRY such windows in a row retry one level up, once that level's wait is out; a failed retry steps back down
+        // under the ordinary rule and the level waits longer, so the retry cannot oscillate quickly.
+        s->fits = 0; s->idle_fits = 0;
+        if (s->at > 0 && p <= (float)hold && ++s->held >= DR_RETRY && now >= s->until[s->at - 1]) {
+            s->at--; s->held = 0; s->retries++; s->settle = DR_SETTLE; s->changes++;
+        }
+        return s->at;
+    }
     s->back[s->at] = DR_BACK0;   // it fits: a later failure here waits the shortest time again
     if (s->idle_guard && p < (float)(DR_IDLE * hold)) {   // a load or idle screen: not evidence for the climb, counted apart and much slower
         s->idle++; s->fits = 0;
-        if (s->at == 0 || now < s->until[s->at - 1]) { s->idle_fits = 0; return s->at; }   // no banking idle windows against a wait
+        if (s->at == 0) { s->idle_fits = 0; return s->at; }
+        if (now < s->until[s->at - 1]) { if (s->idle_fits < DR_IDLE_FITS) s->idle_fits++; return s->at; }   // banked (1.9.11): a long load outlasts the wait, and the climb then needs no second load
         if (++s->idle_fits < DR_IDLE_FITS) return s->at;
         if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) return s->at;
-        s->at--; s->idle_fits = 0; s->settle = DR_SETTLE; s->changes++;
+        s->at--; s->idle_fits = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++;
         return s->at;
     }
     s->idle_fits = 0;
     if (++s->fits < 2 || s->at == 0 || now < s->until[s->at - 1]) return s->at;
-    if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) return s->at;
-    s->at--; s->fits = 0; s->settle = DR_SETTLE; s->changes++;
+    if (p * (float)s->rows[s->at - 1] / (float)s->rows[s->at] > fit) {
+        // Fits here, projected not to fit above: the projection assumes the cost follows the rows, which this game often
+        // does not. DR_RETRY such windows retry the level above anyway (1.9.11), under the same wait as the dead band.
+        if (++s->held >= DR_RETRY) { s->at--; s->fits = 0; s->held = 0; s->retries++; s->settle = DR_SETTLE; s->changes++; }
+        return s->at;
+    }
+    s->at--; s->fits = 0; s->held = 0; s->settle = DR_SETTLE; s->changes++;
     return s->at;
 }

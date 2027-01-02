@@ -175,3 +175,21 @@ static inline int pool_budget_defer_merge(int busy, int wanted, uint64_t *since,
     if (!*since) *since = now;
     return 1;
 }
+// One tick's scan/place work is budgeted (1.9.11): in the 1.9.10
+// Y700 log a transition tick ran 93 ms (scan 7 ms, the rest placing
+// pools one after another on the replay thread), which is the
+// visible hitch. Past the budget the remaining pools wait for the
+// next tick, but never past the same 16 ms slack a deferred merge
+// gets, so the 200 ms visibility deadline above is untouched. The
+// first pool of a tick always runs, however long it takes: a single
+// placement is not split. DM_VK_POOL_TICK_BUDGET=0 turns it off.
+#define GM_POOL_TICK_BUDGET_NS UINT64_C(6000000)
+static inline int pool_budget_defer_place(uint64_t elapsed_ns, uint64_t *since, uint64_t now) {
+    if (elapsed_ns < GM_POOL_TICK_BUDGET_NS ||
+        (*since && (now < *since || now-*since >= GM_POOL_BUDGET_MERGE_SLACK_NS))) {
+        *since = 0;
+        return 0;
+    }
+    if (!*since) *since = now;
+    return 1;
+}

@@ -21,7 +21,7 @@ typedef struct { float level, view; } fields;   // state +0x10 (the whole factor
 
 // One start: a main whose fixups table says RENDER_SCALE <largest> and, with view, RENDER_VIEW_SCALE; the operation mode; the two variables (NULL = unset)
 static fields start(uint32_t largest, int view, int docked, const char *rows, const char *scale) {
-    module_t m = {.base = image, .size = sizeof image, .key_page_off = 0, .key_page_size = 0x4000, .fps_state_off = 0x4000, .render_scale_max = largest, .render_view_scale = (uint32_t)view};
+    module_t m = {.base = image, .size = sizeof image, .key_page_off = 0, .key_page_size = 0x4000, .fps_state_off = 0x4000, .render_scale_max = largest, .render_view_scale = (uint32_t)view, .shadow_tier = 1};
     snprintf(m.name, sizeof m.name, "main");
     memset(image, 0, sizeof image); g_render_scale_max = 1.0f; install_fps_state(&m); g_mode = docked;
     if (rows) setenv("DM_RENDER_ROWS", rows, 1); else unsetenv("DM_RENDER_ROWS");
@@ -110,17 +110,22 @@ int main(void) {
     assert(dm_render_fallback_live(-1) == -1 && dm_render_fallback_live(1) == -1);
     assert(dm_render_rows_ceiling() == 0 && dm_render_rows_live(-1) == 720);
     unsetenv("DM_RENDER_FALLBACK"); unsetenv("DM_RENDER_LEVELS");
-    // Below the game's own floor (1.9.10): DM_RENDER_GAME_FLOOR=480
-    // with 420 and 360 in the levels. The level stub is held at the
-    // floor's level (+0x10 = 480/810) and the view-size stubs scale
-    // it (+0x294 = rows/480); +0x290 is cleared after a factor other
+    // Below the game's own floor (1.9.10, opt-in since 1.9.11):
+    // DM_RENDER_GAME_FLOOR=480 with 420 and 360 in the levels. By
+    // default the walk stops at 480; DM_RENDER_FLOOR=360 opts in
+    // under it. The level stub is held at the floor's level
+    // (+0x10 = 480/810) and the view-size stubs scale it
+    // (+0x294 = rows/480); +0x290 is cleared after a factor other
     // than 1.0 so a step between scaled sizes recomputes, and kept on
     // the return to 1.0, which is what makes that return recompute.
-    // DM_RENDER_FLOOR=480 trims the levels back to the game's floor.
     // Docked mode and a stub without the view sizes keep the old range
     setenv("DM_RENDER_LEVELS", "810,768,720,672,630,576,540,480,420,360", 1);
     setenv("DM_RENDER_GAME_FLOOR", "480", 1);
     setenv("DM_RENDER_FALLBACK", "1", 1);
+    start(2, 1, 0, "630", NULL);
+    { const int *lv; int now, busy;   // 1.9.11: 480 is the default floor, no env asked for less
+      assert(dm_render_rows_dyn(&lv, &now, &busy) == 8 && lv[7] == 480); }
+    setenv("DM_RENDER_FLOOR", "360", 1);   // opt-in under the game's floor
     start(2, 1, 0, "630", NULL);
     { const int *lv; int now, busy; float level, view; uint32_t stored;
       assert(dm_render_game_floor() == 480);
@@ -152,6 +157,24 @@ int main(void) {
       assert(dm_render_rows_dyn(&lv, &now, &busy) == 8 && lv[7] == 480);
       assert(is(start(2, 1, 0, "360", NULL), 1.0f, 1.0f)); }
     unsetenv("DM_RENDER_FLOOR");
+    // Dynamic shadow tier (1.9.11, opt-in): the chosen tier is a
+    // ceiling, 0 below the resolution ceiling, restored at it --
+    // a pure function of the flag, so recovery cannot stick. Off
+    // by default, and docked mode is untouched.
+    setenv("DM_SHADOW_TIER", "1", 1);
+    start(2, 1, 0, "630", NULL);
+    { uint32_t tier; memcpy(&tier, dm_fps_state + 0x298, 4); assert(tier == 1); }
+    assert(dm_shadow_dynamic(1) == -1);   // not asked for: nothing moves
+    setenv("DM_SHADOW_DYNAMIC", "1", 1);
+    start(2, 1, 0, "630", NULL);
+    { uint32_t tier;
+      assert(dm_shadow_dynamic(1) == 0);
+      memcpy(&tier, dm_fps_state + 0x298, 4); assert(tier == 0);
+      assert(dm_shadow_dynamic(1) == 0);
+      assert(dm_shadow_dynamic(0) == 1);   // back at the ceiling: the chosen tier again
+      memcpy(&tier, dm_fps_state + 0x298, 4); assert(tier == 1);
+      assert(dm_shadow_dynamic(1) == 0 && dm_shadow_dynamic(0) == 1); }
+    unsetenv("DM_SHADOW_DYNAMIC"); unsetenv("DM_SHADOW_TIER");
     start(2, 1, 1, "720", NULL);
     assert(dm_render_game_floor() == 0 && dm_render_fallback_live(-1) == -1);
     assert(is(start(2, 1, 1, "360", NULL), 1.0f, 1.0f));

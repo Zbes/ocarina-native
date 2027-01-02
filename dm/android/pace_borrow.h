@@ -5,9 +5,16 @@
 // with generation off and at odd holds, where no preroll can fire:
 // every stage fits the hold, the serial chain crosses the latch, and
 // the pace sleep still holds 15-17 ms of slack. This tracker widens
-// the lease to the pattern itself -- originals repeatedly shown a
-// refresh late -- whatever presents them (solo, a pair's original, an
-// odd hold's original).
+// the lease to the pattern itself -- originals shown a refresh late --
+// whatever presents them (solo, a pair's original, an odd hold's
+// original). Since 1.9.11 one late original earns the trial: in the
+// 1.9.10 Y700 log ready_late ran about 6 % of presents with the sleep
+// at a 17 ms median, so two lates in four rarely lined up
+// (why_no_lease was 3,521 of 5,700 chain sleeps) while each single
+// slip was the visible judder and the chain's phase stayed latched
+// late behind it. The trial is scored as before and backs off on
+// crowding, so a lone hitch costs at most a few borrowed sleeps;
+// DM_VK_PACE_BORROW_LEASE=4 (or 3) restores the two-late pattern.
 //
 // The borrow is a replay wake, not a presentation-time offset: the
 // nominal grid, show_at and the next period are untouched, so input
@@ -35,7 +42,7 @@ typedef struct {
     unsigned outcomes;     // last originals' lateness, newest in bit 0
     unsigned seen, good, short_gap;   // this trial's borrowed scoring
     unsigned trials, used, seen_total, good_total, backoffs;
-    int lease_span;        // originals the two lates may span (0 or 4; 3 restores 1.9.9's pattern: DM_VK_PACE_BORROW_LEASE)
+    int lease_span;        // 0 or 1: one late earns a trial (1.9.11); 3 or 4: two lates in that span (DM_VK_PACE_BORROW_LEASE)
 } pb_tracker;
 
 static inline void pb_stop(pb_tracker *t) {
@@ -100,9 +107,11 @@ static inline void pb_observe(pb_tracker *t, uint64_t target, uint64_t actual,
     t->outcomes = ((t->outcomes << 1) | (unsigned)late) & ((1u << span) - 1u);
     unsigned lates = 0;
     for (int i = 0; i < span; i++) lates += (t->outcomes >> i) & 1u;
-    // Two lates in the last span originals: a pattern, not a hitch.
-    // On-time bridges are allowed, as in the preroll's 3/1 scoring.
-    if (lates >= 2 && actual >= t->backoff_until) {
+    // One late earns a trial since 1.9.11 (the phase stays latched
+    // late behind a single slip, and the scoring below is what
+    // judges it); the two-late pattern is the lease_span 3/4 way back.
+    unsigned need = t->lease_span >= 3 ? 2 : 1;
+    if (lates >= need && actual >= t->backoff_until) {
         t->start = actual;
         t->seen = t->good = t->short_gap = 0;
         ++t->trials;

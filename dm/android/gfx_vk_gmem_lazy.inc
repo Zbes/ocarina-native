@@ -20,7 +20,7 @@
 // host write in gm_frz_prep (a system call writing a read-only page fails rather than faults). This is the design of nx2android's lazy pool backing and its freeze window
 // (vk_pool_of, nvn_dirty_freeze), written anew; it backs a chunk at its first GPU use as well, and backs every addressed pool once a shader uses raw memory, where this
 // places what a binding or a pointer reaches. DM_VK_RAW_GMEM_LAZY=0 (env.txt): whole pools at their first buffer address, as before
-typedef struct { uintptr_t lo, hi; const void *pool; uint8_t *st; uint32_t nch; int merge, want, raw, retry; uint64_t failed_ns, merge_since; } gm_lz;   // st: each chunk's state (LZ_*); merge: a binding crossed two of its pieces; raw: a scanned pointer reached it (its written chunks placed too); want: a chunk of it is LZ_WANT (gm_lazy_tick visits only those)
+typedef struct { uintptr_t lo, hi; const void *pool; uint8_t *st; uint32_t nch; int merge, want, raw, retry; uint64_t failed_ns, merge_since, place_since; } gm_lz;   // st: each chunk's state (LZ_*); merge: a binding crossed two of its pieces; raw: a scanned pointer reached it (its written chunks placed too); want: a chunk of it is LZ_WANT (gm_lazy_tick visits only those)
 enum { LZ_NO, LZ_WANT, LZ_PLACED, LZ_REFUSED };
 static gm_lz *g_lz; static int g_nlz, g_clz;   // under g_gm_pl
 static int g_lz_pend;   // under g_gm_pl: a pool may have a wanted chunk or a merge asked (gm_lazy_tick visits the pools only then, or at its 200 ms scan)
@@ -543,6 +543,7 @@ static void gm_lazy_tick(void) {
     uint64_t place = 0, alloc = 0, copy = 0, peak = 0, placed = 0;
     uint64_t cold0=g_prep_cold_kib;
     uint64_t ahead0=g_gm_ahead.used_kib;
+    int visited = 0;   // the first pool of a tick always runs (1.9.11 tick budget)
     for (int pass = 0; pass == 0 || (pass == 1 && retry); ++pass) {
         for (int i = 0; i < g_nlz; i++) {
             gm_lz *L = &g_lz[i];
@@ -559,6 +560,18 @@ static void gm_lazy_tick(void) {
                 pend |= L->merge || L->want;
                 continue;
             }
+            if (!pass && budget && visited &&
+                pool_budget_defer_place(gm_now() - now, &L->place_since, gm_now())) {
+                // This tick has spent its budget (1.9.11, pool_budget.h):
+                // the rest of the pools wait for the next tick, inside
+                // the 16 ms slack, instead of one 93 ms transition tick.
+                static int tick_budget = -1;
+                if (tick_budget < 0) { const char *e = getenv("DM_VK_POOL_TICK_BUDGET"); tick_budget = !(e && *e == '0');
+                    if (!tick_budget) LOG("[vk] DM_VK_POOL_TICK_BUDGET=0: a pool tick places every wanted pool, however long it takes"); }
+                if (tick_budget) { ++g_gm_pool_budget.delayed; pend = 1; continue; }
+                L->place_since = 0;
+            }
+            visited = 1;
             if (!pass && (wr || (scan && L->raw))) gm_lz_scan(L);
             if (!L->want) continue;
             uint64_t start = gm_now(), a0 = g_gp_ns[0], c0 = g_gp_ns[1], w0 = g_gm_waits;

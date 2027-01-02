@@ -31,6 +31,9 @@ X int r_levels_under(const int *levels, int n, int ceil, int *out) { return dr_l
 X void r_game_floor(int rows) { s.game_floor = rows; }
 X int r_sub_held(void) { return s.sub_held; }
 X int r_nw(void) { return s.nw; }
+X void r_shown_gate(int v) { s.shown_gate = v; }
+X int r_retries(void) { return s.retries; }
+X int r_shown_held(void) { return s.shown_held; }
 '''
 
 
@@ -91,7 +94,7 @@ class DynRows(unittest.TestCase):
         rows, _ = self.run_scene(cost, 400, at=2)
         tries = sum(1 for a, b in zip(rows, rows[1:]) if a == 720 and b == 768)
         self.assertGreaterEqual(tries, 2)
-        self.assertLessEqual(tries, 5)   # 20, 40, 80, 160, 160 s waits in 400 s: at most 5
+        self.assertLessEqual(tries, 8)   # 20, 40, then 60 s waits (1.9.11 cap, was 160) in 400 s
         self.assertGreater(rows.count(720) / len(rows), 0.9)
 
     def test_a_size_that_frees_nothing_is_undone(self):
@@ -244,6 +247,55 @@ class DynRows(unittest.TestCase):
         for i in range(40):
             at = self.lib.r_frame(4.4, HOLD, HOLD, int((i + 1) / 30 * 1e9))
         self.assertEqual(levels[at], 420)
+
+
+    def test_the_1910_stuck_at_360_recovers(self):
+        # The 1.9.10 Y700 log (2027-01-02): at 360 rows for about 170 s,
+        # source 30 fps, GPU 21-26 ms of the 33.3 ms hold (p90 about
+        # 3.0-3.5 of 4 refreshes), shown p90 a refresh late (5.0) in
+        # window after window. Before 1.9.11 every such window reset
+        # the climb count and nothing ever climbed. Now the GPU fit
+        # climbs, level by level, back to the 630 ceiling; with the
+        # old shown gate asked for, it stays at the floor (the retry
+        # still rescues it after DR_RETRY windows, so feed fewer).
+        levels = [630, 576, 540, 480, 420, 360]
+        rows, t = self.feed(levels, 5, 3.0, 40, shown=5.0)
+        self.assertEqual(rows, 630)
+        self.assertGreater(self.lib.r_shown_held(), 0)
+        self.lib.r_init((ctypes.c_int * len(levels))(*levels), len(levels), 5)
+        self.lib.r_game_floor(480)
+        self.lib.r_shown_gate(1)
+        self.last_rows = 360
+        rows, t = self.feed(levels, None, 3.0, 10, shown=5.0)
+        self.assertEqual(rows, 360)
+
+    def test_shown_severity_does_not_force_a_useless_step_down(self):
+        # The other half of the 1.9.10 log: 480 -> 420 freed nothing
+        # (GPU p90 3.72 -> 3.75 of 4, shown 5.88 -> 6.36) and shown
+        # severity forced 360. The GPU is inside DR_SEVERE, so the
+        # step is undone to 480 instead, and the down-ban holds it.
+        levels = [630, 576, 540, 480, 420, 360]
+        rows, t = self.feed(levels, 3, 3.72, 3, shown=5.88)   # over by shown: crosses under the floor after 3
+        self.assertEqual(rows, 420)
+        rows, t = self.feed(levels, None, 3.75, 1, t, shown=6.36)
+        self.assertEqual(rows, 480)
+        self.assertEqual(self.lib.r_undone(), 1)
+
+    def test_dead_band_at_the_floor_retries_upwards(self):
+        # GPU p90 inside the hold but over DR_FIT (3.8 of 4) at the
+        # 480 floor, shown fitting: no fit window ever climbs, so
+        # after DR_RETRY windows one level up is retried; from there
+        # a fitting scene climbs to the ceiling. The same at a level
+        # whose projection does not fit (3.4 at 480 projects over
+        # DR_FIT at 540) also retries instead of sitting there.
+        levels = [630, 576, 540, 480]
+        rows, t = self.feed(levels, 3, 3.8, 35)
+        self.assertGreater(rows, 480)
+        self.assertGreaterEqual(self.lib.r_retries(), 1)
+        rows, t = self.feed(levels, None, 2.0, 10, t + 200)
+        self.assertEqual(rows, 630)
+        rows, t = self.feed(levels, 3, 3.4, 40)
+        self.assertGreater(rows, 480)
 
     def test_levels_under_a_ceiling(self):
         # a ceiling that is not a level is walked from and climbed back to (960 over the game's levels, a size between two); below every level, alone

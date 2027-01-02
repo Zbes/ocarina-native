@@ -679,11 +679,12 @@ static void check_pace_borrow(void) {
     for (unsigned slots=2;slots<=7;slots++) {
         pb_tracker h={0};
         uint64_t period=slots*r;
-        // Two late originals in a row start the trial; one does not.
+        // One late original starts the trial since 1.9.11 (the phase
+        // stays latched late behind a single slip; scoring judges it).
         for (unsigned i=0;i<2;i++) {
             uint64_t target=t+i*period;
             pb_observe(&h,target,target+r/2+r,r,PB_PLAIN,1);
-            assert((h.start!=0)==(i==1));
+            assert(h.start!=0);
         }
         assert(h.trials==1);
         uint64_t until=pb_request(&h,h.latest+r,r,1);
@@ -704,25 +705,28 @@ static void check_pace_borrow(void) {
         // Guarded/tight stops the trial at once, with no lease.
         assert(!pb_request(&h,h.latest+r,r,0) && !h.start);
     }
-    // One on-time bridge between two lates still starts a trial; a
-    // single late, or lates the preroll borrowed, do not.
+    // One late starts a trial at once; lates the preroll borrowed
+    // do not, and the two-late pattern (lease_span 4) still waits
+    // for the second.
     {
         pb_tracker h={0};
         pb_observe(&h,t,t+r/2+r,r,PB_PLAIN,1);
-        pb_observe(&h,t+4*r,t+4*r+r/2,r,PB_PLAIN,1);
-        assert(!h.start);
-        pb_observe(&h,t+8*r,t+8*r+r/2+r,r,PB_PLAIN,1);
         assert(h.start && h.trials==1);
+        pb_tracker w={0}; w.lease_span=4;
+        pb_observe(&w,t,t+r/2+r,r,PB_PLAIN,1);
+        pb_observe(&w,t+4*r,t+4*r+r/2,r,PB_PLAIN,1);
+        assert(!w.start);
+        pb_observe(&w,t+8*r,t+8*r+r/2+r,r,PB_PLAIN,1);
+        assert(w.start && w.trials==1);
         pb_tracker g={0};
         pb_observe(&g,t,t+r/2+r,r,PB_OTHER,1);
         pb_observe(&g,t+4*r,t+4*r+r/2+r,r,PB_OTHER,1);
         assert(!g.start && !g.trials);
     }
-    // Two lates spanning four originals earn a lease since 1.9.10
-    // (no_lease was the first no-borrow reason in the 1.9.9 slipping
-    // stretches); the 1.9.9 span of three does not take them.
+    // Two lates spanning four originals earn a lease under the
+    // lease_span 4 way back; the span of three does not take them.
     {
-        pb_tracker h={0};
+        pb_tracker h={0}; h.lease_span=4;
         pb_observe(&h,t,t+r/2+r,r,PB_PLAIN,1);          // late
         pb_observe(&h,t+4*r,t+4*r+r/2,r,PB_PLAIN,1);    // on time
         pb_observe(&h,t+8*r,t+8*r+r/2,r,PB_PLAIN,1);    // on time
@@ -735,12 +739,12 @@ static void check_pace_borrow(void) {
         pb_observe(&g,t+8*r,t+8*r+r/2,r,PB_PLAIN,1);
         pb_observe(&g,t+12*r,t+12*r+r/2+r,r,PB_PLAIN,1);
         assert(!g.start && !g.trials);
-        pb_tracker one={0};
+        pb_tracker one={0}; one.lease_span=4;
         pb_observe(&one,t,t+r/2+r,r,PB_PLAIN,1);
         pb_observe(&one,t+4*r,t+4*r+r/2,r,PB_PLAIN,1);
         pb_observe(&one,t+8*r,t+8*r+r/2,r,PB_PLAIN,1);
         pb_observe(&one,t+12*r,t+12*r+r/2,r,PB_PLAIN,1);
-        assert(!one.start);   // a single late is still a hitch, not a pattern
+        assert(!one.start);   // under the way back, a single late is a hitch
     }
     // Evenness worsening under borrow: crowding gaps back off, the
     // lease dies, and no new trial starts until the backoff passes
@@ -815,7 +819,7 @@ static void check_pace_borrow(void) {
         cw_reset(&a);
         assert(!a.n && a.mapped_parks0==7 && a.mapped_seen);
     }
-    puts("PASS: pace borrow lease (two lates in four, three on request), renewal, evenness backoff, sleep floor, odd holds, chain window");
+    puts("PASS: pace borrow lease (one late since 1.9.11, two-late spans on request), renewal, evenness backoff, sleep floor, odd holds, chain window");
 }
 
 static void check_alternating_wakes(void) {
