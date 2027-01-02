@@ -113,7 +113,7 @@ class Launcher(Base):   # the launcher's settings, and the host's settings files
     String[][] s = Launcher.renderSizes(a[0], 1080, 2);
     for (int i = 0; i < s[0].length; i++) System.out.println(s[0][i] + "|" + s[1][i].replace('×', 'x'));
     int[] lv = Launcher.renderLevels(a[1]);
-    Launcher.Setting v = Launcher.variableSetting(lv);
+    Launcher.Setting v = Launcher.variableSetting(lv, "480");
     String[] mig = Launcher.legacyDynamic("dynamic", a[1]);
     System.out.println("default " + s[3][0] + ", levels " + lv[0] + "-" + lv[lv.length - 1] + ", kept 0.5: " + Launcher.rowsOfScale(s, "0.5"));
     System.out.println(v.key + " " + v.kind + " " + v.def + " " + v.label);
