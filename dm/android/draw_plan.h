@@ -109,6 +109,16 @@ static inline int draw_phase_sample(draw_phase_stats *s) {
     unsigned index = s->draws++;
     return s->dense || !(index & 63u);
 }
+// Add one frame's phases into a window's (the periodic draw_phases line,
+// gfx_vk_draw.inc): every bucket sums, dense counts the frames that went
+// dense, and first (one frame's first sample) has no window meaning.
+static inline void draw_phase_accumulate(draw_phase_stats *w, const draw_phase_stats *s) {
+    w->prog += s->prog; w->view += s->view; w->textures += s->textures;
+    w->pipeline += s->pipeline; w->sets += s->sets; w->emit += s->emit; w->tail += s->tail;
+    w->emit_state += s->emit_state; w->emit_index += s->emit_index;
+    w->emit_vertex += s->emit_vertex; w->emit_cmd += s->emit_cmd;
+    w->draws += s->draws; w->samples += s->samples; w->dense += s->dense;
+}
 static inline void draw_phase_begin(draw_phase_stats *s, uint64_t now) {
     if (!s->samples++) s->first = now;
     if (now >= s->first && now - s->first >= 40000000) s->dense = 1;

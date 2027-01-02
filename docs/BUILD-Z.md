@@ -2,6 +2,15 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.15 Recommended preset, set reuse default, NPU output copy experiment, instrumentation
+
+- Pair Android 1.90.15 (code 77) with launcher 1.9.15. Verify an upgrade from signed 1.90.14 and compare the preparation stamp, tools and pack library.
+- Presets: Smooth (recommended) is now 720 ceiling, 40 cap, generation off, game's own upscaler with the NPU on, variable resolution on, shadow tier 0; Quality is the same with an 810 ceiling (the game's Original size, top of DM_RENDER_LEVELS); FG 60 unchanged. The recommended-settings wording is generic (no chipset-specific label); the game's own upscaling differs clearly with the NPU on versus off, so the preset writes NPU on explicitly. OptionHints follow the same combination. Docked profile, defaults and saved settings untouched; resolution/shadow recovery unchanged.
+- `set_reuse_rule.h`: descriptor set reuse (dynamic UBO path) defaults on only for Adreno 830 (vendor 0x5143, device 0x44050001) with the Qualcomm driver and dynamic UBO limit >= 4; `DM_VK_SET_REUSE=0` kills it, `=1` forces it, `DM_VK_SAFE` vetoes both. First run on that device misses the pipeline cache once. A/B via `replay_window cmd_cpu_ms` and `draw_phases sets_ms`.
+- `npu_out_dl.h`: opt-in `DM_VK_NPU_OUT_DL=1` copies the mapped NPU result to a device-local buffer inside the out-part timing span, so `npu_split out_us` stays the A/B metric. Allocation failure latches off for the session and falls back to the mapped path; partial copies are forbidden.
+- Instrumentation only: `draw_phases` gains a 300-frame steady-window summary (`window_frames=300`; hitch lines keep their fields with `window_frames=1`), and `npu_buf` lines log each NPU buffer's memory type/heap. `scripts/analyze-log.py` summarises both. Sampled phase ms must not be extrapolated to whole-frame cost.
+- On-device effects are unmeasured.
+
 ### 1.9.14 Worker extra-core trial at the 40 cap, NPU balance bound, policy correction
 
 - Pair Android 1.90.14 (code 76) with launcher 1.9.14. Verify an upgrade from signed 1.90.13 and compare the preparation stamp, tools and pack library.

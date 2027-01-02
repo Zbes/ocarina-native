@@ -1174,7 +1174,7 @@ public class Launcher extends Activity {
     }
 
     // ---------------- Performance presets (PerfPreset.java) ----------------
-    // One tap sets the handheld settings measured together on the Y700 Gen 4. Applying asks first, listing every
+    // One tap sets the recommended handheld settings together. Applying asks first, listing every
     // change and every key it cannot change (env.txt fixes it, or this phone has no such setting), and backs up
     // the settings it overwrites so Restore brings them back. Docked mode's own profile is never written: the
     // row is disabled there, and the handheld rows key (DM_RENDER_ROWS, not dock_render_rows) is the only
@@ -1185,10 +1185,10 @@ public class Launcher extends Activity {
     static String presetSummary(String id) {
         if (PerfPreset.FG60.equals(id)) return t("30 FPS cap · 2× frame generation with Prioritize 30 · Snapdragon GSR · 630p ceiling",
             "30 FPS 제한 · 프레임 생성 2배+원본 30 FPS 우선 · Snapdragon GSR · 630p 상한");
-        if (PerfPreset.QUALITY.equals(id)) return t("40 FPS cap · frame generation off · game's own upscaler on the NPU · 720p ceiling",
-            "40 FPS 제한 · 프레임 생성 끄기 · 게임 기본 업스케일러+NPU · 720p 상한");
-        return t("40 FPS cap · frame generation off · Snapdragon GSR · 720p ceiling",
-            "40 FPS 제한 · 프레임 생성 끄기 · Snapdragon GSR · 720p 상한");
+        if (PerfPreset.QUALITY.equals(id)) return t("40 FPS cap · frame generation off · game's own upscaler with NPU on · 810p ceiling",
+            "40 FPS 제한 · 프레임 생성 끄기 · 게임 기본 업스케일러+NPU 켜기 · 810p 상한");
+        return t("40 FPS cap · frame generation off · game's own upscaler with NPU on · 720p ceiling",
+            "40 FPS 제한 · 프레임 생성 끄기 · 게임 기본 업스케일러+NPU 켜기 · 720p 상한");
     }
     private Set<String> presetAvailable() {
         Set<String> available = new HashSet<>();

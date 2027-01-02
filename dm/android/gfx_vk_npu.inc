@@ -94,19 +94,31 @@ static int npu_bufs(VkDeviceSize nd, VkDeviceSize nr, int mode) {
         if (b->n < want[i]) {
             npu_buf nb = {.n = want[i]};
             VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = nb.n, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-            VkMemoryRequirements mr; int ok = vkCreateBuffer(g_vk.dev, &bc, NULL, &nb.b) == VK_SUCCESS;
+            VkMemoryRequirements mr = {0}; int ok = vkCreateBuffer(g_vk.dev, &bc, NULL, &nb.b) == VK_SUCCESS;
             int host = mode == NPU_NPU;   // the NPU's buffers: host-visible and coherent (cached where a type has it), mapped for good
+            uint32_t mt = UINT32_MAX;   // the memory type actually allocated, for the npu_buf line below
             if (ok) { vkGetBufferMemoryRequirements(g_vk.dev, nb.b, &mr);
                 const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-                uint32_t mt = host ? vkb_mem_type(mr.memoryTypeBits, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                mt = host ? vkb_mem_type(mr.memoryTypeBits, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 if (host && mt == UINT32_MAX) mt = vkb_mem_type(mr.memoryTypeBits, hv);
-                VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt == UINT32_MAX && !host ? vkb_mem_type(mr.memoryTypeBits, 0) : mt};
-                ok = ma.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(g_vk.dev, &ma, NULL, &nb.m) == VK_SUCCESS && vkBindBufferMemory(g_vk.dev, nb.b, nb.m, 0) == VK_SUCCESS;
+                if (mt == UINT32_MAX && !host) mt = vkb_mem_type(mr.memoryTypeBits, 0);
+                VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
+                ok = mt != UINT32_MAX && vkAllocateMemory(g_vk.dev, &ma, NULL, &nb.m) == VK_SUCCESS && vkBindBufferMemory(g_vk.dev, nb.b, nb.m, 0) == VK_SUCCESS;
                 if (ok && host) ok = vkMapMemory(g_vk.dev, nb.m, 0, VK_WHOLE_SIZE, 0, &nb.map) == VK_SUCCESS; }
             if (!ok) { if (nb.b) vkDestroyBuffer(g_vk.dev, nb.b, NULL); if (nb.m) vkFreeMemory(g_vk.dev, nb.m, NULL);
                 RED_ONCE(231, "DM_VK_NPU: no %llu-byte buffer for it: the upscaler network runs whole", (unsigned long long)want[i]); return 0; }
             if (b->b) { dead_add(5, (uint64_t)b->b); dead_add(4, (uint64_t)b->m); }
             *b = nb;
+            {   // where the buffer landed: its type's properties and heap, so a log shows whether the NPU's share is cached / device-local
+                static const char *const nm[NPU_NB] = {"dump", "res", "wts"};
+                uint32_t heap = mt < g_vk.mp.memoryTypeCount ? g_vk.mp.memoryTypes[mt].heapIndex : UINT32_MAX;
+                LOG("[perf] npu_buf name=%s bytes=%llu alloc_bytes=%llu mem_type=%u mem_flags=%#x heap=%u heap_flags=%#x heap_mib=%llu host=%d mapped=%d",
+                    nm[i], (unsigned long long)nb.n, (unsigned long long)mr.size, mt,
+                    mt < g_vk.mp.memoryTypeCount ? g_vk.mp.memoryTypes[mt].propertyFlags : 0, heap,
+                    heap < g_vk.mp.memoryHeapCount ? g_vk.mp.memoryHeaps[heap].flags : 0,
+                    (unsigned long long)(heap < g_vk.mp.memoryHeapCount ? g_vk.mp.memoryHeaps[heap].size >> 20 : 0),
+                    host, nb.map != NULL);
+            }
         }
         bi[i] = (VkDescriptorBufferInfo){b->b, 0, VK_WHOLE_SIZE};
         w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[i], NULL};
@@ -180,6 +192,49 @@ static void npu_disp(VkCommandBuffer c, VkPipeline p, VkPipelineLayout pl, uint3
 static void npu_parts(VkCommandBuffer c, const npu_net *e, const vshader *s, VkDescriptorSet set, const uint32_t *dyn, const uint32_t g[3], VkPipeline in) {   // in: the in-part to run (e->p[0] or e->pw)
     VkDescriptorSet sets[2] = {set, g_npu_set};
     for (int i = 0; i < 3; i++) npu_disp(c, i ? e->p[i] : in, e->pl, 2, sets, s, dyn, g, k_npu_part[i]);
+}
+// DM_VK_NPU_OUT_DL=1 (npu_out_dl.h, off by default): a device-local copy of the result for the out-part, made after the wait on event b. Its set is
+// g_npu_set's with binding 1 the copy; a set is remade (never rewritten: an earlier chunk may still read it) whenever a buffer it names is replaced,
+// as npu_bufs does. Any failure latches the experiment off and the out-part reads the mapped result, as without it
+#include "npu_out_dl.h"
+static npu_out_dl g_npu_dl;
+static npu_buf g_npu_dl_buf;
+static VkDescriptorSet g_npu_dl_set;
+static VkBuffer g_npu_dl_named[3];   // the buffers g_npu_dl_set's bindings name: dump, the copy, weights
+static VkDescriptorSet npu_dl_ensure(VkDeviceSize bytes) {
+    static int read_env;
+    if (!read_env) { read_env = 1; g_npu_dl.wanted = npu_out_dl_env(getenv("DM_VK_NPU_OUT_DL"), vk_safe());
+        if (g_npu_dl.wanted) LOG("[vk] DM_VK_NPU_OUT_DL=1: the out-part reads a device-local copy of the NPU's result (the copy inside its timed span)"); }
+    if (!g_npu_dl.wanted || g_npu_dl.failed) return VK_NULL_HANDLE;
+    if (g_npu_dl_buf.n < bytes) {
+        npu_buf nb = {.n = bytes};
+        VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = nb.n, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkMemoryRequirements mr = {0}; int ok = vkCreateBuffer(g_vk.dev, &bc, NULL, &nb.b) == VK_SUCCESS;
+        if (ok) { vkGetBufferMemoryRequirements(g_vk.dev, nb.b, &mr);
+            uint32_t mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
+            ok = mt != UINT32_MAX && vkAllocateMemory(g_vk.dev, &ma, NULL, &nb.m) == VK_SUCCESS && vkBindBufferMemory(g_vk.dev, nb.b, nb.m, 0) == VK_SUCCESS; }
+        if (!ok) { if (nb.b) vkDestroyBuffer(g_vk.dev, nb.b, NULL); if (nb.m) vkFreeMemory(g_vk.dev, nb.m, NULL);
+            npu_out_dl_fail(&g_npu_dl);
+            RED_ONCE(239, "DM_VK_NPU_OUT_DL: no %llu-byte device-local buffer for the result copy: the out-part reads the mapped result from here", (unsigned long long)bytes);
+            return VK_NULL_HANDLE; }
+        if (g_npu_dl_buf.b) { dead_add(5, (uint64_t)g_npu_dl_buf.b); dead_add(4, (uint64_t)g_npu_dl_buf.m); }
+        g_npu_dl_buf = nb;
+    }
+    VkBuffer named[3] = {g_npu_b[NPU_DUMP].b, g_npu_dl_buf.b, g_npu_b[NPU_WTS].b};
+    if (!g_npu_dl_set || memcmp(g_npu_dl_named, named, sizeof named)) {
+        VkDescriptorSet set; VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_npu_dp, .descriptorSetCount = 1, .pSetLayouts = &g_npu_dsl};
+        if (vkAllocateDescriptorSets(g_vk.dev, &ai, &set) != VK_SUCCESS) {
+            npu_out_dl_fail(&g_npu_dl);
+            RED_ONCE(239, "DM_VK_NPU_OUT_DL: no descriptor set left for the result copy: the out-part reads the mapped result from here");
+            return VK_NULL_HANDLE; }
+        VkDescriptorBufferInfo bi[3]; VkWriteDescriptorSet w[3];
+        for (int i = 0; i < 3; i++) { bi[i] = (VkDescriptorBufferInfo){named[i], 0, VK_WHOLE_SIZE};
+            w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[i], NULL}; }
+        vkUpdateDescriptorSets(g_vk.dev, 3, w, 0, NULL);
+        g_npu_dl_set = set; memcpy(g_npu_dl_named, named, sizeof named);
+    }
+    return g_npu_dl_set;
 }
 // DM_VK_NPU_SAVE: after the parts, the three buffers read back and written as files (the frame waits for it)
 static void npu_save(VkCommandBuffer c, const npu_net *e, const uint32_t g[3]) {
@@ -553,11 +608,31 @@ static int npu_run_npu(npu_net *e, const vshader *s, VkDescriptorSet set, const 
     vkCmdSetEvent(c, sl->a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 1);
     if (k < g[1]) npu_disp_base(c, whole, wpl, set, s, dyn, g[0], k, g[1] - k);   // the GPU's rows, while the NPU runs (no barrier: its writes are other texels than the out-part's)
-    VkMemoryBarrier wb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+    // DM_VK_NPU_OUT_DL: the copy is recorded after the wait, inside the out-part's timed span (q0+3..q0+4), so npu_split's out_us is the A/B.
+    // A failed or watchdog-released run copies the same stale result the out-part would have read mapped: the picture is unchanged either way
+    VkDeviceSize dl_bytes = npu_res_bytes(e, g[0], k);
+    VkDescriptorSet dl_set = npu_dl_ensure(dl_bytes);
+    int use_dl = dl_set && npu_out_dl_use(&g_npu_dl, dl_bytes, g_npu_b[NPU_RES].n, g_npu_dl_buf.n);
+    if (g_npu_dl.wanted && !use_dl) g_npu_dl.fallbacks++;
+    VkMemoryBarrier wb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | (use_dl ? VK_ACCESS_TRANSFER_READ_BIT : 0)};
     if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 2);
-    vkCmdWaitEvents(c, 1, &sl->b, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &wb, 0, NULL, 0, NULL);
+    vkCmdWaitEvents(c, 1, &sl->b, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (use_dl ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0), 1, &wb, 0, NULL, 0, NULL);
     if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 3);
-    npu_disp(c, e->p[2], e->pl, 2, sets, s, dyn, gk, k_npu_part[2]);
+    if (use_dl) {
+        VkMemoryBarrier pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);   // the last out-part's reads of the copy done
+        VkBufferCopy rc = {0, 0, dl_bytes};
+        vkCmdCopyBuffer(c, g_npu_b[NPU_RES].b, g_npu_dl_buf.b, 1, &rc);
+        VkMemoryBarrier post = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &post, 0, NULL, 0, NULL);
+        VkDescriptorSet out_sets[2] = {set, dl_set};
+        npu_disp(c, e->p[2], e->pl, 2, out_sets, s, dyn, gk, k_npu_part[2]);
+        if (!g_npu_dl.copies) LOG("[vk] DM_VK_NPU_OUT_DL: first copy recorded (%llu bytes, %llu mapped fallbacks before it)",
+            (unsigned long long)dl_bytes, (unsigned long long)g_npu_dl.fallbacks);
+        g_npu_dl.copies++;
+    } else npu_disp(c, e->p[2], e->pl, 2, sets, s, dyn, gk, k_npu_part[2]);
     if (sl->sampled) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_npu_timing, q0 + 4);
     vkCmdResetEvent(c, sl->a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); vkCmdResetEvent(c, sl->b, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);   // after the out-part: its wait has passed
     return 1;

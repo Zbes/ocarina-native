@@ -17,6 +17,11 @@
 #   pool_work    frame=        texture pool placement work (summed)
 # The periodic window (window_ms/source_fps/present_fps/gpu_ms), stage_window
 # and stage_pairs lines are aggregated as distributions and slow-frame causes.
+# draw_phases lines are one slow frame's sampled phases (window_frames=1,
+# or absent in older logs) or a ~300-frame window's sums of the same fields
+# (window_frames>1, dense then counts dense frames); window lines are
+# reported as sampled ms per frame. npu_buf lines say where each NPU
+# buffer was allocated (memory type and heap), last allocation per name.
 # upscale_activity counters are cumulative, so they are reported as deltas
 # over the sampled lines of the session; npu_split timings are weighted by
 # their sample counts; fg_cadence/fg_phase gap buckets and the swap_images
@@ -455,6 +460,58 @@ def tex_reuse_lines(records):
     return out
 
 
+
+def draw_phase_lines(records):
+    rows = fields_of(records, "draw_phases")
+    out = []
+    if rows:
+        window = [f for f in rows
+                  if isinstance(f.get("window_frames"), (int, float))
+                  and f["window_frames"] > 1]
+        hitch = [f for f in rows if id(f) not in {id(w) for w in window}]
+        keys = ("prog_ms", "view_ms", "texture_ms", "pipeline_ms", "sets_ms",
+                "emit_ms", "tail_ms")
+        if window:
+            frames = total(window, "window_frames")
+            sampled = sum(total(window, k) for k in keys)
+            out.append(f"draw_phases window ({len(window)} lines, "
+                       f"frames={frames:.0f}, "
+                       f"draws/frame={total(window, 'draws') / frames:.1f}, "
+                       f"samples/frame={total(window, 'samples') / frames:.2f}, "
+                       f"dense_frames={total(window, 'dense'):.0f}):")
+            out.append("  sampled ms/frame: " + "  ".join(
+                f"{k[:-3]}={total(window, k) / frames:.3f}"
+                f"({share(total(window, k), sampled):.1f}%)" for k in keys))
+            out.append("  set ms/frame: " + "  ".join(
+                f"{k[4:-3]}={total(window, k) / frames:.3f}"
+                for k in ("set_ubo_ms", "set_ssbo_ms", "set_image_ms",
+                          "set_write_ms"))
+                + f"  set_runs/frame={total(window, 'set_runs') / frames:.1f}"
+                f"  set_saved/frame={total(window, 'set_saved') / frames:.1f}")
+        if hitch:
+            out.append(f"draw_phases slow frames ({len(hitch)} lines):")
+            for key in keys:
+                out.append(describe(f"draw_phases {key}",
+                                    [f[key] for f in hitch
+                                     if isinstance(f.get(key), (int, float))],
+                                    "ms"))
+    bufs = fields_of(records, "npu_buf")
+    if bufs:
+        last = {}
+        for f in bufs:
+            last[f.get("name")] = f
+        out.append(f"npu_buf ({len(bufs)} allocations, last per buffer):")
+        for name in sorted(last, key=str):
+            f = last[name]
+            out.append(f"  {name:<6} bytes={f.get('bytes')} "
+                       f"alloc_bytes={f.get('alloc_bytes')} "
+                       f"mem_type={f.get('mem_type')} "
+                       f"mem_flags={f.get('mem_flags')} heap={f.get('heap')} "
+                       f"heap_flags={f.get('heap_flags')} "
+                       f"heap_mib={f.get('heap_mib')} host={f.get('host')} "
+                       f"mapped={f.get('mapped')}")
+    return out
+
 def report_session(name, records, top):
     out = []
     counts = Counter(tag for _, tag, _ in records)
@@ -465,7 +522,7 @@ def report_session(name, records, top):
                "replay_peak", "caller_wait", "tex_slow", "pool_work",
                "upscale_activity", "npu_split", "fg_cadence", "fg_phase",
                "swap_images", "tex_reuse", "tex_retain", "chain_window",
-               "pace_borrow")
+               "pace_borrow", "draw_phases", "npu_buf")
     out.append("  lines: " + "  ".join(f"{t}={counts.get(t, 0)}" for t in watched))
     if not any(counts.get(t) for t in watched):
         out.append("  no hitch/window diagnostics in this session")
@@ -541,6 +598,7 @@ def report_session(name, records, top):
     out.extend(chain_lines(records))
     out.extend(display_lines(records))
     out.extend(tex_reuse_lines(records))
+    out.extend(draw_phase_lines(records))
 
     # Logged hitch intervals, pauses aside.
     out.append("logged hitch intervals (events only, each stage's own threshold; "

@@ -145,6 +145,20 @@ static void check_sampling(void) {
     assert(s.emit_state == 1 && s.emit_index == 3 && s.emit_vertex == 5 && s.emit_cmd == 4);
     s = (draw_phase_stats){0};
     assert(draw_phase_sample(&s) && !draw_phase_sample(&s));
+    // A window's sums: buckets and counts add, dense counts dense frames,
+    // first stays the window's own (unset).
+    draw_phase_stats w = {0};
+    draw_phase_stats a = {.first = 5, .prog = 1, .view = 2, .textures = 3, .pipeline = 4,
+                          .sets = 5, .emit = 6, .tail = 7, .emit_state = 1, .emit_index = 2,
+                          .emit_vertex = 3, .emit_cmd = 0, .draws = 100, .samples = 2, .dense = 1};
+    draw_phase_stats b = {.first = 9, .prog = 10, .textures = 30, .emit = 60,
+                          .draws = 200, .samples = 3, .dense = 0};
+    draw_phase_accumulate(&w, &a);
+    draw_phase_accumulate(&w, &b);
+    assert(!w.first && w.prog == 11 && w.view == 2 && w.textures == 33 && w.pipeline == 4);
+    assert(w.sets == 5 && w.emit == 66 && w.tail == 7);
+    assert(w.emit_state == 1 && w.emit_index == 2 && w.emit_vertex == 3 && !w.emit_cmd);
+    assert(w.draws == 300 && w.samples == 5 && w.dense == 1);
 }
 static void check_vertex_ranges(void) {
     const uint64_t total = 8u << 20, from = 128u << 10, need = from + (64u << 10);

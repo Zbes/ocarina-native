@@ -368,9 +368,14 @@ static void ofw_note(vshader *s, const uint32_t *w, size_t nw) {
 // buffers and per-submission set cache (9013fc9, 2b7e2a1), BOTWRecompAndroid's (7cdb67e, 37aaefe) and triasbrata's nxnative-android (DM_VK_STAGE_REUSE), written anew here.
 // A shader has at most maxDescriptorSetUniformBuffersDynamic / 2 of them (a pipeline layout's limit covers all its sets: the vertex and fragment shaders' halves), compute
 // all it can take, a geometry shader none; the rest stay plain, their offsets part of the set. Binding 0 (the support buffer) stays plain: it is unwritten in most sets.
-// DM_VK_SET_REUSE=1 (env.txt, or a game's android_defaults.txt): on. Off by default (plain uniform buffers and a write for every set, as before): it changes every shader's set
-// layout, so each device's pipeline cache and start-up list miss once, and dynamic uniform buffers have run only on the Pad 3's Adreno 830 so far
-static int set_reuse(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_SET_REUSE"); v = e && *e == '1'; if (v) LOG("[vk] DM_VK_SET_REUSE=1: dynamic uniform buffers, and a descriptor set written in the chunk is bound again"); } return v; }
+// DM_VK_SET_REUSE (env.txt, or a game's android_defaults.txt; set_reuse_rule.h): "1" forces it on, "0" is the kill switch, DM_VK_SAFE vetoes both.
+// Unset it is on only on the Adreno 830 under Qualcomm's driver -- the GPU dynamic uniform buffers have run on (the Pad 3, and the Y700 4th gen whose
+// 2027-01-02 logs put stage_set at 2-5 ms a frame) -- and off everywhere else (plain uniform buffers and a write for every set, as before). It changes
+// every shader's set layout, so that device's pipeline cache and start-up list miss once when it first turns on
+#include "set_reuse_rule.h"
+static int set_reuse(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_SET_REUSE");
+    v = set_reuse_rule(e, vk_safe(), g_vk.props.vendorID, g_vk.props.deviceID, g_qcom_driver, g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic);
+    if (v) LOG("[vk] DM_VK_SET_REUSE%s: dynamic uniform buffers, and a descriptor set written in the chunk is bound again", e && *e ? "=1" : " (the Adreno 830 default; DM_VK_SET_REUSE=0 turns it off)"); } return v; }
 static void sh_dyn(vshader *s) {   // which constant buffers are dynamic (cbdyn, ndyn): the first that fit, offsets ordered by binding as vkCmdBindDescriptorSets takes them
     memset(s->cbdyn, 0xff, sizeof s->cbdyn); s->ndyn = 0;
     uint32_t lim = g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic, n = s->stage == SH_CS ? lim : s->stage == SH_VS || s->stage == SH_PS ? lim / 2 : 0;
@@ -1481,9 +1486,10 @@ static uint64_t g_gc_no_fit;
 static gc_fit_counts g_gc_search;
 // Replay thread only. Keep the control run measurable with the same counters.
 static vertex_quota g_vertex_quota;
-static struct {
+typedef struct {
     uint64_t fills, partial, bytes, avoid, deferred, arena, hits, shared, rounded_hits;
-} g_vr;
+} vr_counts;
+static vr_counts g_vr;
 static int vertex_range_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -6338,6 +6344,36 @@ static int draw_phase_on(void) {
 static inline void draw_phase_mark(uint64_t *stamp, uint64_t *bucket) {
     if (stamp) draw_phase_add(bucket, stamp, clock_gettime_nsec_np(CLOCK_MONOTONIC));
 }
+// One draw_phases line: a slow frame's own phases (window_frames=1), or a
+// whole window's sums (window_frames>1, below), so a normal stretch leaves
+// the same breakdown a hitch does. The fields and their order are the slow
+// line's as before, window_frames appended; dense counts dense frames in a
+// window line. Sampled phases only, never extrapolated (draw_plan.h).
+static void draw_phases_log(uint64_t frame, uint64_t window_frames, const draw_phase_stats *s,
+                            const set_phase *set, uint64_t set_runs, uint64_t set_saved,
+                            uint64_t gc_index_ns, const gc_fit_counts *gc, const vr_counts *vr) {
+    LOG("[perf] draw_phases frame=%llu draws=%u samples=%u dense=%u prog_ms=%.3f view_ms=%.3f "
+        "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f "
+        "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f "
+        "index_lookup_ms=%.3f gc_requests=%llu gc_scans=%llu gc_ranges=%llu gc_reuse=%llu gc_skip=%llu gc_exact=%llu "
+        "vr_on=%d vr_fills=%llu vr_partial=%llu vr_kib=%llu vr_avoid_kib=%llu vr_defer=%llu vr_arena_kib=%llu vr_hits=%llu "
+        "vr_whole_hits=%llu vr_rounded_hits=%llu "
+        "set_ubo_ms=%.3f set_ssbo_ms=%.3f set_image_ms=%.3f set_write_ms=%.3f set_runs=%llu set_saved=%llu "
+        "window_frames=%llu",
+        (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
+        s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6,
+        s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6,
+        gc_index_ns*1e-6, (unsigned long long)gc->requests, (unsigned long long)gc->scans,
+        (unsigned long long)gc->ranges, (unsigned long long)gc->reused,
+        (unsigned long long)gc->skipped, (unsigned long long)gc->exact,
+        vertex_range_on(), (unsigned long long)vr->fills, (unsigned long long)vr->partial,
+        (unsigned long long)(vr->bytes >> 10), (unsigned long long)(vr->avoid >> 10),
+        (unsigned long long)vr->deferred, (unsigned long long)(vr->arena >> 10), (unsigned long long)vr->hits,
+        (unsigned long long)vr->shared, (unsigned long long)vr->rounded_hits,
+        set->ubo*1e-6, set->ssbo*1e-6, set->image*1e-6, set->write*1e-6,
+        (unsigned long long)set_runs, (unsigned long long)set_saved,
+        (unsigned long long)window_frames);
+}
 static void draw_phase_finish(uint64_t frame, uint64_t ns) {
     // Same replay frame as exec_slow, independent of draw sampling. Avoid
     // logging under the build queue mutex or once for every skipped draw.
@@ -6356,29 +6392,28 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
         t_redraw_wait = (pp_redraw_wait){0};
     }
     static uint64_t slow, window;
+    // The window's sums, for the periodic line below: every frame counts,
+    // slow ones included, so a normal stretch is comparable to a hitch.
+    static draw_phase_stats wph; static set_phase wset;
+    static uint64_t wframes, wset_runs, wset_saved, wgc_index_ns;
+    static gc_fit_counts wgc; static vr_counts wvr;
     draw_phase_stats *s = &g_draw_phase;
     if (s->samples && (ns >= 200000000 || (ns >= 50000000 && (!slow || frame - slow >= 30)))) {
-        LOG("[perf] draw_phases frame=%llu draws=%u samples=%u dense=%u prog_ms=%.3f view_ms=%.3f "
-            "texture_ms=%.3f pipeline_ms=%.3f sets_ms=%.3f emit_ms=%.3f tail_ms=%.3f "
-            "state_ms=%.3f index_ms=%.3f vertex_ms=%.3f cmd_ms=%.3f "
-            "index_lookup_ms=%.3f gc_requests=%llu gc_scans=%llu gc_ranges=%llu gc_reuse=%llu gc_skip=%llu gc_exact=%llu "
-            "vr_on=%d vr_fills=%llu vr_partial=%llu vr_kib=%llu vr_avoid_kib=%llu vr_defer=%llu vr_arena_kib=%llu vr_hits=%llu "
-            "vr_whole_hits=%llu vr_rounded_hits=%llu "
-            "set_ubo_ms=%.3f set_ssbo_ms=%.3f set_image_ms=%.3f set_write_ms=%.3f set_runs=%llu set_saved=%llu",
-            (unsigned long long)frame, s->draws, s->samples, s->dense, s->prog*1e-6, s->view*1e-6,
-            s->textures*1e-6, s->pipeline*1e-6, s->sets*1e-6, s->emit*1e-6, s->tail*1e-6,
-            s->emit_state*1e-6, s->emit_index*1e-6, s->emit_vertex*1e-6, s->emit_cmd*1e-6,
-            g_gc_index_ns*1e-6, (unsigned long long)g_gc_search.requests, (unsigned long long)g_gc_search.scans,
-            (unsigned long long)g_gc_search.ranges, (unsigned long long)g_gc_search.reused,
-            (unsigned long long)g_gc_search.skipped, (unsigned long long)g_gc_search.exact,
-            vertex_range_on(), (unsigned long long)g_vr.fills, (unsigned long long)g_vr.partial,
-            (unsigned long long)(g_vr.bytes >> 10), (unsigned long long)(g_vr.avoid >> 10),
-            (unsigned long long)g_vr.deferred, (unsigned long long)(g_vr.arena >> 10), (unsigned long long)g_vr.hits,
-            (unsigned long long)g_vr.shared, (unsigned long long)g_vr.rounded_hits,
-            g_set_phase.ubo*1e-6, g_set_phase.ssbo*1e-6, g_set_phase.image*1e-6, g_set_phase.write*1e-6,
-            (unsigned long long)g_set_runs, (unsigned long long)g_set_saved);
+        draw_phases_log(frame, 1, s, &g_set_phase, g_set_runs, g_set_saved,
+                        g_gc_index_ns, &g_gc_search, &g_vr);
         slow = frame;
     }
+    draw_phase_accumulate(&wph, s);
+    wset.ubo += g_set_phase.ubo; wset.ssbo += g_set_phase.ssbo;
+    wset.image += g_set_phase.image; wset.write += g_set_phase.write;
+    wset_runs += g_set_runs; wset_saved += g_set_saved; wgc_index_ns += g_gc_index_ns;
+    wgc.requests += g_gc_search.requests; wgc.scans += g_gc_search.scans;
+    wgc.ranges += g_gc_search.ranges; wgc.reused += g_gc_search.reused;
+    wgc.skipped += g_gc_search.skipped; wgc.exact += g_gc_search.exact;
+    wvr.fills += g_vr.fills; wvr.partial += g_vr.partial; wvr.bytes += g_vr.bytes;
+    wvr.avoid += g_vr.avoid; wvr.deferred += g_vr.deferred; wvr.arena += g_vr.arena;
+    wvr.hits += g_vr.hits; wvr.shared += g_vr.shared; wvr.rounded_hits += g_vr.rounded_hits;
+    ++wframes;
     *s = (draw_phase_stats){0};
     g_set_phase = (set_phase){0};
     g_set_runs = g_set_saved = 0;
@@ -6399,6 +6434,11 @@ static void draw_phase_finish(uint64_t frame, uint64_t ns) {
             (unsigned long long)ahead, (unsigned long long)g_ih_pending, draw_vb_batch_on(),
             (unsigned long long)g_vb_groups, (unsigned long long)g_vb_saved, (unsigned long long)g_plan_history,
             (unsigned long long)g_view_plans, (unsigned long long)g_pair_partial);
+        if (wph.samples) draw_phases_log(frame, wframes, &wph, &wset, wset_runs, wset_saved,
+                                          wgc_index_ns, &wgc, &wvr);
+        wph = (draw_phase_stats){0}; wset = (set_phase){0};
+        wframes = wset_runs = wset_saved = wgc_index_ns = 0;
+        wgc = (gc_fit_counts){0}; memset(&wvr, 0, sizeof wvr);
         g_vt_lookup.hits = g_vt_lookup.misses = 0;
         window = frame;
         g_plan_hit = g_plan_build = 0;

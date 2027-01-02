@@ -1,14 +1,16 @@
-// The launcher's performance presets (1.9.13): one tap sets the handheld settings that were measured together on the
-// Y700 Gen 4, instead of the player matching a recommended list row by row. Pure logic, no Android: Launcher.java
-// draws the row, confirms with the player, and writes the preferences; dm/android/tests/PerfPresetTest.java checks
-// the plans here on a JVM.
+// The launcher's performance presets (1.9.13): one tap sets the recommended handheld settings together, instead
+// of the player matching a recommended list row by row. Pure logic, no Android: Launcher.java draws the row,
+// confirms with the player, and writes the preferences; dm/android/tests/PerfPresetTest.java checks the plans
+// here on a JVM.
 //
 // The three presets, from the heavy-scene logs: with frame generation the relative jitter of the shown gaps was
 // CV 0.34 and the source ran 26.6 fps, against CV 0.15 and a 33.3 fps source at a 40 fps cap with generation off.
 // So Smooth and Quality take the 40 cap without generation, and FG 60 keeps the 30 cap generation needs to split
-// evenly at 120 Hz, at the lower 630-row ceiling. Quality trades the cap's headroom for the game's own upscaler
-// network on the NPU at a 720-row ceiling. All three share variable resolution on, low shadows, fast CPU cores on
-// and the game's own anti-aliasing. Nothing else is touched: the GSR sharpness and direct output, the GPU clock
+// evenly at 120 Hz, at the lower 630-row ceiling with Snapdragon GSR. Smooth and Quality both run the game's own
+// upscaler with the NPU on -- the two differ clearly, so the NPU is named, not left to whatever was saved --
+// Smooth at a 720-row ceiling and Quality at 810 rows, the game's own size and the top variable-resolution
+// level. All three share variable resolution on, low shadows, fast CPU cores on and the game's own
+// anti-aliasing. Nothing else is touched: the GSR sharpness and direct output, the GPU clock
 // floor, the overlay and every control keep the player's choices, and docked mode's own profile (its 864-row
 // default, dock_render_rows) is never written -- the presets are handheld only and Launcher disables them docked.
 package org.nxnative.android;
@@ -36,10 +38,10 @@ final class PerfPreset {
         v.put("DM_FPS_CAP", fg ? "30" : "40");
         v.put("DM_VK_FG", fg ? "1" : "0");
         v.put("DM_VK_FG_ADAPTIVE", fg ? "1" : "0");
-        v.put("DM_RENDER_ROWS", fg ? "630" : "720");
+        v.put("DM_RENDER_ROWS", fg ? "630" : QUALITY.equals(id) ? "810" : "720");
         v.put("DM_RENDER_FALLBACK", "1");
-        v.put("DM_VK_UPSCALER", QUALITY.equals(id) ? UpscaleChoice.GAME : "sgsr");
-        v.put("DM_VK_NPU", QUALITY.equals(id) ? UpscaleChoice.ON : UpscaleChoice.OFF);
+        v.put("DM_VK_UPSCALER", fg ? "sgsr" : UpscaleChoice.GAME);
+        v.put("DM_VK_NPU", fg ? UpscaleChoice.OFF : UpscaleChoice.ON);
         v.put("DM_SHADOW_TIER", "0");
         v.put("DM_FAST_CORES", "1");
         v.put("DM_ANTIALIAS", "game");

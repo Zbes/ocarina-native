@@ -52,6 +52,8 @@ public final class RunLogTest {
                 "[perf] fg_phase enabled=1 trial=1 ctrl_n=12 ctrl_even=7 trial_n=12 trial_even=4 rollbacks=1 held=18 matched=1 ready_short=2 ready_skip=3 credit=1 clock_credit=5 headroom=1 lead_hint=5 lead_seen=4 lead_even=2 credit_pair=3 sparse_try=5 sparse_stale=1 sparse_tight=1 sparse_hint=2 sparse_seen=2 sparse_even=1",
                 "[perf] vertex_plan frame=600 enabled=1 hits=4000 builds=278 tex_lookup=1 tex_hits=141 tex_misses=53 img_sync=12 img_sync_ms=1.92 img_ahead=4 img_pending=3",
                 "[perf] draw_phases frame=4100 draws=2078 samples=491 dense=1 prog_ms=1.20 view_ms=3.20 texture_ms=20.37 pipeline_ms=1.05 sets_ms=4.30 emit_ms=2.13 tail_ms=0.50 state_ms=0.12 index_ms=0.21 vertex_ms=1.60 cmd_ms=0.20",
+                "[perf] draw_phases frame=4400 draws=300000 samples=4800 dense=2 prog_ms=300.000 view_ms=600.000 texture_ms=900.000 pipeline_ms=60.000 sets_ms=120.000 emit_ms=90.000 tail_ms=30.000 state_ms=10.000 index_ms=10.000 vertex_ms=40.000 cmd_ms=30.000 window_frames=300",
+                "[perf] npu_buf name=dump bytes=8388608 alloc_bytes=8388608 mem_type=3 mem_flags=0xf heap=0 heap_flags=0x1 heap_mib=8192 host=1 mapped=1",
                 "[perf] stage_warm enabled=1 made=3 used=2 held=1 failed=0 canceled=0 keep=3 alloc_ms=6.00 burst=1 burst_made=2 burst_used=1 array_borrow=4",
                 "[perf] capture_fast frame=600 enabled=1 local_hits=3601 local_new=312 overflow=941 map_hits=38 recycled=225 recycled_kib=3200",
                 "[perf] fg_phase enabled=1 gap_13=13 gap_22=20 gap_31=10 other=2 mid_earlier=1 real_earlier=3 bias=0 subslot=1 low_lead=2 blocked=2 adjusted_seen=1 adjusted_even=1",

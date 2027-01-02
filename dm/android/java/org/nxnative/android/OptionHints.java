@@ -34,17 +34,18 @@ final class OptionHints {
         switch (key) {
             case UpscaleChoice.UP:
                 switch (v) {
-                    case "game": return t("NPU compatible", "NPU 연동");
+                    case "game": return t("Recommended · NPU on", "권장 · NPU 켜기");
                     case "bicubic": return t("Soft", "부드럽게");
-                    case "sgsr": return t("Recommended for speed", "성능 권장");
+                    case "sgsr": return t("For FG 60", "FG 60용");
                     case "fsr": return t("Sharp", "선명하게");
                 }
                 return null;
             case "DM_RENDER_ROWS":
-                if ("630".equals(v)) return t("Recommended for speed", "성능 권장");
-                if ("720".equals(v)) return t("Balanced", "균형");
+                if ("630".equals(v)) return "FG 60";
+                if ("720".equals(v)) return rec;
+                if ("810".equals(v)) return t("Quality", "화질");
                 return null;
-            case "DM_FPS_CAP": return "30".equals(v) ? rec : null;
+            case "DM_FPS_CAP": return "40".equals(v) ? rec : null;
             case "DM_VK_UPSCALER_SGSR_SHARP": return "2.0".equals(v) ? rec : null;
             case "DM_ANTIALIAS":
                 if ("game".equals(v)) return t("Fast", "성능 우선");
@@ -57,8 +58,8 @@ final class OptionHints {
 
     static String summary(String key) {
         switch (key) {
-            case "DM_RENDER_ROWS": return t("630p for speed · 720p for balance", "성능 우선 630p 권장 · 균형 720p");
-            case "DM_FPS_CAP": return t("Recommended limit · 30 FPS", "30 FPS 제한 권장");
+            case "DM_RENDER_ROWS": return t("720p recommended · 810p for quality", "720p 권장 · 화질은 810p");
+            case "DM_FPS_CAP": return t("Recommended limit · 40 FPS", "40 FPS 제한 권장");
             case "DM_ANTIALIAS": return t("Original for speed · Light FXAA for smoother edges", "성능 우선이면 기본, 계단 현상 완화엔 약한 FXAA 권장");
             case "DM_SHADOW_TIER": return t("Low for performance", "성능 우선이면 낮음 권장");
             case "DM_VK_DRIVER": return t("Try the system driver first", "기기 기본 드라이버 권장");
@@ -67,7 +68,7 @@ final class OptionHints {
             case "DM_VK_FG_ADAPTIVE": return t("On with 2×", "프레임 생성 2배와 함께 켜기 권장");
             case "DM_VK_GPU_FLOOR": return t("Off for lower heat", "발열을 줄이려면 끄기 권장");
             case "DM_FAST_CORES": return t("On for performance", "성능 우선이면 켜기 권장");
-            case UpscaleChoice.NPU: return t("Game’s own only", "게임 기본 전용");
+            case UpscaleChoice.NPU: return t("Recommended on with Game’s own", "게임 기본과 함께 켜기 권장");
             default: return null;
         }
     }

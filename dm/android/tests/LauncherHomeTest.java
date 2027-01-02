@@ -267,7 +267,7 @@ public class LauncherHomeTest {
         String[] labels = OptionHints.upscalers(LiveSettings.UPS, GameMenu.UPS_NAME, true);
         check(!OptionHints.upscalers(LiveSettings.UPS, GameMenu.UPS_NAME, false)[0].contains("NPU"), "no NPU hint if unavailable");
         check(java.util.Arrays.equals(before, GameMenu.UPS_NAME), "compact labels unchanged");
-        check(labels.length == 4 && labels[0].contains("NPU") && labels[2].contains(ko ? "권장" : "Recommended"), "upscaler hints");
+        check(labels.length == 4 && labels[0].contains("NPU") && labels[0].contains(ko ? "권장" : "Recommended") && labels[2].contains("FG 60"), "upscaler hints");
         String note = UpscaleChoice.note();
         check(note.contains(ko ? "게임 기본" : "Game") && !note.contains("Odin") && !note.contains("FPS"), "NPU pairing note");
         System.out.println("PASS: upscaler pairing, pinned values and localized recommendations");
