@@ -146,7 +146,7 @@ jobs:
           bt="$ANDROID_HOME/build-tools/36.0.0"
           mkdir delivery
           apk=delivery/ocarina-native-z-1.90.11.apk
-          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.90.10/ocarina-native-z-1.90.11.apk' -o /tmp/previous.apk
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.90.10/ocarina-native-z-1.90.10.apk' -o /tmp/previous.apk
           echo 'd2a0e7e3fa9138f0d7ca2b6fae33475de6306f12efff97220907524bed537386  /tmp/previous.apk' | sha256sum -c -
           javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
           echo '4d9e103a082793cd5dfbcb2e98e36e0695c99021bd0878870c33f187eed80a98  out/android-v3.bin' | sha256sum -c -
@@ -326,7 +326,7 @@ jobs:
           bt="$ANDROID_HOME/build-tools/36.0.0"
           mkdir delivery
           apk=delivery/ocarina-native-z-1.90.11.apk
-          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.90.10/ocarina-native-z-1.90.11.apk' -o /tmp/previous.apk
+          curl -fLsS --retry 3 --max-time 180 'https://github.com/Zbes/ocarina-native/releases/download/1.90.10/ocarina-native-z-1.90.10.apk' -o /tmp/previous.apk
           echo 'd2a0e7e3fa9138f0d7ca2b6fae33475de6306f12efff97220907524bed537386  /tmp/previous.apk' | sha256sum -c -
           javac -cp "$bt/lib/apksigner.jar" -d /tmp/offline ci/OfflineApk.java
           echo '4d9e103a082793cd5dfbcb2e98e36e0695c99021bd0878870c33f187eed80a98  out/android-v3.bin' | sha256sum -c -
