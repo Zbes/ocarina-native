@@ -60,7 +60,7 @@ def assert_installed(version,code):
     assert shell('getprop','ro.build.version.sdk')=='34'
 
 assert 'Success' in adb('install',apk)
-assert_installed('1.90.15',77)
+assert_installed('1.90.16',78)
 start()
 # Let Android finish its initial display configuration before the first tap.
 time.sleep(9)
