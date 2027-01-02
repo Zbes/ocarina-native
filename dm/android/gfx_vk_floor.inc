@@ -76,24 +76,47 @@ static int tb_set(int turbo) {
     int r; do r = ioctl(g_tb_fd, FL_IOCTL_SETPROPERTY, &p); while (r < 0 && (errno == EINTR || errno == EAGAIN));
     return r < 0 ? -errno : 0;
 }
-static void tb_poll(uint64_t presents) {
+static int g_tb_applied;   // power control is off now (the thermal guard below can hold it back)
+static void tb_poll(uint64_t presents, int allow) {
     if (g_tb_on < 0) { const char *e = getenv("DM_VK_GPU_TURBO"); g_tb_on = e && *e == '1';
         if (!g_tb_on && !access("/dev/kgsl-3d0", F_OK)) { tb_set(0); if (g_tb_fd >= 0) { close(g_tb_fd); g_tb_fd = -1; } }   // power control on: what a killed session left cleared
-        if (g_tb_on) { int r = tb_set(1); if (r) LOG("[RED] [vk] GPU turbo: KGSL_PROP_PWRCTRL refused (%d): the governor keeps the clock", r);
+        if (g_tb_on) { int r = allow ? tb_set(1) : 0; g_tb_applied = allow;
+                       if (r) LOG("[RED] [vk] GPU turbo: KGSL_PROP_PWRCTRL refused (%d): the governor keeps the clock", r);
                        else LOG("[vk] GPU turbo (DM_VK_GPU_TURBO=1): KGSL's power control off (KGSL_PROP_PWRCTRL 0), sent again every 30 presents"); } }
-    if (g_tb_on > 0 && presents % 30 == 0) { int r = tb_set(1); g_tb_sent++; if (r) { g_tb_refused++; g_tb_last = r; } }
+    if (g_tb_on > 0 && allow && !g_tb_applied) { tb_set(1); g_tb_applied = 1; }
+    if (g_tb_on > 0 && !allow && g_tb_applied) { tb_set(0); g_tb_applied = 0; }
+    if (g_tb_on > 0 && allow && presents % 30 == 0) { int r = tb_set(1); g_tb_sent++; if (r) { g_tb_refused++; g_tb_last = r; } }
 }
-void vk_gpu_turbo_off(void) { if (g_tb_on > 0) tb_set(0); }   // the app paused or the device goes: power control back on (tb_poll turns it off again at the next 30th present)
+void vk_gpu_turbo_off(void) { if (g_tb_on > 0) { tb_set(0); g_tb_applied = 0; } }   // the app paused or the device goes: power control back on (tb_poll turns it off again at the next present)
+// The thermal guard (gpu_floor.h gf_thermal; DM_VK_GPU_FLOOR_THERMAL=<state>, off unless set): at or past that
+// Android thermal state the floor and the turbo are cleared whatever else wants them, and return after a cool
+// run below it. Read here, on the present thread, at most once a second inside dm_thermal_now.
+int dm_thermal_now(void);   // plat_android.c: 0 nominal, 1 fair, 2 serious, 3 critical, -1 unknown
+static gf_thermal g_fl_th; static int g_fl_th_init, g_fl_th_held;
+static int fl_thermal_allow(void) {
+    if (!g_fl_th_init) { g_fl_th_init = 1; g_fl_th.at = gf_thermal_at(getenv("DM_VK_GPU_FLOOR_THERMAL"));
+        if (g_fl_th.at) LOG("[vk] GPU clock floor thermal guard (DM_VK_GPU_FLOOR_THERMAL=%d): the floor and the turbo clear at thermal state %d and return after %d cooler presents", g_fl_th.at, g_fl_th.at, GF_THERMAL_COOL); }
+    if (!g_fl_th.at) return 1;
+    int state = dm_thermal_now();
+    int allow = gf_thermal_allow(&g_fl_th, state);
+    if (g_fl_th.held != g_fl_th_held) { g_fl_th_held = g_fl_th.held;
+        LOG("[vk] GPU clock floor thermal guard: %s (thermal state %d, guard at %d; %llu clears, %llu returns)",
+            g_fl_th.held ? "the floor cleared" : "the floor may return", state, g_fl_th.at,
+            (unsigned long long)g_fl_th.clears, (unsigned long long)g_fl_th.restores); }
+    return allow;
+}
 static void fl_poll(uint64_t presents) {
-    tb_poll(presents);
+    int allow = fl_thermal_allow();
+    tb_poll(presents, allow);
     int a = atomic_load(&g_fl_auto);
     if (g_fl.n && a >= 0) {
-        if (a != g_fl_auto_sent) { if (a) gf_apply(&g_fl, fl_set); else gf_clear(&g_fl, fl_set); g_fl_auto_sent = a; }
-        else if (a && presents % 30 == 0) gf_apply(&g_fl, fl_set);
+        int on = a && allow;
+        if (on != g_fl_auto_sent) { if (on) gf_apply(&g_fl, fl_set); else gf_clear(&g_fl, fl_set); g_fl_auto_sent = on; }
+        else if (on && presents % 30 == 0) gf_apply(&g_fl, fl_set);
         return;
     }
     if (!g_fl.n) return;
-    int on = atomic_load(&g_fl_live) != 0;
+    int on = (atomic_load(&g_fl_live) != 0) && allow;
     if (on != g_fl_live_sent) { if (on) gf_apply(&g_fl, fl_set); else gf_clear(&g_fl, fl_set); g_fl_live_sent = on; }
     else if (on && presents % 30 == 0) gf_apply(&g_fl, fl_set);
 }
@@ -107,5 +130,7 @@ int vk_gpu_floor_live(int v) {
 }
 int vk_gpu_floor_pct(void) { return g_fl.pct; }   // panel.txt's DM_VK_GPU_FLOOR while on
 static void fl_stats(void) { if (g_tb_on > 0) LOG("[vk] GPU turbo: %llu sent, %llu refused (last %d)", (unsigned long long)g_tb_sent, (unsigned long long)g_tb_refused, g_tb_last);
+    if (g_fl_th.at) LOG("[perf] gpu_floor_thermal at=%d held=%d clears=%llu restores=%llu", g_fl_th.at, g_fl_th.held,
+                        (unsigned long long)g_fl_th.clears, (unsigned long long)g_fl_th.restores);
     if (g_fl.n) LOG("[vk] GPU clock floor (%s%d, now %s): %llu constraints sent, %llu refused (cumulative)", g_fl_menu ? "off at the start; the in-game menu's at " : "DM_VK_GPU_FLOOR=", g_fl.pct,
                     g_fl_track ? "AutoTDP's" : atomic_load(&g_fl_live) != 0 ? "on" : "off", (unsigned long long)g_fl.sent, (unsigned long long)g_fl.refused); }

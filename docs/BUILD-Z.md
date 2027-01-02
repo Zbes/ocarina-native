@@ -2,6 +2,14 @@
 
 The Android package name is `dev.ocarinanative.zbes`. It keeps saves separate from the upstream app. Set `NXNATIVE_ANDROID_PACKAGE=dev.ocarinanative.zbes` when invoking the existing APK builder for this fork.
 
+### 1.9.16 Experiments section, mapped-latch speculative encoding, GPU clock thermal guard
+
+- Pair Android 1.90.16 (code 78) with launcher 1.9.16. Verify an upgrade from signed 1.90.15 and compare the preparation stamp, tools and pack library.
+- Launcher Experiments section (`ExperimentSettings.java`): risky attempts as off-by-default rows with gain/risk in the description. Set reuse is auto/on/off (auto writes nothing); pace borrow keeps its on default and says so; docked profile, defaults and saved settings untouched.
+- `DM_NVN_LATCH_SPEC=<1..8>` (off by default): while every queue head is parked on a mapped word, encode a budgeted slice of the continuation and hold its submission until the latch releases; receipt/fence/event order unchanged. Guards auto-disable for the session. Guest memory is read early, so this stays an experiment.
+- `DM_VK_GPU_FLOOR_THERMAL=<1..3>` (off by default): thermal state at/above the value forces GPU floor/turbo off, restoring after 600 presents below it.
+- On-device effects are unmeasured.
+
 ### 1.9.15 Recommended preset, set reuse default, NPU output copy experiment, instrumentation
 
 - Pair Android 1.90.15 (code 77) with launcher 1.9.15. Verify an upgrade from signed 1.90.14 and compare the preparation stamp, tools and pack library.

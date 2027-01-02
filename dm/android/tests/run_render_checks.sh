@@ -64,6 +64,7 @@ DM_NVN_PRODUCER=0 timeout 30 "$tmp/overlap"
 DM_NVN_CAPTURE_FAST=0 timeout 30 "$tmp/overlap"
 DM_NVN_SNAPSHOT_PAGES=0 timeout 30 "$tmp/overlap"
 DM_NVN_EVENT_WAKE=0 timeout 30 "$tmp/overlap"
+DM_NVN_LATCH_SPEC=3 timeout 30 "$tmp/overlap"
 if [[ ${CHECK_ARM64:-0} == 1 ]]; then
     aarch64-linux-gnu-gcc -static "${overlap[@]}" -o "$tmp/arm-overlap"
     timeout 60 qemu-aarch64 "$tmp/arm-overlap"

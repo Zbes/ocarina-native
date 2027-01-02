@@ -40,6 +40,7 @@ public class LauncherHomeTest {
         checkUpscaling(ko);
         checkNpuStatus(ko);
         checkTextures(ko);
+        checkExperiments(ko);
         check(Launcher.gsrLabels().length == 4, "GSR sharpness presets");
         long[] classes = {16L << 30, 12L << 30, 8L << 30};
         for (int i = 1; i <= classes.length; i++) {
@@ -219,6 +220,78 @@ public class LauncherHomeTest {
                 for (Path path : files.sorted(java.util.Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(path);
             }
         }
+    }
+
+    // The Experiments section (ExperimentSettings.java): the opt-ins default off, the two that
+    // already defaulted on keep their defaults (pace borrowing on, set reuse Auto and omitted
+    // from launcher.txt so the host's device rule decides), and the handheld-only rows stay out
+    // of docked mode so its profile is untouched.
+    static void checkExperiments(boolean ko) {
+        int[] levels = Launcher.renderLevels("810,768,720,672,630,576,540,480,420,360");
+        java.util.List<Launcher.Setting> rows = ExperimentSettings.define(false, levels, "480", true, true, "0", true);
+        java.util.Map<String, Launcher.Setting> byKey = new java.util.HashMap<>();
+        for (Launcher.Setting s : rows) {
+            check(ExperimentSettings.SECTION.equals(s.section), "experiment section for " + s.key);
+            check(s.label != null && !s.label.isEmpty() && s.note != null && s.note.length() > 40,
+                "experiment label and risk note for " + s.key);
+            check(byKey.put(s.key, s) == null, "one row per experiment key " + s.key);
+        }
+        String[] expected = {"DM_NVN_LATCH_SPEC", "DM_VK_SET_REUSE", "DM_VK_PACE_BORROW",
+            "DM_VK_NPU_OUT_DL", "DM_RENDER_FLOOR", "DM_SHADOW_DYNAMIC", "DM_VK_GPU_FLOOR",
+            "DM_VK_GPU_TURBO", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE", "DM_VK_FG_QUALITY",
+            "DM_VK_MIP_STREAM"};
+        check(rows.size() == expected.length, "experiment rows offered handheld");
+        for (int i = 0; i < expected.length; i++)
+            check(expected[i].equals(rows.get(i).key), "experiment order " + expected[i]);
+        for (String key : new String[] {"DM_NVN_LATCH_SPEC", "DM_VK_NPU_OUT_DL",
+                "DM_SHADOW_DYNAMIC", "DM_VK_GPU_TURBO", "DM_VK_FG_ODD_GRID", "DM_VK_FG_REBASE",
+                "DM_VK_FG_QUALITY", "DM_VK_MIP_STREAM"})
+            check("0".equals(byKey.get(key).def), key + " defaults off");
+        check("1".equals(byKey.get("DM_VK_PACE_BORROW").def), "pace borrowing keeps its on default");
+        Launcher.Setting reuse = byKey.get("DM_VK_SET_REUSE");
+        check("auto".equals(reuse.def) && "auto".equals(reuse.omit)
+            && java.util.Arrays.equals(reuse.values, new String[] {"auto", "1", "0"}),
+            "set reuse defaults to Auto, omitted so the Adreno 830 rule stands");
+        Launcher.Setting floor = byKey.get("DM_RENDER_FLOOR");
+        check("480".equals(floor.def)
+            && java.util.Arrays.equals(floor.values, new String[] {"480", "420", "360"}),
+            "render floor defaults to the game's 480p, 420/360 opt-in");
+        check("0".equals(byKey.get("DM_VK_GPU_FLOOR").def) && "100".equals(byKey.get("DM_VK_GPU_FLOOR").on),
+            "GPU clock floor keeps the profile default and its 100 on value");
+        check(byKey.get("DM_NVN_LATCH_SPEC").label.contains(ko ? "투기" : "speculative"),
+            "mapped latch label localized");
+        check("4".equals(byKey.get("DM_NVN_LATCH_SPEC").on)
+            && "3".equals(Launcher.nearest(byKey.get("DM_NVN_LATCH_SPEC"), "3"))
+            && "8".equals(Launcher.nearest(byKey.get("DM_NVN_LATCH_SPEC"), "99"))
+            && "0".equals(Launcher.nearest(byKey.get("DM_NVN_LATCH_SPEC"), "yes")),
+            "mapped latch toggle writes a 4 ms slice, budgets clamp as the host reads them");
+        // A saved choice is read as its host reads it, never written through as garbage.
+        check("1".equals(Launcher.nearest(byKey.get("DM_VK_NPU_OUT_DL"), "1"))
+            && "0".equals(Launcher.nearest(byKey.get("DM_VK_NPU_OUT_DL"), "yes")), "exact opt-in only");
+        check("1".equals(Launcher.nearest(byKey.get("DM_VK_PACE_BORROW"), "yes"))
+            && "0".equals(Launcher.nearest(byKey.get("DM_VK_PACE_BORROW"), "0")), "pace borrow on but for 0");
+        check("auto".equals(Launcher.nearest(reuse, "auto")) && "1".equals(Launcher.nearest(reuse, "1"))
+            && "0".equals(Launcher.nearest(reuse, "0")) && "auto".equals(Launcher.nearest(reuse, "2")),
+            "set reuse choices round-trip, garbage to Auto");
+        check("420".equals(Launcher.nearest(floor, "420")) && "480".equals(Launcher.nearest(floor, "999")),
+            "render floor choices round-trip, garbage to the game floor");
+        check("50".equals(Launcher.nearest(byKey.get("DM_VK_GPU_FLOOR"), "50")),
+            "a GPU floor percentage from env.txt or the menu is kept");
+        // Docked: no render floor, no dynamic shadow; the rest keep their defaults, and without
+        // KGSL or an NPU phone those rows are not offered at all.
+        java.util.List<Launcher.Setting> dock = ExperimentSettings.define(true, null, "480", false, true, "0", true);
+        for (Launcher.Setting s : dock)
+            check(!"DM_RENDER_FLOOR".equals(s.key) && !"DM_SHADOW_DYNAMIC".equals(s.key),
+                "handheld-only experiment out of docked mode: " + s.key);
+        check(dock.size() == expected.length - 2, "docked experiment rows");
+        java.util.List<Launcher.Setting> plain = ExperimentSettings.define(false, levels, "480", true, false, null, false);
+        for (Launcher.Setting s : plain)
+            check(!"DM_VK_GPU_FLOOR".equals(s.key) && !"DM_VK_GPU_TURBO".equals(s.key)
+                && !"DM_VK_NPU_OUT_DL".equals(s.key), "unavailable experiment not offered: " + s.key);
+        check(ExperimentSettings.renderFloor(null, "480") == null
+            && ExperimentSettings.renderFloor(new int[] {810, 480}, "480") == null,
+            "no levels under the game floor, no floor row");
+        System.out.println("PASS: experiments default off or as before, handheld rows stay handheld");
     }
 
     static void checkNpuStatus(boolean ko) {

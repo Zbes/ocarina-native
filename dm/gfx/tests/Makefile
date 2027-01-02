@@ -35,6 +35,8 @@ t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
+t_latch_spec: t_latch_spec.c ../nvn/nvn_latch_spec.h ../nvn/nvn_obj.h
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -I../nvn/include -o $@ t_latch_spec.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
 t_fstep: t_fstep.c ../nvn/nvn_fstep.h

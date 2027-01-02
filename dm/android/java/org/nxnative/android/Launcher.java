@@ -1,7 +1,7 @@
 // The launcher: the app's entry activity. First the games on the phone, then a game's settings screen (docs/android.md lists the settings), then the game.
 //   Games: <external files>/games/<title ID>/, copied by scripts/build_android_from_nsp.py (icon.jpg and control.nacp give the icon, name and version; game.json the name without them). The APK carries a
 //   host per game packed on the computer, lib/arm64-v8a/libdmhost_<title ID>.so: a folder whose host this APK lacks is listed as needing an app update.
-//   Settings: the host's settings for that game, grouped into Game and Controls. Play writes the choices to the game's launcher.txt (KEY=VALUE per line) and starts the
+//   Settings: the host's settings for that game, grouped into Game, Controls and Experiments (ExperimentSettings.java). Play writes the choices to the game's launcher.txt (KEY=VALUE per line) and starts the
 //   GameActivity with the game's title ID (intent extra "game", read by loader.c), which reads that file after env.txt without overriding it (front_android.c
 //   env_file): a key env.txt sets is shown greyed out with its value. The choices are kept in SharedPreferences, per game. Defaults: the setting's own, or the game's
 //   defaults.txt (KEY=VALUE, written by the packing script: the game language picked with --language).
@@ -79,6 +79,7 @@ public class Launcher extends Activity {
     static final class Setting {
         final String key, kind, section, label, note; String[] values, labels; float lo, hi, step; String def; String on = "1", off = "0";
         String alias;   // an earlier variable for the same thing (DM_RENDER_SCALE beside the 3D resolution's DM_RENDER_ROWS): env.txt naming it fixes the row too, and Play leaves the key out so the host takes env.txt's
+        String omit;   // a choice Play leaves out of launcher.txt (descriptor-set reuse's "auto", ExperimentSettings.java): the host's own default decides, device by device
         Setting(String key, String kind, String section, String label, String note) { this.key = key; this.kind = kind; this.section = section; this.label = label; this.note = note; }
     }
     // A game folder on the phone
@@ -578,6 +579,8 @@ public class Launcher extends Activity {
     // A choice of numbers whose kept value is not one of them (a render scale from the earlier slider, 0.75) reads as the nearest one
     static String nearest(Setting s, String v) {
         if ("DM_SCENE_LAB".equals(s.key)) return s.on.equals(v) ? s.on : s.off;
+        String experiment = ExperimentSettings.normalize(s, v);   // an experiment row's saved choice, as its host reads it (ExperimentSettings.java)
+        if (experiment != null) return experiment;
         if ("DM_FPS_CAP".equals(s.key)) return Integer.toString(fpsValue(v));
         if (!s.kind.equals("choice") || v == null || indexOf(s.values, v) >= 0) return v;
         if (s.key.equals(TextureCache.KEY)) {
@@ -690,11 +693,7 @@ public class Launcher extends Activity {
         s.values = new String[]{"0","720","900","1080","1440"};
         s.labels = new String[]{t("Native","기기 기본"),"720p","900p","1080p","1440p"};
         s.def = "0"; settings.add(s);
-        settings.add(sceneSetting());
-        s = new Setting("DM_VK_MIP_STREAM", "toggle", "Game", t("Progressive textures (test)", "점진적 텍스처 로딩 (실험)"),
-            t("Draw eligible textures at lower detail first, then restore detail over subsequent frames. Some surfaces may briefly look soft. Restart to apply.",
-              "지원하는 텍스처를 먼저 낮은 해상도로 표시하고 이후 프레임에서 선명하게 복원합니다. 잠시 흐리게 보일 수 있습니다. 재시작하면 적용됩니다."));
-        s.def = "0"; settings.add(s);
+        settings.add(sceneSetting());   // progressive textures (DM_VK_MIP_STREAM) is in the Experiments section below (ExperimentSettings.java)
         if (capabilities.contains("# FPS_UNLOCK\t1")) {   // a build whose frame step stub takes it (patch_nso.py capability FPS_UNLOCK; loader.c DM_FPS_UNLOCK)
             settings.add(frameRateSetting(screenHz(), defaults.get("DM_FPS_CAP")));
         }
@@ -754,15 +753,10 @@ public class Launcher extends Activity {
             if ("1".equals(prefs.getString("DM_SHOW_FPS", null)) && !"1".equals(prefs.getString("DM_HUD", null)) && !"wide".equals(prefs.getString("DM_HUD", null))) ed.putString("DM_HUD", "fps");
             ed.apply();
         }
-        if (kgsl()) {   // any game, on a phone whose GPU clock the host can hold up (gfx_vk_floor.inc); on, the highest clock, as Ocarina of Time's Galaxy Z Fold 8 runs used.
-            // Its default from the profile's android_defaults.txt (DM_VK_GPU_FLOOR), else on, as Switch emulators hold the Adreno's clock up: the governor sizes the clock
-            // to a busy share the replay never shows (the Odin3 Portal's 830 sat at 832-900 MHz with the GPU 77-88 % busy; held, the same scene took 34.8 ms of GPU time
-            // instead of 37.5). Ocarina of Time's profile starts it off since 2026-12-16 (with its 30 fps cap)
-            s = new Setting("DM_VK_GPU_FLOOR", "toggle", "Game", t("Keep the GPU clock up", "GPU 클럭 최대로 유지"),
-                UiLang.ko() ? "일부 장면의 성능이 향상될 수 있습니다. 발열과 전력 소모가 늘며 기기가 뜨거워지면 오히려 성능이 떨어질 수 있습니다." :
-                "Holds the GPU at its highest clock: faster in some games on some phones, no faster on others, and slower on a warm phone, which then limits its GPU harder. The phone runs warmer and uses more battery.");
-            s.on = "100"; s.def = defaults.containsKey("DM_VK_GPU_FLOOR") ? defaults.get("DM_VK_GPU_FLOOR") : "100"; settings.add(s);
-        }
+        // Keep the GPU clock up (DM_VK_GPU_FLOOR, gfx_vk_floor.inc) is in the Experiments section below, with its
+        // key, values and default rule unchanged: the profile's android_defaults.txt decides, else on, as Switch
+        // emulators hold the Adreno's clock up (the governor sizes the clock to a busy share the replay never
+        // shows; Ocarina of Time's profile starts it off since 2026-12-16, with its 30 fps cap)
         if (fastCores()) {
             // Use the saved rendering setting, including panel.txt overrides, as the single master.
             s = new Setting("DM_FAST_CORES", "toggle", "Game", t("Use fast CPU cores", "고성능 CPU 코어 활용"),
@@ -802,6 +796,12 @@ public class Launcher extends Activity {
             "Moves the stick, the D-pad and the buttons up from the bottom. 0% is the standard layout; 100% stops just below the shoulder buttons.");
         s.lo = 0; s.hi = 1; s.step = 0.05f; s.def = "0"; settings.add(s);
         }
+        // The Experiments section (ExperimentSettings.java): the risky attempts, off by default except the ones
+        // that already defaulted on, each note naming its expected gain and its risk. After Controls, before the
+        // GPU driver and NPU sections, whose rows fill() inserts by section as before
+        settings.addAll(ExperimentSettings.define(dock, levels, defaults.get("DM_RENDER_GAME_FLOOR"),
+            !dock && capabilities.contains("# SHADOW_TIER\t1"), kgsl(), defaults.get("DM_VK_GPU_FLOOR"),
+            npu.forGame(game, defaults)));
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
         for (Setting t : settings) if (defaults.containsKey(t.key) && defaultApplies(t.key, dock)) t.def = defaults.get(t.key);
@@ -1555,7 +1555,8 @@ public class Launcher extends Activity {
         if (saves.busy) { toast(t("Wait for the save to finish copying, then press Play",
                 "저장 데이터 복사가 끝난 뒤 게임 시작을 누르세요.")); return; }
         StringBuilder sb = new StringBuilder("# written by the settings screen (Launcher.java); env.txt wins over these\n");
-        for (Setting s : settings) if (fixedBy(s) == null) sb.append(s.key).append('=').append(chosen.get(s.key)).append('\n');
+        for (Setting s : settings) if (fixedBy(s) == null && (s.omit == null || !s.omit.equals(chosen.get(s.key))))   // an omitted choice (Setting.omit) leaves the host's own default in charge
+            sb.append(s.key).append('=').append(chosen.get(s.key)).append('\n');
         for (Setting s : settings) if (s.key.equals("DM_FPS_CAP")) sb.append("DM_FPS_UNLOCK=1\n");   // the frame rate's choices all run on the unlocked frame step (hle_nvn.c ul_fixed_hold)
         try (FileOutputStream o = new FileOutputStream(new File(g.dir, "launcher.txt"))) { o.write(sb.toString().getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { Log.w(TAG, "launcher.txt: " + e); }
         final String running = runningGame();
@@ -1656,7 +1657,12 @@ public class Launcher extends Activity {
         List<String> names = new ArrayList<>();
         if (!was.isEmpty()) for (Setting s : settings) {
             if (indexOf(LiveSettings.LIVE, s.key) >= 0 || envFile.containsKey(s.key)) continue;
-            String b = now.get(s.key); if (b != null && !b.equals(was.get(s.key))) names.add(s.label);
+            // Both ways: a choice Play now omits (Setting.omit, set reuse back to Auto) leaves no line
+            // in launcher.txt, and that change needs a restart as much as writing one does. A key the
+            // start never wrote (a row this build added) at its default is not a change: the start
+            // already ran with that default
+            String a = was.get(s.key), b = now.get(s.key);
+            if ((a == null ? b != null : !a.equals(b)) && (was.containsKey(s.key) || !s.def.equals(b))) names.add(s.label);
         }
         if (names.isEmpty()) { resume(); return; }
         StringBuilder list = new StringBuilder();
@@ -1823,6 +1829,7 @@ public class Launcher extends Activity {
     TextView caps(String s) {
         if ("Game".equals(s)) s = t("Game", "게임 설정");
         if ("Controls".equals(s)) s = t("Controls", "조작");
+        if (ExperimentSettings.SECTION.equals(s)) s = t("Experiments", "실험 옵션");
         if ("GPU driver".equals(s)) s = t("GPU driver", "GPU 드라이버");
         if ("Save".equals(s)) s = t("Save", "저장 데이터");
         if ("Remove".equals(s)) s = t("Remove", "게임 관리");

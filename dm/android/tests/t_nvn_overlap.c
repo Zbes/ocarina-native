@@ -108,6 +108,7 @@ typedef struct {
     op_hdr end;
 } records;
 
+static _Atomic unsigned spec_execs;   // test_latch_spec's bind+barrier continuation
 void mtl_exec(const uint8_t *handle) {
     if (!seen) {
         pthread_mutex_lock(&gate);
@@ -123,6 +124,11 @@ void mtl_exec(const uint8_t *handle) {
         memcpy(&h, handle + 24, sizeof h);
         assert(h.op == OP_END);
         return;
+    }
+    if (h.op == OP_BIND_PROGRAM) {   // test_latch_spec: bind, barrier, end
+        op_hdr second;
+        memcpy(&second, handle + h.size, sizeof second);
+        if (second.op == OP_BARRIER) { ++spec_execs; return; }
     }
     const records *r = (const records *)handle;
     ++seen;
@@ -494,6 +500,44 @@ static void test_queue_waits(queue_t *q) {
     nvn_queue_gpu_progress();
     assert(nvn_sync_wait(&done, 0));
     nvn_sync_release(&done);
+}
+
+// DM_NVN_LATCH_SPEC (nvn_latch_spec.h): with it on, the continuation behind a mapped latch is encoded
+// during the park, but its commit and fence stay behind the latch; with it off, encoding waits too. The
+// weak backend here encodes the slice whole, so the resume must not encode it a second time either way.
+static void test_latch_spec(queue_t *q) {
+    _Atomic uint32_t word = 0;
+    struct {
+        op_hdr wait; uintptr_t event; uint32_t mode, value;
+        op_hdr bind; p_bind_program bp;
+        op_hdr barrier; int32_t bits, pad;
+        op_hdr end;
+    } rec = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word, 0, 1,
+             {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
+             {OP_BARRIER, 16}, 1, 0, {OP_END, 8}};
+    uint64_t handle = (uintptr_t)&rec;
+    sync_t done = {0};
+    const char *e = getenv("DM_NVN_LATCH_SPEC");
+    int spec_on = e && *e && *e != '0' && !getenv("DM_VK_SAFE");
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    program.serial = releases + 1;   // mtl_prog_unpin's sequence
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    uint64_t before = submitted;
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    if (spec_on) {
+        while (!spec_execs) nanosleep(&(struct timespec){0, 100000}, NULL);
+        // Encoded ahead, but nothing committed or published while the latch is shut
+        assert(submitted == before && !nvn_sync_wait(&done, 0));
+    } else {
+        nanosleep(&(struct timespec){0, 100000000}, NULL);   // parked on the latch: nothing encoded yet
+        assert(!spec_execs && submitted == before && !nvn_sync_wait(&done, 0));
+    }
+    nvn_event_publish((volatile uint32_t *)&word, 0, 1);
+    assert(nvn_sync_wait(&done, UINT64_MAX));
+    assert(spec_execs == 1 && submitted == before + 1);
+    nvn_sync_release(&done);
+    puts("PASS: mapped-latch speculative slice encodes ahead, commits behind the latch");
 }
 
 // Another queue must still be able to resolve a wait by issuing an exact
@@ -945,6 +989,7 @@ int main(void) {
     test_sync_index(&q);
     test_prompt_receipts();
     test_queue_waits(&q);
+    test_latch_spec(&q);
     test_handoff(&q);
     test_progress_probe();
     test_multi_waits();

@@ -118,6 +118,17 @@ static inline void bk_lock_fg(void) {
 }
 static inline void bk_lock_bg(void) { for (int i = 0; i < 4000 && atomic_load(&g_bk_want) > 0; i++) usleep(250); pthread_mutex_lock(&g_bk); }
 static __thread int t_bk_sub;   // this thread holds g_bk for a submission (mtl_sub_begin to mtl_sub_commit): see BK_LOCK
+// Mapped-latch speculative encoding (nvn_queue.inc, nvn_latch_spec.h; DM_NVN_LATCH_SPEC, off by default): while
+// g_spec_hold is set, a slice encoded behind a latch sits in the open chunk unsubmitted. Ordinary cuts
+// (flush, the mid-pass marks) are suppressed and the chunk grows; a forced submit or CPU read that cannot wait
+// sets g_spec_violated, which ends the experiment for the session. The hooks are after chunk_submit.
+static _Atomic int g_spec_hold, g_spec_violated;
+static void spec_guard_wait(void) {   // a CPU read or a pool drop while a slice is held: give the latch a moment, then count it
+    if (!atomic_load_explicit(&g_spec_hold, memory_order_acquire)) return;
+    for (int i = 0; i < 200 && atomic_load_explicit(&g_spec_hold, memory_order_acquire); i++) usleep(100);
+    if (atomic_load_explicit(&g_spec_hold, memory_order_acquire))
+        atomic_store_explicit(&g_spec_violated, 1, memory_order_release);
+}
 
 // ---------------- The device ----------------
 static int g_driver_id;   // VkPhysicalDeviceDriverProperties driverID, 0 when not known (the start record, vk_start.c)
@@ -1166,6 +1177,10 @@ static void rb_record(chunk *c), rb_invalidate(chunk *c);   // gfx_vk_readback.i
 static void wbf_build(chunk *c), wbf_union(void);   // (below, beside chunk_hits)
 // Submit the current chunk (an empty one too: its fence then follows the earlier ones); nvn_fence: the NVN fence it completes. → its sequence number, 0 if none
 static __attribute__((noinline)) uint64_t chunk_submit(uint64_t nvn_fence) {   // (not inlined: its return address names the cut in the timeline)
+    if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) {   // a speculative slice held behind its latch (above)
+        if (!nvn_fence) return 0;   // an ordinary cut: the chunk goes on growing until the latch releases
+        atomic_store_explicit(&g_spec_violated, 1, memory_order_release);   // a commit while held: submit, and end the experiment
+    }
     if (g_mg_pend && !g_mg_emit) mg_flush(2);   // a mesh group's work in this chunk (gfx_vk_meshemu.inc)
     if (!C) return 0;
     C->t_commit = tl_now(); C->why = g_tl_commit ? 0 : (uintptr_t)__builtin_return_address(0);
@@ -1218,9 +1233,25 @@ static void seq_wait(uint64_t seq) {
     if (g_seq_done < seq) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); while (g_seq_done < seq) pthread_cond_wait(&g_ccv, &g_cmu); { uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0; atomic_fetch_add(&g_gpu_wait_ns, dt); t_replay_cost.wait += dt; } }
     pthread_mutex_unlock(&g_cmu);
 }
-static void submit_wait(void) { uint64_t s = chunk_submit(0); if (s) seq_wait(s); }   // submit and wait until the completion thread has processed it
+static void submit_wait(void) { if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) atomic_store_explicit(&g_spec_violated, 1, memory_order_release);
+    uint64_t s = chunk_submit(0); if (s) seq_wait(s); }   // submit and wait until the completion thread has processed it (while a slice is held, the read that follows may miss its writes: counted, and the experiment ends)
 static void flush(void) { chunk_submit(0); }
-static void all_wait(void) { uint64_t s = chunk_submit(0); seq_wait(s ? s : g_seq); }   // everything submitted so far completed (submit_wait waits for nothing when no chunk is open)   // send what is recorded, without waiting
+static void all_wait(void) { if (atomic_load_explicit(&g_spec_hold, memory_order_acquire)) atomic_store_explicit(&g_spec_violated, 1, memory_order_release);
+    uint64_t s = chunk_submit(0); seq_wait(s ? s : g_seq); }   // everything submitted so far completed (submit_wait waits for nothing when no chunk is open)   // send what is recorded, without waiting
+// The speculative slice's hooks (nvn_queue.inc): hold the chunk, pause between the slice and its park (the
+// backend lock goes back, so captures and signals are not blocked for the latch), resume, and release the
+// held chunk to the GPU once the latch has released. dm_latch_spec_exec is with mtl_exec, below.
+void dm_latch_spec_hold(int on) {
+    if (on) atomic_store_explicit(&g_spec_violated, 0, memory_order_release);
+    atomic_store_explicit(&g_spec_hold, on, memory_order_release);
+}
+void dm_latch_spec_pause(void) { t_bk_sub = 0; pthread_mutex_unlock(&g_bk); }
+void dm_latch_spec_resume(void) { bk_lock_fg(); t_bk_sub = 1; }
+void dm_latch_spec_release(void) {
+    atomic_store_explicit(&g_spec_hold, 0, memory_order_release);
+    bk_lock_fg(); flush(); pthread_mutex_unlock(&g_bk);
+}
+int dm_latch_spec_violated(void) { return atomic_load_explicit(&g_spec_violated, memory_order_acquire); }
 // before the replay reads or writes guest memory on the CPU: the GPU's pending writes land first (this chunk's: it is submitted and waited for; earlier ones: waited for)
 // cops: the large copies and fills queued for the completion thread land too (wb_view: only the GPU's writes, for a copy queued behind the others)
 static uint64_t g_vsite[8][2];   // syncs that waited, by call site (0 other, 1 draw reads in flight, 2 texture upload, 3 texture-to-buffer copy, 4 large copy, 5 buffer texture, 6 buffer image, 7 dispatch): submitted / in flight
@@ -4278,6 +4309,7 @@ static vtex *vt_get_w(const tex_t *ct) {
 // A memory pool's Finalize (mtl_alias_drop_pool): the textures made on its storage go, as nvn_mtl.m evicts its shared textures; their serials may be met again on other storage
 void vt_drop_pool(const void *pool) {
     void vkb_frame_forget(uint64_t serial);
+    spec_guard_wait();   // a held speculative slice may name this pool's textures
     pthread_mutex_lock(&g_bk);
     for (uint32_t i = 0; i < g_tex.cap; i++) {   // the objects' references, then the sharing table's entries
         vtex *v = g_tex.vals[i];
@@ -4657,6 +4689,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb) return;
     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = (size_t)(r->yoffset / bh);
     int nz = r->depth ? r->depth : 1, is3d = t->d.target == 2;
+    spec_guard_wait();   // it records into the open chunk: not while a speculative slice holds it
     pthread_mutex_lock(&g_bk);
     if (is_packaged(t)) {
         uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
@@ -5424,11 +5457,28 @@ static inline void replay_mid_flush(replay_walk *walk) {
     flush();
     replay_submit_time(walk->stats,replay_clock_ns()-start,0);
 }
+// A speculative slice's bounds (dm_latch_spec_exec): stop at an op boundary when the budget is spent, the
+// scanned op count is used up, or the latch has released (dm_latch_spec_ready, nvn_queue.inc), and resume
+// there once the latch is reached in order. Capture flattens nested lists and the scan refuses OP_CALL, so a
+// resume pointer is the whole state besides the replay's own, which nothing else encodes over meanwhile.
+static uint64_t g_spec_deadline;
+static unsigned g_spec_ops_left, g_spec_tick;
+static const uint8_t *g_spec_resume;
+int dm_latch_spec_ready(void);
+static inline int spec_slice_stop(const uint8_t *p) {
+    if (!g_spec_ops_left) { g_spec_resume = p; return 1; }
+    g_spec_ops_left--;
+    if ((++g_spec_tick & 31) == 0 && (replay_clock_ns() >= g_spec_deadline || dm_latch_spec_ready())) {
+        g_spec_resume = p; return 1;
+    }
+    return 0;
+}
 
 static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const uint8_t *a = p + 8;
+        if (g_spec_deadline && h.op != OP_END && spec_slice_stop(p)) return;
         // Draw-state records keep the active pass and phase. Stay out of
         // pass and work classification for these hot records. A pending
         // mesh group must still run its normal flush decision first.
@@ -5444,6 +5494,7 @@ static void replay_exec_walk(const uint8_t *p, replay_walk *walk) {
                 s->fast_binds += n;
                 s->compact += n;
                 ++s->groups;
+                if (g_spec_deadline) g_spec_ops_left = n - 1 >= g_spec_ops_left ? 0 : g_spec_ops_left - (n - 1);
                 continue;
             }
             s->fast_binds++;
@@ -5580,7 +5631,10 @@ static void replay_report(const char *tag, uint64_t frame, const replay_totals *
         s->mid_ns/1e6, s->target_ns/1e6, s->peak_ns/1e6);
 }
 
-void mtl_exec(const uint8_t *p) {
+// budget_ns 0: the whole continuation, as always. Otherwise a speculative slice (above): returns where to
+// resume, NULL when the continuation is fully encoded. A slice and its resume count as two packets in the
+// exec_ops line; the work is the same.
+static const uint8_t *mtl_exec_slice(const uint8_t *p, uint64_t budget_ns, unsigned max_ops) {
     static int reuse = -1, fast;
     static uint64_t frame, since, last_slow;
     static replay_totals current, window;
@@ -5613,11 +5667,20 @@ void mtl_exec(const uint8_t *p) {
     ++current.packets;
     uint64_t image0 = t_replay_cost.image, upload0 = t_replay_cost.upload, wait0 = t_replay_cost.wait;
     replay_walk walk = { &current, replay_clock_ns(), RP_SETUP, reuse, fast };
+    g_spec_deadline = budget_ns ? walk.start + budget_ns : 0;
+    g_spec_ops_left = max_ops; g_spec_tick = 0; g_spec_resume = NULL;
     replay_exec_walk(p, &walk);
+    const uint8_t *resume = g_spec_resume;
+    g_spec_deadline = 0; g_spec_resume = NULL;
     replay_account(&walk, replay_clock_ns());
     current.image_ns += t_replay_cost.image - image0;
     current.upload_ns += t_replay_cost.upload - upload0;
     current.wait_ns += t_replay_cost.wait - wait0;
+    return resume;
+}
+void mtl_exec(const uint8_t *p) { mtl_exec_slice(p, 0, 0); }
+const uint8_t *dm_latch_spec_exec(const uint8_t *p, uint64_t budget_ns, unsigned max_ops) {
+    return mtl_exec_slice(p, budget_ns, max_ops);
 }
 static void post_apply(const post_op *o) {   // the completion thread, when the GPU has done the commands before it
     if (o->kind == 1) { nvn_event_publish_gpu(o->val, o->mode, o->v, o->q0); return; }   // writes the word and releases the queues waiting on it (nvn_queue.inc)

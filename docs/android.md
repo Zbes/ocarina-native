@@ -11,7 +11,7 @@ folder `games/0400486024DEC000/`, the Prepare's reports); its save, the shaders'
 ## The launcher
 
 - **No game yet:** the launcher says so and offers **Pick your game's .nup**, which opens Android's file picker ([Preparing the game](#preparing-the-game)).
-- **The game:** its card shows its name and the space it takes. Tapping it opens its screen: the settings, grouped into Game, NPU, GPU driver and Controls, then **Play**, the
+- **The game:** its card shows its name and the space it takes. Tapping it opens its screen: the settings, grouped into Game, Controls, Experiments, GPU driver and NPU, then **Play**, the
   save rows and **Remove game**. Lines like `DM_RENDER_ROWS=720` in `files/env.txt` win over the screen (those settings show greyed out): they are for tests.
 - **While the game runs**, **Play** on its screen goes back to it.
 
@@ -72,7 +72,16 @@ its start: when one of those changed, Play asks whether to restart the game (pro
 - **Performance overlay:** off by default; Frame rate shows the frame rate alone, Full adds a frame-time graph, the GPU's time and clock, the CPU, the temperature,
   the battery and the memory. **Overlay transparency** lets the game show through its background: 0 % (the default) a solid block, 100 % the numbers alone,
   with a dark halo that keeps them readable.
-- **Keep the GPU clock up** (Adreno): off by default, the GPU's clock left to the phone. On holds it at its highest clock: faster in some places, warmer, more battery.
+- **Experiments:** the risky attempts in one section, each row naming its expected gain and its risk, in Korean and English. The opt-ins default off: overlapping the
+  mapped latch with speculative encoding (`DM_NVN_LATCH_SPEC`, a 4 ms slice from the toggle, 1-8 ms in env.txt), the NPU output
+  device-local copy (`DM_VK_NPU_OUT_DL`), the variable-resolution floor under the game's own 480p (`DM_RENDER_FLOOR=420` or `360`; handheld only, docked mode
+  keeps its own levels), dynamic shadow quality (`DM_SHADOW_DYNAMIC`; handheld only), **Keep the GPU clock up** (Adreno; off by default for this game, the GPU's
+  clock left to the phone, on holds it at its highest clock: faster in some places, warmer, more battery), GPU power control off (`DM_VK_GPU_TURBO`), the frame
+  generation odd-hold grid snap, late-pair rebase and pause-when-uneven (`DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY`), and progressive textures
+  (`DM_VK_MIP_STREAM`). Two rows keep the defaults they already had and say so: pace-slack borrowing (`DM_VK_PACE_BORROW`) stays on, and descriptor-set reuse
+  (`DM_VK_SET_REUSE`) stays Auto — on only on the Adreno 830 with Qualcomm's driver, with nothing written for Auto, so neither device's default changes. All of
+  them apply at the game's next start (Play asks to restart a running game), except Keep the GPU clock up, which the in-game menu also changes live. A line in
+  `env.txt` still wins over any of them and greys its row out.
 - **Use fast CPU cores** is on by default on phones with distinct CPU speeds. The launcher and in-game switch share the saved rendering choice.
   Two render threads use the fastest cores. At the 30 FPS cap one recurring worker may also use them when the same worker qualifies in two consecutive
   150-frame windows, using at least 2 ms of CPU per frame and contributing to repeated delays while GPU time stays below 30 ms. A trial must reduce
@@ -99,7 +108,16 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Performance overlay | `DM_HUD` | `0` off, `fps` the frame rate alone, `1` full |
 | Overlay transparency | `DM_HUD_TRANSPARENCY` | `0` to `1` |
 | Game language | `DM_LANG` | a language code such as `ko` (Korean) or `ja` (Japanese). Restart to apply. When the game lists no languages, the launcher offers all standard choices. Only translations present in the game can be used. |
-| Keep the GPU clock up (Adreno) | `DM_VK_GPU_FLOOR` | `100` the highest clock, `0` off; `2` to `99` a floor at that share of it on a GPU whose GMU takes one |
+| Keep the GPU clock up (Adreno, Experiments) | `DM_VK_GPU_FLOOR` | `100` the highest clock, `0` off (the default here); `2` to `99` a floor at that share of it on a GPU whose GMU takes one |
+| Mapped-latch overlap (Experiments) | `DM_NVN_LATCH_SPEC` | `1` to `8` the speculative slice's budget in ms (the toggle writes `4`), `0` or unset off (the default) |
+| Descriptor-set reuse (Experiments) | `DM_VK_SET_REUSE` | unset Auto (the default: on only on the Adreno 830 with Qualcomm's driver), `1` forces it on, `0` is the kill switch |
+| Pace-slack borrowing (Experiments) | `DM_VK_PACE_BORROW` | on by default, `0` off |
+| NPU output device-local copy (Experiments) | `DM_VK_NPU_OUT_DL` | `1` on, `0` off (the default); needs the game's own upscaler on the NPU |
+| Variable-resolution floor (Experiments) | `DM_RENDER_FLOOR` | `480` (the default), `420` or `360`; handheld only |
+| Dynamic shadow quality (Experiments) | `DM_SHADOW_DYNAMIC` | `1` on, `0` off (the default); handheld only |
+| GPU power control off (Experiments) | `DM_VK_GPU_TURBO` | `1` on, `0` off (the default); a device-wide KGSL setting |
+| Frame generation experiments | `DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY` | each `1` on, `0` off (the default); rebase needs the odd-hold grid snap |
+| Progressive textures (Experiments) | `DM_VK_MIP_STREAM` | `1` on, `0` off (the default) |
 | Use fast CPU cores | `DM_FAST_CORES` | `1` on by default, `0` off for both rendering and the adaptive worker |
 | CPU access to GPU data | `DM_VK_SOURCE_WAIT` | `0` for the previous waits. Otherwise use the latest potentially overlapping completion where the memory coverage is known. |
 | Game's upscaler on the NPU | `DM_VK_NPU` | `npu`, `0`; `gpu` runs the network's three parts on the GPU, a check of the split |

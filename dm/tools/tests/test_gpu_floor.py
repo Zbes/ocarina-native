@@ -44,6 +44,14 @@ X int g_last(void) { return s.last; }
 X int g_ctx(int k, int *fd) { *fd = s.ctx[k].fd; return (int)s.ctx[k].id; }
 X unsigned long long g_sent(void) { return s.sent; }
 X unsigned long long g_refused(void) { return s.refused; }
+static gf_thermal th;
+X int g_thermal_at(const char *v) { return gf_thermal_at(v); }
+X void g_thermal_reset(int at) { memset(&th, 0, sizeof th); th.at = at; }
+X int g_thermal_allow(int state) { return gf_thermal_allow(&th, state); }
+X int g_thermal_held(void) { return th.held; }
+X unsigned long long g_thermal_clears(void) { return th.clears; }
+X unsigned long long g_thermal_restores(void) { return th.restores; }
+X int g_thermal_cool(void) { return GF_THERMAL_COOL; }
 '''
 EINVAL, EPERM, MAX = 22, 1, 1
 
@@ -59,6 +67,8 @@ class GpuFloor(unittest.TestCase):
         L.g_pct.argtypes = [ctypes.c_char_p]
         L.g_level.restype = L.k_level.restype = ctypes.c_uint
         L.g_sent.restype = L.g_refused.restype = ctypes.c_ulonglong
+        L.g_thermal_clears.restype = L.g_thermal_restores.restype = ctypes.c_ulonglong
+        L.g_thermal_at.argtypes = [ctypes.c_char_p]
         L.g_ctx.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 
     @classmethod
@@ -139,6 +149,42 @@ class GpuFloor(unittest.TestCase):
         self.start(100, {}, {5: [4]})
         self.assertEqual(self.lib.g_apply(), 0)
         self.assertEqual((self.lib.g_sent(), self.lib.k_level(5, 4)), (2, MAX))
+
+    def test_the_thermal_guard_value_off_and_its_range(self):   # DM_VK_GPU_FLOOR_THERMAL: off unless a plain 1..3
+        for v, want in [(None, 0), (b'', 0), (b'0', 0), (b'off', 0), (b'2x', 0), (b'1', 1), (b'2', 2), (b'9', 3)]:
+            with self.subTest(v=v): self.assertEqual(self.lib.g_thermal_at(v), want)
+
+    def test_no_thermal_guard_never_holds_the_floor(self):
+        self.lib.g_thermal_reset(0)
+        for state in (-1, 0, 1, 2, 3):
+            self.assertEqual(self.lib.g_thermal_allow(state), 1)
+        self.assertEqual((self.lib.g_thermal_held(), self.lib.g_thermal_clears()), (0, 0))
+
+    def test_the_thermal_guard_clears_and_returns_after_a_cool_run(self):
+        L = self.lib
+        L.g_thermal_reset(2)   # clear at serious (2), as DM_VK_GPU_FLOOR_THERMAL=2
+        self.assertEqual(L.g_thermal_allow(0), 1)
+        self.assertEqual(L.g_thermal_allow(1), 1)
+        self.assertEqual(L.g_thermal_allow(-1), 1)   # unknown never clears
+        self.assertEqual(L.g_thermal_allow(2), 0)
+        self.assertEqual((L.g_thermal_held(), L.g_thermal_clears()), (1, 1))
+        self.assertEqual(L.g_thermal_allow(3), 0)
+        self.assertEqual(L.g_thermal_clears(), 1)   # one clear per heat episode, not per present
+        cool = L.g_thermal_cool()
+        for _ in range(cool - 1):
+            self.assertEqual(L.g_thermal_allow(1), 0)   # below the line, but not long enough yet
+        self.assertEqual(L.g_thermal_allow(-1), 0)   # unknown neither cools nor resets the run
+        self.assertEqual(L.g_thermal_allow(1), 1)
+        self.assertEqual((L.g_thermal_held(), L.g_thermal_restores()), (0, 1))
+        # Heating again during the cool run starts it over
+        self.assertEqual(L.g_thermal_allow(2), 0)
+        for _ in range(cool - 1):
+            self.assertEqual(L.g_thermal_allow(0), 0)
+        self.assertEqual(L.g_thermal_allow(2), 0)
+        for _ in range(cool - 1):
+            self.assertEqual(L.g_thermal_allow(0), 0)
+        self.assertEqual(L.g_thermal_allow(0), 1)
+        self.assertEqual((L.g_thermal_clears(), L.g_thermal_restores()), (2, 2))
 
 
 if __name__ == '__main__':

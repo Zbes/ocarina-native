@@ -35,6 +35,38 @@ static int gf_pct(const char *v) {
 // The level a context is sent: KGSL_CONSTRAINT_PWR_MAX for 100 or where only that is taken, else the share (at least 2: 1 would read as the maximum, 0 as the minimum)
 static unsigned gf_level(int pct, int host) { return pct >= 100 || host ? GF_LEVEL_MAX : (unsigned)(pct < 2 ? 2 : pct); }
 
+// The thermal guard (DM_VK_GPU_FLOOR_THERMAL=<state>, off unless set): while Android's thermal state
+// (dm_thermal_now: 0 nominal, 1 fair, 2 serious, 3 critical, -1 unknown) is at or past the state, the floor is
+// cleared whatever the setting, the menu or AutoTDP says, and it comes back only once the state has stayed
+// below it for GF_THERMAL_COOL presents in a row, so a state hovering at the line does not flap the
+// constraint. An unknown state never clears it: the guard acts on a reading, not on the absence of one. The
+// floor's own log line already names the heat as its cost; this is the automatic return for a long session
+// that heats up past where the player chose it (the 2027-01-02 log stayed at thermal_status=0 with the floor
+// off, so the guard is for the runs that turn it on).
+enum { GF_THERMAL_COOL = 600 };   // presents below the line before the floor returns (about 15 s at 40 fps)
+typedef struct { int at; int held; unsigned cool; uint64_t clears, restores; } gf_thermal;
+// DM_VK_GPU_FLOOR_THERMAL's value: 0 (unset, empty, not a number, 0 or less: no guard) to 3
+static int gf_thermal_at(const char *v) {
+    if (!v || !*v) return 0;
+    char *end; long s = strtol(v, &end, 10); if (end == v || *end) return 0;
+    return s < 1 ? 0 : s > 3 ? 3 : (int)s;
+}
+// One present's reading -> the floor may be on (1) or is held off by the guard (0)
+static int gf_thermal_allow(gf_thermal *t, int state) {
+    if (!t->at) return 1;
+    if (state >= t->at) {
+        if (!t->held) { t->held = 1; t->clears++; }
+        t->cool = 0;
+        return 0;
+    }
+    if (!t->held) return 1;
+    if (state >= 0 && ++t->cool >= GF_THERMAL_COOL) {   // below the line (the branch above took at-or-past)
+        t->held = 0; t->cool = 0; t->restores++;
+        return 1;
+    }
+    return 0;   // an unknown reading neither cools nor resets: the floor stays held
+}
+
 static int gf_has(const gf_ids *s, unsigned id) { return s->bit[id / 8] >> (id % 8) & 1; }
 
 // The contexts descriptor fd owns
