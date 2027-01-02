@@ -239,8 +239,8 @@ jobs:
               usleep(30000);
               assert(gc_read(&src,&b));
               gc_window w={0};
-              gc_tick(&w,a,42,1);
-              gc_tick(&w,b,43,1);
+              gc_tick(&w,a,42,1,30);
+              gc_tick(&w,b,43,1,30);
               assert(w.stats.n==1 && w.stats.wait[1]==w.stats.wall);
               assert(w.stats.offcpu>0 && w.stats.cpu<w.stats.wall);
               return NULL;
