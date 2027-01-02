@@ -33,7 +33,7 @@ typedef struct nq_node {
 #if DM_ANDROID
     union { uint64_t queued_ns; uintptr_t mapped_word; uint8_t *sizes; };  // present, event or capture
     union { uint64_t queued_epoch; uint64_t mapped_wait_ns; struct nq_node *sync_next; };
-    const uint8_t *spec_at; unsigned spec_state;   // DM_NVN_LATCH_SPEC: 0 none, 1 a slice encoded (resume at spec_at, NULL: whole), 2 refused
+    const uint8_t *spec_at; unsigned spec_state;   // DM_NVN_LATCH_SPEC: 0 none, 1 the slice's final segment (resume at spec_at, NULL: whole), 2 judged not worth, 3 a chain's earlier segment or crossed wait, already encoded or passed in order
 #endif
 } nq_node;
 #if DM_ANDROID
@@ -554,13 +554,57 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
 // sets (nq_event_publish).
 static unsigned nq_spec_ms;                 // the slice budget, 0 off (read once in nq_worker)
 static nq_spec_guard nq_spec_guard_state;
-static nq_node *nq_spec_node;               // the commands node whose slice is held, NULL none
+static nq_node *nq_spec_node;               // the chain's final segment, whose slice is held, NULL none
+static unsigned nq_spec_waits_left;         // waits the held chain crossed not yet consumed in order (the first latch's included)
 static uint64_t nq_spec_since, nq_spec_gen; // the slice's end, and the guest-write generation then
 static uint64_t nq_spec_frame_done;         // one slice a frame at most
 static uint64_t nq_spec_slices, nq_spec_slice_ns, nq_spec_held_ns, nq_spec_refused, nq_spec_early;
-static uint64_t nq_spec_tiny, nq_spec_enqueues;   // tiny continuations skipped; runnable jobs queued (nq_enqueue)
+static uint64_t nq_spec_tiny, nq_spec_enqueues;   // tiny chains skipped; runnable jobs queued (nq_enqueue)
 static uint64_t nq_spec_heads, nq_spec_prefix;     // heads judged at a matured park; slices capped at a refused op
-static unsigned nq_spec_cand_ops_max; static uint64_t nq_spec_cand_bytes_max;   // the largest candidate judged
+static unsigned nq_spec_cand_ops_max; static uint64_t nq_spec_cand_bytes_max;   // the largest chain judged
+static unsigned nq_spec_seg_ops_max; static uint64_t nq_spec_seg_bytes_max;     // the largest first segment judged (1.9.18's candidate)
+static uint64_t nq_spec_stop[NQ_SPEC_STOP_COUNT];  // judged chains by what stopped them (nvn_latch_spec.h)
+static uint64_t nq_spec_chains, nq_spec_chain_segs, nq_spec_chain_waits;   // slices spanning segments, and their totals
+static unsigned nq_spec_chain_segs_max;
+// One judged chain (1.9.19): the segments a slice would encode in order, each segment's clean op cap,
+// the wait node before each segment after the first, and what stopped the walk.
+typedef struct {
+    nq_node *seg[NQ_SPEC_MAX_SEGS], *wait[NQ_SPEC_MAX_SEGS];
+    unsigned cap[NQ_SPEC_MAX_SEGS], nseg, ops, seg_ops;
+    size_t bytes, seg_bytes;
+    int stop;
+} nq_spec_chain;
+// Walk a job from the segment behind its parked head: consecutive commands segments, crossing only
+// event-wait nodes, stopping before a refused op, a fence or sync node, a segment a slice already
+// encoded, the caps, or the job's end (nvn_latch_spec.h). nq_mu held; nothing is marked here.
+static void nq_spec_chain_walk(nq_node *cmd, nq_spec_chain *c) {
+    *c = (nq_spec_chain){.stop = NQ_SPEC_STOP_JOB_END};
+    nq_node *wait = NULL;
+    for (nq_node *n = cmd; n && c->nseg < NQ_SPEC_MAX_SEGS; ) {
+        if (n->kind != NQ_COMMANDS || n->spec_state == 1 || n->spec_state == 3) break;
+        unsigned ops; size_t bytes; int ended, refused;
+        unsigned room = NQ_SPEC_MAX_OPS - c->ops;
+        int ok = nq_spec_scan_run(n->bytes, n->length, room, &ops, &bytes, &ended, &refused);
+        c->seg[c->nseg] = n; c->wait[c->nseg] = wait; c->cap[c->nseg] = ops; c->nseg++;
+        if (!c->seg_ops && c->nseg == 1) { c->seg_ops = ops; c->seg_bytes = bytes; }
+        c->ops += ops; c->bytes += bytes;
+        if (!ok) { c->stop = NQ_SPEC_STOP_BROKEN; return; }
+        if (refused >= 0) { c->stop = nq_spec_stop_of_op(refused); return; }
+        if (!ended) { c->stop = NQ_SPEC_STOP_CAP; return; }   // ran to the op cap
+        nq_node *next = n->next;
+        if (!next) { c->stop = NQ_SPEC_STOP_JOB_END; return; }
+        if (next->kind == NQ_FENCE) { c->stop = NQ_SPEC_STOP_FENCE; return; }
+        if (next->kind == NQ_SYNC) { c->stop = NQ_SPEC_STOP_SYNC; return; }
+        if (next->kind != NQ_EVENT || !next->next || next->next->kind != NQ_COMMANDS) {
+            c->stop = NQ_SPEC_STOP_JOB_END; return;
+        }
+        if (c->nseg >= NQ_SPEC_MAX_SEGS) { c->stop = NQ_SPEC_STOP_SEGS; return; }
+        if (next->next->spec_state == 1 || next->next->spec_state == 3) return;   // already a slice's
+        wait = next;
+        n = next->next;
+    }
+    if (c->nseg >= NQ_SPEC_MAX_SEGS) c->stop = NQ_SPEC_STOP_SEGS;
+}
 static nq_spec_park nq_spec_park_state;            // the park episode's quiet timer (nvn_latch_spec.h)
 static int nq_spec_overran;                       // the held slice overran its budget (noted at its finish)
 static _Atomic uintptr_t nq_spec_word;
@@ -627,6 +671,7 @@ static void nq_spec_finish(int end) {
             nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
             nq_spec_guard_state.long_total, nq_spec_guard_state.overrun_total);
     nq_spec_node = NULL;
+    nq_spec_waits_left = 0;
     nq_spec_park_reset(&nq_spec_park_state);
     atomic_store_explicit(&nq_spec_word, 0, memory_order_release);
 }
@@ -791,6 +836,9 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)sig->expired,(unsigned long long)sig->scanned);
     if (nq_spec_ms) LOG("[perf] latch_spec frame=%llu budget_ms=%u off=%d cooldown=%d slices=%llu slice_ms=%.3f held_ms=%.3f "
         "early=%llu refused=%llu tiny=%llu heads=%llu prefix=%llu cand_ops_max=%u cand_bytes_max=%llu "
+        "seg_ops_max=%u seg_bytes_max=%llu chains=%llu chain_segs=%llu chain_segs_max=%u chain_waits=%llu "
+        "stop_job_end=%llu stop_signal=%llu stop_update=%llu stop_copy=%llu stop_other_op=%llu "
+        "stop_broken=%llu stop_fence=%llu stop_sync=%llu stop_cap=%llu stop_segs=%llu "
         "forced_other=%u forced_present=%u submit_waits=%u hard_commit=%u "
         "hard_external=%u guest_write_parks=%u long=%u overruns=%u clean=%u soft_trips=%u (cumulative)",
         (unsigned long long)frame, nq_spec_ms, nq_spec_guard_state.off,
@@ -800,7 +848,21 @@ static void nq_replay_log(uint64_t frame, const nq_replay_window *w) {
         (unsigned long long)nq_spec_early, (unsigned long long)nq_spec_refused,
         (unsigned long long)nq_spec_tiny, (unsigned long long)nq_spec_heads,
         (unsigned long long)nq_spec_prefix, nq_spec_cand_ops_max,
-        (unsigned long long)nq_spec_cand_bytes_max, nq_spec_guard_state.forced_other,
+        (unsigned long long)nq_spec_cand_bytes_max, nq_spec_seg_ops_max,
+        (unsigned long long)nq_spec_seg_bytes_max, (unsigned long long)nq_spec_chains,
+        (unsigned long long)nq_spec_chain_segs, nq_spec_chain_segs_max,
+        (unsigned long long)nq_spec_chain_waits,
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_JOB_END],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_SIGNAL],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_UPDATE],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_COPY],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_OTHER_OP],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_BROKEN],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_FENCE],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_SYNC],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_CAP],
+        (unsigned long long)nq_spec_stop[NQ_SPEC_STOP_SEGS],
+        nq_spec_guard_state.forced_other,
         nq_spec_guard_state.forced_present, nq_spec_guard_state.submit_waits,
         nq_spec_guard_state.hard_commit, nq_spec_guard_state.hard_external,
         nq_spec_guard_state.guest_writes, nq_spec_guard_state.long_total,
@@ -863,7 +925,7 @@ static void *nq_worker(void *unused) {
     int tune_wake = tune_multi && nq_handoff && !(wake_setting && *wake_setting == '0');
     nq_signal_tuned=tune_wake && nq_signal_lab(getenv("DM_SCENE_LAB"));
     nq_spec_ms = getenv("DM_VK_SAFE") ? 0 : nq_spec_budget_ms(getenv("DM_NVN_LATCH_SPEC"));
-    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the largest worth continuation behind a mapped latch is encoded during a sustained park with no new runnable work queued, its chunk held until the latch releases (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
+    if (nq_spec_ms) LOG("[nvn] DM_NVN_LATCH_SPEC=%u: a %u ms slice of the largest worth chain behind a mapped latch (the job's consecutive segments across event waits, stopping before a signal/update/copy, a fence or sync node, or the job's end) is encoded during a sustained park with no new runnable work queued, its chunk held until every crossed wait has passed in order (nvn_latch_spec.h; soft ends cool down and retry, a commit or external read over the held chunk turns it off for the session)", nq_spec_ms, nq_spec_ms);
     unsigned notified=0;
 #endif
     for(;;) {
@@ -955,11 +1017,13 @@ static void *nq_worker(void *unused) {
             // this park episode has held for NQ_SPEC_PARK_MIN_NS with no new runnable work queued (a brief
             // park in a light scene is not the stretch the slice exists for, and other work arriving inside
             // it forced the 1.9.16 slice out), and only a continuation the scan clears and that is not tiny.
-            // Every head is judged then and the largest worth one is sliced (1.9.18: the first head's
-            // segment is the trivial one, so judging it alone starved the slice); a clean prefix before a
-            // refused op is sliced up to that op and resumed there. The chunk stays unsubmitted
-            // (dm_latch_spec_hold) and no receipt, fence or event is published for it until the latch
-            // releases and the node is reached in order.
+            // Every head is judged then and the largest worth one is sliced. The candidate is a chain
+            // of the job's consecutive segments across event waits (1.9.19: the segment right behind a
+            // head is structurally tiny -- 46 ops at most in the 1.9.18 log -- so judging it alone
+            // sliced nothing; the chain stops before a refused op, a fence or sync node, or the job's
+            // end, and the tiny rule judges its total). The chunk stays unsubmitted
+            // (dm_latch_spec_hold) and no receipt, fence or event is published for it until every wait
+            // the chain crossed has been consumed in order and the final segment is reached.
             {
                 int spec_eligible = nq_spec_ms && !nq_spec_node && !nq_test_held &&
                     reasons==NQ_WAIT_MAPPED && spec_ncand &&
@@ -971,33 +1035,39 @@ static void *nq_worker(void *unused) {
                 }
                 if (nq_spec_park_ready(&nq_spec_park_state, spec_eligible, nq_spec_enqueues, now_ns())) {
                     nq_spec_park_reset(&nq_spec_park_state);
-                    int best = -1, best_prefix = 0;
-                    unsigned best_ops = 0; size_t best_bytes = 0;
+                    int best = -1;
+                    nq_spec_chain best_chain = {0};
                     for (unsigned i = 0; i < spec_ncand; i++) {
                         nq_node *cmd = spec_cand[i].cmd;
                         if (spec_cand[i].j->frame == nq_spec_frame_done) continue;
                         ++nq_spec_heads;
-                        unsigned ops; size_t bytes; int ended, prefix;
-                        int ok = nq_spec_scan_prefix_ex(cmd->bytes, cmd->length, NQ_SPEC_MAX_OPS,
-                                                        &ops, &bytes, &ended, &prefix);
-                        if (ops > nq_spec_cand_ops_max) nq_spec_cand_ops_max = ops;
-                        if (bytes > nq_spec_cand_bytes_max) nq_spec_cand_bytes_max = bytes;
-                        if (!ok) { cmd->spec_state=2; ++nq_spec_refused; continue; }
-                        if (!nq_spec_worth(ops, bytes, ended)) {
-                            cmd->spec_state=2; ++nq_spec_tiny; continue;
+                        nq_spec_chain chain;
+                        nq_spec_chain_walk(cmd, &chain);
+                        ++nq_spec_stop[chain.stop];
+                        if (chain.ops > nq_spec_cand_ops_max) nq_spec_cand_ops_max = chain.ops;
+                        if (chain.bytes > nq_spec_cand_bytes_max) nq_spec_cand_bytes_max = chain.bytes;
+                        if (chain.seg_ops > nq_spec_seg_ops_max) nq_spec_seg_ops_max = chain.seg_ops;
+                        if (chain.seg_bytes > nq_spec_seg_bytes_max) nq_spec_seg_bytes_max = chain.seg_bytes;
+                        if (!nq_spec_chain_worth(chain.ops, chain.bytes, chain.stop)) {
+                            cmd->spec_state=2;
+                            // A refused op stopped a chain too small to slice: refused, by its
+                            // reason above. A boundary did: the chain is simply tiny.
+                            if (chain.stop >= NQ_SPEC_STOP_SIGNAL && chain.stop <= NQ_SPEC_STOP_BROKEN)
+                                ++nq_spec_refused;
+                            else ++nq_spec_tiny;
+                            continue;
                         }
-                        if (best < 0 || nq_spec_bigger(ops, bytes, best_ops, best_bytes)) {
-                            best = (int)i; best_ops = ops; best_bytes = bytes; best_prefix = prefix;
+                        if (best < 0 || nq_spec_bigger(chain.ops, chain.bytes,
+                                                       best_chain.ops, best_chain.bytes)) {
+                            best = (int)i; best_chain = chain;
                         }
                     }
                     if (best >= 0) {
                         nq_queue *spec_q = spec_cand[best].q;
                         nq_job *spec_j = spec_cand[best].j;
-                        nq_node *spec_ev = spec_cand[best].ev, *spec_cmd = spec_cand[best].cmd;
-                        unsigned spec_max_ops = best_prefix ? best_ops : NQ_SPEC_MAX_OPS;
-                        if (best_prefix) ++nq_spec_prefix;
-                        spec_cmd->spec_state=1;
-                        nq_spec_node=spec_cmd;
+                        nq_node *spec_ev = spec_cand[best].ev;
+                        if (best_chain.stop >= NQ_SPEC_STOP_SIGNAL &&
+                            best_chain.stop <= NQ_SPEC_STOP_OTHER_OP) ++nq_spec_prefix;
                         nq_spec_frame_done=spec_j->frame;
                         atomic_store_explicit(&nq_spec_mode, spec_ev->mode, memory_order_relaxed);
                         atomic_store_explicit(&nq_spec_value, spec_ev->value, memory_order_relaxed);
@@ -1010,21 +1080,64 @@ static void *nq_worker(void *unused) {
                         if (frame!=spec_j->frame) { frame=spec_j->frame; mtl_set_frame(frame); }
                         mtl_queue_activate(spec_q->serial); mtl_set_queue_origin_lower_left(spec_q->origin);
                         mtl_queue_waited();   // the wait's barrier, as when the latch has released
-                        uint64_t handle=(uintptr_t)spec_cmd->bytes;
+                        uint64_t handle=(uintptr_t)best_chain.seg[0]->bytes;
                         mtl_sub_begin();
                         ft_del_drain(); nvn_ft_poll(); mtl_sub_index(&handle,1);
                         dm_latch_spec_hold(1);
                         uint64_t slice0=now_ns();
-                        spec_cmd->spec_at=dm_latch_spec_exec(spec_cmd->bytes, (uint64_t)nq_spec_ms*1000000ull, spec_max_ops);
+                        uint64_t budget_ns=(uint64_t)nq_spec_ms*1000000ull;
+                        unsigned encoded=0;
+                        for (unsigned k = 0; k < best_chain.nseg; k++) {
+                            uint64_t spent=now_ns()-slice0;
+                            if (k && spent >= budget_ns) break;   // the budget is the chain's whole
+                            if (k) {
+                                // The crossed wait's barrier and guest-copy generation, as
+                                // passing it in order would (mtl_queue_waited takes the backend
+                                // lock, so the slice pauses around it), then the texture poll
+                                // the segment's own turn would have run.
+                                dm_latch_spec_pause();
+                                mtl_queue_waited();
+                                dm_latch_spec_resume();
+                                ft_del_drain(); nvn_ft_poll();
+                            }
+                            nq_node *seg=best_chain.seg[k];
+                            seg->spec_at=dm_latch_spec_exec(seg->bytes,
+                                budget_ns > spent ? budget_ns - spent : 1, best_chain.cap[k]);
+                            encoded=k+1;
+                            if (seg->spec_at) break;   // budget spent or the latch released inside it
+                        }
                         uint64_t slice_ns=now_ns()-slice0;
                         dm_latch_spec_pause();
                         gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+                        // Mark what was encoded, under nq_mu again: earlier segments and the waits
+                        // crossed to reach them are consumed in order with no commit of their own;
+                        // the final segment resumes where the slice stopped (NULL: whole) and its
+                        // commit publishes the chain. A segment the budget never reached stays
+                        // untouched for its own turn.
+                        pthread_mutex_lock(&nq_mu);
+                        spec_ev->spec_state=3;
+                        nq_spec_waits_left=1;
+                        for (unsigned k = 0; k + 1 < encoded; k++) {
+                            best_chain.seg[k]->spec_state=3;
+                            if (best_chain.wait[k+1]) {
+                                best_chain.wait[k+1]->spec_state=3;
+                                ++nq_spec_waits_left;
+                            }
+                        }
+                        nq_node *spec_cmd=best_chain.seg[encoded-1];
+                        spec_cmd->spec_state=1;
+                        nq_spec_node=spec_cmd;
                         ++nq_spec_slices; nq_spec_slice_ns+=slice_ns;
+                        if (encoded > 1) {
+                            ++nq_spec_chains;
+                            nq_spec_chain_segs+=encoded;
+                            nq_spec_chain_waits+=encoded-1;
+                            if (encoded > nq_spec_chain_segs_max) nq_spec_chain_segs_max=encoded;
+                        }
                         if (dm_latch_spec_ready()) ++nq_spec_early;
                         nq_spec_overran = slice_ns > (uint64_t)nq_spec_ms*2000000ull + 1000000ull;
                         nq_spec_since=now_ns();
                         nq_spec_gen=nvn_dirty_now();
-                        pthread_mutex_lock(&nq_mu);
                         goto scan_again;
                     }
                 }
@@ -1157,19 +1270,36 @@ static void *nq_worker(void *unused) {
         pthread_mutex_unlock(&nq_mu);
 #if DM_ANDROID
         nq_spec_park_reset(&nq_spec_park_state);   // the park ended; the next episode times its own
-        // A held speculative slice ends here: its latch released (this node was the wait, or the word now
-        // reads met), or other work must encode first, which forces the held chunk out ahead of it (a soft
-        // end: the guard cools down after a run of them and retries). The slice's own node releases it
-        // too, submitting the slice before its rest encodes.
-        if (nq_spec_node && (n==nq_spec_node || n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT ||
-                             dm_latch_spec_ready()))
-            nq_spec_finish(n==nq_spec_node || n->kind==NQ_EVENT || dm_latch_spec_ready()
-                               ? NQ_SPEC_END_CLEAN
+        // A held speculative slice ends here. Its chain's own nodes do not end it: a crossed wait
+        // consumed in order counts down the waits the chain speculated past, and an earlier segment
+        // is already encoded in the held chunk, so its turn encodes and commits nothing (below).
+        // The final segment releases it clean, submitting the slice before its rest encodes, as
+        // does any node once every crossed wait has been consumed. Other work or a present that
+        // must encode first forces the held chunk out ahead of it (a soft end: the guard cools
+        // down after a run of them and retries) -- but never merely because the first latch
+        // released while a later crossed wait is still shut: submitting then would execute the
+        // chain's later segments before that wait's producer, which is the order the chain exists
+        // to keep.
+        if (nq_spec_node && n->spec_state==3 && n->kind==NQ_EVENT && nq_spec_waits_left)
+            --nq_spec_waits_left;
+        else if (nq_spec_node && n!=nq_spec_node && n->spec_state!=3 &&
+                 (n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT || !nq_spec_waits_left))
+            nq_spec_finish(!nq_spec_waits_left ||
+                           (nq_spec_waits_left==1 && dm_latch_spec_ready()) ? NQ_SPEC_END_CLEAN
                                : n->kind==NQ_PRESENT ? NQ_SPEC_END_PRESENT : NQ_SPEC_END_OTHER_WORK);
+        else if (nq_spec_node && n==nq_spec_node)
+            nq_spec_finish(NQ_SPEC_END_CLEAN);
 #endif
         uint64_t fence=0, present=0;
 #if DM_ANDROID
         uint64_t node_start = (n->kind == NQ_COMMANDS || n->kind == NQ_PRESENT) ? now_ns() : 0;
+#endif
+#if DM_ANDROID
+        // A chain's earlier segment: already encoded into the held chunk, and committing it here
+        // would submit that chunk before the waits the chain crossed have passed. Its turn is
+        // bookkeeping only; the final segment's commit publishes the whole chain.
+        if (n->kind==NQ_COMMANDS && n->spec_state==3) { /* encoded in the held slice */ }
+        else
 #endif
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();

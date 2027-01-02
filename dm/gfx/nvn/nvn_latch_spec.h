@@ -29,6 +29,25 @@
 // counted and logged, not a trip: a game preparing its next frame writes guest memory then whether or not the
 // slice read it, so the count says how exposed a run was, and the picture says whether it mattered. Off,
 // nothing here runs.
+//
+// 1.9.19: the 1.9.18 log (cap 40, FG off, NPU on) judged 11423 heads and sliced none: tiny=3836,
+// refused=7587, prefix=0, and the largest candidate judged was 46 ops / 1296 bytes, under the tiny rule
+// every time. The segment right behind a mapped head is structurally small -- capture cuts a submission at
+// every wait and signal, so that segment is only the work between two synchronisation points -- and the
+// frame's real encoding (about 37 packets and 1.3 MiB of commands a frame in that log) sits in later
+// segments of the same job. Judging the first segment alone can therefore never slice, and lowering the
+// tiny rule would only encode trivial work earlier for no saving. The candidate is now a chain: consecutive
+// commands segments of the same job, in order, crossing only event-wait nodes between them (a wait encodes
+// nothing; crossing it is the same speculation as the first latch, bounded by the same budget, quiet park,
+// one slice a frame and guard). Nothing is skipped inside a segment: the chain stops before the first
+// refused op (signal/update/copy and the rest, never encoded early, and never jumped over -- the clean work
+// behind an update or copy reads what it writes, and behind a signal it would submit before the signal),
+// before a fence node (its receipt must not publish over unsubmitted work), before a sync wait or a present,
+// and at the job's end (the next job's receipt and frame are its own). The tiny rule judges the chain's
+// total, so a slice is taken only when the chained encoding is actually worth moving. The held chunk is
+// released clean only once every wait the chain crossed has been consumed in order and the final segment is
+// reached; other work or a present forcing it out early is the same soft end as before. Why a chain stopped
+// is counted by reason, so the next log says which boundary actually binds.
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
@@ -36,6 +55,7 @@
 #include "nvn_obj.h"
 
 enum { NQ_SPEC_MAX_OPS = 8192 };   // ops scanned, and the most a slice may encode: the scan covers the slice
+enum { NQ_SPEC_MAX_SEGS = 8 };     // commands segments one chain may span (1.9.19, above)
 enum { NQ_SPEC_MIN_OPS = 64, NQ_SPEC_MIN_BYTES = 4096 };   // a whole continuation under both is not worth holding
 #define NQ_SPEC_PARK_MIN_NS 1000000ull        // the park holds this long, no new work queued, before a slice
 #define NQ_SPEC_LONG_NS 50000000ull           // held past this, the latch stayed shut far past the slice
@@ -109,6 +129,59 @@ static inline int nq_spec_scan_ex(const uint8_t *p, size_t len, unsigned max_ops
 static inline int nq_spec_scan(const uint8_t *p, size_t len, unsigned max_ops) {
     unsigned ops; size_t bytes; int ended;
     return nq_spec_scan_ex(p, len, max_ops, &ops, &bytes, &ended);
+}
+
+// One segment's clean run, for the chain (1.9.19): the ops a slice may encode from its start, up to
+// max_ops. Unlike the prefix scan above, a refused op does not refuse the segment -- it stops the run
+// there and names itself in *refused (the op, or -1), so the caller can add the run to the chain's total
+// and judge the total, and count which op actually binds. *ended: OP_END reached inside the run (the whole
+// segment is clean). Running out of max_ops stops cleanly with neither flag: the segment runs past the
+// slice. Broken bytes return 0 with the clean run before them counted, as the prefix scan does.
+static inline int nq_spec_scan_run(const uint8_t *p, size_t len, unsigned max_ops,
+                                   unsigned *ops, size_t *bytes, int *ended, int *refused) {
+    size_t at = 0;
+    *ops = 0; *bytes = 0; *ended = 0; *refused = -1;
+    for (unsigned i = 0; i < max_ops; i++) {
+        if (len - at < sizeof(op_hdr)) { *ops = i; *bytes = at; return 0; }
+        op_hdr h; memcpy(&h, p + at, sizeof h);
+        if (h.size < sizeof(op_hdr) || (h.size & 7) || h.size > len - at) { *ops = i; *bytes = at; return 0; }
+        if (h.op == OP_END) { *ops = i; *bytes = at; *ended = 1; return 1; }
+        if (!nq_spec_op_ok(h.op)) { *ops = i; *bytes = at; *refused = (int)h.op; return 1; }
+        at += h.size;
+    }
+    *ops = max_ops; *bytes = at;
+    return 1;
+}
+// Why a chain stopped, counted in the log so the next run names the binding boundary. The queue fills
+// these in as it walks a job's nodes; the refused classes split the ops a slice must never encode early
+// or jump over (a signal's post, an update's CPU write, a copy's or clear's transfer).
+enum nq_spec_stop {
+    NQ_SPEC_STOP_JOB_END = 0,   // the job ended: the next job is not the chain's to take
+    NQ_SPEC_STOP_SIGNAL,        // a signal op: never encoded early, never jumped over
+    NQ_SPEC_STOP_UPDATE,        // a uniform update: a CPU write the work behind it reads
+    NQ_SPEC_STOP_COPY,          // a copy or clear: a transfer the work behind it may read
+    NQ_SPEC_STOP_OTHER_OP,      // another refused op (report, render condition, fence sync, ...)
+    NQ_SPEC_STOP_BROKEN,        // bytes the scan cannot walk
+    NQ_SPEC_STOP_FENCE,         // a fence node: its receipt must not publish over held work
+    NQ_SPEC_STOP_SYNC,          // a sync wait node: another receipt's order, not crossed
+    NQ_SPEC_STOP_CAP,           // the slice's op cap: the chain runs past it, plainly worth it
+    NQ_SPEC_STOP_SEGS,          // the segment cap
+    NQ_SPEC_STOP_COUNT
+};
+static inline int nq_spec_stop_of_op(int op) {
+    switch (op) {
+        case OP_SIGNAL_EVENT: return NQ_SPEC_STOP_SIGNAL;
+        case OP_UPDATE_UB: return NQ_SPEC_STOP_UPDATE;
+        case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T:
+        case OP_CLEAR_TEX: case OP_CLEAR_BUF: return NQ_SPEC_STOP_COPY;
+        default: return NQ_SPEC_STOP_OTHER_OP;
+    }
+}
+// A chain worth a slice: the same tiny rule, on the chain's total. A chain that ran to the op cap is
+// worth whatever it stopped at; one that stopped at a boundary or a refused op is worth only by size, so
+// chaining trivial segments never manufactures a slice.
+static inline int nq_spec_chain_worth(unsigned ops, size_t bytes, int stop) {
+    return stop == NQ_SPEC_STOP_CAP || nq_spec_worth(ops, bytes, 1);
 }
 
 // Which of two worth continuations a slice takes: the larger encoding job, ops first (they drive the

@@ -115,6 +115,47 @@ int main(void) {
     n += put(big + n, OP_END, 8);
     assert(nq_spec_scan_prefix_ex(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &prefix));
     assert(!prefix && ended && ops == 1);
+    // The chain's segment scan (1.9.19): a refused op stops the run and names itself instead of
+    // refusing the segment, so the chain's total can be judged; the tiny rule then judges that total,
+    // and chaining trivial segments never manufactures a slice
+    int refused;
+    n = 0;   // a tiny segment ending at a signal: the 1.9.18 log's shape (46 ops at most)
+    for (int i = 0; i < 46; i++) n += put(big + n, OP_BARRIER, 16);
+    n += put(big + n, OP_SIGNAL_EVENT, 24);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
+    assert(ops == 46 && !ended && refused == OP_SIGNAL_EVENT);
+    assert(nq_spec_stop_of_op(refused) == NQ_SPEC_STOP_SIGNAL);
+    assert(!nq_spec_chain_worth(ops, bytes, NQ_SPEC_STOP_SIGNAL));
+    n = 0;   // an update and a copy stop the run the same way, by their own reasons
+    n += put(big + n, OP_DRAW, 40);
+    n += put(big + n, OP_UPDATE_UB, 24);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
+    assert(ops == 1 && refused == OP_UPDATE_UB && nq_spec_stop_of_op(refused) == NQ_SPEC_STOP_UPDATE);
+    n = 0;
+    n += put(big + n, OP_COPY_T2B, 24);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
+    assert(ops == 0 && nq_spec_stop_of_op(refused) == NQ_SPEC_STOP_COPY);
+    assert(nq_spec_stop_of_op(OP_REPORT_COUNTER) == NQ_SPEC_STOP_OTHER_OP);
+    n = 0;   // a whole clean segment: ended, nothing refused, the chain may cross the next wait
+    for (int i = 0; i < 46; i++) n += put(big + n, OP_BARRIER, 16);
+    n += put(big + n, OP_END, 8);
+    assert(nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
+    assert(ops == 46 && ended && refused == -1);
+    // That segment chained with a large one across a wait is worth a slice by its total; two tiny
+    // segments chained are not, and a chain that ran to the op cap is worth whatever it stopped at
+    assert(nq_spec_chain_worth(46 + 200, 46 * 16 + 200 * 16, NQ_SPEC_STOP_SIGNAL));
+    assert(!nq_spec_chain_worth(46 + 10, 46 * 16 + 10 * 16, NQ_SPEC_STOP_JOB_END));
+    assert(!nq_spec_chain_worth(46 + 10, 46 * 16 + 10 * 16, NQ_SPEC_STOP_FENCE));
+    assert(nq_spec_chain_worth(NQ_SPEC_MAX_OPS, 0, NQ_SPEC_STOP_CAP));
+    assert(nq_spec_chain_worth(2, NQ_SPEC_MIN_BYTES, NQ_SPEC_STOP_SYNC));
+    n = 0;   // broken bytes: no run past them, the clean prefix counted
+    n += put(big + n, OP_BARRIER, 16);
+    { op_hdr h = {OP_DRAW, 4096}; memcpy(big + n, &h, sizeof h); n += sizeof h; }
+    assert(!nq_spec_scan_run(big, n, NQ_SPEC_MAX_OPS, &ops, &bytes, &ended, &refused));
+    assert(ops == 1 && refused == -1);
     // The largest worth candidate wins, ops first, bytes on a tie (the first head is the trivial one)
     assert(nq_spec_bigger(200, 1000, 2, 56));
     assert(!nq_spec_bigger(2, 56, 200, 1000));

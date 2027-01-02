@@ -648,6 +648,63 @@ static void test_latch_spec_prefix(queue_t *q) {
     puts("PASS: mapped-latch prefix slice stops before the signal and resumes there in order");
 }
 
+// 1.9.19 chain slice: the segment behind the head is tiny (one barrier, the 1.9.18 log's shape) and
+// the worth work is the next segment of the same job, behind a second wait. With the experiment on,
+// both segments encode during the park, in order, and nothing commits while either latch is shut --
+// releasing only the first latch still commits nothing, because the held chunk contains work behind
+// the second wait. Releasing it commits the chain once, with no segment encoded twice.
+static void test_latch_spec_chain(queue_t *q) {
+    _Atomic uint32_t word1 = 0, word2 = 0;
+    struct {
+        op_hdr wait1; uintptr_t event1; uint32_t mode1, value1;
+        struct { op_hdr hdr; int32_t bits, pad; } barrier;
+        op_hdr wait2; uintptr_t event2; uint32_t mode2, value2;
+        op_hdr bind; p_bind_program bp;
+        struct { op_hdr hdr; int32_t bits, pad; } barriers[64];
+        op_hdr end;
+    } rec = {{OP_WAIT_EVENT, 24}, (uintptr_t)&word1, 0, 1,
+             {{OP_BARRIER, 16}, 1, 0},
+             {OP_WAIT_EVENT, 24}, (uintptr_t)&word2, 0, 1,
+             {OP_BIND_PROGRAM, 8 + sizeof(p_bind_program)}, {.prog = &program},
+             {{0}}, {OP_END, 8}};
+    for (int i = 0; i < 64; i++) rec.barriers[i] = (typeof(rec.barriers[0])){{OP_BARRIER, 16}, 1, 0};
+    uint64_t handle = (uintptr_t)&rec;
+    sync_t done = {0};
+    const char *e = getenv("DM_NVN_LATCH_SPEC");
+    int spec_on = e && *e && *e != '0' && !getenv("DM_VK_SAFE");
+    pthread_mutex_lock(&g_nvn_capture_mu);
+    program.serial = releases + 1;
+    pthread_mutex_unlock(&g_nvn_capture_mu);
+    nq_spec_frame_done = 0;
+    unsigned execs_before = spec_execs, tiny_before = tiny_execs;
+    uint64_t before = submitted, chains_before = nq_spec_chains;
+    nvn_queue_submit(q, 1, &handle);
+    nvn_queue_fence(q, &done);
+    if (spec_on) {
+        while (spec_execs == execs_before) nanosleep(&(struct timespec){0, 100000}, NULL);
+        // The tiny first segment and the worth second segment both encoded ahead, in order, and
+        // nothing committed or published while either latch is shut
+        assert(tiny_execs == tiny_before + 1 && submitted == before);
+        assert(nq_spec_chains == chains_before + 1 && !nvn_sync_wait(&done, 0));
+        // The first latch alone releasing must not submit work behind the second wait
+        nvn_event_publish((volatile uint32_t *)&word1, 0, 1);
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(submitted == before && !nvn_sync_wait(&done, 0));
+    } else {
+        nanosleep(&(struct timespec){0, 100000000}, NULL);
+        assert(spec_execs == execs_before && tiny_execs == tiny_before && submitted == before);
+        nvn_event_publish((volatile uint32_t *)&word1, 0, 1);
+    }
+    nvn_event_publish((volatile uint32_t *)&word2, 0, 1);
+    assert(nvn_sync_wait(&done, UINT64_MAX));
+    // Each segment encoded once; the chain commits once, at its final segment (off, each segment
+    // commits at its own turn, as always)
+    assert(spec_execs == execs_before + 1 && tiny_execs == tiny_before + 1);
+    assert(submitted == before + (spec_on ? 1 : 2));
+    nvn_sync_release(&done);
+    puts("PASS: mapped-latch chain slice crosses a wait, commits behind both latches");
+}
+
 // Another queue must still be able to resolve a wait by issuing an exact
 // write. Its explicit fence and the waiter's tail retain the same physical
 // dependency even before the backend makes the write visible.
@@ -1100,6 +1157,7 @@ int main(void) {
     test_latch_spec(&q);
     test_latch_spec_heads(&q);
     test_latch_spec_prefix(&q);
+    test_latch_spec_chain(&q);
     test_handoff(&q);
     test_progress_probe();
     test_multi_waits();

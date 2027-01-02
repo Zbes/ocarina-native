@@ -76,19 +76,19 @@ its start: when one of those changed, Play asks whether to restart the game (pro
   mapped latch with speculative encoding (`DM_NVN_LATCH_SPEC`, a 4 ms slice from the toggle, 1-8 ms in env.txt; only a park
   that holds with no new work queued and a continuation that is not tiny is tried, soft ends cool down and retry, and only a
   commit or external read over the held work disables it for the session; every mapped head is judged
-  and the largest worth continuation sliced, a clean prefix before a signal/update/copy sliced up to
-  that op), the NPU output
-  device-local copy (`DM_VK_NPU_OUT_DL`; measured slower on the Y700, out-part 1207 to 1382 us, so its row says to leave it off), the variable-resolution floor under the game's own 480p (`DM_RENDER_FLOOR=420` or `360`; handheld only, docked mode
-  keeps its own levels), dynamic shadow quality (`DM_SHADOW_DYNAMIC`; handheld only), **Keep the GPU clock up** (Adreno; off by default for this game, the GPU's
-  clock left to the phone, on holds it at its highest clock: faster in some places, warmer, more battery), GPU power control off (`DM_VK_GPU_TURBO`), the dynamic GPU
-  clock gate (`DM_VK_GPU_CLOCK_DYN`; applies the floor/turbo above only under sustained GPU load,
+  and the largest worth chain sliced, stopping before a signal/update/copy, a fence or sync node, or the job's end), **Keep the GPU clock up** (Adreno; off by default for this game, the GPU's
+  clock left to the phone, on holds it at its highest clock: faster in some places, warmer, more battery), the dynamic GPU
+  clock gate (`DM_VK_GPU_CLOCK_DYN`; applies the floor above only under sustained GPU load,
   forced off at serious thermal state, ignored with AutoTDP, heat and battery risk in full while it
   is open), the frame
   generation odd-hold grid snap, late-pair rebase and pause-when-uneven (`DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY`), and progressive textures
   (`DM_VK_MIP_STREAM`). Two rows keep the defaults they already had and say so: pace-slack borrowing (`DM_VK_PACE_BORROW`) stays on, and descriptor-set reuse
   (`DM_VK_SET_REUSE`) stays Auto — on only on the Adreno 830 with Qualcomm's driver, with nothing written for Auto, so neither device's default changes. All of
   them apply at the game's next start (Play asks to restart a running game), except Keep the GPU clock up, which the in-game menu also changes live. A line in
-  `env.txt` still wins over any of them and greys its row out.
+  `env.txt` still wins over any of them and greys its row out. Four rows were removed in 1.9.19 after a full review -- the NPU output device-local copy
+  (`DM_VK_NPU_OUT_DL`, measured slower on the Y700), dynamic shadow quality (`DM_SHADOW_DYNAMIC`, no live effect path and no measured gain), GPU power
+  control off (`DM_VK_GPU_TURBO`, a device-wide duplicate of the clock floor) and the variable-resolution floor (`DM_RENDER_FLOOR`, no measured gain);
+  `env.txt` can still set those keys for a retest, and a saved choice for a removed row is simply no longer written, so the host default applies.
 - **Use fast CPU cores** is on by default on phones with distinct CPU speeds. The launcher and in-game switch share the saved rendering choice.
   Two render threads use the fastest cores. At the 30 FPS cap one recurring worker may also use them when the same worker qualifies in two consecutive
   150-frame windows, using at least 2 ms of CPU per frame and contributing to repeated delays while GPU time stays below 30 ms. A trial must reduce
@@ -119,12 +119,8 @@ A line in `files/env.txt` sets a setting from the file: the game's screen shows 
 | Mapped-latch overlap (Experiments) | `DM_NVN_LATCH_SPEC` | `1` to `8` the speculative slice's budget in ms (the toggle writes `4`), `0` or unset off (the default) |
 | Descriptor-set reuse (Experiments) | `DM_VK_SET_REUSE` | unset Auto (the default: on only on the Adreno 830 with Qualcomm's driver), `1` forces it on, `0` is the kill switch |
 | Pace-slack borrowing (Experiments) | `DM_VK_PACE_BORROW` | on by default, `0` off |
-| NPU output device-local copy (Experiments) | `DM_VK_NPU_OUT_DL` | `1` on, `0` off (the default; measured slower on the Y700); needs the game's own upscaler on the NPU |
-| Variable-resolution floor (Experiments) | `DM_RENDER_FLOOR` | `480` (the default), `420` or `360`; handheld only |
-| Dynamic shadow quality (Experiments) | `DM_SHADOW_DYNAMIC` | `1` on, `0` off (the default); handheld only |
-| GPU power control off (Experiments) | `DM_VK_GPU_TURBO` | `1` on, `0` off (the default); a device-wide KGSL setting |
-| Dynamic GPU clock (Experiments) | `DM_VK_GPU_CLOCK_DYN` | `1` on, `0` off (the default); gates the clock floor/turbo above to sustained GPU load, restart to apply |
-| Frame generation experiments | `DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY` | each `1` on, `0` off (the default); rebase needs the odd-hold grid snap |
+| Dynamic GPU clock (Experiments) | `DM_VK_GPU_CLOCK_DYN` | `1` on, `0` off (the default); gates the clock floor above to sustained GPU load -- turn the floor on too, this row alone does nothing -- restart to apply |
+| Frame generation experiments | `DM_VK_FG_ODD_GRID`, `DM_VK_FG_REBASE`, `DM_VK_FG_QUALITY` | each `1` on, `0` off (the default); rebase needs the odd-hold grid snap; test odd-grid/rebase at a 40 fps cap with generation on (120 Hz), quality at a 30 fps cap with generation on -- quality does not judge odd holds, where gaps are uneven by construction |
 | Progressive textures (Experiments) | `DM_VK_MIP_STREAM` | `1` on, `0` off (the default) |
 | Use fast CPU cores | `DM_FAST_CORES` | `1` on by default, `0` off for both rendering and the adaptive worker |
 | CPU access to GPU data | `DM_VK_SOURCE_WAIT` | `0` for the previous waits. Otherwise use the latest potentially overlapping completion where the memory coverage is known. |

@@ -1107,6 +1107,12 @@ static void check_odd_grid(void) {
     assert(!fg_quality_hold(0,239) && fg_quality_hold(0,240));
     assert(fg_quality_hold(83,240) && !fg_quality_hold(84,240));
     assert(!fg_quality_hold(240,240));
+    // ... and even holds only: at an odd hold (40 at 120 Hz, 24 at 120) the gaps are uneven by
+    // construction, so the gate must not judge them, however low the even share sits
+    assert(fg_quality_eligible(30,r) && fg_quality_eligible(60,r));
+    assert(!fg_quality_eligible(40,r) && !fg_quality_eligible(24,r));
+    assert(!fg_quality_eligible(30,r5));   // five slots at 144 Hz
+    assert(!fg_quality_eligible(0,r) && !fg_quality_eligible(30,0));
     // EVEN permille past the 32-bit wrap, and the capped window.
     assert(fg_even_permille(5000000u,10000000u)==500);
     assert(fg_even_permille(0,0)==-1 && fg_even_permille(3,4)==750);

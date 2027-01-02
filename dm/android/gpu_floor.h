@@ -74,13 +74,24 @@ static int gf_thermal_allow(gf_thermal *t, int state) {
 // its top (0: not known), and whether variable resolution sits below its ceiling or at it. A rolling
 // 30-frame window's 90th percentiles judge: the gate opens after GF_DYN_RUN windows in a row where the
 // top-clock GPU share is at least 0.90, or shown is at least 1.05 with raw GPU at least 0.75 while the
-// governor holds the clock at or under 0.92 of its top, or resolution is below its ceiling (the clock
-// then helps it climb back); it closes after GF_DYN_RUN windows where the top-clock share is at most
-// 0.55, shown at most 1.00 and resolution is back at its ceiling. An open gate holds at least
-// GF_DYN_HOLD_NS and a closed one GF_DYN_OFF_NS, so a scene on the line does not flap the constraint.
-// The gate alone never turns anything on: with the floor and the turbo both off it has nothing to gate,
-// and AutoTDP, which holds the clocks itself, ignores it (gfx_vk_floor.inc). Heat still wins: the
-// thermal guard above forces it closed (gf_dyn_force_off) at serious or the player's own earlier line.
+// governor holds the clock at or under 0.92 of its top, or resolution is below its ceiling with the
+// top-clock share at least 0.70 (the clock then helps it climb back); it closes after GF_DYN_RUN windows
+// where the top-clock share is at most 0.55 and resolution is back at its ceiling, or at most 0.35
+// whatever the resolution. An open gate holds at least GF_DYN_HOLD_NS and a closed one GF_DYN_OFF_NS, so
+// a scene on the line does not flap the constraint. The gate alone never turns anything on: with the
+// floor and the turbo both off it has nothing to gate, and AutoTDP, which holds the clocks itself,
+// ignores it (gfx_vk_floor.inc). Heat still wins: the thermal guard above forces it closed
+// (gf_dyn_force_off) at serious or the player's own earlier line.
+//
+// 1.9.19: the 1.9.18 log opened the gate once and never closed it, with the floor and turbo both off, so
+// nothing was ever applied and the log read as if something had. The close also could not fire: it asked
+// shown at most 1.00 at the 90th percentile, but shown is quantised to refreshes -- at a 40 cap's
+// three-refresh hold, more than a tenth of frames slipping one refresh puts the p90 at 1.08 or more even
+// in a light scene (that log's light window: p_top 0.06, p_shown 1.08), and resolution below its ceiling
+// blocked the close on its own while opening the gate with no GPU load at all. Shown no longer gates the
+// close (a low top-clock share already says the GPU is not what slips), below-ceiling opening needs GPU
+// load beside it, and deep ease closes below the ceiling too. Whether anything is actually applied --
+// gate open with an actuator on -- is counted apart from the gate's own opens (gfx_vk_floor.inc).
 enum { GF_DYN_WIN = 30, GF_DYN_RUN = 3 };
 #define GF_DYN_HOLD_NS 5000000000ull   // an open gate holds at least this long
 #define GF_DYN_OFF_NS 1000000000ull    // a closed gate stays closed at least this long
@@ -120,13 +131,13 @@ static int gf_dyn_frame(gf_dyn *d, double top, double raw, double shown, double 
     if (!d->on) {
         int want = d->p_top >= 0.90f ||
                    (d->p_shown >= 1.05f && d->p_raw >= 0.75f && d->p_clock > 0 && d->p_clock <= 0.92f) ||
-                   below_ceiling;
+                   (below_ceiling && d->p_top >= 0.70f);
         d->on_run = want ? d->on_run + 1 : 0;
         if (d->on_run >= GF_DYN_RUN && (!d->off_known || now_ns - d->off_since_ns >= GF_DYN_OFF_NS)) {
             d->on = 1; d->on_run = 0; d->off_run = 0; d->since_ns = now_ns; d->opens++;
         }
     } else {
-        int done = d->p_top <= 0.55f && d->p_shown <= 1.00f && at_ceiling;
+        int done = (d->p_top <= 0.55f && at_ceiling) || d->p_top <= 0.35f;
         d->off_run = done ? d->off_run + 1 : 0;
         if (d->off_run >= GF_DYN_RUN && now_ns - d->since_ns >= GF_DYN_HOLD_NS) {
             d->on = 0; d->off_run = 0; d->on_run = 0;

@@ -33,6 +33,17 @@ static _Atomic int g_fl_live = -1; static int g_fl_live_sent = 1, g_fl_menu;
 // turns nothing on. Sent by the present thread (fl_poll) as the floor and turbo already are.
 static gf_dyn g_dyn; static int g_dyn_on; static _Atomic int g_dyn_gate = 1;
 static pthread_mutex_t g_dyn_mu = PTHREAD_MUTEX_INITIALIZER;
+// Whether the gate is actually applying anything (1.9.19): the gate open with an actuator on -- the
+// floor setting, the turbo, or the in-game menu's floor. The 1.9.18 log counted opens=1 with the floor
+// and turbo both off, which read as an effect that never happened; applied opens are counted apart, in
+// fl_poll where the menu's say and the turbo's state are known.
+static int g_fl_setting_pct;   // DM_VK_GPU_FLOOR as set, before the menu-discovery override below
+static int g_dyn_applied; static uint64_t g_dyn_applied_opens, g_dyn_applied_closes;
+static int dyn_actuator(void) {
+    const char *t = getenv("DM_VK_GPU_TURBO");
+    return g_fl_setting_pct > 0 || (t && *t == '1') ||
+           (g_fl_menu && atomic_load(&g_fl_live) != 0);
+}
 static uint64_t dyn_now_ns(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -47,7 +58,9 @@ void dm_gpu_clock_dyn_frame(double top, double raw, double shown, double clock, 
     if (on != was) {
         atomic_store(&g_dyn_gate, on);
         LOG("[vk] GPU clock dynamic gate %s: top-clock GPU %.2f, raw GPU %.2f, shown %.2f of the frame budget, clock %.2f of its top, resolution %s its ceiling (90th percentiles of %d frames; %llu opens, %llu closes)",
-            on ? "open: the floor/turbo the player turned on now apply" : "closed: the governor keeps the clock",
+            on ? (dyn_actuator() ? "open: the floor/turbo the player turned on now apply"
+                                 : "open, but neither the floor nor the turbo is on: nothing applies")
+               : "closed: the governor keeps the clock",
             g_dyn.p_top, g_dyn.p_raw, g_dyn.p_shown, g_dyn.p_clock,
             below ? "below" : "at", GF_DYN_WIN,
             (unsigned long long)g_dyn.opens, (unsigned long long)g_dyn.closes);
@@ -71,6 +84,7 @@ static int fl_fds(int *fd) {   // this process's descriptors on /dev/kgsl-3d*
 }
 static void fl_before_device(void) {
     g_fl.pct = gf_pct(getenv("DM_VK_GPU_FLOOR"));
+    g_fl_setting_pct = g_fl.pct;
     // the setting off and AutoTDP on: the floor is AutoTDP's alone, off until it wants it (also if AutoTDP stops at its start: the setting stays)
     { const char *a = getenv("DM_AUTOTDP"); g_fl_track = a && (!strcmp(a, "1") || !strcmp(a, "gpu")); if (g_fl_track && !g_fl.pct) { g_fl.pct = 100; atomic_store(&g_fl_auto, 0); } }
     if (gf_dyn_enabled(getenv("DM_VK_GPU_CLOCK_DYN"))) {
@@ -156,6 +170,13 @@ static int fl_thermal_allow(void) {
 }
 static void fl_poll(uint64_t presents) {
     int allow = fl_thermal_allow() && atomic_load(&g_dyn_gate);
+    if (g_dyn_on) {   // applied apart from the gate's own opens (above)
+        int applied = allow && dyn_actuator();
+        if (applied != g_dyn_applied) {
+            g_dyn_applied = applied;
+            if (applied) g_dyn_applied_opens++; else g_dyn_applied_closes++;
+        }
+    }
     tb_poll(presents, allow);
     int a = atomic_load(&g_fl_auto);
     if (g_fl.n && a >= 0) {
@@ -179,8 +200,10 @@ int vk_gpu_floor_live(int v) {
 }
 int vk_gpu_floor_pct(void) { return g_fl.pct; }   // panel.txt's DM_VK_GPU_FLOOR while on
 static void fl_stats(void) { if (g_dyn_on) { pthread_mutex_lock(&g_dyn_mu);
-        LOG("[perf] gpu_clock_dyn gate=%d opens=%llu closes=%llu p_top=%.2f p_raw=%.2f p_shown=%.2f p_clock=%.2f (cumulative)",
+        LOG("[perf] gpu_clock_dyn gate=%d opens=%llu closes=%llu applied=%d actuator=%d applied_opens=%llu applied_closes=%llu p_top=%.2f p_raw=%.2f p_shown=%.2f p_clock=%.2f (cumulative)",
             g_dyn.on, (unsigned long long)g_dyn.opens, (unsigned long long)g_dyn.closes,
+            g_dyn_applied, dyn_actuator(),
+            (unsigned long long)g_dyn_applied_opens, (unsigned long long)g_dyn_applied_closes,
             g_dyn.p_top, g_dyn.p_raw, g_dyn.p_shown, g_dyn.p_clock);
         pthread_mutex_unlock(&g_dyn_mu); }
     if (g_tb_on > 0) LOG("[vk] GPU turbo: %llu sent, %llu refused (last %d)", (unsigned long long)g_tb_sent, (unsigned long long)g_tb_refused, g_tb_last);

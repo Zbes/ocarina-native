@@ -294,7 +294,11 @@ def latch_spec_lines(records):
         return []
     last = rows[-1]
     keys = ("slices", "early", "refused", "tiny", "heads", "prefix",
-            "cand_ops_max", "cand_bytes_max", "forced_other",
+            "cand_ops_max", "cand_bytes_max", "seg_ops_max", "seg_bytes_max",
+            "chains", "chain_segs", "chain_segs_max", "chain_waits",
+            "stop_job_end", "stop_signal", "stop_update", "stop_copy",
+            "stop_other_op", "stop_broken", "stop_fence", "stop_sync",
+            "stop_cap", "stop_segs", "forced_other",
             "forced_present", "submit_waits", "hard_commit",
             "hard_external", "guest_write_parks", "long", "overruns",
             "clean", "soft_trips")

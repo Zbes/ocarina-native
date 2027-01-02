@@ -799,9 +799,7 @@ public class Launcher extends Activity {
         // The Experiments section (ExperimentSettings.java): the risky attempts, off by default except the ones
         // that already defaulted on, each note naming its expected gain and its risk. After Controls, before the
         // GPU driver and NPU sections, whose rows fill() inserts by section as before
-        settings.addAll(ExperimentSettings.define(dock, levels, defaults.get("DM_RENDER_GAME_FLOOR"),
-            !dock && capabilities.contains("# SHADOW_TIER\t1"), kgsl(), defaults.get("DM_VK_GPU_FLOOR"),
-            npu.forGame(game, defaults)));
+        settings.addAll(ExperimentSettings.define(kgsl(), defaults.get("DM_VK_GPU_FLOOR")));
         if (LauncherDriver.forPhone()) { Setting d = driver.setting(); if (d != null) settings.add(d); }   // a driver package the player added (LauncherDriver.java)
         if (npu.forGame(game, defaults) && npu.installed()) settings.add(npu.setting());   // the NPU section's toggle, once its runtime is downloaded (LauncherNpu.java)
         for (Setting t : settings) if (defaults.containsKey(t.key) && defaultApplies(t.key, dock)) t.def = defaults.get(t.key);
@@ -1183,8 +1181,8 @@ public class Launcher extends Activity {
         return PerfPreset.FG60.equals(id) ? "FG 60" : PerfPreset.QUALITY.equals(id) ? t("Quality", "화질") : t("Smooth", "부드러움");
     }
     static String presetSummary(String id) {
-        if (PerfPreset.FG60.equals(id)) return t("30 FPS cap · 2× frame generation with Prioritize 30 · Snapdragon GSR · 630p ceiling",
-            "30 FPS 제한 · 프레임 생성 2배+원본 30 FPS 우선 · Snapdragon GSR · 630p 상한");
+        if (PerfPreset.FG60.equals(id)) return t("30 FPS cap · 2× frame generation with Prioritize 30 · Snapdragon GSR · 630p ceiling · needs the source to hold 30; heavy scenes can push it under",
+            "30 FPS 제한 · 프레임 생성 2배+원본 30 FPS 우선 · Snapdragon GSR · 630p 상한 · 원본 30 유지가 전제, 무거운 장면에서는 밀릴 수 있음");
         if (PerfPreset.QUALITY.equals(id)) return t("40 FPS cap · frame generation off · game's own upscaler with NPU on · 810p ceiling",
             "40 FPS 제한 · 프레임 생성 끄기 · 게임 기본 업스케일러+NPU 켜기 · 810p 상한");
         return t("40 FPS cap · frame generation off · game's own upscaler with NPU on · 720p ceiling",

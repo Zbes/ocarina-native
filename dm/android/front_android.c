@@ -1536,6 +1536,7 @@ static int fg_begin(vkb_frame *fr) {
         credit=g_fg_credit && eligible && fg.valid && vkb()->has_display_timing;
     }
     if (g_fg_quality && now>=fg_state.resume_at &&
+        fg_quality_eligible(dm_fps_fixed(),refresh) &&
         fg_quality_hold(atomic_load(&g_even_ok),atomic_load(&g_even_n))) {
         ++reports.count.quality_holds;
         atomic_store(&g_even_ok,0); atomic_store(&g_even_n,0);

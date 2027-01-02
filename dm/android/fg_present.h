@@ -333,10 +333,20 @@ static inline void fg_count_even(fg_counts *c, uint64_t gap, uint64_t period,
 // uneven against the cap's promise over a full window, generation
 // pauses for a few seconds and the originals present alone, then it
 // retries and measures afresh. A quality fallback for a source too
-// late to place midpoints evenly, not a default: at an odd hold
-// without the grid snap every gap is uneven by construction, so this
-// would mostly keep generation off there, which is why it is opt-in
-// and the odd-grid snap is the first thing to try.
+// late to place midpoints evenly, not a default. It judges even holds
+// only (1.9.19): at an odd hold (40 fps at 120 Hz, three refreshes a
+// source) no midpoint placement makes the gaps even -- the split is
+// 1/2 refreshes by construction, with or without the grid snap -- so
+// the even share sits far under the line however well generation is
+// placed, and the gate would pause it for 3 s every 240 gaps or so.
+// The odd hold's experiment is the grid snap above; this one's is an
+// even hold (30 fps at 120 Hz), where uneven gaps mean a late source.
+// The even counters restart on a cap change (front_android.c), so a
+// switch from an odd cap cannot carry its gaps into this judgement.
+static inline int fg_quality_eligible(int cap, uint64_t r) {
+    unsigned slots = fg_source_slots(cap, r);
+    return slots && !(slots & 1u);
+}
 static inline int fg_quality_hold(unsigned even, unsigned even_n) {
     return even_n >= 240 && (uint64_t)even * 1000u < (uint64_t)even_n * 350u;
 }

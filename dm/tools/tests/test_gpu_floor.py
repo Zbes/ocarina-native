@@ -233,7 +233,13 @@ class GpuFloor(unittest.TestCase):
         self.assertEqual(self.dyn_frames(60, 0.70, 0.80, 1.10, 0.0, 0, 1, 10), 0)
 
     def test_the_dynamic_gate_opens_below_the_resolution_ceiling(self):
-        self.assertEqual(self.dyn_frames(40, 0.60, 0.65, 1.00, 0.90, 1, 0, 10), 1)
+        # Below the ceiling with GPU load beside it: the clock helps resolution climb back
+        self.assertEqual(self.dyn_frames(40, 0.75, 0.80, 1.00, 0.90, 1, 0, 10), 1)
+
+    def test_the_dynamic_gate_stays_closed_below_the_ceiling_without_load(self):
+        # 1.9.18's log: resolution below its ceiling opened the gate in a light scene on its own
+        self.assertEqual(self.dyn_frames(90, 0.06, 0.06, 1.08, 0.00, 1, 0, 10), 0)
+        self.assertEqual(self.lib.g_dyn_opens(), 0)
 
     def test_the_dynamic_gate_closes_on_sustained_ease_at_the_ceiling(self):
         self.assertEqual(self.dyn_frames(40, 0.95, 1.00, 1.10, 0.95, 0, 1, 10), 1)
@@ -247,11 +253,23 @@ class GpuFloor(unittest.TestCase):
         self.assertEqual(self.dyn_frames(10, 0.95, 1.00, 1.10, 0.95, 0, 1, 17.5), 1)
 
     def test_the_dynamic_gate_does_not_close_below_the_ceiling_or_under_load(self):
-        self.assertEqual(self.dyn_frames(40, 0.60, 0.65, 1.00, 0.90, 1, 0, 10), 1)
-        # Light but still below the ceiling long past the hold: the gate stays open to climb back
+        self.assertEqual(self.dyn_frames(40, 0.75, 0.80, 1.00, 0.90, 1, 0, 10), 1)
+        # Eased but still below the ceiling long past the hold: the gate stays open to climb back
         self.assertEqual(self.dyn_frames(90, 0.40, 0.45, 1.00, 0.90, 1, 0, 30), 1)
         # Back at the ceiling and light: it closes
         self.assertEqual(self.dyn_frames(40, 0.40, 0.45, 1.00, 0.90, 0, 1, 31), 0)
+
+    def test_the_dynamic_gate_closes_in_a_light_scene_whose_shown_slips(self):
+        # 1.9.18's log never closed: shown is quantised to refreshes, so its p90 sat at 1.08 in a
+        # light window (p_top 0.06) and the old shown condition blocked the close for the session
+        self.assertEqual(self.dyn_frames(40, 0.95, 1.00, 1.20, 0.00, 0, 1, 10), 1)
+        self.assertEqual(self.dyn_frames(90, 0.06, 0.06, 1.08, 0.00, 0, 1, 20), 0)
+        self.assertEqual((self.lib.g_dyn_opens(), self.lib.g_dyn_closes()), (1, 1))
+
+    def test_the_dynamic_gate_closes_on_deep_ease_below_the_ceiling(self):
+        self.assertEqual(self.dyn_frames(40, 0.75, 0.80, 1.00, 0.90, 1, 0, 10), 1)
+        # Deep ease below the ceiling: no clock is needed to climb, so it closes there too
+        self.assertEqual(self.dyn_frames(90, 0.20, 0.25, 1.08, 0.00, 1, 0, 20), 0)
 
     def test_the_thermal_guard_forces_the_dynamic_gate_closed(self):
         self.assertEqual(self.dyn_frames(40, 0.95, 1.00, 1.10, 0.95, 0, 1, 10), 1)
