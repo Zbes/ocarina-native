@@ -194,7 +194,7 @@ def cached_update_badge():
     for node in list(prefs):
         if node.get('name') in ('update_version','update_checked','update_installed'):
             prefs.remove(node)
-    ET.SubElement(prefs,'string',name='update_version').text='1.90.8'
+    ET.SubElement(prefs,'string',name='update_version').text='1.90.9'
     ET.SubElement(prefs,'string',name='update_installed').text='1.90.8'
     checked=int(shell('date','+%s'))*1000
     ET.SubElement(prefs,'long',name='update_checked',value=str(checked))
@@ -213,7 +213,7 @@ def cached_update_badge():
         screen('badge')
         assert any('v1.9.8' in key for key in d)
         assert '앱 업데이트' not in d and '다운로드' not in d
-        print('PASS: cached 1.90.8 tag with 1.9.8 display label appears without tapping download')
+        print('PASS: cached 1.90.9 tag with 1.9.8 display label appears without tapping download')
         shell('wm','user-rotation','lock','0')
         time.sleep(2.2)
         compact=wait('게임 파일 선택','로그 내보내기')
